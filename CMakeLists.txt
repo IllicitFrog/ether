@@ -14,6 +14,8 @@ set(BUILD_SHARED_LIBS OFF)
 
 option(ETHER_BUILD_TESTS "Build the test suite" ON)
 
+enable_language(C) # vendored blake3 is C
+
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(ether-compiler-warnings)
 
@@ -21,6 +23,7 @@ include(ether-compiler-warnings)
 
 find_package(Boost CONFIG REQUIRED COMPONENTS url json system)
 find_package(OpenSSL REQUIRED)
+find_package(zstd CONFIG REQUIRED)
 
 find_package(spdlog CONFIG QUIET)
 if(NOT spdlog_FOUND)
@@ -45,6 +48,9 @@ set(PACKAGE_BENCHMARKS OFF)
 add_subdirectory(external/scrii scrii-build EXCLUDE_FROM_ALL)
 message(STATUS "scrii engine vendored (target: Scrii)")
 
+add_subdirectory(external/blake3/c blake3-build EXCLUDE_FROM_ALL)
+message(STATUS "blake3 vendored (target: blake3)")
+
 # ---- First-party targets ----------------------------------------------------
 
 add_subdirectory(libs/ethercore)
@@ -52,6 +58,7 @@ add_subdirectory(libs/etherhttp)
 add_subdirectory(libs/etherdb)
 add_subdirectory(libs/etherauth)
 add_subdirectory(libs/etherapi)
+add_subdirectory(libs/etherstore)
 add_subdirectory(apps/etherd)
 
 if(ETHER_BUILD_TESTS)

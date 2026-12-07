@@ -1,0 +1,197 @@
+#include "ether/store/store.hpp"
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <set>
+#include <stdexcept>
+#include <string>
+
+#include "ether/store/compress.hpp"
+#include "ether/store/hash.hpp"
+
+namespace ether::store {
+
+namespace net = boost::asio;
+
+store::store(storage_params params, db::pool& database)
+    : params_(params), database_(database), objects_(params_.root) {}
+
+net::awaitable<void> store::open() {
+    co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<void> {
+            objects_.ensure_layout();
+            objects_.sweep_tmp();
+            if (params_.encryption) {
+                master_.emplace(load_or_create_master_key(params_.root));
+                aead_.emplace(*master_);
+            }
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+void store::store_chunk(const std::vector<std::byte>& chunk, std::string& hash_hex_out,
+                        std::uint64_t& plain_size_out, std::uint64_t& stored_size_out) {
+    const chunk_hash digest = hash_bytes(chunk);
+    hash_hex_out = to_hex(digest);
+    plain_size_out = chunk.size();
+
+    std::vector<std::byte> payload = zstd_compress(chunk, params_.zstd_level);
+    envelope env;
+    env.compressed = true;
+    env.encrypted = aead_.has_value();
+    if (aead_.has_value()) {
+        payload = aead_->seal(payload, std::span<const std::byte>{digest});
+    }
+    env.plain_size = chunk.size();
+    env.payload = std::move(payload);
+    const std::vector<std::byte> encoded = encode_envelope(env);
+    stored_size_out = encoded.size();
+    objects_.put(hash_hex_out, encoded);
+}
+
+net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
+    std::vector<std::byte> input{data.begin(), data.end()};
+    put_result result = co_await net::co_spawn(
+        file_pool_,
+        [this, input = std::move(input)]() -> net::awaitable<put_result> {
+            put_result r;
+            chunker cutter{params_.chunking};
+            auto emit = [this, &r](const std::vector<std::byte>& piece) {
+                stored_chunk sc;
+                std::uint64_t plain = 0;
+                std::uint64_t stored = 0;
+                store_chunk(piece, sc.hash_hex, plain, stored);
+                sc.plain_size = plain;
+                sc.stored_size = stored;
+                r.chunks.push_back(std::move(sc));
+            };
+            for (const auto& piece : cutter.consume(input)) {
+                emit(piece);
+            }
+            for (const auto& piece : cutter.flush()) {
+                emit(piece);
+            }
+            co_return r;
+        },
+        net::use_awaitable);
+
+    for (const auto& chunk : result.chunks) {
+        co_await database_.query(
+            "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+            "VALUES (decode($1, 'hex'), $2, $3, 0, $4, $5) ON CONFLICT (hash) DO NOTHING",
+            {chunk.hash_hex, std::to_string(chunk.plain_size), std::to_string(chunk.stored_size),
+             params_.encryption ? "true" : "false", "true"});
+    }
+    co_return result;
+}
+
+net::awaitable<std::vector<std::byte>> store::get(const std::string& hash_hex, bool verify) {
+    co_return co_await net::co_spawn(
+        file_pool_,
+        [this, hash_hex, verify]() -> net::awaitable<std::vector<std::byte>> {
+            co_return read_chunk_blocking(hash_hex, verify);
+        },
+        net::use_awaitable);
+}
+
+std::vector<std::byte> store::read_chunk_blocking(const std::string& hash_hex, bool verify) {
+    const envelope env = decode_envelope(objects_.get(hash_hex));
+
+    std::vector<std::byte> payload = env.payload;
+    if (env.encrypted) {
+        if (!aead_.has_value()) {
+            throw std::runtime_error{"chunk is encrypted but no master key is loaded"};
+        }
+        payload = aead_->open(payload, std::span<const std::byte>{from_hex(hash_hex)});
+    }
+
+    std::vector<std::byte> plain;
+    if (env.compressed) {
+        plain = zstd_decompress(payload, static_cast<std::size_t>(env.plain_size));
+    } else {
+        plain = std::move(payload);
+    }
+
+    if (verify && to_hex(hash_bytes(plain)) != hash_hex) {
+        throw std::runtime_error{"chunk content does not match its hash: " + hash_hex};
+    }
+    return plain;
+}
+
+net::awaitable<int> store::inc_ref(const std::string& hash_hex) {
+    const auto result = co_await database_.query(
+        "UPDATE chunks SET refcount = refcount + 1 WHERE hash = decode($1, 'hex') "
+        "RETURNING refcount",
+        {hash_hex});
+    if (result.rows.empty()) {
+        throw std::runtime_error{"unknown chunk: " + hash_hex};
+    }
+    co_return std::stoi(*result.rows.front().cells.front());
+}
+
+net::awaitable<int> store::dec_ref(const std::string& hash_hex) {
+    const auto result = co_await database_.query(
+        "UPDATE chunks SET refcount = refcount - 1 WHERE hash = decode($1, 'hex') "
+        "RETURNING refcount",
+        {hash_hex});
+    if (result.rows.empty()) {
+        throw std::runtime_error{"unknown chunk: " + hash_hex};
+    }
+    co_return std::stoi(*result.rows.front().cells.front());
+}
+
+net::awaitable<std::uint64_t> store::gc() {
+    const auto stale =
+        co_await database_.query("SELECT encode(hash, 'hex') FROM chunks WHERE refcount <= 0");
+
+    std::uint64_t removed = 0;
+    for (const auto& row : stale.rows) {
+        const std::string hex = *row.cells.front();
+        const auto del = co_await database_.query(
+            "DELETE FROM chunks WHERE hash = decode($1, 'hex') AND refcount <= 0", {hex});
+        if (del.affected == 1) {
+            co_await net::co_spawn(
+                file_pool_,
+                [this, hex]() -> net::awaitable<void> {
+                    objects_.erase(hex);
+                    co_return;
+                },
+                net::use_awaitable);
+            ++removed;
+        }
+    }
+    co_return removed;
+}
+
+net::awaitable<std::uint64_t> store::sweep_orphans() {
+    const auto files = co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<std::vector<std::string>> { co_return objects_.list_objects(); },
+        net::use_awaitable);
+
+    const auto rows = co_await database_.query("SELECT encode(hash, 'hex') FROM chunks");
+    std::set<std::string> known;
+    for (const auto& row : rows.rows) {
+        known.insert(*row.cells.front());
+    }
+
+    std::uint64_t removed = 0;
+    for (const auto& hex : files) {
+        if (known.contains(hex)) {
+            continue;
+        }
+        co_await net::co_spawn(
+            file_pool_,
+            [this, hex]() -> net::awaitable<void> {
+                objects_.erase(hex);
+                co_return;
+            },
+            net::use_awaitable);
+        ++removed;
+    }
+    co_return removed;
+}
+
+} // namespace ether::store
