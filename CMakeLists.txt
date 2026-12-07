@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(
+  ether
+  VERSION 0.1.0
+  DESCRIPTION "Ether — self-hosted file sync and share service"
+  LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(BUILD_SHARED_LIBS OFF)
+
+option(ETHER_BUILD_TESTS "Build the test suite" ON)
+
+# ---- Dependencies -----------------------------------------------------------
+
+find_package(Boost CONFIG REQUIRED)
+
+find_package(spdlog CONFIG QUIET)
+if(NOT spdlog_FOUND)
+  message(STATUS "spdlog not found on system — fetching it (bundled fmt)")
+  include(FetchContent)
+  FetchContent_Declare(spdlog
+                       GIT_REPOSITORY https://github.com/gabime/spdlog.git
+                       GIT_TAG v1.15.1)
+  FetchContent_MakeAvailable(spdlog)
+endif()
+
+# ---- scrii (bundled, engine-only: no interpreter, no tests, no benchmarks) --
+
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/scrii/CMakeLists.txt)
+  message(FATAL_ERROR
+    "scrii engine missing — run: git submodule update --init external/scrii")
+endif()
+
+set(PACKAGE_INTERPRETER OFF)
+set(PACKAGE_TESTS OFF)
+set(PACKAGE_BENCHMARKS OFF)
+add_subdirectory(external/scrii scrii-build EXCLUDE_FROM_ALL)
+message(STATUS "scrii engine vendored (target: Scrii, version ${Scrii_VERSION})")
+
+# ---- First-party targets ----------------------------------------------------
+
+add_subdirectory(libs/ethercore)
+add_subdirectory(apps/etherd)
+
+if(ETHER_BUILD_TESTS)
+  include(CTest)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

@@ -1,0 +1,13 @@
+{
+  "name": "ether",
+  "version-semver": "0.1.0",
+  "dependencies": [
+    "boost-asio",
+    "boost-beast",
+    "boost-json",
+    "boost-url",
+    "catch2",
+    "openssl",
+    "spdlog"
+  ]
+}

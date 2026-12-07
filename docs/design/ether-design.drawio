@@ -1,0 +1,559 @@
+<mxfile>
+  <diagram id="arch" name="1 · System Architecture">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1169" pageHeight="850" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="a_t" value="Ether — System Architecture" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="700" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_nat" value="&lt;b&gt;Native client&lt;/b&gt;&lt;br&gt;Qt 6 · libether_sync&lt;br&gt;tray UI · selective sync" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="70" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_web" value="&lt;b&gt;Web UI&lt;/b&gt;&lt;br&gt;browser SPA&lt;br&gt;TS · Web Components" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="270" y="70" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_cli" value="&lt;b&gt;etherctl&lt;/b&gt;&lt;br&gt;admin CLI&lt;br&gt;users · plugins · ops" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="500" y="70" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_mon" value="&lt;b&gt;Prometheus / Grafana&lt;/b&gt;&lt;br&gt;ops dashboards" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="730" y="70" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_proxy" value="Edge — TLS 1.3 termination (Caddy / nginx, optional) · rate limits · HSTS" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="180" width="880" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_srv" value="etherd — C++23 · Boost.Asio coroutines (io_context per core · zero blocking on the loop)" style="swimlane;startSize=30;html=1;fillColor=#F7F8FA;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="270" width="880" height="330" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_http" value="&lt;b&gt;HTTP + WS frontend&lt;/b&gt;&lt;br&gt;Beast · Boost.URL router" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="20" y="45" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_mw" value="&lt;b&gt;Middleware&lt;/b&gt;&lt;br&gt;auth · CSRF · rate limit · errors" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="230" y="45" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_api" value="&lt;b&gt;Domain services&lt;/b&gt;&lt;br&gt;sync · files · shares · users · admin" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="20" y="135" width="400" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_plug" value="&lt;b&gt;Plugin host&lt;/b&gt;&lt;br&gt;scrii engines (guarded)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="440" y="45" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_reg" value="&lt;b&gt;Extension registry&lt;/b&gt;&lt;br&gt;routes · UI slots · hooks · jobs" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="440" y="135" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_jobs" value="&lt;b&gt;Job scheduler + thumbnailer&lt;/b&gt;&lt;br&gt;GC · quotas · retention · thumbs (libvips)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF0E5;strokeColor=#F0B48A;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="660" y="45" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_store" value="&lt;b&gt;Storage engine&lt;/b&gt;&lt;br&gt;FastCDC · BLAKE3 · zstd · CAS · AEAD at rest (default on)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="20" y="225" width="400" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_db" value="&lt;b&gt;DB access layer&lt;/b&gt;&lt;br&gt;libpq pool · async facade · migrations" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="440" y="225" width="190" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_obs" value="&lt;b&gt;Observability&lt;/b&gt;&lt;br&gt;JSON logs · /metrics · traces" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="660" y="135" width="190" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_assets" value="&lt;b&gt;Asset server&lt;/b&gt;&lt;br&gt;SPA bundle · plugin assets" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF0E5;strokeColor=#F0B48A;fontColor=#1B1F24;" vertex="1" parent="a_srv">
+          <mxGeometry x="660" y="225" width="190" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_pg" value="&lt;b&gt;PostgreSQL 16&lt;/b&gt;&lt;br&gt;metadata · journal · ACLs" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="460" y="660" width="180" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_obj" value="&lt;b&gt;Object store&lt;/b&gt;&lt;br&gt;/var/lib/ether/objects&lt;br&gt;CAS · zstd chunks (S3 later)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="660" width="320" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_bkp" value="&lt;b&gt;Backups&lt;/b&gt;&lt;br&gt;WAL-G + restic" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="720" y="660" width="200" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e1" value="HTTPS · WSS" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a_nat" target="a_proxy">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="a_web" target="a_proxy">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="a_cli" target="a_proxy">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e4" value="reverse proxy" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a_proxy" target="a_http">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="a_srv" source="a_http" target="a_mw">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e6" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="a_srv" source="a_mw" target="a_api">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e7" value="hooks · events" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="a_srv" source="a_api" target="a_plug">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e8" value="registers" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="a_srv" source="a_plug" target="a_reg">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e9" value="chunks" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="a_srv" source="a_api" target="a_store">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e10" value="SQL" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="a_srv" source="a_api" target="a_db">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e11" value="chunk rows" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="a_srv" source="a_store" target="a_db">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e13" value="scrape /metrics" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a_srv" target="a_mon">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e14" value="libpq" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a_db" target="a_pg">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e15" value="tmp + rename" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="a_store" target="a_obj">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e16" value="WAL" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;verticalAlign=bottom;labelPlacement=auto;" edge="1" parent="1" source="a_pg" target="a_bkp">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="a_e17" value="restic" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;verticalAlign=bottom;labelPlacement=auto;" edge="1" parent="1" source="a_obj" target="a_bkp">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="er" name="2 · Data Model">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1169" pageHeight="850" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="d_t" value="Ether — Data Model (PostgreSQL 16)" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="700" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_sessions" value="&lt;b&gt;sessions&lt;/b&gt;&lt;hr&gt;&lt;font&gt;id uuid PK&lt;br&gt;user_id FK → users&lt;br&gt;token_hash (sha-256)&lt;br&gt;expires_at&lt;br&gt;created_ip inet&lt;/font&gt;" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="80" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_spaces" value="&lt;b&gt;spaces&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;owner_id FK → users&lt;br&gt;name&lt;br&gt;dek_wrapped NULL bytea&lt;br&gt;created_at" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="300" y="80" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_journal" value="&lt;b&gt;journal&lt;/b&gt;&lt;hr&gt;space_id FK&lt;br&gt;seq bigint (per space)&lt;br&gt;node_id FK&lt;br&gt;event enum&lt;br&gt;actor_id NULL&lt;br&gt;ts timestamptz&lt;br&gt;PK (space_id, seq)" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="560" y="80" width="200" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_shares" value="&lt;b&gt;shares&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;node_id FK → nodes&lt;br&gt;target_user_id NULL&lt;br&gt;link_token NULL&lt;br&gt;perms read | rw&lt;br&gt;expires_at NULL" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="820" y="80" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_users" value="&lt;b&gt;users&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;email citext UNIQUE&lt;br&gt;pass_hash argon2id&lt;br&gt;totp_secret NULL&lt;br&gt;role admin | user&lt;br&gt;quota_bytes bigint&lt;br&gt;created_at" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="300" width="200" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_nodes" value="&lt;b&gt;nodes&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;space_id FK → spaces&lt;br&gt;parent_id FK → nodes&lt;br&gt;name&lt;br&gt;is_dir bool&lt;br&gt;current_version_id FK&lt;br&gt;deleted_at NULL (trash)" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="300" y="300" width="200" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_chunks" value="&lt;b&gt;chunks&lt;/b&gt;&lt;hr&gt;hash blake3 PK&lt;br&gt;size bigint (plain)&lt;br&gt;stored_size bigint&lt;br&gt;refcount int&lt;br&gt;encrypted bool" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="560" y="300" width="200" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_plugins" value="&lt;b&gt;plugins&lt;/b&gt;&lt;hr&gt;id text PK (slug)&lt;br&gt;version&lt;br&gt;api_version&lt;br&gt;enabled bool&lt;br&gt;capabilities jsonb&lt;br&gt;config jsonb" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="820" y="300" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_api_tokens" value="&lt;b&gt;api_tokens&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;user_id FK → users&lt;br&gt;token_hash&lt;br&gt;scopes text[]" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="520" width="200" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_versions" value="&lt;b&gt;versions&lt;/b&gt;&lt;hr&gt;id uuid PK&lt;br&gt;node_id FK → nodes&lt;br&gt;size bigint&lt;br&gt;content_hash blake3&lt;br&gt;creator_id FK → users&lt;br&gt;created_at" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="300" y="520" width="200" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_chunk_refs" value="&lt;b&gt;chunk_refs&lt;/b&gt;&lt;hr&gt;version_id FK&lt;br&gt;chunk_id FK&lt;br&gt;idx int&lt;br&gt;plain_offset bigint&lt;br&gt;PK (version_id, idx)" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="560" y="520" width="200" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_audit_log" value="&lt;b&gt;audit_log&lt;/b&gt;&lt;hr&gt;id bigserial PK&lt;br&gt;actor_id NULL&lt;br&gt;action&lt;br&gt;target&lt;br&gt;ip inet&lt;br&gt;ts timestamptz" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="820" y="520" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r1" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_sessions" target="d_users">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r2" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_api_tokens" target="d_users">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r3" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_spaces" target="d_users">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r4" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_nodes" target="d_spaces">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r5" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_versions" target="d_nodes">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r6" value="parent" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelPlacement=auto;" edge="1" parent="1" source="d_nodes" target="d_nodes">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r7" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_journal" target="d_spaces">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r8" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_shares" target="d_nodes">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r9" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_chunks" target="d_chunk_refs">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_r10" style="edgeStyle=entityRelationEdgeStyle;html=1;strokeColor=#8A94A6;startArrow=ERmany;startFill=0;endArrow=ERone;endFill=0;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="d_chunk_refs" target="d_versions">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="d_leg" value="blue = core metadata · purple = content and append-only streams · gray = logs&lt;br&gt;chunks dedupe by hash (refcount GC) · versions are immutable · journal is the sync cursor feed (one row per change, seq per space)" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="720" width="980" height="50" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="sync" name="3 · Sync Protocol">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="600" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="s_t" value="Ether — Sync Protocol (happy path · conflict path below)" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="15" width="800" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_laneC" value="Native client (Qt 6 · libether_sync)" style="swimlane;horizontal=0;startSize=110;html=1;fillColor=#F6F9FF;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="0" y="60" width="1560" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c1" value="1 · scan local tree&lt;br&gt;watcher + hash cache" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="120" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c2" value="2 · GET /changes&lt;br&gt;?cursor=N" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="300" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c3" value="4 · PUT /chunks&lt;br&gt;zstd · X-Blake3" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="480" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c4" value="6 · POST commit&lt;br&gt;version manifest" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="660" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c5" value="9 · receive WS push&lt;br&gt;re-pull delta" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="1020" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c6" value="10 · GET chunks&lt;br&gt;Range requests" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="1200" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_c7" value="11 · apply files&lt;br&gt;advance cursor" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneC">
+          <mxGeometry x="1380" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_laneS" value="etherd server" style="swimlane;horizontal=0;startSize=110;html=1;fillColor=#F7F8FA;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="0" y="210" width="1560" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_s1" value="3 · delta plan&lt;br&gt;auth · ACL · journal read" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneS">
+          <mxGeometry x="300" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_s2" value="5 · verify + store&lt;br&gt;CAS tmp+rename · refcnt++" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="s_laneS">
+          <mxGeometry x="480" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_s3" value="7 · TX commit&lt;br&gt;journal seq++ · NOTIFY" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneS">
+          <mxGeometry x="660" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_s4" value="8 · WS push&lt;br&gt;to subscribers" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="s_laneS">
+          <mxGeometry x="840" y="45" width="140" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="s_laneC" source="s_c1" target="s_c2">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="s_c2" target="s_s1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e3" value="delta" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="s_s1" target="s_c3">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e4" value="zstd chunk" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="s_c3" target="s_s2">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e5" value="uploaded" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="s_s2" target="s_c4">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e6" value="manifest" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="s_c4" target="s_s3">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="s_laneS" source="s_s3" target="s_s4">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e8" value="WS event" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="s_s4" target="s_c5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e9" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="s_laneC" source="s_c5" target="s_c6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_e10" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="s_laneC" source="s_c6" target="s_c7">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_n1" value="&lt;b&gt;Conflict path&lt;/b&gt; — concurrent commits to one node: server keeps both versions (higher seq becomes current); the other client materializes &lt;i&gt;name (conflict from HOST 2026-12-07).ext&lt;/i&gt;. Nothing is ever silently overwritten." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="390" width="1480" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="s_n2" value="&lt;b&gt;Transport&lt;/b&gt; — WS endpoint /api/v1/events: per-space subscription, resume-from-cursor after reconnect (the journal is the single source of truth). Chunk uploads stream zstd frames with Content-Encoding: zstd — the server verifies the plaintext BLAKE3 during decompression and stores the compressed bytes as-is, paying zero compression CPU." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="450" width="1480" height="60" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="plug" name="4 · Plugin Architecture">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1300" pageHeight="700" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="p_t" value="Plugin Architecture — scrii engines (guarded)" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="700" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_pkg" value="Plugin package" style="swimlane;startSize=26;html=1;fillColor=#F7F8FA;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="70" width="260" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_manifest" value="&lt;b&gt;manifest.scr&lt;/b&gt;&lt;br&gt;id · version · api_version&lt;br&gt;capabilities[] · ui entries" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_pkg">
+          <mxGeometry x="20" y="40" width="220" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_code" value="&lt;b&gt;code/*.scr&lt;/b&gt;&lt;br&gt;scrii modules" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_pkg">
+          <mxGeometry x="20" y="130" width="220" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_assets" value="&lt;b&gt;web assets&lt;/b&gt;&lt;br&gt;JS modules · CSS" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF0E5;strokeColor=#F0B48A;fontColor=#1B1F24;" vertex="1" parent="p_pkg">
+          <mxGeometry x="20" y="210" width="220" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_sig" value="&lt;b&gt;signature (ed25519)&lt;/b&gt;&lt;br&gt;+ admin capability grants" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="p_pkg">
+          <mxGeometry x="20" y="290" width="220" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_loader" value="&lt;b&gt;Loader / verifier&lt;/b&gt;&lt;br&gt;signature check&lt;br&gt;manifest validation&lt;br&gt;per-plugin engine build" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="340" y="90" width="230" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_sand" value="scrii sandbox (per plugin)" style="swimlane;startSize=26;html=1;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="340" y="230" width="230" height="210" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_limits" value="&lt;b&gt;SandboxLimits&lt;/b&gt;&lt;br&gt;memory · steps · wall-clock" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_sand">
+          <mxGeometry x="15" y="40" width="200" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_guard" value="&lt;b&gt;GuardedConfig (default-deny)&lt;/b&gt;&lt;br&gt;no std.file / std.system / net&lt;br&gt;import_roots = plugin dir" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_sand">
+          <mxGeometry x="15" y="110" width="200" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_bridge" value="Capability bridge (host functions)" style="swimlane;startSize=26;html=1;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="610" y="70" width="270" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_b_db" value="ether.db.query — scoped, read-only" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_bridge">
+          <mxGeometry x="15" y="35" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_b_st" value="ether.storage.get / put — prefix-scoped" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_bridge">
+          <mxGeometry x="15" y="95" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_b_http" value="ether.http.fetch — domain allowlist" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_bridge">
+          <mxGeometry x="15" y="155" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_b_evt" value="ether.events.on — core hooks" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_bridge">
+          <mxGeometry x="15" y="215" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_b_job" value="ether.jobs.cron&lt;br&gt;ether.ui.register" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="p_bridge">
+          <mxGeometry x="15" y="275" width="240" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_core" value="Core extension points" style="swimlane;startSize=26;html=1;fillColor=#F7F8FA;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="920" y="70" width="270" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_x_routes" value="HTTP routes — /plugins/{id}/*" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_core">
+          <mxGeometry x="15" y="35" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_x_ui" value="Web UI slots — nav · panels · menus" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_core">
+          <mxGeometry x="15" y="95" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_x_hooks" value="pre_upload · on_delete · on_share" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_core">
+          <mxGeometry x="15" y="155" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_x_sched" value="cron jobs · event streams" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_core">
+          <mxGeometry x="15" y="215" width="240" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_x_data" value="per-plugin settings kv + audit" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="p_core">
+          <mxGeometry x="15" y="275" width="240" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_note" value="&lt;b&gt;Isolation ladder&lt;/b&gt; — trusted / first-party plugins run in-process on a guarded engine (SandboxLimits budgets + capability grants, restricted / const host values). Community plugins can opt into scrii fork isolation (GuardedConfig::isolate — SIGKILL wall clock, structured crash results; bridge-over-pipe planned post-1.0). A plugin crash or budget breach never takes etherd down; every bridge call is ACL-checked and audited; scrii docs are explicit that host functions are not a sandbox — the bridge is the boundary." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="480" width="1150" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_e1" value="load" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p_code" target="p_loader">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_e2" value="construct" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p_loader" target="p_sand">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_e3" value="restricted host fns" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p_sand" target="p_bridge">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_e4" value="registers" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p_bridge" target="p_core">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="p_e5" value="policy" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="1" source="p_sig" target="p_note">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="deploy" name="5 · Deployment">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1300" pageHeight="850" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="dep_t" value="Deployment — single node, self-hosted first" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="700" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_host" value="Linux host — systemd" style="swimlane;startSize=26;html=1;fillColor=#F7F8FA;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="60" width="1120" height="480" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_caddy" value="&lt;b&gt;Caddy (optional)&lt;/b&gt;&lt;br&gt;ACME TLS · HTTP/2&lt;br&gt;rate limit" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="20" y="40" width="220" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_etherd" value="&lt;b&gt;etherd.service&lt;/b&gt;&lt;br&gt;C++23 server&lt;br&gt;hardened unit: ProtectSystem=strict&lt;br&gt;PrivateTmp · no capabilities" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="20" y="150" width="260" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_pg" value="&lt;b&gt;postgresql.service&lt;/b&gt;&lt;br&gt;PG 16 · WAL archiving" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="320" y="150" width="200" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_obs" value="&lt;b&gt;journald (JSON)&lt;/b&gt;&lt;br&gt;node_exporter&lt;br&gt;Prometheus scrape :9090" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="800" y="40" width="240" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_data" value="&lt;b&gt;/var/lib/ether&lt;/b&gt;&lt;br&gt;objects/ (CAS zstd, sharded) · tmp/&lt;br&gt;plugins/ · thumbs/ · config/ (0600)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="20" y="290" width="500" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_walg" value="&lt;b&gt;WAL-G&lt;/b&gt;&lt;br&gt;PITR → offsite" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="560" y="150" width="200" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_restic" value="&lt;b&gt;restic&lt;/b&gt;&lt;br&gt;objects → offsite (encrypted)" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="560" y="290" width="200" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_key" value="&lt;b&gt;master key&lt;/b&gt;&lt;br&gt;env · root-only file 0600 · KMS&lt;br&gt;rotation via etherctl" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="dep_host">
+          <mxGeometry x="800" y="150" width="240" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de1" value=":443 → 127.0.0.1:8443" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_caddy" target="dep_etherd">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de2" value="libpq" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;verticalAlign=bottom;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_etherd" target="dep_pg">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de3" value="tmp + rename" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_etherd" target="dep_data">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de4" value="logs · metrics" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_etherd" target="dep_obs">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de5" value="WAL ship" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_pg" target="dep_walg">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_de6" value="restic" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#8A94A6;fontColor=#5A626E;defaultLabelBackgroundColor=page;labelPlacement=auto;" edge="1" parent="dep_host" source="dep_data" target="dep_restic">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_client" value="Clients: Qt installer with auto-update · web UI served by etherd itself (no external CDN) · etherctl in PATH" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="580" width="1120" height="40" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_scale" value="Scale-out path — designed in, built later" style="swimlane;startSize=26;html=1;dashed=1;fillColor=#F7F8FA;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="650" width="1120" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_sc1" value="StorageBackend interface → S3 / MinIO" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_scale">
+          <mxGeometry x="20" y="40" width="340" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_sc2" value="N × etherd behind LB — sessions + journal live in PG" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_scale">
+          <mxGeometry x="380" y="40" width="360" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="dep_sc3" value="LISTEN/NOTIFY push · read replicas for downloads" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="dep_scale">
+          <mxGeometry x="760" y="40" width="340" height="60" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="sec" name="6 · Security Model">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1300" pageHeight="900" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="sec_t" value="Security Model — trust boundaries" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="600" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_net" value="Untrusted zone — Internet" style="swimlane;startSize=24;html=1;fillColor=#FDECEC;strokeColor=#EBA3A3;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="60" width="1120" height="660" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_edge" value="Edge — TLS 1.3 only · HSTS · rate limits · request size caps" style="swimlane;startSize=24;html=1;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="sec_net">
+          <mxGeometry x="20" y="36" width="1080" height="600" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_app" value="etherd process (hardened systemd unit)" style="swimlane;startSize=24;html=1;fillColor=#FFFFFF;strokeColor=#D5DAE1;fontColor=#1B1F24;" vertex="1" parent="sec_edge">
+          <mxGeometry x="20" y="36" width="1040" height="540" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_auth" value="&lt;b&gt;AuthN&lt;/b&gt; — argon2id (m=64 MiB, t=3) · opaque session tokens, sha-256 at rest, rotation · TOTP · WebAuthn later" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="20" y="40" width="480" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_authz" value="&lt;b&gt;AuthZ&lt;/b&gt; — RBAC (admin / user / guest) + per-node share ACLs, checked at handler entry — never in the client" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="20" y="130" width="480" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_input" value="&lt;b&gt;Input hardening&lt;/b&gt; — strict body limits · Content-Encoding allowlist · path traversal guards · upload scanner hook (pre_upload)" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="20" y="210" width="480" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_audit" value="&lt;b&gt;Audit&lt;/b&gt; — append-only audit_log · admin actions · login anomalies · every plugin bridge call" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="20" y="300" width="480" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_plug" value="&lt;b&gt;Plugin sandbox&lt;/b&gt; — per-plugin scrii engine: GuardedConfig default-deny (denied stdlib never installed) · SandboxLimits budgets · restricted / const host values · import_roots confinement · optional fork isolation" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="520" y="40" width="500" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_secrets" value="&lt;b&gt;Secrets&lt;/b&gt; — master key via env / root-only file / KMS · never in the DB · rotation supported" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="520" y="160" width="500" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_transport" value="&lt;b&gt;Web&lt;/b&gt; — cookies Secure + HttpOnly + SameSite · strict CSP · CSRF tokens · CORS deny by default" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="520" y="240" width="500" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_data" value="&lt;b&gt;Data at rest&lt;/b&gt; — default-on per-chunk XChaCha20-Poly1305 · per-user DEK wrapped by master key · encrypted backups" style="rounded=1;whiteSpace=wrap;html=1;align=left;spacingLeft=10;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="sec_app">
+          <mxGeometry x="520" y="320" width="500" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="sec_note" value="&lt;b&gt;Client hardening:&lt;/b&gt; tokens in the OS keychain (Qt Keychain / libsecret) · TLS cert pinning (TOFU) · never plaintext credentials on disk.&lt;br&gt;&lt;b&gt;Threat priorities:&lt;/b&gt; 1 unauthenticated RCE (plugin sandbox + parser fuzzing) → 2 cross-tenant leakage (ACL at handler entry + scoped bridge) → 3 at-rest theft (AEAD chunks + encrypted backups) → 4 admin abuse (audit log + least-privilege tokens)." style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;spacingLeft=10;fillColor=#FFF9DB;strokeColor=#E9D58A;fontColor=#1B1F24;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="750" width="1120" height="80" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="road" name="7 · Roadmap">
+    <mxGraphModel dx="1000" dy="700" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="700" math="0" shadow="0" adaptiveColors="auto">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="rm_t" value="Roadmap — Ether 1.0 (every milestone ships usable software)" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="800" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m0" value="&lt;b&gt;M0 · Foundation — 2 wk&lt;/b&gt;&lt;br&gt;· CMake 3.28 · Ninja · vcpkg&lt;br&gt;· CI: gcc + clang · sanitizers&lt;br&gt;· clang-tidy · clang-format&lt;br&gt;· etherd skeleton (co_spawn)&lt;br&gt;· TOML config · JSON logs&lt;br&gt;exit: boots clean · CI green" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="70" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m1" value="&lt;b&gt;M1 · Core platform — 4 wk&lt;/b&gt;&lt;br&gt;· Boost.URL router + middleware&lt;br&gt;· libpq pool + migrations&lt;br&gt;· RFC 9457 problem+json errors&lt;br&gt;· argon2id · sessions · RBAC&lt;br&gt;· /healthz · /metrics&lt;br&gt;exit: auth E2E over TLS" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="295" y="70" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m2" value="&lt;b&gt;M2 · Storage engine — 5 wk&lt;/b&gt;&lt;br&gt;· FastCDC 1–8 MiB · BLAKE3&lt;br&gt;· zstd: client compresses&lt;br&gt;· server verifies + stores as-is&lt;br&gt;· CAS tmp+rename · refcount GC&lt;br&gt;· quotas · AEAD at rest (on)&lt;br&gt;exit: kill -9 safe · fuzz-clean" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#E7F6EC;strokeColor=#8BCB9F;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="550" y="70" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m3" value="&lt;b&gt;M3 · Sync protocol — 6 wk&lt;/b&gt;&lt;br&gt;· spaces / nodes / versions API&lt;br&gt;· journal + LISTEN/NOTIFY&lt;br&gt;· WS /events · cursor resume&lt;br&gt;· conflict copies · trash&lt;br&gt;· retention policies&lt;br&gt;exit: 2-client convergence" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#EEF4FF;strokeColor=#9DB8F2;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="805" y="70" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m4" value="&lt;b&gt;M4 · Web UI + sharing — 6 wk&lt;/b&gt;&lt;br&gt;· TS · Web Components · Vite&lt;br&gt;· file browser · drag-drop&lt;br&gt;· WS progress · resumable&lt;br&gt;· share links (expiry · pw)&lt;br&gt;· tsvector + trigram search&lt;br&gt;exit: CSP / CSRF audit pass" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#FFF0E5;strokeColor=#F0B48A;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="70" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m5" value="&lt;b&gt;M5 · Native client — 8 wk&lt;/b&gt;&lt;br&gt;· libether_sync shared core&lt;br&gt;· Qt 6 tray app · keychain&lt;br&gt;· inotify / FSEvents / RDCW&lt;br&gt;· selective sync · throttles&lt;br&gt;· auto-update channels&lt;br&gt;exit: 24 h soak Linux + Win" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#FFF0E5;strokeColor=#F0B48A;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="380" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m6" value="&lt;b&gt;M6 · Plugin runtime — 8 wk&lt;/b&gt;&lt;br&gt;· per-plugin scrii engines&lt;br&gt;· GuardedConfig default-deny&lt;br&gt;· capability bridge + grants&lt;br&gt;· signed manifests (ed25519)&lt;br&gt;· admin toggle · plugin SDK&lt;br&gt;exit: photo-gallery plugin ships" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F3EEFF;strokeColor=#B9A6F0;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="805" y="380" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m7" value="&lt;b&gt;M7 · Admin + ops — 4 wk&lt;/b&gt;&lt;br&gt;· admin console: users · quota&lt;br&gt;· plugins · jobs · audit · metrics&lt;br&gt;· etherctl CLI&lt;br&gt;· WAL-G + restic restore drill&lt;br&gt;· deb / rpm / docker&lt;br&gt;exit: bare-metal restore passes" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#FFF6E0;strokeColor=#E8C36A;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="550" y="380" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_m8" value="&lt;b&gt;M8 · Hardening + 1.0 — 4 wk&lt;/b&gt;&lt;br&gt;· STRIDE threat model&lt;br&gt;· OWASP ASVS L2 checklist&lt;br&gt;· libFuzzer: parsers + protocol&lt;br&gt;· budgets: p95 &amp;lt; 50 ms · 1 Gbps&lt;br&gt;· mdBook: admin + plugin SDK&lt;br&gt;exit: v1.0 tagged" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#FDECEC;strokeColor=#EBA3A3;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="295" y="380" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_sum" value="&lt;b&gt;Shape of the plan&lt;/b&gt;&lt;br&gt;· ≈ 6–9 months to 1.0&lt;br&gt;· every milestone ships&lt;br&gt;· schemas migrate forward only&lt;br&gt;· trunk-based · CI-gated&lt;br&gt;· at-rest crypto + E2E tested&lt;br&gt;· post-1.0 flag" style="rounded=1;whiteSpace=wrap;html=1;dashed=1;align=left;verticalAlign=top;spacingLeft=8;spacingTop=6;fontSize=11;fillColor=#F2F4F7;strokeColor=#B8C0CC;fontColor=#1B1F24;" vertex="1" parent="1">
+          <mxGeometry x="40" y="380" width="240" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m0" target="rm_m1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m1" target="rm_m2">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m2" target="rm_m3">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m3" target="rm_m4">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m4" target="rm_m5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e6" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m5" target="rm_m6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m6" target="rm_m7">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="rm_e8" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;labelBackgroundColor=default;defaultLabelBackgroundColor=page;" edge="1" parent="1" source="rm_m7" target="rm_m8">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

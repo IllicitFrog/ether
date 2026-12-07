@@ -1,0 +1,66 @@
+# Ether
+
+Self-hosted file sync and share service. C++23, Boost.Asio/Beast coroutines,
+PostgreSQL, files stored content-addressed and compressed (zstd), a native Qt 6
+client, a web UI, and a scrii-powered plugin system.
+
+Status: **M0 — foundation**. Architecture, data model, sync protocol, plugin
+architecture, deployment, security model and the full roadmap live in
+[docs/design/ether-design.drawio](docs/design/ether-design.drawio).
+
+## Layout
+
+```
+apps/etherd/        server daemon (entry point)
+libs/ethercore/     core library: config, logging, plugin host
+external/scrii/     vendored scrii engine (git submodule, engine-only build)
+cmake/              shared CMake helpers
+tests/              Catch2 test suite
+examples/           example configuration
+docs/design/        design diagrams (draw.io, 7 pages)
+```
+
+## Requirements
+
+- CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 13+, Clang 16+)
+- Boost (asio, beast, url, json), OpenSSL, Catch2 — system packages
+- spdlog — used from the system when installed, fetched automatically otherwise
+- PostgreSQL (from M1 on)
+
+## The scrii engine
+
+etherd embeds [scrii](https://codefloe.com/okina/scrii) for two things:
+
+- **Configuration** — `ether.scr` is a scrii script that assigns a `config`
+  object. It runs on a *guarded* engine: default-deny capabilities (no stdlib,
+  no filesystem, no network) and a tight budget (1 MiB / 100k steps / 500 ms),
+  so a broken or hostile config fails fast instead of hanging boot.
+- **Plugins** (from M6) — per-plugin guarded engines behind a capability bridge.
+
+The engine is vendored as a submodule and built engine-only
+(`PACKAGE_INTERPRETER=OFF`): no `scrii` REPL binary ships with etherd.
+
+```sh
+git submodule update --init external/scrii
+```
+
+## Build
+
+```sh
+cmake --preset debug
+cmake --build --preset debug
+ctest --preset debug
+```
+
+Presets: `debug` / `release` / `sanitize` (system dependencies) and
+`ci-release` / `ci-sanitize` (vcpkg manifest, requires `VCPKG_ROOT`).
+`ether.scr` is optional — without it etherd uses built-in defaults.
+
+```sh
+./build/debug/apps/etherd/etherd --config examples/ether.scr --check
+```
+
+## CI
+
+GitHub Actions on every push/PR: clang-format check, build + test matrix
+(gcc / clang, vcpkg with binary caching), and an ASan+UBSan job.

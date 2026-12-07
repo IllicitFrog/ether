@@ -1,0 +1,28 @@
+# etherd configuration — a scrii script that assigns a top-level 'config' object.
+#
+# It runs on a guarded engine: default-deny capabilities (no stdlib, no
+# filesystem, no network) and a small step / memory / wall-clock budget, so a
+# broken or hostile config fails fast instead of hanging boot.
+#
+# Absent fields keep their built-in defaults. Keys:
+#   server.host · server.port · server.workers   (workers 0 = one per core)
+#   log.level (trace | debug | info | warn | error | critical) · log.json
+#   storage.root · db.dsn
+
+var config = {
+  server: {
+    host: "127.0.0.1",
+    port: 8443,
+    workers: 0
+  },
+  log: {
+    level: "info",
+    json: true
+  },
+  storage: {
+    root: "/var/lib/ether"
+  },
+  db: {
+    dsn: "host=/run/postgresql dbname=ether"
+  }
+}
