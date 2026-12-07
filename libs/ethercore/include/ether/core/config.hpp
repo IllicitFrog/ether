@@ -25,6 +25,14 @@ struct config {
 
     // [db]
     std::string db_dsn{"host=/run/postgresql dbname=ether"};
+    unsigned db_pool_size{8};
+
+    // [tls] both empty = plain HTTP; cert and key must be set together
+    std::string tls_cert;
+    std::string tls_key;
+
+    // [server] 0 disables the plain ops listener
+    std::uint16_t health_port{8444};
 };
 
 struct config_error {

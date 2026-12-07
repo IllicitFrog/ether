@@ -9,6 +9,7 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wshadow"
 #include <scrii.hpp>
 #pragma GCC diagnostic pop
 
@@ -118,6 +119,9 @@ std::expected<config, config_error> validate(config cfg) {
     if (cfg.db_dsn.empty()) {
         return std::unexpected(config_error{"db.dsn must not be empty"});
     }
+    if (cfg.tls_cert.empty() != cfg.tls_key.empty()) {
+        return std::unexpected(config_error{"tls.cert and tls.key must be set together"});
+    }
     return cfg;
 }
 
@@ -185,6 +189,36 @@ std::expected<config, config_error> parse_config(const std::string_view scrii_so
     if (auto r = apply(engine, {"config", "db", "dsn"}, "db.dsn", cfg.db_dsn, as_string); !r) {
         return std::unexpected(r.error());
     }
+
+    long long pool_size = cfg.db_pool_size;
+    if (auto r = apply(engine, {"config", "db", "pool_size"}, "db.pool_size", pool_size, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (pool_size < 1 || pool_size > 64) {
+        return std::unexpected(config_error{"db.pool_size must be between 1 and 64"});
+    }
+    cfg.db_pool_size = static_cast<unsigned>(pool_size);
+
+    if (auto r = apply(engine, {"config", "tls", "cert"}, "tls.cert", cfg.tls_cert, as_string);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = apply(engine, {"config", "tls", "key"}, "tls.key", cfg.tls_key, as_string); !r) {
+        return std::unexpected(r.error());
+    }
+
+    long long health_port = cfg.health_port;
+    if (auto r = apply(engine, {"config", "server", "health_port"}, "server.health_port",
+                       health_port, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (health_port < 0 || health_port > 65535) {
+        return std::unexpected(
+            config_error{"server.health_port must be 0 (disabled) or between 1 and 65535"});
+    }
+    cfg.health_port = static_cast<std::uint16_t>(health_port);
 
     return validate(std::move(cfg));
 }

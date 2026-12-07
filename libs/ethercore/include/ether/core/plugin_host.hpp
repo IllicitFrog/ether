@@ -8,6 +8,7 @@
 // scrii's own headers. Always include <scrii.hpp> first.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wshadow"
 #include <scrii.hpp>
 #pragma GCC diagnostic pop
 

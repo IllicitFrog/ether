@@ -18,3 +18,6 @@ var config = {
     dsn: "host=/run/postgresql dbname=ether"
   }
 }
+
+# Optional keys: db.pool_size (1..64), server.health_port (0 disables the ops
+# listener), tls.cert + tls.key (both required) to enable a TLS listener.
