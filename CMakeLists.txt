@@ -14,6 +14,9 @@ set(BUILD_SHARED_LIBS OFF)
 
 option(ETHER_BUILD_TESTS "Build the test suite" ON)
 
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+include(ether-compiler-warnings)
+
 # ---- Dependencies -----------------------------------------------------------
 
 find_package(Boost CONFIG REQUIRED)
@@ -39,7 +42,7 @@ set(PACKAGE_INTERPRETER OFF)
 set(PACKAGE_TESTS OFF)
 set(PACKAGE_BENCHMARKS OFF)
 add_subdirectory(external/scrii scrii-build EXCLUDE_FROM_ALL)
-message(STATUS "scrii engine vendored (target: Scrii, version ${Scrii_VERSION})")
+message(STATUS "scrii engine vendored (target: Scrii)")
 
 # ---- First-party targets ----------------------------------------------------
 
