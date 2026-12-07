@@ -19,7 +19,8 @@ include(ether-compiler-warnings)
 
 # ---- Dependencies -----------------------------------------------------------
 
-find_package(Boost CONFIG REQUIRED)
+find_package(Boost CONFIG REQUIRED COMPONENTS url json system)
+find_package(OpenSSL REQUIRED)
 
 find_package(spdlog CONFIG QUIET)
 if(NOT spdlog_FOUND)
@@ -47,6 +48,10 @@ message(STATUS "scrii engine vendored (target: Scrii)")
 # ---- First-party targets ----------------------------------------------------
 
 add_subdirectory(libs/ethercore)
+add_subdirectory(libs/etherhttp)
+add_subdirectory(libs/etherdb)
+add_subdirectory(libs/etherauth)
+add_subdirectory(libs/etherapi)
 add_subdirectory(apps/etherd)
 
 if(ETHER_BUILD_TESTS)

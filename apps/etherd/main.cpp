@@ -1,15 +1,22 @@
-#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
 #include <csignal>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
 #include <thread>
 
-#include <spdlog/spdlog.h>
-
+#include <ether/api/api.hpp>
+#include <ether/auth/password.hpp>
 #include <ether/core/config.hpp>
 #include <ether/core/log.hpp>
+#include <ether/db/migrations.hpp>
+#include <ether/db/pool.hpp>
+#include <ether/http/metrics.hpp>
+#include <ether/http/server.hpp>
+#include <spdlog/spdlog.h>
 
 namespace asio = boost::asio;
 
@@ -27,13 +34,44 @@ asio::awaitable<void> wait_for_stop() {
     co_await signals.async_wait(asio::use_awaitable);
 }
 
-asio::awaitable<int> amain(const ether::core::config& cfg) {
-    const unsigned workers = cfg.workers != 0 ? cfg.workers : std::thread::hardware_concurrency();
-    spdlog::info("etherd {} — ready (host={}, port={}, workers={})", ETHER_VERSION, cfg.host,
-                 cfg.port, workers);
+std::optional<asio::ssl::context> make_tls_context(const ether::core::config& cfg) {
+    asio::ssl::context ctx{asio::ssl::context::tls_server};
+    ctx.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
+                    asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
+                    asio::ssl::context::no_tlsv1_1);
+    ctx.use_certificate_chain_file(cfg.tls_cert);
+    ctx.use_private_key_file(cfg.tls_key, asio::ssl::context::file_format::pem);
+    return ctx;
+}
+
+asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
+                           ether::db::pool& pool, ether::http::registry& metrics,
+                           std::optional<std::reference_wrapper<asio::ssl::context>> tls) {
+    co_await pool.migrate(ether::db::embedded_migrations());
+    spdlog::info("database schema up to date");
+
+    ether::http::router api_routes;
+    etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
+    ether::http::router ops_routes;
+    etherd::wire_ops_routes(ops_routes, pool, metrics);
+
+    ether::http::server api_server{io, {cfg.host, cfg.port}, api_routes, metrics, tls};
+    ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
+    api_server.start();
+    if (cfg.health_port != 0) {
+        ops_server.start();
+    }
+
+    spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
+                 tls.has_value() ? "tls" : "plain",
+                 cfg.health_port != 0 ? std::to_string(ops_server.port()) : "disabled");
 
     co_await wait_for_stop();
     spdlog::info("shutdown signal received — stopping");
+    api_server.stop();
+    if (cfg.health_port != 0) {
+        ops_server.stop();
+    }
     co_return 0;
 }
 
@@ -77,10 +115,28 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // M0 skeleton: a single io_context parked on the stop signal. Per-core
-    // sharding and the HTTP/WS frontend arrive in M1.
+    std::optional<ether::db::pool> pool;
+    try {
+        pool.emplace(cfg.db_dsn, cfg.db_pool_size);
+    } catch (const std::exception& err) {
+        std::print(stderr, "etherd: {}\n", err.what());
+        return 1;
+    }
+
+    std::optional<asio::ssl::context> tls;
+    if (!cfg.tls_cert.empty()) {
+        try {
+            tls = make_tls_context(cfg);
+        } catch (const std::exception& err) {
+            std::print(stderr, "etherd: tls: {}\n", err.what());
+            return 1;
+        }
+    }
+
+    ether::http::registry metrics;
     asio::io_context io;
-    auto exit_code = asio::co_spawn(io, amain(cfg), asio::use_future);
+    auto tls_ref = tls.has_value() ? std::optional{std::ref(*tls)} : std::nullopt;
+    auto exit_code = asio::co_spawn(io, amain(io, cfg, *pool, metrics, tls_ref), asio::use_future);
     io.run();
     return exit_code.get();
 }
