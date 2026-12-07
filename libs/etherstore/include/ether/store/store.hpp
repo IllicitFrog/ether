@@ -47,6 +47,11 @@ class store {
     };
 
     net::awaitable<put_result> put(std::span<const std::byte> data);
+    // Ingest a pre-chunked, pre-compressed payload: verifies the plaintext
+    // BLAKE3 while decompressing, then stores the compressed bytes as-is.
+    // Throws std::runtime_error on hash mismatch.
+    net::awaitable<void> ingest_chunk(const std::string& hex_hash,
+                                      std::span<const std::byte> compressed);
     // Throws std::runtime_error on missing chunk, tamper or hash mismatch.
     net::awaitable<std::vector<std::byte>> get(const std::string& hash_hex, bool verify = true);
 

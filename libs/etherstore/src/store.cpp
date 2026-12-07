@@ -87,6 +87,42 @@ net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
     co_return result;
 }
 
+net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
+                                         std::span<const std::byte> compressed) {
+    std::vector<std::byte> body{compressed.begin(), compressed.end()};
+    std::uint64_t stored_size = 0;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, hex_hash, input = std::move(body), &stored_size]() -> net::awaitable<void> {
+            const std::size_t plain_size = static_cast<std::size_t>(zstd_plain_size(input));
+            const std::vector<std::byte> plain = zstd_decompress(input, plain_size);
+            if (to_hex(hash_bytes(plain)) != hex_hash) {
+                throw std::runtime_error{"chunk hash mismatch for " + hex_hash};
+            }
+            const chunk_hash digest = from_hex(hex_hash);
+            std::vector<std::byte> payload{input};
+            envelope env;
+            env.compressed = true;
+            env.encrypted = aead_.has_value();
+            if (aead_.has_value()) {
+                payload = aead_->seal(payload, std::span<const std::byte>{digest});
+            }
+            env.plain_size = plain_size;
+            env.payload = std::move(payload);
+            const std::vector<std::byte> encoded = encode_envelope(env);
+            stored_size = encoded.size();
+            objects_.put(hex_hash, encoded);
+            co_return;
+        },
+        net::use_awaitable);
+
+    co_await database_.query(
+        "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+        "VALUES (decode($1, 'hex'), $2, $3, 0, $4, $5) ON CONFLICT (hash) DO NOTHING",
+        {hex_hash, std::to_string(zstd_plain_size(compressed)), std::to_string(stored_size),
+         params_.encryption ? "t" : "f", "t"});
+}
+
 net::awaitable<std::vector<std::byte>> store::get(const std::string& hash_hex, bool verify) {
     co_return co_await net::co_spawn(
         file_pool_,

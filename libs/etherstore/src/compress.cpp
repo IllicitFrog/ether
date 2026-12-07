@@ -1,5 +1,6 @@
 #include "ether/store/compress.hpp"
 
+#include <cstdint>
 #include <stdexcept>
 
 #include <zstd.h>
@@ -31,6 +32,14 @@ std::vector<std::byte> zstd_decompress(std::span<const std::byte> data,
     }
     out.resize(written);
     return out;
+}
+
+std::uint64_t zstd_plain_size(std::span<const std::byte> data) {
+    const unsigned long long size = ZSTD_getFrameContentSize(data.data(), data.size());
+    if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN) {
+        throw std::runtime_error{"zstd frame does not record its content size"};
+    }
+    return static_cast<std::uint64_t>(size);
 }
 
 } // namespace ether::store
