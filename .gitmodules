@@ -1,3 +1,6 @@
 [submodule "external/scrii"]
 	path = external/scrii
 	url = https://codefloe.com/okina/scrii.git
+[submodule "external/blake3"]
+	path = external/blake3
+	url = https://github.com/BLAKE3-team/BLAKE3.git
