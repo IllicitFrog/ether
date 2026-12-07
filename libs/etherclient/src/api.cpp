@@ -1,6 +1,11 @@
 #include "ether/client/api.hpp"
 
 #include <boost/json.hpp>
+#include <fstream>
+
+#include <ether/content/chunker.hpp>
+#include <ether/content/compress.hpp>
+#include <ether/content/hash.hpp>
 
 namespace ether::client {
 
@@ -149,6 +154,17 @@ std::vector<remote_space> api_client::list_spaces() {
     return out;
 }
 
+remote_space api_client::create_space(std::string_view name) {
+    const json::object body{{"name", std::string{name}}};
+    const auto res = send_json("/api/v1/spaces", json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    remote_space space;
+    space.id = opt_string(obj, "id");
+    space.name = opt_string(obj, "name");
+    return space;
+}
+
 std::vector<remote_node> api_client::list_children(std::string_view space_id,
                                                    const std::optional<std::string>& parent_id) {
     std::string target = "/api/v1/spaces/" + std::string{space_id} + "/nodes?parent_id=";
@@ -261,6 +277,109 @@ remote_node api_client::mkdir(std::string_view space_id, const std::optional<std
 
 void api_client::trash(std::string_view node_id) {
     check(send("DELETE", "/api/v1/nodes/" + std::string{node_id}, {}, ""));
+}
+
+commit_outcome api_client::upload_file(const std::filesystem::path& path, std::string_view space_id,
+                                       const std::optional<std::string>& parent,
+                                       const std::optional<std::string>& node_id,
+                                       const std::optional<std::string>& base_version) {
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        throw client_error(0, "Cannot open file", path.string());
+    }
+    store::chunker cutter{{64 * 1024, 128 * 1024, 512 * 1024}};
+    std::vector<manifest_chunk> manifest;
+    std::vector<std::byte> buffer(256 * 1024);
+    std::uint64_t offset = 0;
+    const auto upload_one = [&](std::vector<std::byte>& chunk) {
+        const std::string hash_hex = store::hash_hex(chunk);
+        if (!chunk_exists(hash_hex)) {
+            api_client* self = this;
+            self->put_chunk(hash_hex, store::zstd_compress(chunk, 3));
+        }
+        manifest.push_back(
+            manifest_chunk{.hash_hex = hash_hex, .size = chunk.size(), .offset = offset});
+        offset += chunk.size();
+    };
+    while (in) {
+        in.read(reinterpret_cast<char*>(buffer.data()),
+                static_cast<std::streamsize>(buffer.size()));
+        const std::size_t got = static_cast<std::size_t>(in.gcount());
+        if (got == 0) {
+            break;
+        }
+        for (auto& chunk : cutter.consume({buffer.data(), got})) {
+            upload_one(chunk);
+        }
+    }
+    for (auto& chunk : cutter.flush()) {
+        upload_one(chunk);
+    }
+    if (node_id.has_value()) {
+        return new_version(*node_id, base_version.value_or(""), manifest, offset);
+    }
+    return create_file(space_id, parent, path.filename().string(), manifest, offset);
+}
+
+std::vector<remote_group> api_client::list_groups() {
+    const auto res = send("GET", "/api/v1/groups", {}, "");
+    check(res);
+    std::vector<remote_group> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto& obj = value.as_object();
+        remote_group group;
+        group.id = opt_string(obj, "id");
+        group.name = opt_string(obj, "name");
+        group.owned = field(obj, "owned").is_bool() && field(obj, "owned").as_bool();
+        if (const auto& count = field(obj, "members"); count.is_int64()) {
+            group.members = count.as_int64();
+        }
+        out.push_back(std::move(group));
+    }
+    return out;
+}
+
+remote_group api_client::create_group(std::string_view name) {
+    const json::object body{{"name", std::string{name}}};
+    const auto res = send_json("/api/v1/groups", json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    remote_group group;
+    group.id = opt_string(obj, "id");
+    group.name = opt_string(obj, "name");
+    group.owned = true;
+    return group;
+}
+
+void api_client::delete_group(std::string_view group_id) {
+    check(send("DELETE", "/api/v1/groups/" + std::string{group_id}, {}, ""));
+}
+
+std::vector<group_member> api_client::list_group_members(std::string_view group_id) {
+    const auto res = send("GET", "/api/v1/groups/" + std::string{group_id} + "/members", {}, "");
+    check(res);
+    std::vector<group_member> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto& obj = value.as_object();
+        out.push_back(
+            group_member{.user_id = opt_string(obj, "user_id"), .email = opt_string(obj, "email")});
+    }
+    return out;
+}
+
+group_member api_client::add_group_member(std::string_view group_id, std::string_view email) {
+    const json::object body{{"email", std::string{email}}};
+    const auto res =
+        send_json("/api/v1/groups/" + std::string{group_id} + "/members", json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    return group_member{.user_id = opt_string(obj, "user_id"), .email = std::string{email}};
+}
+
+void api_client::remove_group_member(std::string_view group_id, std::string_view user_id) {
+    check(send("DELETE",
+               "/api/v1/groups/" + std::string{group_id} + "/members/" + std::string{user_id}, {},
+               ""));
 }
 
 } // namespace ether::client

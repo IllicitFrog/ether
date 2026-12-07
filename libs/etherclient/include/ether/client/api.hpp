@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -39,6 +40,18 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
+struct remote_group {
+    std::string id;
+    std::string name;
+    bool owned{false};
+    std::int64_t members{0};
+};
+
+struct group_member {
+    std::string user_id;
+    std::string email;
+};
+
 // Typed wrapper over the etherd REST API. All calls throw client_error on
 // non-2xx responses.
 class api_client {
@@ -54,6 +67,7 @@ class api_client {
     bool token_valid();
 
     std::vector<remote_space> list_spaces();
+    remote_space create_space(std::string_view name);
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);
@@ -70,6 +84,19 @@ class api_client {
     remote_node mkdir(std::string_view space_id, const std::optional<std::string>& parent,
                       std::string_view name);
     void trash(std::string_view node_id);
+    // Full upload path: FastCDC + BLAKE3 + hash-addressed chunk upload, then
+    // manifest commit. Works for new files and (node_id set) new versions.
+    commit_outcome upload_file(const std::filesystem::path& path, std::string_view space_id,
+                               const std::optional<std::string>& parent,
+                               const std::optional<std::string>& node_id,
+                               const std::optional<std::string>& base_version);
+
+    std::vector<remote_group> list_groups();
+    remote_group create_group(std::string_view name);
+    void delete_group(std::string_view group_id);
+    std::vector<group_member> list_group_members(std::string_view group_id);
+    group_member add_group_member(std::string_view group_id, std::string_view email);
+    void remove_group_member(std::string_view group_id, std::string_view user_id);
 
     [[nodiscard]] const std::string& email() const noexcept { return email_; }
 
