@@ -16,6 +16,7 @@
 #include <ether/db/pool.hpp>
 #include <ether/http/metrics.hpp>
 #include <ether/http/server.hpp>
+#include <ether/store/store.hpp>
 #include <spdlog/spdlog.h>
 
 namespace asio = boost::asio;
@@ -45,10 +46,16 @@ std::optional<asio::ssl::context> make_tls_context(const ether::core::config& cf
 }
 
 asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
-                           ether::db::pool& pool, ether::http::registry& metrics,
+                           ether::db::pool& pool, ether::store::store& storage,
+                           ether::http::registry& metrics,
                            std::optional<std::reference_wrapper<asio::ssl::context>> tls) {
     co_await pool.migrate(ether::db::embedded_migrations());
     spdlog::info("database schema up to date");
+
+    co_await storage.open();
+    spdlog::info("storage ready (encryption {}, chunks {}-{} KiB, {})",
+                 storage.encrypted() ? "on" : "off", cfg.chunk_min_kib, cfg.chunk_max_kib,
+                 cfg.storage_root.string());
 
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
@@ -123,6 +130,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    ether::store::storage_params storage_params;
+    storage_params.root = cfg.storage_root;
+    storage_params.zstd_level = cfg.zstd_level;
+    storage_params.encryption = cfg.storage_encryption;
+    storage_params.chunking = {cfg.chunk_min_kib * 1024u, cfg.chunk_avg_kib * 1024u,
+                               cfg.chunk_max_kib * 1024u};
+    std::optional<ether::store::store> storage;
+    try {
+        storage.emplace(std::move(storage_params), *pool);
+    } catch (const std::exception& err) {
+        std::print(stderr, "etherd: storage: {}\n", err.what());
+        return 1;
+    }
+
     std::optional<asio::ssl::context> tls;
     if (!cfg.tls_cert.empty()) {
         try {
@@ -136,7 +157,8 @@ int main(int argc, char* argv[]) {
     ether::http::registry metrics;
     asio::io_context io;
     auto tls_ref = tls.has_value() ? std::optional{std::ref(*tls)} : std::nullopt;
-    auto exit_code = asio::co_spawn(io, amain(io, cfg, *pool, metrics, tls_ref), asio::use_future);
+    auto exit_code =
+        asio::co_spawn(io, amain(io, cfg, *pool, *storage, metrics, tls_ref), asio::use_future);
     io.run();
     return exit_code.get();
 }
