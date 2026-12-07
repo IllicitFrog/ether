@@ -2,6 +2,7 @@
 
 #include <boost/json.hpp>
 #include <boost/url.hpp>
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -65,6 +66,30 @@ json::value node_json(const node_info& node) {
     out["parent_id"] = node.parent_id.has_value() ? json::value{*node.parent_id} : json::value{};
     out["current_version_id"] =
         node.current_version_id.has_value() ? json::value{*node.current_version_id} : json::value{};
+    return out;
+}
+
+json::value grant_json(const grant_info& grant) {
+    json::object out{{"id", grant.id},
+                     {"space_id", grant.space_id},
+                     {"principal_type", grant.principal_type},
+                     {"principal_id", grant.principal_id},
+                     {"principal_name", grant.principal_name},
+                     {"role", grant.role},
+                     {"created_at", grant.created_at}};
+    out["node_id"] = grant.node_id.has_value() ? json::value{*grant.node_id} : json::value{};
+    return out;
+}
+
+json::value shared_json(const shared_entry& entry) {
+    json::object out{{"space_id", entry.space_id},
+                     {"space_name", entry.space_name},
+                     {"node_name", entry.node_name},
+                     {"is_dir", entry.is_dir},
+                     {"size", entry.size},
+                     {"role", entry.role},
+                     {"owner_email", entry.owner_email}};
+    out["node_id"] = entry.node_id.has_value() ? json::value{*entry.node_id} : json::value{};
     return out;
 }
 
@@ -288,20 +313,290 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             co_return res;
         });
 
-    routes.add(http::verb::post, "/api/v1/chunks",
-               [&storage](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto hash = req["X-Ether-Blake3"];
-                   if (hash.empty()) {
-                       throw http::http_error{http::status::bad_request, "Missing X-Blake3 header"};
+    routes.add(
+        http::verb::post, "/api/v1/chunks",
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto hash = req["X-Ether-Blake3"];
+            if (hash.empty()) {
+                // browser path: server hashes plaintext and reports it back
+                const auto actor = co_await auth::require_user(pool, req);
+                (void)actor;
+                const auto hex = co_await storage.ingest_plain(
+                    store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
+                co_return http::make_json(http::status::ok, json::object{{"hash", hex}});
+            }
+            const auto body =
+                store::as_bytes(std::string_view{req.body().data(), req.body().size()});
+            try {
+                co_await storage.ingest_chunk(std::string{hash}, body);
+            } catch (const std::runtime_error& err) {
+                throw http::http_error{http::status::unprocessable_entity,
+                                       "Chunk verification failed", err.what()};
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(http::verb::post, "/api/v1/nodes/{nid}/shares",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::string perms = "read";
+                   if (const auto* value = body.if_contains("perms");
+                       value != nullptr && value->is_string()) {
+                       perms = std::string{value->get_string()};
                    }
-                   const auto body =
-                       store::as_bytes(std::string_view{req.body().data(), req.body().size()});
-                   try {
-                       co_await storage.ingest_chunk(std::string{hash}, body);
-                   } catch (const std::runtime_error& err) {
-                       throw http::http_error{http::status::unprocessable_entity,
-                                              "Chunk verification failed", err.what()};
+                   std::optional<std::chrono::seconds> ttl;
+                   if (const auto* value = body.if_contains("ttl_seconds");
+                       value != nullptr && value->is_int64() && value->get_int64() > 0) {
+                       ttl = std::chrono::seconds{value->get_int64()};
                    }
+                   std::optional<std::string> password;
+                   if (const auto* value = body.if_contains("password");
+                       value != nullptr && value->is_string()) {
+                       password = std::string{value->get_string()};
+                   }
+                   const auto share =
+                       co_await create_share(pool, actor, p.at("nid"), perms, ttl, password);
+                   co_return http::make_json(
+                       http::status::created,
+                       json::object{{"id", share.id},
+                                    {"node_id", share.node_id},
+                                    {"perms", share.perms},
+                                    {"has_password", share.has_password},
+                                    {"expires_at", share.expires_at.has_value()
+                                                       ? json::value{*share.expires_at}
+                                                       : json::value{}},
+                                    {"link_token", share.link_token}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}/shares",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array shares;
+                   for (const auto& share : co_await list_shares(pool, actor, p.at("nid"))) {
+                       shares.push_back(
+                           json::object{{"id", share.id},
+                                        {"node_id", share.node_id},
+                                        {"perms", share.perms},
+                                        {"has_password", share.has_password},
+                                        {"expires_at", share.expires_at.has_value()
+                                                           ? json::value{*share.expires_at}
+                                                           : json::value{}},
+                                        {"created_at", share.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, shares);
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/shares/{id}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await revoke_share(pool, actor, p.at("id"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/share/{token}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   std::optional<std::string> password;
+                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                       password = std::string{header};
+                   }
+                   const auto view = co_await resolve_share(pool, p.at("token"), password);
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"node", node_json(view.node)},
+                                    {"perms", view.share.perms},
+                                    {"locked", view.locked},
+                                    {"expires_at", view.share.expires_at.has_value()
+                                                       ? json::value{*view.share.expires_at}
+                                                       : json::value{}}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/share/{token}/unlock",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto body = http::require_object(req);
+                   const auto password = http::require_string(body, "password");
+                   const auto view = co_await unlock_share(pool, p.at("token"), password);
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"node", node_json(view.node)},
+                                                          {"perms", view.share.perms},
+                                                          {"locked", false}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/share/{token}/nodes",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   std::optional<std::string> parent;
+                   if (const auto value = query_param(req, "parent_id")) {
+                       if (*value != "root") {
+                           parent = *value;
+                       }
+                   }
+                   std::optional<std::string> password;
+                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                       password = std::string{header};
+                   }
+                   json::array children;
+                   for (const auto& node :
+                        co_await share_children(pool, p.at("token"), parent, password)) {
+                       children.push_back(node_json(node));
+                   }
+                   co_return http::make_json(http::status::ok, children);
+               });
+
+    routes.add(
+        http::verb::get, "/api/v1/share/{token}/nodes/{nid}/content",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            std::optional<std::string> password;
+            if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                password = std::string{header};
+            }
+            const auto content =
+                co_await share_content(pool, storage, p.at("token"), p.at("nid"), password);
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, "application/octet-stream");
+            res.body().assign(reinterpret_cast<const char*>(content.data()), content.size());
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/search",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto query = query_param(req, "q").value_or("");
+                   json::array results;
+                   for (const auto& node : co_await search_nodes(pool, actor, p.at("sid"), query)) {
+                       results.push_back(node_json(node));
+                   }
+                   co_return http::make_json(http::status::ok, results);
+               });
+
+    // ---- collaboration ---------------------------------------------------------
+    routes.add(http::verb::post, "/api/v1/grants",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::optional<std::string> node_id;
+                   if (const auto* value = body.if_contains("node_id");
+                       value != nullptr && value->is_string()) {
+                       node_id = std::string{value->get_string()};
+                   }
+                   const auto sid = http::require_string(body, "space_id");
+                   const auto principal_type = http::require_string(body, "principal_type");
+                   const auto principal = http::require_string(body, "principal");
+                   const auto role = http::require_string(body, "role");
+                   co_return http::make_json(
+                       http::status::created,
+                       grant_json(co_await create_grant(pool, actor, node_id, sid, principal_type,
+                                                        principal, role)));
+               });
+
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}/grants",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array grants;
+                   for (const auto& grant : co_await list_node_grants(pool, actor, p.at("nid"))) {
+                       grants.push_back(grant_json(grant));
+                   }
+                   co_return http::make_json(http::status::ok, grants);
+               });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/grants",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array grants;
+                   for (const auto& grant : co_await list_space_grants(pool, actor, p.at("sid"))) {
+                       grants.push_back(grant_json(grant));
+                   }
+                   co_return http::make_json(http::status::ok, grants);
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/grants/{id}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await revoke_grant(pool, actor, p.at("id"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/shared-with-me",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array entries;
+                   for (const auto& entry : co_await shared_with_me(pool, actor)) {
+                       entries.push_back(shared_json(entry));
+                   }
+                   co_return http::make_json(http::status::ok, entries);
+               });
+
+    routes.add(http::verb::post, "/api/v1/groups",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto group =
+                       co_await create_group(pool, actor, http::require_string(body, "name"));
+                   co_return http::make_json(http::status::created,
+                                             json::object{{"id", group.id},
+                                                          {"name", group.name},
+                                                          {"owned", true},
+                                                          {"members", 0},
+                                                          {"created_at", group.created_at}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/groups",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array groups;
+                   for (const auto& group : co_await list_groups(pool, actor)) {
+                       groups.push_back(json::object{{"id", group.id},
+                                                     {"name", group.name},
+                                                     {"owned", group.owned},
+                                                     {"members", group.members},
+                                                     {"created_at", group.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, groups);
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/groups/{gid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_group(pool, actor, p.at("gid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/groups/{gid}/members",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array members;
+                   for (const auto& member :
+                        co_await list_group_members(pool, actor, p.at("gid"))) {
+                       members.push_back(json::object{{"user_id", member.user_id},
+                                                      {"email", member.email},
+                                                      {"added_at", member.added_at}});
+                   }
+                   co_return http::make_json(http::status::ok, members);
+               });
+
+    routes.add(http::verb::post, "/api/v1/groups/{gid}/members",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto member = co_await add_group_member(
+                       pool, actor, p.at("gid"), http::require_string(body, "email"));
+                   co_return http::make_json(
+                       http::status::created,
+                       json::object{{"user_id", member.user_id}, {"email", member.email}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/groups/{gid}/members/{uid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await remove_group_member(pool, actor, p.at("gid"), p.at("uid"));
                    response res{http::status::no_content, 11};
                    res.prepare_payload();
                    co_return res;
@@ -345,10 +640,18 @@ http::ws_config make_ws_config(db::pool& pool) {
         if (space_id.empty()) {
             co_return std::nullopt;
         }
-        auto owned =
-            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                                {space_id, user->id});
-        if (owned.rows.empty()) {
+        auto allowed = co_await pool.query(
+            "SELECT 1 FROM spaces s WHERE s.id = $1::uuid AND ("
+            "  s.owner_id = $2::uuid OR EXISTS ("
+            "    SELECT 1 FROM grants g WHERE"
+            "      ((g.node_id IS NULL AND g.space_id = s.id)"
+            "       OR (g.node_id IS NOT NULL AND g.node_id IN"
+            "           (SELECT n.id FROM nodes n WHERE n.space_id = s.id)))"
+            "      AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid)"
+            "        OR (g.principal_type = 'group' AND g.principal_id IN"
+            "            (SELECT group_id FROM group_members WHERE user_id = $2::uuid)))))",
+            {space_id, user->id});
+        if (allowed.rows.empty()) {
             co_return std::nullopt;
         }
         co_return std::vector<std::string>{space_id};

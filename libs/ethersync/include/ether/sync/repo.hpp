@@ -1,6 +1,7 @@
 #pragma once
 
 #include <boost/asio/awaitable.hpp>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -87,7 +88,7 @@ net::awaitable<node_info> get_node(db::pool& pool, const auth::user& actor, std:
 net::awaitable<std::vector<node_info>> list_children(db::pool& pool, const auth::user& actor,
                                                      std::string_view sid,
                                                      const std::optional<std::string>& parent_id,
-                                                     bool include_trashed);
+                                                     bool trashed_only);
 net::awaitable<node_info> rename_node(db::pool& pool, const auth::user& actor, std::string_view nid,
                                       std::string_view new_name);
 net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std::string_view nid,
@@ -110,5 +111,115 @@ net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const au
 // Drops versions beyond each space's retention policy (current version is
 // always kept) and garbage-collects unreferenced chunks. Returns versions removed.
 net::awaitable<std::uint64_t> enforce_retention_all(db::pool& pool, store::store& storage);
+
+struct share_info {
+    std::string id;
+    std::string node_id;
+    std::string perms;
+    bool has_password{false};
+    std::optional<std::string> expires_at;
+    std::string created_at;
+    std::string link_token; // only populated at creation, never stored raw
+};
+
+struct share_view {
+    share_info share;
+    node_info node;
+    bool locked{false}; // password required
+};
+
+net::awaitable<share_info> create_share(db::pool& pool, const auth::user& actor,
+                                        std::string_view nid, std::string_view perms,
+                                        std::optional<std::chrono::seconds> ttl,
+                                        const std::optional<std::string>& password);
+net::awaitable<std::vector<share_info>> list_shares(db::pool& pool, const auth::user& actor,
+                                                    std::string_view nid);
+net::awaitable<void> revoke_share(db::pool& pool, const auth::user& actor, std::string_view id);
+// Throws 404 unknown, 410 expired.
+net::awaitable<share_view> resolve_share(db::pool& pool, std::string_view token,
+                                         const std::optional<std::string>& password = std::nullopt);
+// Throws 403 on wrong password.
+net::awaitable<share_view> unlock_share(db::pool& pool, std::string_view token,
+                                        std::string_view password);
+// Browses inside a share subtree; password needed when the share has one.
+net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::string_view token,
+                                                      const std::optional<std::string>& parent_id,
+                                                      const std::optional<std::string>& password);
+net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
+                                                     std::string_view token, std::string_view nid,
+                                                     const std::optional<std::string>& password);
+net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
+                                                    std::string_view sid, std::string_view query);
+
+// ---- collaboration: grants, groups, shared-with-me ---------------------------
+
+enum class access_role { none = 0, viewer = 1, editor = 2, owner = 3 };
+
+struct grant_info {
+    std::string id;
+    std::string space_id;
+    std::optional<std::string> node_id; // nullopt = whole space
+    std::string principal_type;         // "user" | "group"
+    std::string principal_id;
+    std::string principal_name; // email or group name
+    std::string role;           // "viewer" | "editor"
+    std::string created_at;
+};
+
+struct shared_entry {
+    std::string space_id;
+    std::string space_name;
+    std::optional<std::string> node_id; // nullopt = whole space
+    std::string node_name;
+    bool is_dir{true};
+    std::int64_t size{0};
+    std::string role;
+    std::string owner_email;
+};
+
+struct group_info {
+    std::string id;
+    std::string name;
+    bool owned{false};
+    std::int64_t members{0};
+    std::string created_at;
+};
+
+struct group_member_info {
+    std::string user_id;
+    std::string email;
+    std::string added_at;
+};
+
+// Effective role of a user on a node: space owner, else the best grant on the
+// node or an ancestor (user principal or via group membership).
+net::awaitable<access_role> role_on_node(db::pool& pool, const auth::user& actor,
+                                         const node_info& node);
+net::awaitable<access_role> role_on_space(db::pool& pool, const auth::user& actor,
+                                          std::string_view sid);
+
+// Grants are managed by the space owner only. User principals are addressed
+// by email; group principals by group id (must be owned by the actor).
+net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
+                                        const std::optional<std::string>& node_id,
+                                        std::string_view sid, std::string_view principal_type,
+                                        std::string_view principal, std::string_view role);
+net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const auth::user& actor,
+                                                         std::string_view nid);
+net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const auth::user& actor,
+                                                          std::string_view sid);
+net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::string_view id);
+net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const auth::user& actor);
+
+net::awaitable<group_info> create_group(db::pool& pool, const auth::user& actor,
+                                        std::string_view name);
+net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::user& actor);
+net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::string_view gid);
+net::awaitable<std::vector<group_member_info>>
+list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
+net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
+                                                   std::string_view gid, std::string_view email);
+net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
+                                         std::string_view gid, std::string_view uid);
 
 } // namespace ether::sync

@@ -5,6 +5,8 @@
 #include <format>
 #include <stdexcept>
 
+#include <argon2.h>
+#include <ether/auth/password.hpp>
 #include <ether/http/problem.hpp>
 
 namespace ether::sync {
@@ -125,11 +127,19 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
 
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
                                      std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        auto exists =
+            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {std::string{sid}});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, s.retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text FROM spaces s WHERE s.id = $1::uuid AND s.owner_id = $2::uuid",
-        {std::string{sid}, actor.id});
+        "s.created_at::text FROM spaces s WHERE s.id = $1::uuid",
+        {std::string{sid}});
     if (rows.rows.empty()) {
         auto exists =
             co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {std::string{sid}});
@@ -146,15 +156,21 @@ net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::st
                                 std::string_view name) {
     validate_name(name);
     node_info created;
+    if (parent_id.has_value()) {
+        const node_info parent = co_await fetch_node(pool, *parent_id);
+        if (parent.space_id != sid || !parent.is_dir || parent.trashed) {
+            throw http::http_error{http::status::bad_request, "Invalid parent"};
+        }
+        if ((co_await role_on_node(pool, actor, parent)) < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "editor access is required to create items here"};
+        }
+    } else if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                           {std::string{sid}});
-        auto owner =
-            co_await tx.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                              {std::string{sid}, actor.id});
-        if (owner.rows.empty()) {
-            throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
-        }
         if (parent_id.has_value()) {
             auto parent = co_await tx.query(std::string{kNodeSelect} +
                                                 "WHERE n.id = $1::uuid AND n.space_id = $2::uuid",
@@ -191,11 +207,8 @@ net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::st
 
 net::awaitable<node_info> get_node(db::pool& pool, const auth::user& actor, std::string_view nid) {
     const node_info node = co_await fetch_node(pool, nid);
-    auto owner =
-        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                            {node.space_id, actor.id});
-    if (owner.rows.empty()) {
-        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    if ((co_await role_on_node(pool, actor, node)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "no access to this item"};
     }
     co_return node;
 }
@@ -203,21 +216,40 @@ net::awaitable<node_info> get_node(db::pool& pool, const auth::user& actor, std:
 net::awaitable<std::vector<node_info>> list_children(db::pool& pool, const auth::user& actor,
                                                      std::string_view sid,
                                                      const std::optional<std::string>& parent_id,
-                                                     bool include_trashed) {
-    auto owner =
-        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                            {std::string{sid}, actor.id});
-    if (owner.rows.empty()) {
+                                                     bool trashed_only) {
+    if (trashed_only) {
+        // The trash bin spans the whole space (it would leak other names to
+        // grantees), so it stays owner-only.
+        auto owner =
+            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
+                                {std::string{sid}, actor.id});
+        if (owner.rows.empty()) {
+            throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+        }
+    } else if (parent_id.has_value()) {
+        const node_info parent = co_await fetch_node(pool, *parent_id);
+        if (parent.space_id != sid) {
+            throw http::http_error{http::status::bad_request, "Invalid parent"};
+        }
+        if ((co_await role_on_node(pool, actor, parent)) < access_role::viewer) {
+            throw http::http_error{http::status::forbidden, "Forbidden", "no access to this item"};
+        }
+    } else if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
-    const std::string sql = include_trashed
-                                ? std::string{kNodeSelect} +
-                                      "WHERE n.space_id = $1::uuid AND n.parent_id IS NOT "
-                                      "DISTINCT FROM $2::uuid ORDER BY n.name"
-                                : std::string{kNodeSelect} +
-                                      "WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL AND "
-                                      "n.parent_id IS NOT DISTINCT FROM $2::uuid ORDER BY n.name";
-    auto rows = co_await pool.query(sql, {std::string{sid}, parent_id});
+    // The trash bin spans the whole space: a trashed node keeps its parent,
+    // which may itself be trashed.
+    const std::string sql =
+        trashed_only
+            ? std::string{kNodeSelect} +
+                  "WHERE n.space_id = $1::uuid AND n.deleted_at IS NOT NULL ORDER BY n.name"
+            : std::string{kNodeSelect} +
+                  "WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL AND "
+                  "n.parent_id IS NOT DISTINCT FROM $2::uuid ORDER BY n.name";
+    const std::vector<std::optional<std::string>> params =
+        trashed_only ? std::vector<std::optional<std::string>>{std::string{sid}}
+                     : std::vector<std::optional<std::string>>{std::string{sid}, parent_id};
+    auto rows = co_await pool.query(sql, params);
     std::vector<node_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(parse_node(row));
@@ -229,6 +261,9 @@ net::awaitable<node_info> rename_node(db::pool& pool, const auth::user& actor, s
                                       std::string_view new_name) {
     validate_name(new_name);
     node_info node = co_await fetch_node(pool, nid);
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
+    }
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
         try {
@@ -252,6 +287,22 @@ net::awaitable<node_info> rename_node(db::pool& pool, const auth::user& actor, s
 net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std::string_view nid,
                                     const std::optional<std::string>& new_parent_id) {
     node_info node = co_await fetch_node(pool, nid);
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
+    }
+    if (new_parent_id.has_value()) {
+        const node_info dest = co_await fetch_node(pool, *new_parent_id);
+        if (!dest.is_dir || dest.trashed) {
+            throw http::http_error{http::status::bad_request, "Invalid move target"};
+        }
+        if ((co_await role_on_node(pool, actor, dest)) < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "editor access is required in the destination"};
+        }
+    } else if ((co_await role_on_space(pool, actor, node.space_id)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "editor access is required in the destination"};
+    }
     if (new_parent_id.has_value()) {
         // reject cycles: walk up from the new parent, the node must not appear
         std::optional<std::string> cursor = new_parent_id;
@@ -290,6 +341,12 @@ net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
     if (node.trashed) {
         throw http::http_error{http::status::conflict, "Already trashed"};
     }
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
+    }
+    auto billing = co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid",
+                                       {node.space_id});
+    const std::string billing_id = *billing.rows[0].cells[0];
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
         auto res = co_await tx.query(
@@ -299,7 +356,7 @@ net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
             throw http::http_error{http::status::conflict, "Already trashed"};
         }
         co_await tx.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = $2::uuid",
-                          {std::to_string(node.size), actor.id});
+                          {std::to_string(node.size), billing_id});
         co_await journal_append(tx, node.space_id, node.id, "trashed", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
@@ -314,6 +371,12 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
     if (!node.trashed) {
         throw http::http_error{http::status::conflict, "Not trashed"};
     }
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
+    }
+    auto billing = co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid",
+                                       {node.space_id});
+    const std::string billing_id = *billing.rows[0].cells[0];
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
         try {
@@ -329,7 +392,7 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
             throw;
         }
         co_await tx.query("UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid",
-                          {std::to_string(node.size), actor.id});
+                          {std::to_string(node.size), billing_id});
         co_await journal_append(tx, node.space_id, node.id, "restored", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
@@ -362,15 +425,26 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
     if (request.node_id.has_value()) {
         const node_info target = co_await fetch_node(pool, *request.node_id);
         space_id = target.space_id;
-    }
-    {
-        auto owner =
-            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                                {space_id, actor.id});
-        if (owner.rows.empty()) {
-            throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+        if ((co_await role_on_node(pool, actor, target)) < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "editor access is required"};
         }
+    } else if (request.parent_id.has_value()) {
+        const node_info parent = co_await fetch_node(pool, *request.parent_id);
+        if (parent.space_id != space_id) {
+            throw http::http_error{http::status::bad_request, "Invalid parent"};
+        }
+        if ((co_await role_on_node(pool, actor, parent)) < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "editor access is required"};
+        }
+    } else if ((co_await role_on_space(pool, actor, space_id)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
+    // Grantees upload into the owner's quota, not their own.
+    auto billing =
+        co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid", {space_id});
+    const std::string billing_id = *billing.rows[0].cells[0];
 
     commit_result result;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -430,7 +504,7 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
 
         auto quota = co_await tx.query("SELECT quota_bytes::text, used_bytes::text FROM users "
                                        "WHERE id = $1::uuid",
-                                       {actor.id});
+                                       {billing_id});
         const std::int64_t quota_bytes = std::stoll(*quota.rows[0].cells[0]);
         const std::int64_t used = std::stoll(*quota.rows[0].cells[1]);
         if (quota_bytes > 0 &&
@@ -481,7 +555,7 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
 
         co_await tx.query(
             "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid",
-            {std::to_string(static_cast<std::int64_t>(request.size) - old_size), actor.id});
+            {std::to_string(static_cast<std::int64_t>(request.size) - old_size), billing_id});
 
         co_await journal_append(tx, space_id, result.node.id, "committed", result.node.name,
                                 parent_id, version_id, false,
@@ -589,6 +663,611 @@ net::awaitable<std::uint64_t> enforce_retention_all(db::pool& pool, store::store
     }
     co_await storage.gc();
     co_return removed;
+}
+
+namespace {
+
+share_info parse_share(const db::row& row) {
+    share_info info;
+    info.id = *row.cells[0];
+    info.node_id = *row.cells[1];
+    info.perms = *row.cells[2];
+    info.has_password = row.cells[3].has_value();
+    info.expires_at = row.cells[4];
+    info.created_at = *row.cells[5];
+    return info;
+}
+
+constexpr const char* kShareSelect =
+    "SELECT s.id::text, s.node_id::text, s.perms, s.password_hash, s.expires_at::text, "
+    "s.created_at::text FROM shares s ";
+
+} // namespace
+
+net::awaitable<share_info> create_share(db::pool& pool, const auth::user& actor,
+                                        std::string_view nid, std::string_view perms,
+                                        std::optional<std::chrono::seconds> ttl,
+                                        const std::optional<std::string>& password) {
+    // Public links are read-only; writing requires an accountable grant.
+    if (perms != "read") {
+        throw http::http_error{http::status::bad_request, "Invalid perms",
+                               "public links are read-only; share with a user or group instead"};
+    }
+    if (password.has_value() && (password->size() < 4 || password->size() > 1024)) {
+        throw http::http_error{http::status::bad_request, "Invalid password",
+                               "share password must be 4..1024 characters"};
+    }
+    const node_info node = co_await fetch_node(pool, nid);
+    auto owner =
+        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
+                            {node.space_id, actor.id});
+    if (owner.rows.empty()) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+
+    const std::string token = auth::new_session_token();
+    std::optional<std::string> pass_hash;
+    if (password.has_value()) {
+        pass_hash = auth::hash_password(*password);
+    }
+    std::optional<std::string> expires;
+    if (ttl.has_value()) {
+        expires = std::to_string(ttl->count());
+    }
+
+    auto rows = co_await pool.query(
+        "INSERT INTO shares (node_id, created_by, perms, link_token_hash, password_hash, "
+        "expires_at) VALUES ($1::uuid, $2::uuid, $3, $4, $5, CASE WHEN $6::bigint IS NULL THEN "
+        "NULL ELSE now() + ($6::bigint * interval '1 second') END) "
+        "RETURNING id::text, node_id::text, perms, password_hash, expires_at::text, "
+        "created_at::text",
+        {node.id, actor.id, std::string{perms}, auth::sha256_hex(token), pass_hash, expires});
+    share_info created = parse_share(rows.rows[0]);
+    created.link_token = token;
+    co_return created;
+}
+
+net::awaitable<std::vector<share_info>> list_shares(db::pool& pool, const auth::user& actor,
+                                                    std::string_view nid) {
+    const node_info node = co_await fetch_node(pool, nid);
+    auto owner =
+        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
+                            {node.space_id, actor.id});
+    if (owner.rows.empty()) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        std::string{kShareSelect} + "WHERE s.node_id = $1::uuid ORDER BY s.created_at", {node.id});
+    std::vector<share_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(parse_share(row));
+    }
+    co_return out;
+}
+
+net::awaitable<void> revoke_share(db::pool& pool, const auth::user& actor, std::string_view id) {
+    auto rows = co_await pool.query(
+        "DELETE FROM shares s USING spaces sp, nodes n WHERE s.id = $1::uuid AND "
+        "n.id = s.node_id AND sp.id = n.space_id AND sp.owner_id = $2::uuid RETURNING s.id",
+        {std::string{id}, actor.id});
+    if (rows.rows.empty()) {
+        auto exists =
+            co_await pool.query("SELECT 1 FROM shares WHERE id = $1::uuid", {std::string{id}});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Share not found"};
+        }
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your share"};
+    }
+    co_return;
+}
+
+namespace {
+
+// Token -> share row + node, honoring expiry. lock flag reflects passwords.
+net::awaitable<db::result> token_share_rows(db::pool& pool, std::string_view token) {
+    auto rows = co_await pool.query(
+        std::string{kShareSelect} +
+            "WHERE s.link_token_hash = $1 AND (s.expires_at IS NULL OR s.expires_at > now())",
+        {auth::sha256_hex(std::string{token})});
+    if (rows.rows.empty()) {
+        auto expired = co_await pool.query(
+            "SELECT 1 FROM shares WHERE link_token_hash = $1 AND expires_at <= now()",
+            {auth::sha256_hex(std::string{token})});
+        if (!expired.rows.empty()) {
+            throw http::http_error{http::status::gone, "Share link expired"};
+        }
+        throw http::http_error{http::status::not_found, "Share not found"};
+    }
+    co_return rows;
+}
+
+void check_share_password(const db::result& rows, const std::optional<std::string>& password) {
+    const bool needs = rows.rows[0].cells[3].has_value();
+    if (!needs) {
+        return;
+    }
+    if (!password.has_value()) {
+        throw http::http_error{http::status::unauthorized, "Password required",
+                               "this share is protected"};
+    }
+    if (!auth::verify_password(*password, *rows.rows[0].cells[3])) {
+        throw http::http_error{http::status::forbidden, "Wrong password"};
+    }
+}
+
+// nid must live inside the share's subtree (walk parents, bounded by tree depth).
+net::awaitable<std::string> require_in_subtree(db::pool& pool, const std::string& root_id,
+                                               std::string_view nid) {
+    std::string cursor{nid};
+    for (int depth = 0; depth < 256 && !cursor.empty(); ++depth) {
+        if (cursor == root_id) {
+            co_return cursor;
+        }
+        auto up =
+            co_await pool.query("SELECT parent_id::text FROM nodes WHERE id = $1::uuid", {cursor});
+        if (up.rows.empty() || !up.rows[0].cells[0].has_value()) {
+            break;
+        }
+        cursor = *up.rows[0].cells[0];
+    }
+    throw http::http_error{http::status::forbidden, "Outside the shared tree"};
+}
+
+} // namespace
+
+net::awaitable<share_view> resolve_share(db::pool& pool, std::string_view token,
+                                         const std::optional<std::string>& password) {
+    auto rows = co_await token_share_rows(pool, token);
+    share_view view;
+    view.share = parse_share(rows.rows[0]);
+    view.node = co_await fetch_node(pool, view.share.node_id);
+    if (view.node.trashed) {
+        throw http::http_error{http::status::gone, "Shared item was deleted"};
+    }
+    view.locked = view.share.has_password;
+    if (view.locked && password.has_value()) {
+        try {
+            check_share_password(rows, password);
+            view.locked = false;
+        } catch (const http::http_error&) {
+            // wrong password: stays locked so the page can show the unlock form
+        }
+    }
+    co_return view;
+}
+
+net::awaitable<share_view> unlock_share(db::pool& pool, std::string_view token,
+                                        std::string_view password) {
+    auto rows = co_await token_share_rows(pool, token);
+    check_share_password(rows, std::string{password});
+    share_view view;
+    view.share = parse_share(rows.rows[0]);
+    view.node = co_await fetch_node(pool, view.share.node_id);
+    view.locked = false;
+    co_return view;
+}
+
+net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::string_view token,
+                                                      const std::optional<std::string>& parent_id,
+                                                      const std::optional<std::string>& password) {
+    auto rows = co_await token_share_rows(pool, token);
+    check_share_password(rows, password);
+    const std::string root_id = *rows.rows[0].cells[1];
+    const std::string effective_parent = parent_id.value_or(root_id);
+    (void)co_await require_in_subtree(pool, root_id, effective_parent);
+
+    // A shared file lists itself; only directories have children.
+    const node_info root_node = co_await fetch_node(pool, root_id);
+    if (!root_node.is_dir) {
+        co_return std::vector<node_info>{root_node};
+    }
+
+    auto children = co_await pool.query(
+        std::string{kNodeSelect} +
+            "WHERE n.space_id = (SELECT space_id FROM nodes WHERE id = $1::uuid) AND "
+            "n.deleted_at IS NULL AND n.parent_id = $1::uuid ORDER BY n.is_dir DESC, n.name",
+        {effective_parent});
+    std::vector<node_info> out;
+    for (const auto& row : children.rows) {
+        out.push_back(parse_node(row));
+    }
+    co_return out;
+}
+
+net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
+                                                     std::string_view token, std::string_view nid,
+                                                     const std::optional<std::string>& password) {
+    auto rows = co_await token_share_rows(pool, token);
+    check_share_password(rows, password);
+    const std::string root_id = *rows.rows[0].cells[1];
+    (void)co_await require_in_subtree(pool, root_id, nid);
+    const node_info node = co_await fetch_node(pool, nid);
+    if (node.is_dir || !node.current_version_id.has_value()) {
+        throw http::http_error{http::status::conflict, "No content"};
+    }
+    auto refs = co_await pool.query(
+        "SELECT encode(chunk_id, 'hex') FROM chunk_refs WHERE version_id = $1::uuid ORDER BY idx",
+        {*node.current_version_id});
+    std::vector<std::byte> out;
+    for (const auto& ref : refs.rows) {
+        auto chunk = co_await storage.get(*ref.cells[0]);
+        out.insert(out.end(), chunk.begin(), chunk.end());
+    }
+    co_return out;
+}
+
+// ---- collaboration: grants, groups, shared-with-me ----------------------------
+
+net::awaitable<access_role> role_on_node(db::pool& pool, const auth::user& actor,
+                                         const node_info& node) {
+    auto owner =
+        co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM spaces WHERE id = $1::uuid",
+                            {node.space_id, actor.id});
+    if (owner.rows.empty()) {
+        co_return access_role::none;
+    }
+    if (*owner.rows[0].cells[0] == "1") {
+        co_return access_role::owner;
+    }
+    // Best grant on the node itself, any ancestor, or the whole space.
+    auto grant = co_await pool.query(
+        "WITH RECURSIVE chain AS ("
+        "  SELECT id, parent_id FROM nodes WHERE id = $1::uuid"
+        "  UNION"
+        "  SELECT n.id, n.parent_id FROM nodes n JOIN chain c ON n.id = c.parent_id"
+        "), hit AS ("
+        "  SELECT g.role FROM grants g"
+        "  WHERE ((g.node_id IS NULL AND g.space_id = $2::uuid)"
+        "         OR g.node_id IN (SELECT id FROM chain))"
+        "    AND ((g.principal_type = 'user' AND g.principal_id = $3::uuid)"
+        "      OR (g.principal_type = 'group' AND g.principal_id IN"
+        "          (SELECT group_id FROM group_members WHERE user_id = $3::uuid))))"
+        "SELECT COALESCE(MAX(CASE WHEN role = 'editor' THEN 2 ELSE 1 END), 0)::text FROM hit",
+        {node.id, node.space_id, actor.id});
+    co_return static_cast<access_role>(std::stoi(*grant.rows[0].cells[0]));
+}
+
+net::awaitable<access_role> role_on_space(db::pool& pool, const auth::user& actor,
+                                          std::string_view sid) {
+    auto owner =
+        co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM spaces WHERE id = $1::uuid",
+                            {std::string{sid}, actor.id});
+    if (owner.rows.empty()) {
+        co_return access_role::none;
+    }
+    if (*owner.rows[0].cells[0] == "1") {
+        co_return access_role::owner;
+    }
+    auto grant = co_await pool.query(
+        "SELECT COALESCE(MAX(CASE WHEN g.role = 'editor' THEN 2 ELSE 1 END), 0)::text"
+        " FROM grants g"
+        " WHERE g.node_id IS NULL AND g.space_id = $1::uuid"
+        "   AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid)"
+        "     OR (g.principal_type = 'group' AND g.principal_id IN"
+        "         (SELECT group_id FROM group_members WHERE user_id = $2::uuid)))",
+        {std::string{sid}, actor.id});
+    co_return static_cast<access_role>(std::stoi(*grant.rows[0].cells[0]));
+}
+
+namespace {
+
+std::string kGrantSelect =
+    "SELECT g.id::text, g.space_id::text, g.node_id::text, g.principal_type, "
+    "g.principal_id::text, "
+    "CASE WHEN g.principal_type = 'user' THEN"
+    "  (SELECT email FROM users WHERE id = g.principal_id)"
+    "ELSE (SELECT name FROM groups WHERE id = g.principal_id) END, "
+    "g.role, g.created_at::text FROM grants g ";
+
+grant_info parse_grant(const db::row& row) {
+    grant_info grant;
+    grant.id = *row.cells[0];
+    grant.space_id = *row.cells[1];
+    grant.node_id = row.cells[2];
+    grant.principal_type = *row.cells[3];
+    grant.principal_id = *row.cells[4];
+    grant.principal_name = row.cells[5].value_or("(removed)");
+    grant.role = *row.cells[6];
+    grant.created_at = *row.cells[7];
+    return grant;
+}
+
+net::awaitable<void> require_space_owner(db::pool& pool, const auth::user& actor,
+                                         const std::string& space_id) {
+    auto owner = co_await pool.query(
+        "SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid", {space_id, actor.id});
+    if (owner.rows.empty()) {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the space owner can manage sharing"};
+    }
+    co_return;
+}
+
+} // namespace
+
+net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
+                                        const std::optional<std::string>& node_id,
+                                        std::string_view sid, std::string_view principal_type,
+                                        std::string_view principal, std::string_view role) {
+    if (role != "viewer" && role != "editor") {
+        throw http::http_error{http::status::bad_request, "Invalid role",
+                               "role must be 'viewer' or 'editor'"};
+    }
+    std::string space_id{sid};
+    if (node_id.has_value()) {
+        const node_info node = co_await fetch_node(pool, *node_id);
+        if (node.trashed) {
+            throw http::http_error{http::status::bad_request, "Invalid target",
+                                   "cannot share a trashed item"};
+        }
+        space_id = node.space_id;
+    }
+    co_await require_space_owner(pool, actor, space_id);
+
+    std::string principal_id;
+    std::string principal_name;
+    if (principal_type == "user") {
+        const auto record = co_await auth::find_user_by_email(pool, principal);
+        if (!record.has_value()) {
+            throw http::http_error{http::status::not_found, "Unknown user",
+                                   "no account with that email exists on this instance"};
+        }
+        if (record->u.id == actor.id) {
+            throw http::http_error{http::status::bad_request, "Redundant grant",
+                                   "you already own this space"};
+        }
+        principal_id = record->u.id;
+        principal_name = record->u.email;
+    } else if (principal_type == "group") {
+        auto group = co_await pool.query(
+            "SELECT name, (owner_id = $2::uuid)::int FROM groups WHERE id = $1::uuid",
+            {std::string{principal}, actor.id});
+        if (group.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Unknown group"};
+        }
+        if (*group.rows[0].cells[1] != "1") {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you do not own that group"};
+        }
+        principal_id = std::string{principal};
+        principal_name = *group.rows[0].cells[0];
+    } else {
+        throw http::http_error{http::status::bad_request, "Invalid principal",
+                               "principal_type must be 'user' or 'group'"};
+    }
+
+    db::result inserted;
+    try {
+        inserted = co_await pool.query(
+            "INSERT INTO grants (space_id, node_id, principal_type, principal_id, role, "
+            "granted_by) VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5, $6::uuid) "
+            "RETURNING id::text, created_at::text",
+            {space_id, node_id, std::string{principal_type}, principal_id, std::string{role},
+             actor.id});
+    } catch (const db::error& err) {
+        if (err.sqlstate() == "23505") {
+            throw http::http_error{http::status::conflict, "Already shared",
+                                   "this principal already has a grant here"};
+        }
+        throw;
+    }
+    grant_info grant;
+    grant.id = *inserted.rows[0].cells[0];
+    grant.space_id = space_id;
+    grant.node_id = node_id;
+    grant.principal_type = std::string{principal_type};
+    grant.principal_id = principal_id;
+    grant.principal_name = principal_name;
+    grant.role = std::string{role};
+    grant.created_at = *inserted.rows[0].cells[1];
+    co_return grant;
+}
+
+net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const auth::user& actor,
+                                                         std::string_view nid) {
+    const node_info node = co_await fetch_node(pool, nid);
+    co_await require_space_owner(pool, actor, node.space_id);
+    auto rows = co_await pool.query(
+        std::string{kGrantSelect} + "WHERE g.node_id = $1::uuid ORDER BY g.created_at", {node.id});
+    std::vector<grant_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(parse_grant(row));
+    }
+    co_return out;
+}
+
+net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const auth::user& actor,
+                                                          std::string_view sid) {
+    co_await require_space_owner(pool, actor, std::string{sid});
+    auto rows = co_await pool.query(std::string{kGrantSelect} +
+                                        "WHERE g.node_id IS NULL AND g.space_id = $1::uuid "
+                                        "ORDER BY g.created_at",
+                                    {std::string{sid}});
+    std::vector<grant_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(parse_grant(row));
+    }
+    co_return out;
+}
+
+net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::string_view id) {
+    auto rows = co_await pool.query("SELECT space_id::text FROM grants WHERE id = $1::uuid",
+                                    {std::string{id}});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Grant not found"};
+    }
+    co_await require_space_owner(pool, actor, *rows.rows[0].cells[0]);
+    co_await pool.query("DELETE FROM grants WHERE id = $1::uuid", {std::string{id}});
+    co_return;
+}
+
+net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT s.id::text, s.name, g.node_id::text, COALESCE(n.name, ''), "
+        "COALESCE(n.is_dir::int, 1)::int, COALESCE((SELECT size FROM versions WHERE id = "
+        "n.current_version_id), 0)::text, g.role, u.email "
+        "FROM grants g "
+        "JOIN spaces s ON s.id = g.space_id "
+        "JOIN users u ON u.id = s.owner_id "
+        "LEFT JOIN nodes n ON n.id = g.node_id AND n.deleted_at IS NULL "
+        "WHERE (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
+        "   OR (g.principal_type = 'group' AND g.principal_id IN"
+        "       (SELECT group_id FROM group_members WHERE user_id = $1::uuid)) "
+        "ORDER BY s.name, 4",
+        {actor.id});
+    std::vector<shared_entry> out;
+    for (const auto& row : rows.rows) {
+        shared_entry entry;
+        entry.space_id = *row.cells[0];
+        entry.space_name = *row.cells[1];
+        entry.node_id = row.cells[2];
+        entry.node_name = *row.cells[3];
+        entry.is_dir = *row.cells[4] == "1";
+        entry.size = std::stoll(*row.cells[5]);
+        entry.role = *row.cells[6];
+        entry.owner_email = *row.cells[7];
+        out.push_back(entry);
+    }
+    co_return out;
+}
+
+net::awaitable<group_info> create_group(db::pool& pool, const auth::user& actor,
+                                        std::string_view name) {
+    validate_name(name);
+    auto rows = co_await pool.query("INSERT INTO groups (owner_id, name) VALUES ($1::uuid, $2) "
+                                    "RETURNING id::text, name, created_at::text",
+                                    {actor.id, std::string{name}});
+    group_info group;
+    group.id = *rows.rows[0].cells[0];
+    group.name = *rows.rows[0].cells[1];
+    group.owned = true;
+    group.members = 0;
+    group.created_at = *rows.rows[0].cells[2];
+    co_return group;
+}
+
+net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT g.id::text, g.name, (g.owner_id = $1::uuid)::int, "
+        "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id)::text, "
+        "g.created_at::text FROM groups g "
+        "WHERE g.owner_id = $1::uuid OR EXISTS "
+        "(SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = $1::uuid) "
+        "ORDER BY g.name",
+        {actor.id});
+    std::vector<group_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(group_info{.id = *row.cells[0],
+                                 .name = *row.cells[1],
+                                 .owned = *row.cells[2] == "1",
+                                 .members = std::stoll(*row.cells[3]),
+                                 .created_at = *row.cells[4]});
+    }
+    co_return out;
+}
+
+namespace {
+
+net::awaitable<void> require_group_access(db::pool& pool, const auth::user& actor,
+                                          std::string_view gid, bool owner_only) {
+    auto rows = co_await pool.query(
+        "SELECT (owner_id = $2::uuid)::int, "
+        "EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = "
+        "$2::uuid)::int FROM groups g WHERE g.id = $1::uuid",
+        {std::string{gid}, actor.id});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Group not found"};
+    }
+    if (*rows.rows[0].cells[0] == "1") {
+        co_return;
+    }
+    if (!owner_only && *rows.rows[0].cells[1] == "1") {
+        co_return;
+    }
+    throw http::http_error{http::status::forbidden, "Forbidden", "not your group"};
+}
+
+} // namespace
+
+net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::string_view gid) {
+    co_await require_group_access(pool, actor, gid, true);
+    co_await pool.query("DELETE FROM groups WHERE id = $1::uuid", {std::string{gid}});
+    co_return;
+}
+
+net::awaitable<std::vector<group_member_info>>
+list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid) {
+    co_await require_group_access(pool, actor, gid, false);
+    auto rows = co_await pool.query(
+        "SELECT m.user_id::text, u.email, m.added_at::text FROM group_members m "
+        "JOIN users u ON u.id = m.user_id WHERE m.group_id = $1::uuid ORDER BY u.email",
+        {std::string{gid}});
+    std::vector<group_member_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(group_member_info{
+            .user_id = *row.cells[0], .email = *row.cells[1], .added_at = *row.cells[2]});
+    }
+    co_return out;
+}
+
+net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
+                                                   std::string_view gid, std::string_view email) {
+    co_await require_group_access(pool, actor, gid, true);
+    const auto record = co_await auth::find_user_by_email(pool, email);
+    if (!record.has_value()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that email exists on this instance"};
+    }
+    try {
+        co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, "
+                            "$2::uuid)",
+                            {std::string{gid}, record->u.id});
+    } catch (const db::error& err) {
+        if (err.sqlstate() == "23505") {
+            throw http::http_error{http::status::conflict, "Already a member"};
+        }
+        throw;
+    }
+    co_return group_member_info{
+        .user_id = record->u.id, .email = record->u.email, .added_at = std::string{}};
+}
+
+net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
+                                         std::string_view gid, std::string_view uid) {
+    // The owner removes anyone; members may remove themselves (leave).
+    if (actor.id != uid) {
+        co_await require_group_access(pool, actor, gid, true);
+    } else {
+        co_await require_group_access(pool, actor, gid, false);
+    }
+    co_await pool.query(
+        "DELETE FROM group_members WHERE group_id = $1::uuid AND user_id = $2::uuid",
+        {std::string{gid}, std::string{uid}});
+    co_return;
+}
+
+net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
+                                                    std::string_view sid, std::string_view query) {
+    if (query.size() < 2) {
+        co_return std::vector<node_info>{};
+    }
+    auto owner =
+        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
+                            {std::string{sid}, actor.id});
+    if (owner.rows.empty()) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        std::string{kNodeSelect} +
+            "WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL AND "
+            "(similarity(lower(n.name), lower($2)) > 0.15 OR n.name ILIKE '%' || $2 || '%') "
+            "ORDER BY similarity(lower(n.name), lower($2)) DESC LIMIT 50",
+        {std::string{sid}, std::string{query}});
+    std::vector<node_info> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(parse_node(row));
+    }
+    co_return out;
 }
 
 } // namespace ether::sync
