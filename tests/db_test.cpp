@@ -1,0 +1,71 @@
+#include <catch2/catch_test_macros.hpp>
+#include <string>
+
+#include <ether/auth/sessions.hpp>
+#include <ether/db/migrations.hpp>
+#include <ether/db/pool.hpp>
+
+#include "support.hpp"
+
+namespace {
+
+namespace auth = ether::auth;
+namespace db = ether::db;
+
+} // namespace
+
+TEST_CASE("migrations are idempotent") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+
+    const auto res = ether::test::run(pool.query("SELECT count(*) FROM schema_migrations"));
+    REQUIRE(res.rows.size() == 1);
+    REQUIRE(res.rows[0].cells.at(0).has_value());
+    CHECK(*res.rows[0].cells.at(0) == "2");
+}
+
+TEST_CASE("duplicate emails are rejected with a unique violation") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    bool threw = false;
+    try {
+        (void)ether::test::run(auth::create_user(pool, "dup@example.com", "hash-a"));
+        (void)ether::test::run(auth::create_user(pool, "DUP@example.com", "hash-b"));
+    } catch (const db::error& err) {
+        threw = true;
+        WARN("caught db error: " << err.what());
+        CHECK(err.sqlstate() == "23505");
+    }
+    REQUIRE(threw);
+}
+
+TEST_CASE("sessions round-trip and revoke") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    const auto user = ether::test::run(auth::create_user(pool, "sess@example.com", "hash"));
+    const auto token = ether::test::run(auth::issue_session(pool, user.id, std::chrono::hours{1}));
+    REQUIRE(token.size() == 64);
+
+    const auto resolved = ether::test::run(auth::resolve_session(pool, token));
+    REQUIRE(resolved.has_value());
+    CHECK(resolved->email == "sess@example.com");
+
+    CHECK(ether::test::run(auth::revoke_session(pool, token)));
+    CHECK_FALSE(ether::test::run(auth::resolve_session(pool, token)).has_value());
+}
+
+TEST_CASE("tokens are stored hashed, never in the clear") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    const auto user = ether::test::run(auth::create_user(pool, "hashcheck@example.com", "hash"));
+    const auto token = ether::test::run(auth::issue_session(pool, user.id, std::chrono::hours{1}));
+    const auto res = ether::test::run(pool.query("SELECT token_hash FROM sessions"));
+    REQUIRE(res.rows.size() == 1);
+    const auto stored = res.rows[0].cells.at(0).value();
+    CHECK(stored != token);
+    CHECK(stored == auth::sha256_hex(token));
+}

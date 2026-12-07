@@ -112,3 +112,35 @@ TEST_CASE("missing file is an error") {
     const auto result = ether::core::load_config("/nonexistent/ether.scr");
     CHECK_FALSE(result.has_value());
 }
+
+TEST_CASE("parses M1 keys") {
+    const auto result = ether::core::parse_config(
+        "var config = { server: { health_port: 9001 }, db: { pool_size: 4 }, "
+        "tls: { cert: \"/x.pem\", key: \"/y.pem\" } }");
+    REQUIRE(result.has_value());
+    CHECK(result->health_port == 9001);
+    CHECK(result->db_pool_size == 4);
+    CHECK(result->tls_cert == "/x.pem");
+    CHECK(result->tls_key == "/y.pem");
+}
+
+TEST_CASE("health_port accepts 0 to disable") {
+    const auto result = ether::core::parse_config("var config = { server: { health_port: 0 } }");
+    REQUIRE(result.has_value());
+    CHECK(result->health_port == 0);
+}
+
+TEST_CASE("rejects out-of-range health_port and pool_size") {
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { server: { health_port: 70000 } }").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { server: { health_port: -1 } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("var config = { db: { pool_size: 0 } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("var config = { db: { pool_size: 65 } }").has_value());
+}
+
+TEST_CASE("tls cert and key must be set together") {
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { tls: { cert: \"/x.pem\" } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("var config = { tls: { key: \"/y.pem\" } }").has_value());
+}
