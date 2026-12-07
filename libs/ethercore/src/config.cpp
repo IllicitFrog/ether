@@ -186,6 +186,49 @@ std::expected<config, config_error> parse_config(const std::string_view scrii_so
     }
     cfg.storage_root = storage_root;
 
+    long long zstd_level = cfg.zstd_level;
+    if (auto r = apply(engine, {"config", "storage", "zstd_level"}, "storage.zstd_level",
+                       zstd_level, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (zstd_level < 1 || zstd_level > 19) {
+        return std::unexpected(config_error{"storage.zstd_level must be between 1 and 19"});
+    }
+    cfg.zstd_level = static_cast<int>(zstd_level);
+
+    if (auto r = apply(engine, {"config", "storage", "encryption"}, "storage.encryption",
+                       cfg.storage_encryption, as_bool);
+        !r) {
+        return std::unexpected(r.error());
+    }
+
+    long long chunk_min = cfg.chunk_min_kib;
+    long long chunk_avg = cfg.chunk_avg_kib;
+    long long chunk_max = cfg.chunk_max_kib;
+    if (auto r = apply(engine, {"config", "storage", "chunk_min_kib"}, "storage.chunk_min_kib",
+                       chunk_min, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = apply(engine, {"config", "storage", "chunk_avg_kib"}, "storage.chunk_avg_kib",
+                       chunk_avg, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = apply(engine, {"config", "storage", "chunk_max_kib"}, "storage.chunk_max_kib",
+                       chunk_max, as_int);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    if (chunk_min < 64 || chunk_avg <= chunk_min || chunk_max <= chunk_avg || chunk_max > 65536) {
+        return std::unexpected(
+            config_error{"storage chunk sizes must satisfy 64 <= min < avg < max <= 65536 KiB"});
+    }
+    cfg.chunk_min_kib = static_cast<unsigned>(chunk_min);
+    cfg.chunk_avg_kib = static_cast<unsigned>(chunk_avg);
+    cfg.chunk_max_kib = static_cast<unsigned>(chunk_max);
+
     if (auto r = apply(engine, {"config", "db", "dsn"}, "db.dsn", cfg.db_dsn, as_string); !r) {
         return std::unexpected(r.error());
     }

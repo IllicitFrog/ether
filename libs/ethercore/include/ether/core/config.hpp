@@ -22,6 +22,11 @@ struct config {
 
     // [storage]
     std::filesystem::path storage_root{"/var/lib/ether"};
+    int zstd_level{3}; // 1..19
+    bool storage_encryption{true};
+    unsigned chunk_min_kib{1024};
+    unsigned chunk_avg_kib{2048};
+    unsigned chunk_max_kib{8192};
 
     // [db]
     std::string db_dsn{"host=/run/postgresql dbname=ether"};

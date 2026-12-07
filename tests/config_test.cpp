@@ -144,3 +144,31 @@ TEST_CASE("tls cert and key must be set together") {
         ether::core::parse_config("var config = { tls: { cert: \"/x.pem\" } }").has_value());
     CHECK_FALSE(ether::core::parse_config("var config = { tls: { key: \"/y.pem\" } }").has_value());
 }
+
+TEST_CASE("parses storage keys") {
+    const auto result = ether::core::parse_config(
+        "var config = { storage: { zstd_level: 9, encryption: false, chunk_min_kib: 128, "
+        "chunk_avg_kib: 256, chunk_max_kib: 1024 } }");
+    REQUIRE(result.has_value());
+    CHECK(result->zstd_level == 9);
+    CHECK_FALSE(result->storage_encryption);
+    CHECK(result->chunk_min_kib == 128);
+    CHECK(result->chunk_avg_kib == 256);
+    CHECK(result->chunk_max_kib == 1024);
+}
+
+TEST_CASE("rejects bad storage settings") {
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { storage: { zstd_level: 0 } }").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { storage: { zstd_level: 20 } }").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("var config = { storage: { chunk_min_kib: 32 } }").has_value());
+    CHECK_FALSE(ether::core::parse_config(
+                    "var config = { storage: { chunk_min_kib: 128, chunk_avg_kib: 100 } }")
+                    .has_value());
+    CHECK_FALSE(ether::core::parse_config(
+                    "var config = { storage: { chunk_min_kib: 128, chunk_avg_kib: 256, "
+                    "chunk_max_kib: 99999 } }")
+                    .has_value());
+}
