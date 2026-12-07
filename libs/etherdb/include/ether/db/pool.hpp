@@ -1,0 +1,76 @@
+#pragma once
+
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ether/db/migrations.hpp>
+
+namespace ether::db {
+
+namespace net = boost::asio;
+
+namespace detail {
+// Opaque shared state: libpq connections plus the worker pool they run on.
+struct pool_impl;
+} // namespace detail
+
+// One result row: positional cells; nullopt cell = SQL NULL.
+struct row {
+    std::vector<std::optional<std::string>> cells;
+};
+
+struct result {
+    std::vector<row> rows;
+    std::uint64_t affected{0};
+};
+
+// PostgreSQL error; sqlstate carries the SQLSTATE (e.g. "23505" unique
+// violation) so callers can react to specific conditions.
+class error : public std::runtime_error {
+  public:
+    error(std::string message, std::string sqlstate = std::string());
+    [[nodiscard]] const std::string& sqlstate() const noexcept { return sqlstate_; }
+
+  private:
+    std::string sqlstate_;
+};
+
+// Fixed-size libpq connection pool. Queries run on an internal thread pool
+// (libpq is synchronous); callers co_await from any executor.
+class pool {
+  public:
+    // Opens all connections synchronously; throws db::error on failure.
+    pool(std::string dsn, unsigned connections);
+    ~pool();
+
+    pool(pool&&) noexcept;
+    pool& operator=(pool&&) noexcept;
+    pool(const pool&) = delete;
+    pool& operator=(const pool&) = delete;
+
+    // Parameterized query ($1..$n, text format). nullopt param = SQL NULL.
+    net::awaitable<result> query(std::string_view sql,
+                                 std::vector<std::optional<std::string>> params = {});
+
+    // Unparameterized execution; multi-statement SQL allowed (migrations).
+    net::awaitable<result> exec(std::string_view sql);
+
+    // Applies pending migrations in order on one connection, each in its own
+    // transaction; safe to call on every boot.
+    net::awaitable<void> migrate(std::span<const migration> migrations);
+
+    [[nodiscard]] bool healthy() const;
+
+  private:
+    std::unique_ptr<detail::pool_impl> impl_;
+};
+
+} // namespace ether::db
