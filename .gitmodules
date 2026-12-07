@@ -1,0 +1,3 @@
+[submodule "external/scrii"]
+	path = external/scrii
+	url = https://codefloe.com/okina/scrii.git
