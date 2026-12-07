@@ -15,9 +15,8 @@
 namespace ether::core {
 namespace {
 
-// Budget for configuration scripts: they are data with a little arithmetic,
-// not programs with I/O. The guard is default-deny, so std.* is never even
-// installed and a config file cannot touch the filesystem or the network.
+// Config scripts are data, not programs: the guard is default-deny, so std.* is never installed
+// and a config file cannot touch the filesystem or the network.
 constexpr auto kConfigLimits = scrii::SandboxLimits{
     1u << 20, // 1 MiB
     100'000,  // steps

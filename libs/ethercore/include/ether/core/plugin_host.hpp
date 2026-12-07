@@ -4,10 +4,8 @@
 #include <memory>
 #include <string>
 
-// Note: scrii.hpp must be included before anything else that mentions the
-// engine type — the engine class is named `scrii::scrii`, so a forward
-// declaration of it shadows the scrii namespace name and breaks scrii's own
-// headers (they use `scrii::status` etc. from inside namespace scrii).
+// Never forward-declare scrii::scrii — the class name shadows the scrii namespace and breaks
+// scrii's own headers. Always include <scrii.hpp> first.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 #include <scrii.hpp>
@@ -22,12 +20,8 @@ struct engine_limits {
     std::uint64_t max_millis{3'000};
 };
 
-// Owns the embedded scrii engine (vendored engine-only build: no interpreter,
-// no REPL binary ships with etherd).
-//
-// M0 proves the embedding link and exercises the engine's budgets. M6 grows
-// this into the guarded plugin host: per-plugin engines, capability bridge,
-// signed manifests.
+// Owns an embedded scrii engine (vendored engine-only build — no interpreter ships with etherd).
+// M0 proves the embed; M6 grows this into the guarded plugin host.
 class host {
   public:
     host();

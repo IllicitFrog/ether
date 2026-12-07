@@ -8,13 +8,8 @@
 
 namespace ether::core {
 
-// etherd runtime configuration.
-//
-// Loaded from a scrii script (`ether.scr` by default) that assigns a
-// top-level `config` object. The script runs on a guarded scrii engine:
-// default-deny capabilities (no stdlib, no filesystem, no network) and a
-// tight step / memory / wall-clock budget, so a broken or hostile config
-// fails fast with a structured error instead of hanging boot.
+// Runtime configuration, loaded from a scrii script (`ether.scr`) that assigns a top-level
+// `config` object on a guarded engine — no stdlib/fs/net, tight budgets, bad configs fail fast.
 struct config {
     // [server]
     std::string host{"127.0.0.1"};
