@@ -14,6 +14,7 @@ architecture, deployment, security model and the full roadmap live in
 apps/etherd/        server daemon (entry point)
 libs/ethercore/     core library: config, logging, plugin host
 external/scrii/     vendored scrii engine (git submodule, engine-only build)
+external/blake3/    vendored BLAKE3 reference C library (git submodule)
 cmake/              shared CMake helpers
 tests/              Catch2 test suite
 examples/           example configuration
@@ -23,10 +24,16 @@ docs/design/        design diagrams (draw.io, 7 pages)
 ## Requirements
 
 - CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 13+, Clang 16+)
-- Boost (asio, beast, url, json), OpenSSL, Catch2 — system packages
+- Boost (asio, beast, url, json), OpenSSL, zstd — system packages
 - spdlog — used from the system when installed, fetched automatically otherwise
-- libpq (Arch: `postgresql-libs`) and libargon2 — from M1 on
+- libpq (Arch: `postgresql-libs`) and libargon2
 - A local PostgreSQL for the DB-backed tests (they SKIP without one)
+
+Vendored submodules: the scrii engine and the BLAKE3 reference C library.
+
+```sh
+git submodule update --init
+```
 
 ## The scrii engine
 
