@@ -1,5 +1,6 @@
 #include "worker.hpp"
 
+#include <QDateTime>
 #include <QJsonArray>
 
 #include <filesystem>
@@ -45,12 +46,19 @@ void SyncWorker::unbind_folder(const QString& space_id) {
 QJsonObject SyncWorker::bindings_description() const {
     QJsonArray out;
     for (const auto& [id, binding] : bindings_) {
-        out.append(QJsonObject{{"space_id", binding.space_id},
-                               {"space_name", binding.space_name},
-                               {"folder", binding.folder},
-                               {"error", binding.last_error}});
+        out.append(
+            QJsonObject{{"space_id", binding.space_id},
+                        {"space_name", binding.space_name},
+                        {"folder", binding.folder},
+                        {"busy", binding.busy},
+                        {"error", binding.last_error},
+                        {"last_pass", binding.last_pass},
+                        {"pushed", static_cast<double>(binding.last_stats.pushed_files)},
+                        {"pulled", static_cast<double>(binding.last_stats.pulled_files)},
+                        {"uploaded", static_cast<double>(binding.last_stats.uploaded_chunks)},
+                        {"deduped", static_cast<double>(binding.last_stats.deduped_chunks)}});
     }
-    return QJsonObject{{"bindings", out}};
+    return QJsonObject{{"bindings", out}, {"paused", paused_}};
 }
 
 void SyncWorker::watch_event() {
@@ -74,10 +82,12 @@ void SyncWorker::run_binding(FolderBinding& binding) {
         return;
     }
     binding.busy = true;
+    emit bindings_changed(bindings_description());
     emit status(tr("Syncing %1…").arg(binding.space_name));
     try {
         binding.last_stats = it->second->sync_once();
         binding.last_error.clear();
+        binding.last_pass = QLocale{}.toString(QDateTime::currentDateTime(), QLocale::ShortFormat);
         emit status(tr("%1 up to date (%2 pushed, %3 pulled)")
                         .arg(binding.space_name)
                         .arg(binding.last_stats.pushed_files)
@@ -95,4 +105,5 @@ void SyncWorker::run_binding(FolderBinding& binding) {
         emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
     }
     binding.busy = false;
+    emit bindings_changed(bindings_description());
 }

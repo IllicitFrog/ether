@@ -1,6 +1,7 @@
 // ether-tray — Qt 6 system-tray folder agent for Ether.
 // Palette mark: coral -> magenta droplet on a warm dark tray icon.
 
+#include "mainwindow.hpp"
 #include "worker.hpp"
 
 #include <QAction>
@@ -22,6 +23,7 @@
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QThread>
+#include <QTimer>
 
 #include <filesystem>
 #include <memory>
@@ -158,8 +160,16 @@ int main(int argc, char** argv) {
     QObject::connect(worker, &SyncWorker::bindings_changed,
                      [&](const QJsonObject&) { rebind_watches(); });
 
+    MainWindow window{conn.host, conn.port, conn.token, conn.email, worker};
+
     QSystemTrayIcon tray{tray_icon()};
     QMenu menu;
+    auto* open_action = menu.addAction(QApplication::tr("Open Ether…"));
+    QObject::connect(open_action, &QAction::triggered, [&]() {
+        window.show();
+        window.raise();
+        window.activateWindow();
+    });
     auto* status_action = menu.addAction(QApplication::tr("Starting…"));
     status_action->setEnabled(false);
     auto* pause_action = menu.addAction(QApplication::tr("Pause syncing"));
@@ -235,12 +245,6 @@ int main(int argc, char** argv) {
     };
     spaces_menu->connect(spaces_menu, &QMenu::aboutToShow, [&]() { rebuild_spaces(); });
 
-    QObject::connect(pause_action, &QAction::toggled, [&](bool paused) {
-        pause_action->setText(paused ? QApplication::tr("Resume syncing")
-                                     : QApplication::tr("Pause syncing"));
-        QMetaObject::invokeMethod(worker, "set_paused", Q_ARG(bool, paused));
-    });
-
     auto* sync_now = menu.addAction(QApplication::tr("Sync now"));
     QObject::connect(sync_now, &QAction::triggered,
                      [&]() { QMetaObject::invokeMethod(worker, "sync_all"); });
@@ -262,12 +266,61 @@ int main(int argc, char** argv) {
         QApplication::quit();
     });
 
+    QObject::connect(
+        &tray, &QSystemTrayIcon::activated, [&](QSystemTrayIcon::ActivationReason why) {
+            if (why == QSystemTrayIcon::Trigger || why == QSystemTrayIcon::DoubleClick) {
+                window.show();
+                window.raise();
+                window.activateWindow();
+            }
+        });
+
+    // window <-> worker <-> tray wiring
+    QObject::connect(&window, &MainWindow::bind_requested,
+                     [&](const QString& id, const QString& name, const QString& folder) {
+                         save_binding(id, name, folder);
+                         QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
+                                                   Q_ARG(QString, name), Q_ARG(QString, folder));
+                     });
+    QObject::connect(&window, &MainWindow::unbind_requested, [&](const QString& id) {
+        drop_binding(id);
+        QMetaObject::invokeMethod(worker, "unbind_folder", Q_ARG(QString, id));
+    });
+    QObject::connect(&window, &MainWindow::sync_now_requested,
+                     [&]() { QMetaObject::invokeMethod(worker, "sync_all"); });
+    QObject::connect(&window, &MainWindow::pause_toggled, [&](bool paused) {
+        pause_action->setChecked(paused);
+        QMetaObject::invokeMethod(worker, "set_paused", Q_ARG(bool, paused));
+    });
+    QObject::connect(pause_action, &QAction::toggled, [&](bool paused) {
+        pause_action->setText(paused ? QApplication::tr("Resume syncing")
+                                     : QApplication::tr("Pause syncing"));
+        QMetaObject::invokeMethod(worker, "set_paused", Q_ARG(bool, paused));
+    });
+    // bindings_changed -> sync page is wired inside MainWindow
+
     tray.setContextMenu(&menu);
     tray.setToolTip(QApplication::tr("Ether — %1").arg(conn.email));
     tray.show();
 
     load_bindings();
     rebind_watches();
+
+    // open the status window when asked (or first run: nothing bound yet)
+    const bool want_window = (argc > 1 && qstrcmp(argv[1], "--show") == 0);
+    settings.beginGroup("bindings");
+    const bool first_run = settings.childGroups().isEmpty();
+    settings.endGroup();
+    if (want_window || first_run) {
+        window.show();
+    }
+    if (qEnvironmentVariableIsSet("ETHER_TRAY_SNAPSHOT")) {
+        QTimer::singleShot(1500, [&window]() {
+            window.show();
+            window.grab().save(qEnvironmentVariable("ETHER_TRAY_SNAPSHOT"));
+            QApplication::quit();
+        });
+    }
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
         QMessageBox::warning(nullptr, QApplication::tr("Ether"),
                              QApplication::tr("No system tray detected; running detached."));

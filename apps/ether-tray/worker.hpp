@@ -24,10 +24,15 @@ class SyncWorker : public QObject {
         QString folder;
         bool busy{false};
         QString last_error;
+        QString last_pass;
         ether::client::sync_engine::stats last_stats{};
     };
 
     explicit SyncWorker(QString host, QString port, QString token, QObject* parent = nullptr);
+
+    // Shared api client. Call only from this object's thread (the worker
+    // thread): functors invoked via QMetaObject::invokeMethod(this) qualify.
+    [[nodiscard]] ether::client::api_client& api() noexcept { return *api_; }
 
   public slots:
     void set_paused(bool paused);
@@ -37,6 +42,7 @@ class SyncWorker : public QObject {
     void watch_event();
 
   signals:
+    // Emitted whenever any binding changes or finishes a pass.
     void bindings_changed(const QJsonObject& bindings);
     void status(const QString& line);
     void auth_failed();

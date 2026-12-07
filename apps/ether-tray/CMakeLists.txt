@@ -1,5 +1,13 @@
 qt_add_executable(ether_tray
+  browser_page.cpp
+  browser_page.hpp
+  groups_page.cpp
+  groups_page.hpp
   main.cpp
+  mainwindow.cpp
+  mainwindow.hpp
+  sync_page.cpp
+  sync_page.hpp
   worker.cpp
   worker.hpp)
 set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
