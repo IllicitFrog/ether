@@ -1,0 +1,92 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <ether/client/api.hpp>
+
+namespace ether::client {
+
+// One pass of the folder agent:
+//   push: new/changed local files -> FastCDC + BLAKE3 -> dedup chunk upload ->
+//         manifest commit; vanished locals -> server trash; new dirs -> mkdir.
+//   pull: reconcile the remote tree into the folder (download new/changed
+//         remote files, materialise dirs, delete locally-unknown remote
+//         entries unless they carry unpushed local edits).
+// Remote deletes win only when the local copy is untouched since the last
+// successful push; local edits re-push on the next pass (server keeps
+// conflict copies on true races). State lives in <root>/.ether/state.json.
+class sync_engine {
+  public:
+    struct options {
+        std::filesystem::path root;
+        std::string space_id;
+        // FastCDC targets; must match what the server re-chunks for best dedup.
+        std::size_t chunk_min{64 * 1024};
+        std::size_t chunk_avg{128 * 1024};
+        std::size_t chunk_max{512 * 1024};
+    };
+
+    struct stats {
+        std::uint64_t pushed_files{0};
+        std::uint64_t pushed_bytes{0};
+        std::uint64_t pulled_files{0};
+        std::uint64_t pulled_bytes{0};
+        std::uint64_t uploaded_chunks{0};
+        std::uint64_t deduped_chunks{0};
+        std::uint64_t deleted{0};
+    };
+
+    sync_engine(api_client& api, options opts);
+
+    // Runs one full pass; returns stats. Throws client_error/filesystem_error.
+    stats sync_once();
+
+    [[nodiscard]] const stats& last_stats() const noexcept { return last_; }
+
+    // Progress sink: (activity, current, total). Never called concurrently.
+    std::function<void(const std::string& activity, std::uint64_t current, std::uint64_t total)>
+        on_progress;
+
+  private:
+    struct file_state {
+        std::string node_id;
+        std::string version_id;
+        bool is_dir{false};
+        std::uintmax_t size{0};
+        std::int64_t mtime{0};
+    };
+
+    using state_map = std::map<std::string, file_state>; // relative posix path
+
+    void load_state();
+    void save_state() const;
+
+    std::string read_text(const std::filesystem::path& path) const;
+    void write_text(const std::filesystem::path& path, const std::string& text) const;
+    static std::string rel_key(const std::filesystem::path& root, const std::filesystem::path& p);
+
+    void push_local(state_map& state);
+    void pull_remote(state_map& state, const std::string& parent_node,
+                     const std::filesystem::path& dir);
+    std::vector<manifest_chunk> upload_file_chunks(const std::filesystem::path& path,
+                                                   std::uint64_t& size_out);
+    void download_file(const std::string& node_id, const std::filesystem::path& path,
+                       std::uint64_t size);
+
+    api_client& api_;
+    options opts_;
+    std::filesystem::path meta_dir_;
+    stats last_{};
+    std::int64_t cursor_{0};
+    state_map state_;
+    std::set<std::string> known_chunks_; // hashes this folder already pushed
+};
+
+} // namespace ether::client

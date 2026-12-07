@@ -1,0 +1,86 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ether/client/http.hpp>
+
+namespace ether::client {
+
+struct remote_space {
+    std::string id;
+    std::string name;
+    std::int64_t seq{0};
+};
+
+struct remote_node {
+    std::string id;
+    std::string space_id;
+    std::optional<std::string> parent_id;
+    std::string name;
+    bool is_dir{false};
+    std::int64_t size{0};
+    std::optional<std::string> current_version_id;
+};
+
+struct manifest_chunk {
+    std::string hash_hex;
+    std::uint64_t size{0};
+    std::uint64_t offset{0};
+};
+
+struct commit_outcome {
+    remote_node node;
+    std::string version_id;
+    bool conflict_copied{false};
+};
+
+// Typed wrapper over the etherd REST API. All calls throw client_error on
+// non-2xx responses.
+class api_client {
+  public:
+    api_client(std::string host, std::string port);
+
+    [[nodiscard]] const std::string& token() const noexcept { return token_; }
+    void set_token(std::string token) { token_ = std::move(token); }
+
+    void register_account(std::string_view email, std::string_view password);
+    void login(std::string_view email, std::string_view password);
+    void logout();
+    bool token_valid();
+
+    std::vector<remote_space> list_spaces();
+    std::vector<remote_node> list_children(std::string_view space_id,
+                                           const std::optional<std::string>& parent_id);
+    std::vector<std::byte> download(std::string_view node_id);
+
+    // Hash-addressed dedup path: the server verifies the declared hash.
+    // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
+    bool chunk_exists(std::string_view hash_hex);
+    void put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed);
+    commit_outcome create_file(std::string_view space_id, const std::optional<std::string>& parent,
+                               std::string_view name, const std::vector<manifest_chunk>& chunks,
+                               std::uint64_t size);
+    commit_outcome new_version(std::string_view node_id, std::string_view base_version,
+                               const std::vector<manifest_chunk>& chunks, std::uint64_t size);
+    remote_node mkdir(std::string_view space_id, const std::optional<std::string>& parent,
+                      std::string_view name);
+    void trash(std::string_view node_id);
+
+    [[nodiscard]] const std::string& email() const noexcept { return email_; }
+
+  private:
+    http_response send_json(std::string_view target, std::string_view body_text);
+    http_response send(std::string_view method, std::string_view target,
+                       std::span<const std::byte> body, std::string_view content_type);
+
+    http_transport http_;
+    std::string token_;
+    std::string email_;
+};
+
+} // namespace ether::client
