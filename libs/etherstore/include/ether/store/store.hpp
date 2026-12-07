@@ -52,6 +52,9 @@ class store {
     // Throws std::runtime_error on hash mismatch.
     net::awaitable<void> ingest_chunk(const std::string& hex_hash,
                                       std::span<const std::byte> compressed);
+    // Browser path: hashes, compresses and stores plaintext, returning the
+    // chunk hash for the client's manifest.
+    net::awaitable<std::string> ingest_plain(std::span<const std::byte> plain);
     // Throws std::runtime_error on missing chunk, tamper or hash mismatch.
     net::awaitable<std::vector<std::byte>> get(const std::string& hash_hex, bool verify = true);
 

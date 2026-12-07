@@ -123,6 +123,38 @@ net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
          params_.encryption ? "t" : "f", "t"});
 }
 
+net::awaitable<std::string> store::ingest_plain(std::span<const std::byte> plain) {
+    std::vector<std::byte> input{plain.begin(), plain.end()};
+    const std::string hex = to_hex(hash_bytes(input));
+    std::uint64_t stored_size = 0;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &hex, &stored_size, input = std::move(input)]() -> net::awaitable<void> {
+            const chunk_hash digest = from_hex(hex);
+            std::vector<std::byte> payload = zstd_compress(input, params_.zstd_level);
+            envelope env;
+            env.compressed = true;
+            env.encrypted = aead_.has_value();
+            if (aead_.has_value()) {
+                payload = aead_->seal(payload, std::span<const std::byte>{digest});
+            }
+            env.plain_size = input.size();
+            env.payload = std::move(payload);
+            const std::vector<std::byte> encoded = encode_envelope(env);
+            stored_size = encoded.size();
+            objects_.put(hex, encoded);
+            co_return;
+        },
+        net::use_awaitable);
+
+    co_await database_.query(
+        "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+        "VALUES (decode($1, 'hex'), $2, $3, 0, $4, 't') ON CONFLICT (hash) DO NOTHING",
+        {hex, std::to_string(plain.size()), std::to_string(stored_size),
+         params_.encryption ? "t" : "f"});
+    co_return hex;
+}
+
 net::awaitable<std::vector<std::byte>> store::get(const std::string& hash_hex, bool verify) {
     co_return co_await net::co_spawn(
         file_pool_,
