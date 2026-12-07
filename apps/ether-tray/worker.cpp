@@ -1,0 +1,98 @@
+#include "worker.hpp"
+
+#include <QJsonArray>
+
+#include <filesystem>
+
+SyncWorker::SyncWorker(QString host, QString port, QString token, QObject* parent)
+    : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)} {
+    api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString());
+    api_->set_token(token_.toStdString());
+    connect(&ticker_, &QTimer::timeout, this, &SyncWorker::sync_all);
+    ticker_.setInterval(std::chrono::seconds{5});
+    ticker_.start();
+    // Filesystem events funnel into one debounced pass.
+    debounce_.setSingleShot(true);
+    debounce_.setInterval(std::chrono::milliseconds{800});
+    connect(&debounce_, &QTimer::timeout, this, &SyncWorker::sync_all);
+}
+
+void SyncWorker::set_paused(bool paused) {
+    paused_ = paused;
+}
+
+void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
+                             const QString& folder) {
+    FolderBinding binding;
+    binding.space_id = space_id;
+    binding.space_name = space_name;
+    binding.folder = folder;
+    bindings_[space_id] = binding;
+    engines_[space_id] = std::make_unique<ether::client::sync_engine>(
+        *api_,
+        ether::client::sync_engine::options{.root = std::filesystem::path{folder.toStdWString()},
+                                            .space_id = space_id.toStdString()});
+    emit bindings_changed(bindings_description());
+    sync_all();
+}
+
+void SyncWorker::unbind_folder(const QString& space_id) {
+    bindings_.erase(space_id);
+    engines_.erase(space_id);
+    emit bindings_changed(bindings_description());
+}
+
+QJsonObject SyncWorker::bindings_description() const {
+    QJsonArray out;
+    for (const auto& [id, binding] : bindings_) {
+        out.append(QJsonObject{{"space_id", binding.space_id},
+                               {"space_name", binding.space_name},
+                               {"folder", binding.folder},
+                               {"error", binding.last_error}});
+    }
+    return QJsonObject{{"bindings", out}};
+}
+
+void SyncWorker::watch_event() {
+    if (!paused_) {
+        debounce_.start();
+    }
+}
+
+void SyncWorker::sync_all() {
+    if (paused_) {
+        return;
+    }
+    for (auto& [id, binding] : bindings_) {
+        run_binding(binding);
+    }
+}
+
+void SyncWorker::run_binding(FolderBinding& binding) {
+    auto it = engines_.find(binding.space_id);
+    if (it == engines_.end() || binding.busy) {
+        return;
+    }
+    binding.busy = true;
+    emit status(tr("Syncing %1…").arg(binding.space_name));
+    try {
+        binding.last_stats = it->second->sync_once();
+        binding.last_error.clear();
+        emit status(tr("%1 up to date (%2 pushed, %3 pulled)")
+                        .arg(binding.space_name)
+                        .arg(binding.last_stats.pushed_files)
+                        .arg(binding.last_stats.pulled_files));
+    } catch (const ether::client::client_error& err) {
+        if (err.status() == 401) {
+            binding.last_error = tr("Signed out elsewhere");
+            emit auth_failed();
+        } else {
+            binding.last_error = QString::fromStdString(err.title());
+            emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
+        }
+    } catch (const std::exception& err) {
+        binding.last_error = QString::fromLocal8Bit(err.what());
+        emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
+    }
+    binding.busy = false;
+}

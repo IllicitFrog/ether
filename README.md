@@ -12,6 +12,7 @@ architecture, deployment, security model and the full roadmap live in
 
 ```
 apps/etherd/        server daemon (entry point)
+apps/ether-tray/    Qt 6 tray folder-sync client
 apps/web/           web UI (TypeScript SPA, Vite build)
 libs/ethercore/     core library: config, logging, plugin host
 external/scrii/     vendored scrii engine (git submodule, engine-only build)
@@ -97,6 +98,20 @@ Two mechanisms, both enforced server-side on every node operation:
   groups. Grantee uploads count against the space owner's quota; the trash
   bin and search stay owner-only. WebSocket journal events fan out to every
   grant holder of a space.
+
+## Native sync client
+
+`libs/etherclient` is a Qt-free core (Boost.Beast HTTP, typed API, folder
+sync engine) shared by the tray app and the test suite. Each pass pushes
+local changes (FastCDC chunking + BLAKE3, hash-addressed chunk upload with
+server-side verification and cross-client dedup) and reconciles the remote
+tree into the folder; the server keeps conflicted copies on races.
+
+`apps/ether-tray` (built automatically when Qt 6 is found) binds spaces to
+local folders, syncs on inotify events (debounced) with a periodic fallback,
+and pauses/resumes from the tray menu. Session token and bindings live in
+QSettings (`~/.config/ether/ether-tray.conf`); a secret-service keychain is
+planned. Plaintext HTTP only for now — TLS listeners are not dialed yet.
 
 Served with a strict security header set: CSP (`default-src 'self'`, no
 inline script/style), `X-Content-Type-Options`, `frame-ancestors 'none'`,
