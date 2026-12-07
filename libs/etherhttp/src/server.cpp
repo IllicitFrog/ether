@@ -1,8 +1,12 @@
 #include "ether/http/server.hpp"
 #include "ether/http/problem.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
+#include <boost/url.hpp>
 #include <chrono>
 #include <memory>
 #include <spdlog/spdlog.h>
@@ -12,6 +16,7 @@ namespace ether::http {
 namespace {
 
 namespace beast = boost::beast;
+namespace websocket = beast::websocket;
 namespace ssl = boost::asio::ssl;
 using tcp = boost::asio::ip::tcp;
 
@@ -19,7 +24,14 @@ using plain_stream = beast::tcp_stream;
 using tls_stream = beast::ssl_stream<plain_stream>;
 
 constexpr auto kIdleTimeout = std::chrono::seconds{30};
-constexpr std::size_t kMaxBodyBytes = 1024u * 1024u;
+
+struct session_ctx {
+    const router& routes;
+    registry& metrics;
+    ws_hub* hub;
+    const ws_config* ws;
+    std::size_t max_body_bytes;
+};
 
 template <typename Stream> void set_idle_timeout(Stream& stream) {
     if constexpr (std::is_same_v<Stream, tls_stream>) {
@@ -29,22 +41,86 @@ template <typename Stream> void set_idle_timeout(Stream& stream) {
     }
 }
 
+template <typename Stream> void disable_idle_timeout(Stream& stream) {
+    if constexpr (std::is_same_v<Stream, tls_stream>) {
+        stream.next_layer().expires_never();
+    } else {
+        stream.expires_never();
+    }
+}
+
+// WebSocket session: authorize, subscribe to the hub, then pump hub messages
+// out while a reader watches for close frames. `||` ends the session when
+// either side finishes and cancels the other.
 template <typename Stream>
-net::awaitable<void> serve(Stream& stream, const router& routes, registry& metrics) {
+net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, const ws_config& ws) {
+    using namespace net::experimental::awaitable_operators;
+
+    disable_idle_timeout(stream);
+
+    auto spaces = co_await ws.authorize(req);
+    if (!spaces.has_value()) {
+        response res = make_problem(http::status::unauthorized, "Missing or invalid token");
+        co_await http::async_write(stream, res);
+        co_return;
+    }
+
+    websocket::stream<Stream&> ws_stream{stream};
+    co_await ws_stream.async_accept(req);
+    ws_stream.text(true);
+
+    auto executor = co_await net::this_coro::executor;
+    auto chan = hub.subscribe(executor, std::move(*spaces));
+
+    auto reader = [&ws_stream, chan]() -> net::awaitable<void> {
+        try {
+            beast::flat_buffer buffer;
+            for (;;) {
+                co_await ws_stream.async_read(buffer);
+                buffer.clear();
+            }
+        } catch (const std::exception&) {
+            chan->cancel();
+        }
+    };
+    auto writer = [&ws_stream, chan]() -> net::awaitable<void> {
+        for (;;) {
+            const std::string message = co_await chan->async_receive();
+            co_await ws_stream.async_write(net::buffer(message));
+        }
+    };
+
+    try {
+        co_await (reader() || writer());
+    } catch (const std::exception&) {
+        // channel cancelled (peer closed) or write failure: session ends
+    }
+    hub.unsubscribe(chan);
+}
+
+template <typename Stream> net::awaitable<void> serve(Stream& stream, const session_ctx& ctx) {
     try {
         beast::flat_buffer buffer;
         for (;;) {
             set_idle_timeout(stream);
             http::request_parser<http::string_body> parser;
-            parser.body_limit(kMaxBodyBytes);
+            parser.body_limit(ctx.max_body_bytes);
             co_await http::async_read(stream, buffer, parser.get());
             const request req = parser.release();
+
+            if (ctx.hub != nullptr && ctx.ws != nullptr && websocket::is_upgrade(req)) {
+                const auto parsed = boost::urls::parse_origin_form(req.target());
+                if (parsed.has_value() && parsed->path() == ctx.ws->path) {
+                    co_await run_ws(stream, req, *ctx.hub, *ctx.ws);
+                    co_return;
+                }
+            }
 
             response res;
             std::string route_label{"unmatched"};
             const auto started = std::chrono::steady_clock::now();
             try {
-                res = co_await routes.dispatch(req, &route_label);
+                res = co_await ctx.routes.dispatch(req, &route_label);
             } catch (const http_error& err) {
                 res = make_problem(err);
             } catch (const std::exception& err) {
@@ -54,8 +130,8 @@ net::awaitable<void> serve(Stream& stream, const router& routes, registry& metri
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - started)
                                 .count();
-            metrics.inc("ether_http_requests_total",
-                        {{"route", route_label}, {"code", std::to_string(res.result_int())}});
+            ctx.metrics.inc("ether_http_requests_total",
+                            {{"route", route_label}, {"code", std::to_string(res.result_int())}});
             spdlog::info("{} {} -> {} ({} ms)",
                          std::string_view{req.method_string().data(), req.method_string().size()},
                          std::string_view{req.target().data(), req.target().size()},
@@ -81,26 +157,29 @@ net::awaitable<void> serve(Stream& stream, const router& routes, registry& metri
     }
 }
 
-net::awaitable<void> tls_session(std::shared_ptr<tls_stream> stream, const router& routes,
-                                 registry& metrics) {
+net::awaitable<void> tls_session(std::shared_ptr<tls_stream> stream, session_ctx ctx) {
     try {
         co_await stream->async_handshake(ssl::stream_base::server);
     } catch (const std::exception&) {
         co_return;
     }
-    co_await serve(*stream, routes, metrics);
+    co_await serve(*stream, ctx);
 }
 
-net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, const router& routes,
-                                   registry& metrics) {
-    co_await serve(*stream, routes, metrics);
+net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session_ctx ctx) {
+    co_await serve(*stream, ctx);
 }
 
 } // namespace
 
 server::server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
-               std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls)
-    : io_(io), routes_(routes), metrics_(metrics), tls_(tls) {
+               std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls, ws_hub* hub,
+               const ws_config* ws, std::size_t max_body_bytes)
+    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub),
+      max_body_bytes_(max_body_bytes) {
+    if (ws != nullptr) {
+        ws_ = *ws;
+    }
     const auto address = net::ip::make_address(listen.host);
     const tcp::endpoint listen_ep{address, listen.port};
     acceptor_ = std::make_shared<tcp::acceptor>(io);
@@ -141,16 +220,14 @@ net::awaitable<void> server::accept_loop() {
             }
             continue;
         }
+        const session_ctx ctx{std::cref(routes_), std::ref(metrics_), hub_,
+                              ws_.has_value() ? &*ws_ : nullptr, max_body_bytes_};
         if (tls_.has_value()) {
             auto stream = std::make_shared<tls_stream>(std::move(socket), tls_->get());
-            net::co_spawn(io_,
-                          tls_session(std::move(stream), std::cref(routes_), std::ref(metrics_)),
-                          net::detached);
+            net::co_spawn(io_, tls_session(std::move(stream), ctx), net::detached);
         } else {
             auto stream = std::make_shared<plain_stream>(std::move(socket));
-            net::co_spawn(io_,
-                          plain_session(std::move(stream), std::cref(routes_), std::ref(metrics_)),
-                          net::detached);
+            net::co_spawn(io_, plain_session(std::move(stream), ctx), net::detached);
         }
     }
 }

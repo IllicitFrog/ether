@@ -2,7 +2,8 @@ add_library(ether_http STATIC
   src/router.cpp
   src/problem.cpp
   src/metrics.cpp
-  src/server.cpp)
+  src/server.cpp
+  src/ws_hub.cpp)
 add_library(ether::http ALIAS ether_http)
 
 target_include_directories(ether_http PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
