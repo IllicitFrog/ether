@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "ether/store/hash.hpp"
+#include "ether/content/hash.hpp"
 
 namespace ether::store {
 namespace {

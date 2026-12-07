@@ -1,4 +1,4 @@
-#include "ether/store/compress.hpp"
+#include "ether/content/compress.hpp"
 
 #include <cstdint>
 #include <stdexcept>

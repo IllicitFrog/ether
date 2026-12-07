@@ -2,7 +2,7 @@
 #include <random>
 #include <vector>
 
-#include <ether/store/compress.hpp>
+#include <ether/content/compress.hpp>
 
 namespace {
 

@@ -1,4 +1,4 @@
-#include "ether/store/hash.hpp"
+#include "ether/content/hash.hpp"
 
 #include <cstdio>
 #include <stdexcept>

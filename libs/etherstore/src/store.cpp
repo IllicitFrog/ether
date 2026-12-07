@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "ether/store/compress.hpp"
-#include "ether/store/hash.hpp"
+#include "ether/content/compress.hpp"
+#include "ether/content/hash.hpp"
 
 namespace ether::store {
 

@@ -6,9 +6,9 @@
 #include <stdexcept>
 #include <vector>
 
+#include <ether/content/compress.hpp>
+#include <ether/content/hash.hpp>
 #include <ether/db/migrations.hpp>
-#include <ether/store/compress.hpp>
-#include <ether/store/hash.hpp>
 #include <ether/store/store.hpp>
 
 namespace db = ether::db;

@@ -1,4 +1,4 @@
-#include "ether/store/chunker.hpp"
+#include "ether/content/chunker.hpp"
 
 #include <array>
 

@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-#include <ether/store/hash.hpp>
+#include <ether/content/hash.hpp>
 #include <ether/store/object_store.hpp>
 
 namespace {

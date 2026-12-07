@@ -10,8 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <ether/content/chunker.hpp>
 #include <ether/db/pool.hpp>
-#include <ether/store/chunker.hpp>
 #include <ether/store/crypt.hpp>
 #include <ether/store/object_store.hpp>
 

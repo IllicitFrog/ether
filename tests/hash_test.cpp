@@ -2,7 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
-#include <ether/store/hash.hpp>
+#include <ether/content/hash.hpp>
 
 namespace {
 

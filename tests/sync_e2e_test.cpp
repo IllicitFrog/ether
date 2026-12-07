@@ -9,10 +9,10 @@
 
 #include <ether/api/api.hpp>
 #include <ether/auth/password.hpp>
+#include <ether/content/compress.hpp>
+#include <ether/content/hash.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/server.hpp>
-#include <ether/store/compress.hpp>
-#include <ether/store/hash.hpp>
 #include <ether/store/store.hpp>
 #include <ether/sync/notifier.hpp>
 #include <ether/sync/repo.hpp>

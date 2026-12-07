@@ -2,8 +2,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <vector>
 
+#include <ether/content/hash.hpp>
 #include <ether/store/crypt.hpp>
-#include <ether/store/hash.hpp>
 
 namespace {
 

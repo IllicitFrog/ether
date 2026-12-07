@@ -4,8 +4,8 @@
 #include <span>
 #include <vector>
 
-#include <ether/store/chunker.hpp>
-#include <ether/store/hash.hpp>
+#include <ether/content/chunker.hpp>
+#include <ether/content/hash.hpp>
 
 namespace {
 
