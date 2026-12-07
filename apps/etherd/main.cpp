@@ -1,4 +1,5 @@
 #include <boost/asio/ssl.hpp>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <functional>
@@ -17,6 +18,9 @@
 #include <ether/http/metrics.hpp>
 #include <ether/http/server.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/notifier.hpp>
+#include <ether/sync/repo.hpp>
+#include <ether/sync/routes.hpp>
 #include <spdlog/spdlog.h>
 
 namespace asio = boost::asio;
@@ -45,9 +49,27 @@ std::optional<asio::ssl::context> make_tls_context(const ether::core::config& cf
     return ctx;
 }
 
+// Hourly retention sweep: prune stale versions, then collect dead chunks.
+// The shared timer is cancelled on shutdown so io.run() can drain.
+asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store& storage,
+                                     std::shared_ptr<asio::steady_timer> timer) {
+    for (;;) {
+        const auto removed = co_await ether::sync::enforce_retention_all(pool, storage);
+        if (removed > 0) {
+            spdlog::info("retention: pruned {} versions", removed);
+        }
+        timer->expires_after(std::chrono::hours{1});
+        boost::system::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec == asio::error::operation_aborted) {
+            co_return;
+        }
+    }
+}
+
 asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                            ether::db::pool& pool, ether::store::store& storage,
-                           ether::http::registry& metrics,
+                           ether::http::registry& metrics, ether::http::ws_hub& hub,
                            std::optional<std::reference_wrapper<asio::ssl::context>> tls) {
     co_await pool.migrate(ether::db::embedded_migrations());
     spdlog::info("database schema up to date");
@@ -59,15 +81,23 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
 
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
+    ether::sync::wire_sync_routes(api_routes, pool, storage);
+    ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
     ether::http::router ops_routes;
     etherd::wire_ops_routes(ops_routes, pool, metrics);
 
-    ether::http::server api_server{io, {cfg.host, cfg.port}, api_routes, metrics, tls};
+    // Chunk uploads carry one compressed chunk (<= max chunk + envelope slack).
+    ether::http::server api_server{io,         {cfg.host, cfg.port},
+                                   api_routes, metrics,
+                                   tls,        &hub,
+                                   &events_ws, (cfg.chunk_max_kib + 1024u) * 1024u};
     ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
     api_server.start();
     if (cfg.health_port != 0) {
         ops_server.start();
     }
+    auto retention_timer = std::make_shared<asio::steady_timer>(io);
+    asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
 
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
                  tls.has_value() ? "tls" : "plain",
@@ -75,6 +105,7 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
 
     co_await wait_for_stop();
     spdlog::info("shutdown signal received — stopping");
+    retention_timer->cancel();
     api_server.stop();
     if (cfg.health_port != 0) {
         ops_server.stop();
@@ -156,9 +187,13 @@ int main(int argc, char* argv[]) {
 
     ether::http::registry metrics;
     asio::io_context io;
+    ether::http::ws_hub hub;
+    ether::sync::notifier journal_notifier{cfg.db_dsn, hub};
+    journal_notifier.start();
     auto tls_ref = tls.has_value() ? std::optional{std::ref(*tls)} : std::nullopt;
-    auto exit_code =
-        asio::co_spawn(io, amain(io, cfg, *pool, *storage, metrics, tls_ref), asio::use_future);
+    auto exit_code = asio::co_spawn(io, amain(io, cfg, *pool, *storage, metrics, hub, tls_ref),
+                                    asio::use_future);
     io.run();
+    journal_notifier.stop();
     return exit_code.get();
 }
