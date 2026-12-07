@@ -1,0 +1,187 @@
+#include "ether/api/api.hpp"
+
+#include <boost/json.hpp>
+#include <chrono>
+#include <map>
+#include <optional>
+#include <string>
+#include <strings.h>
+
+#include <ether/auth/sessions.hpp>
+#include <ether/http/json.hpp>
+#include <ether/http/problem.hpp>
+
+namespace etherd {
+
+namespace http = ether::http;
+namespace db = ether::db;
+namespace auth = ether::auth;
+namespace {
+
+namespace json = boost::json;
+using request = http::request;
+using response = http::response;
+
+constexpr auto kSessionTtl = std::chrono::hours{7 * 24};
+
+json::value user_json(const auth::user& user) {
+    return json::object{{"id", user.id}, {"email", user.email}, {"role", user.role}};
+}
+
+std::optional<std::string> bearer_token(const request& req) {
+    const auto it = req.find(http::field::authorization);
+    if (it == req.end()) {
+        return std::nullopt;
+    }
+    const std::string_view value{it->value().data(), it->value().size()};
+    if (value.size() <= 7 || value[6] != ' ' || strncasecmp(value.data(), "bearer", 6) != 0) {
+        return std::nullopt;
+    }
+    return std::string{value.substr(7)};
+}
+
+void validate_credentials(const std::string& email, const std::string& password) {
+    const auto at = email.find('@');
+    const bool email_ok = at != std::string::npos && email.find('.', at) != std::string::npos &&
+                          email.size() >= 3 && email.size() <= 254 &&
+                          email.find(' ') == std::string::npos;
+    if (!email_ok) {
+        throw http::http_error(http::status::bad_request, "Invalid email",
+                               "must be a plausible address (local@domain.tld)");
+    }
+    if (password.size() < 8 || password.size() > 1024) {
+        throw http::http_error(http::status::bad_request, "Invalid password",
+                               "password must be 8..1024 characters");
+    }
+}
+
+// Verified when the email is unknown so login timing does not reveal it.
+const std::string& dummy_hash() {
+    static const std::string hash = auth::hash_password("ether-timing-equalizer");
+    return hash;
+}
+
+} // namespace
+
+void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_params& pw_params) {
+    routes.add(http::verb::post, "/api/v1/auth/register",
+               [&pool, pw_params](const request& req, const std::map<std::string, std::string>&)
+                   -> http::net::awaitable<response> {
+                   const auto body = http::require_object(req);
+                   std::string email = http::require_string(body, "email");
+                   std::string password = http::require_string(body, "password");
+                   validate_credentials(email, password);
+                   const std::string hash = auth::hash_password(password, pw_params);
+                   auth::user user;
+                   try {
+                       user = co_await auth::create_user(pool, email, hash);
+                   } catch (const db::error& err) {
+                       if (err.sqlstate() == "23505") {
+                           co_return http::make_problem(http::status::conflict,
+                                                        "Email already registered");
+                       }
+                       throw;
+                   }
+                   co_return http::make_json(http::status::created, user_json(user));
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/auth/login",
+        [&pool, pw_params](const request& req, const std::map<std::string, std::string>&)
+            -> http::net::awaitable<response> {
+            const auto body = http::require_object(req);
+            std::string email = http::require_string(body, "email");
+            std::string password = http::require_string(body, "password");
+            validate_credentials(email, password);
+            const auto record = co_await auth::find_user_by_email(pool, email);
+            const std::string& hash = record.has_value() ? record->pass_hash : dummy_hash();
+            const bool verified = auth::verify_password(password, hash);
+            if (!record.has_value() || !verified) {
+                co_return http::make_problem(http::status::unauthorized, "Invalid credentials");
+            }
+            const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
+            co_return http::make_json(
+                http::status::ok, json::object{{"token", token}, {"user", user_json(record->u)}});
+        });
+
+    routes.add(
+        http::verb::get, "/api/v1/me",
+        [&pool](const request& req,
+                const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
+            const auto token = bearer_token(req);
+            if (!token.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            const auto user = co_await auth::resolve_session(pool, *token);
+            if (!user.has_value()) {
+                co_return http::make_problem(http::status::unauthorized,
+                                             "Invalid or expired session");
+            }
+            co_return http::make_json(http::status::ok, user_json(*user));
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/auth/logout",
+        [&pool](const request& req,
+                const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
+            const auto token = bearer_token(req);
+            if (!token.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            co_await auth::revoke_session(pool, *token);
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
+        http::verb::get, "/api/v1/admin/ping",
+        [&pool](const request& req,
+                const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
+            const auto token = bearer_token(req);
+            if (!token.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            const auto user = co_await auth::resolve_session(pool, *token);
+            if (!user.has_value()) {
+                co_return http::make_problem(http::status::unauthorized,
+                                             "Invalid or expired session");
+            }
+            if (user->role != "admin") {
+                co_return http::make_problem(http::status::forbidden, "Forbidden",
+                                             "admin role required");
+            }
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"pong", true}, {"user", user->id}});
+        });
+}
+
+void wire_ops_routes(http::router& routes, db::pool& pool, http::registry& metrics) {
+    routes.add(http::verb::get, "/healthz",
+               [&pool](const request&, const std::map<std::string, std::string>&)
+                   -> http::net::awaitable<response> {
+                   try {
+                       co_await pool.query("SELECT 1");
+                   } catch (const std::exception&) {
+                       co_return http::make_problem(http::status::service_unavailable,
+                                                    "Database unavailable");
+                   }
+                   response res{http::status::ok, 11};
+                   res.set(http::field::content_type, "text/plain");
+                   res.body() = "ok";
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/metrics",
+               [&metrics](const request&, const std::map<std::string, std::string>&)
+                   -> http::net::awaitable<response> {
+                   response res{http::status::ok, 11};
+                   res.set(http::field::content_type, "text/plain; version=0.0.4");
+                   res.body() = metrics.render();
+                   res.prepare_payload();
+                   co_return res;
+               });
+}
+
+} // namespace etherd
