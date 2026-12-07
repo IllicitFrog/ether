@@ -6,7 +6,8 @@ endif()
 
 add_library(ether_auth STATIC
   src/password.cpp
-  src/sessions.cpp)
+  src/sessions.cpp
+  src/http.cpp)
 add_library(ether::auth ALIAS ether_auth)
 
 target_include_directories(ether_auth PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -14,7 +15,7 @@ target_compile_features(ether_auth PUBLIC cxx_std_23)
 target_include_directories(ether_auth PRIVATE ${ARGON2_INCLUDE_DIR})
 
 target_link_libraries(ether_auth
-  PUBLIC ether::db OpenSSL::Crypto
+  PUBLIC ether::db ether::http OpenSSL::Crypto
   PRIVATE ${ARGON2_LIBRARY})
 
 ether_enable_warnings(ether_auth)
