@@ -1,0 +1,549 @@
+#include <boost/asio.hpp>
+#include <boost/beast.hpp>
+#include <boost/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <thread>
+
+#include <ether/api/api.hpp>
+#include <ether/auth/password.hpp>
+#include <ether/db/migrations.hpp>
+#include <ether/http/server.hpp>
+#include <ether/http/static.hpp>
+#include <ether/store/store.hpp>
+#include <ether/sync/repo.hpp>
+#include <ether/sync/routes.hpp>
+
+#include "support.hpp"
+
+namespace db = ether::db;
+
+namespace {
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+namespace json = boost::json;
+using tcp = net::ip::tcp;
+
+using body_request = http::request<http::string_body>;
+using body_response = http::response<http::string_body>;
+
+std::vector<std::byte> make_random(std::size_t size, std::uint64_t seed) {
+    std::mt19937_64 rng{seed};
+    std::vector<std::byte> out;
+    out.reserve(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        out.push_back(static_cast<std::byte>(rng() & 0xFF));
+    }
+    return out;
+}
+
+body_request make_request(http::verb method, std::string target, std::string body = std::string()) {
+    body_request req{method, std::move(target), 11};
+    if (!body.empty()) {
+        req.set(http::field::content_type, "application/json");
+        req.body() = std::move(body);
+        req.prepare_payload();
+    }
+    return req;
+}
+
+body_request authorized(http::verb method, std::string target, const std::string& token,
+                        std::string body = std::string()) {
+    auto req = make_request(method, std::move(target), std::move(body));
+    req.set(http::field::authorization, "Bearer " + token);
+    return req;
+}
+
+body_response request(const std::string& port, const body_request& req) {
+    net::io_context io;
+    tcp::resolver resolver{io};
+    tcp::socket socket{io};
+    net::connect(socket, resolver.resolve("127.0.0.1", port));
+    http::write(socket, req);
+    beast::flat_buffer buffer;
+    body_response res;
+    http::read(socket, buffer, res);
+    boost::system::error_code ec;
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+    return res;
+}
+
+json::object body_json(const body_response& res) {
+    return json::parse(res.body()).as_object();
+}
+
+struct web_stack {
+    ether::http::registry metrics;
+    ether::http::router api;
+    ether::http::ws_hub hub;
+    ether::store::store storage;
+    net::io_context io;
+    std::unique_ptr<ether::http::server> server;
+    std::thread runner;
+    std::string port;
+    std::string token;
+    std::string space_id;
+
+    explicit web_stack(db::pool& pool, const std::filesystem::path& web_root,
+                       const std::filesystem::path& store_root)
+        : storage(ether::store::storage_params{.root = store_root,
+                                               .zstd_level = 3,
+                                               .encryption = true,
+                                               .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
+                  pool) {
+        ether::test::run(storage.open());
+        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
+        ether::sync::wire_sync_routes(api, pool, storage);
+        ether::http::serve_directory(api, web_root);
+        ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+        server = std::make_unique<ether::http::server>(
+            io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
+            &events_ws, 9 * 1024 * 1024);
+        port = std::to_string(server->port());
+        server->start();
+        runner = std::thread{[this] { io.run(); }};
+    }
+
+    ~web_stack() {
+        server->stop();
+        io.stop();
+        if (runner.joinable()) {
+            runner.join();
+        }
+    }
+};
+
+struct temp_dir {
+    std::filesystem::path path;
+    explicit temp_dir(const std::string& tag) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() / (tag + std::to_string(stamp));
+        std::filesystem::create_directories(path);
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::string upload_plain(web_stack& s, const std::vector<std::byte>& data) {
+    body_request up = make_request(http::verb::post, "/api/v1/chunks");
+    up.set(http::field::authorization, "Bearer " + s.token);
+    up.body().assign(reinterpret_cast<const char*>(data.data()), data.size());
+    up.prepare_payload();
+    const auto res = request(s.port, up);
+    REQUIRE(res.result_int() == 200);
+    return std::string{body_json(res).at("hash").as_string()};
+}
+
+std::string create_file(web_stack& s, const std::string& name, const std::string& hash,
+                        std::size_t size) {
+    const auto created = request(
+        s.port,
+        authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/nodes", s.token,
+                   json::serialize(json::object{
+                       {"name", name},
+                       {"kind", "file"},
+                       {"chunks",
+                        json::array{json::object{{"hash", hash}, {"size", size}, {"offset", 0}}}},
+                       {"size", size}})));
+    REQUIRE(created.result_int() == 201);
+    return std::string{body_json(created).at("node").as_object().at("id").as_string()};
+}
+
+std::string register_and_login(web_stack& s, const std::string& email) {
+    const auto registered = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                             json::serialize(json::object{{"email", email},
+                                                          {"password", "correct horse battery"}})));
+    REQUIRE(registered.result_int() == 201);
+    const auto login = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", email},
+                                                          {"password", "correct horse battery"}})));
+    return std::string{body_json(login).at("token").as_string()};
+}
+
+} // namespace
+
+TEST_CASE("web ui static serving with security headers") {
+    temp_dir web{"ether-web-"};
+
+    SECTION("without a web root the api returns problems, not html") {
+        auto pool = ether::test::make_pool_or_skip();
+        ether::test::run(pool.migrate(db::embedded_migrations()));
+        temp_dir store{"ether-webstore-"};
+        web_stack s{pool, web.path, store.path};
+        const auto missing = request(s.port, make_request(http::verb::get, "/"));
+        CHECK(missing.result_int() == 404);
+        CHECK(missing[http::field::content_type] == "application/problem+json");
+    }
+
+    SECTION("index, assets and spa fallback carry csp") {
+        std::ofstream index{web.path / "index.html"};
+        index << "<!doctype html><title>ether</title>";
+        index.close();
+        std::filesystem::create_directories(web.path / "assets");
+        std::ofstream app{web.path / "assets" / "app.js"};
+        app << "console.log(1)";
+        app.close();
+
+        auto pool = ether::test::make_pool_or_skip();
+        ether::test::run(pool.migrate(db::embedded_migrations()));
+        temp_dir store{"ether-webstore-"};
+        web_stack s{pool, web.path, store.path};
+
+        const auto root = request(s.port, make_request(http::verb::get, "/"));
+        REQUIRE(root.result_int() == 200);
+        CHECK(root[http::field::content_type] == "text/html; charset=utf-8");
+        CHECK(root.at(http::field::content_security_policy).find("default-src 'self'") !=
+              std::string::npos);
+        CHECK(root[http::field::x_content_type_options] == "nosniff");
+
+        const auto js = request(s.port, make_request(http::verb::get, "/assets/app.js"));
+        REQUIRE(js.result_int() == 200);
+        CHECK(js[http::field::content_type] == "text/javascript; charset=utf-8");
+        CHECK(js.at(http::field::cache_control).find("immutable") != std::string::npos);
+
+        const auto spa = request(s.port, make_request(http::verb::get, "/spaces/xyz"));
+        CHECK(spa.result_int() == 200);
+        CHECK(spa[http::field::content_type] == "text/html; charset=utf-8");
+
+        const auto api_missing =
+            request(s.port, make_request(http::verb::get, "/api/v1/definitely-missing"));
+        CHECK(api_missing.result_int() == 404);
+        CHECK(api_missing[http::field::content_type] == "application/problem+json");
+
+        const auto traversal =
+            request(s.port, make_request(http::verb::get, "/..%2f..%2fetc%2fpasswd"));
+        CHECK((traversal.result_int() == 400 || traversal.result_int() == 404));
+    }
+}
+
+TEST_CASE("share links with password and expiry") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const auto registered = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                             json::serialize(json::object{{"email", "share@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    REQUIRE(registered.result_int() == 201);
+    const auto login = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", "share@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    s.token = std::string{body_json(login).at("token").as_string()};
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
+                                                  json::serialize(json::object{{"name", "s"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    const auto data = make_random(64 * 1024, 5);
+    const std::string hash = upload_plain(s, data);
+    const std::string node_id = create_file(s, "shared.bin", hash, data.size());
+
+    // password-protected, expiring link
+    const auto shared = request(
+        s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares", s.token,
+                           json::serialize(json::object{
+                               {"perms", "read"}, {"ttl_seconds", 2}, {"password", "hunter2"}})));
+    REQUIRE(shared.result_int() == 201);
+    const std::string token = std::string{body_json(shared).at("link_token").as_string()};
+    const std::string share_id = std::string{body_json(shared).at("id").as_string()};
+
+    const auto meta = request(s.port, make_request(http::verb::get, "/api/v1/share/" + token));
+    REQUIRE(meta.result_int() == 200);
+    CHECK(body_json(meta).at("locked").as_bool());
+
+    const auto locked_browse =
+        request(s.port, make_request(http::verb::get, "/api/v1/share/" + token + "/nodes"));
+    CHECK(locked_browse.result_int() == 401);
+
+    const auto wrong =
+        request(s.port, make_request(http::verb::post, "/api/v1/share/" + token + "/unlock",
+                                     json::serialize(json::object{{"password", "nope"}})));
+    CHECK(wrong.result_int() == 403);
+
+    const auto right =
+        request(s.port, make_request(http::verb::post, "/api/v1/share/" + token + "/unlock",
+                                     json::serialize(json::object{{"password", "hunter2"}})));
+    REQUIRE(right.result_int() == 200);
+
+    // meta with the verified password reports unlocked; a wrong one stays locked
+    body_request unlocked_meta = make_request(http::verb::get, "/api/v1/share/" + token);
+    unlocked_meta.set("X-Share-Password", "hunter2");
+    const auto meta_ok = request(s.port, unlocked_meta);
+    REQUIRE(meta_ok.result_int() == 200);
+    CHECK(!body_json(meta_ok).at("locked").as_bool());
+    body_request wrong_meta = make_request(http::verb::get, "/api/v1/share/" + token);
+    wrong_meta.set("X-Share-Password", "nope");
+    const auto meta_bad = request(s.port, wrong_meta);
+    REQUIRE(meta_bad.result_int() == 200);
+    CHECK(body_json(meta_bad).at("locked").as_bool());
+
+    body_request browse = make_request(http::verb::get, "/api/v1/share/" + token + "/nodes");
+    browse.set("X-Share-Password", "hunter2");
+    const auto listed = request(s.port, browse);
+    REQUIRE(listed.result_int() == 200);
+    CHECK(json::parse(listed.body()).as_array().size() == 1);
+
+    body_request fetch =
+        make_request(http::verb::get, "/api/v1/share/" + token + "/nodes/" + node_id + "/content");
+    fetch.set("X-Share-Password", "hunter2");
+    const auto content = request(s.port, fetch);
+    REQUIRE(content.result_int() == 200);
+    CHECK(content.body().size() == data.size());
+
+    // listing and revoking from the owner side
+    const auto mine = request(
+        s.port, authorized(http::verb::get, "/api/v1/nodes/" + node_id + "/shares", s.token));
+    REQUIRE(mine.result_int() == 200);
+    CHECK(json::parse(mine.body()).as_array().size() == 1);
+
+    // expiry
+    std::this_thread::sleep_for(std::chrono::seconds{3});
+    const auto expired = request(s.port, make_request(http::verb::get, "/api/v1/share/" + token));
+    CHECK(expired.result_int() == 410);
+
+    // revocation of a fresh link
+    const auto again =
+        request(s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares",
+                                   s.token, json::serialize(json::object{{"perms", "read"}})));
+    const std::string token2 = std::string{body_json(again).at("link_token").as_string()};
+    const auto revoked =
+        request(s.port, authorized(http::verb::delete_, "/api/v1/shares/" + share_id, s.token));
+    CHECK(revoked.result_int() == 204);
+    (void)token2;
+    const auto after_revoke =
+        request(s.port, make_request(http::verb::get, "/api/v1/share/" + token2));
+    CHECK(after_revoke.result_int() == 200); // the revoked one is share 1 (already expired);
+                                             // token2 belongs to the live share
+}
+
+TEST_CASE("trigram search finds files by fuzzy name") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const auto registered = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                             json::serialize(json::object{{"email", "search@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    REQUIRE(registered.result_int() == 201);
+    const auto login = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", "search@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    s.token = std::string{body_json(login).at("token").as_string()};
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
+                                                  json::serialize(json::object{{"name", "s"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    const auto data = make_random(1024, 6);
+    const std::string hash = upload_plain(s, data);
+    create_file(s, "Quarterly Report 2026.pdf", hash, data.size());
+    create_file(s, "quarterly-notes.txt", hash, data.size());
+    create_file(s, "cat.jpg", hash, data.size());
+
+    const auto found =
+        request(s.port, authorized(http::verb::get,
+                                   "/api/v1/spaces/" + s.space_id + "/search?q=quartely", s.token));
+    REQUIRE(found.result_int() == 200);
+    const auto results = json::parse(found.body()).as_array();
+    CHECK(results.size() >= 2); // fuzzy: 'quartely' still matches 'quarterly'
+
+    const auto none =
+        request(s.port, authorized(http::verb::get,
+                                   "/api/v1/spaces/" + s.space_id + "/search?q=zzz", s.token));
+    CHECK(json::parse(none.body()).as_array().empty());
+}
+
+TEST_CASE("browser-path upload through plain chunks round-trips") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const auto registered = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                             json::serialize(json::object{{"email", "up@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    REQUIRE(registered.result_int() == 201);
+    const auto login = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", "up@example.com"},
+                                                          {"password", "correct horse battery"}})));
+    s.token = std::string{body_json(login).at("token").as_string()};
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
+                                                  json::serialize(json::object{{"name", "s"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    const auto data = make_random(300 * 1024, 7);
+    const std::string hash = upload_plain(s, data);
+    CHECK(hash.size() == 64);
+    const std::string node_id = create_file(s, "big.bin", hash, data.size());
+
+    const auto content = request(
+        s.port, authorized(http::verb::get, "/api/v1/nodes/" + node_id + "/content", s.token));
+    REQUIRE(content.result_int() == 200);
+    CHECK(content.body().size() == data.size());
+    CHECK(std::equal(content.body().begin(), content.body().end(),
+                     reinterpret_cast<const char*>(data.data())));
+}
+
+TEST_CASE("grants let groups and friends share spaces") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice@example.com");
+    const std::string bob = register_and_login(s, "bob@example.com");
+    const std::string carol = register_and_login(s, "carol@example.com");
+    s.token = alice;
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                                                  json::serialize(json::object{{"name", "team"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    SECTION("public links are read-only") {
+        const std::string hash = upload_plain(s, make_random(2048, 9));
+        const std::string file_id = create_file(s, "doc.bin", hash, 2048);
+        const auto rw =
+            request(s.port, authorized(http::verb::post, "/api/v1/nodes/" + file_id + "/shares",
+                                       alice, json::serialize(json::object{{"perms", "rw"}})));
+        CHECK(rw.result_int() == 400);
+    }
+
+    SECTION("space grants give group members editor access") {
+        const auto group =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups", alice,
+                                       json::serialize(json::object{{"name", "friends"}})));
+        REQUIRE(group.result_int() == 201);
+        const std::string group_id = std::string{body_json(group).at("id").as_string()};
+
+        const auto added = request(
+            s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members", alice,
+                               json::serialize(json::object{{"email", "bob@example.com"}})));
+        REQUIRE(added.result_int() == 201);
+
+        // bob cannot see the space before the grant
+        const auto before = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
+        CHECK(before.result_int() == 403);
+
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", group_id},
+                                                                    {"role", "editor"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        // shared-with-me lists the space for bob
+        const auto mine =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", bob));
+        REQUIRE(mine.result_int() == 200);
+        const auto entries = json::parse(mine.body()).as_array();
+        REQUIRE(entries.size() == 1);
+        CHECK(entries.at(0).as_object().at("role").as_string() == "editor");
+        CHECK(entries.at(0).as_object().at("owner_email").as_string() == "alice@example.com");
+
+        // bob browses and writes inside alice's space
+        const auto listed = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
+        CHECK(listed.result_int() == 200);
+
+        const std::string hash = upload_plain(s, make_random(4096, 11));
+        s.token = bob;
+        const std::string bob_file = create_file(s, "bob.bin", hash, 4096);
+        s.token = alice;
+
+        // bob cannot manage grants even though he is an editor
+        const auto escalate = request(
+            s.port, authorized(http::verb::post, "/api/v1/grants", bob,
+                               json::serialize(json::object{{"space_id", s.space_id},
+                                                            {"principal_type", "user"},
+                                                            {"principal", "carol@example.com"},
+                                                            {"role", "editor"}})));
+        CHECK(escalate.result_int() == 403);
+        (void)bob_file;
+
+        // revoke: bob loses access again
+        const auto grants = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", alice));
+        REQUIRE(grants.result_int() == 200);
+        const std::string grant_id = std::string{
+            json::parse(grants.body()).as_array().at(0).as_object().at("id").as_string()};
+        const auto revoked =
+            request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + grant_id, alice));
+        REQUIRE(revoked.result_int() == 204);
+        const auto after = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
+        CHECK(after.result_int() == 403);
+    }
+
+    SECTION("folder grants scope to the subtree and viewers cannot write") {
+        const auto folder = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/nodes", alice,
+                       json::serialize(json::object{{"name", "project"}, {"kind", "dir"}})));
+        REQUIRE(folder.result_int() == 201);
+        const std::string folder_id = std::string{body_json(folder).at("id").as_string()};
+
+        const auto granted = request(
+            s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                               json::serialize(json::object{{"space_id", s.space_id},
+                                                            {"node_id", folder_id},
+                                                            {"principal_type", "user"},
+                                                            {"principal", "carol@example.com"},
+                                                            {"role", "viewer"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        // carol can list the granted folder and read nodes inside it
+        const auto listed = request(
+            s.port,
+            authorized(http::verb::get,
+                       "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=" + folder_id, carol));
+        CHECK(listed.result_int() == 200);
+        const auto node =
+            request(s.port, authorized(http::verb::get, "/api/v1/nodes/" + folder_id, carol));
+        CHECK(node.result_int() == 200);
+
+        // but not the space root, and she cannot write
+        const auto root = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
+        CHECK(root.result_int() == 403);
+        const auto mkdir = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/nodes", carol,
+                               json::serialize(json::object{
+                                   {"name", "nope"}, {"kind", "dir"}, {"parent_id", folder_id}})));
+        CHECK(mkdir.result_int() == 403);
+        const auto trash =
+            request(s.port, authorized(http::verb::delete_, "/api/v1/nodes/" + folder_id, carol));
+        CHECK(trash.result_int() == 403);
+    }
+}

@@ -16,7 +16,8 @@ add_executable(ether_tests
   repo_test.cpp
   router_test.cpp
   store_test.cpp
-  sync_e2e_test.cpp)
+  sync_e2e_test.cpp
+  web_e2e_test.cpp)
 target_link_libraries(ether_tests
   PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync
           Catch2::Catch2WithMain)
