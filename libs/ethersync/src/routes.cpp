@@ -7,9 +7,9 @@
 #include <string>
 
 #include <ether/auth/http.hpp>
+#include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
-#include <ether/store/hash.hpp>
 #include <ether/sync/repo.hpp>
 
 namespace ether::sync {
@@ -598,6 +598,17 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await auth::require_user(pool, req);
                    co_await remove_group_member(pool, actor, p.at("gid"), p.at("uid"));
                    response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    // Cheap existence probe so sync clients skip uploading known chunks.
+    routes.add(http::verb::head, "/api/v1/chunks/{hash}",
+               [&pool](const request&, const params& p) -> http::net::awaitable<response> {
+                   auto known = co_await pool.query(
+                       "SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')", {p.at("hash")});
+                   response res{known.rows.empty() ? http::status::not_found : http::status::ok,
+                                11};
                    res.prepare_payload();
                    co_return res;
                });

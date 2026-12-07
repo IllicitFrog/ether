@@ -403,9 +403,10 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
 
 net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, const auth::user& actor,
                                      std::string_view sid, const commit_request& request) {
-    if (request.chunks.empty() || request.size == 0) {
-        throw http::http_error{http::status::bad_request, "Empty commit",
-                               "a file version needs at least one chunk"};
+    // An empty file is a zero-chunk manifest; anything else needs content.
+    if ((request.chunks.empty()) != (request.size == 0)) {
+        throw http::http_error{http::status::bad_request, "Invalid manifest",
+                               "chunk count and size disagree"};
     }
     std::uint64_t offset_check = 0;
     for (const auto& chunk : request.chunks) {
