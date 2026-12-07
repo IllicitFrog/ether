@@ -8,6 +8,7 @@ target_include_directories(ether_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 target_compile_features(ether_core PUBLIC cxx_std_23)
 
 target_link_libraries(ether_core
-  PRIVATE Scrii spdlog::spdlog)
+  PUBLIC Scrii
+  PRIVATE spdlog::spdlog)
 
 ether_enable_warnings(ether_core)

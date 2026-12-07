@@ -10,6 +10,6 @@ namespace log {
 // human-readable text, at the configured level.
 void init(const config& cfg);
 
-}  // namespace ether::core::log
+} // namespace log
 
-}  // namespace ether::core
+} // namespace ether::core

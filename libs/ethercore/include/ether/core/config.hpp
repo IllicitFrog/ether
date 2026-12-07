@@ -16,24 +16,24 @@ namespace ether::core {
 // tight step / memory / wall-clock budget, so a broken or hostile config
 // fails fast with a structured error instead of hanging boot.
 struct config {
-  // [server]
-  std::string host{"127.0.0.1"};
-  std::uint16_t port{8443};
-  unsigned workers{0};  // 0 = one worker per hardware thread
+    // [server]
+    std::string host{"127.0.0.1"};
+    std::uint16_t port{8443};
+    unsigned workers{0}; // 0 = one worker per hardware thread
 
-  // [log]
-  std::string log_level{"info"};
-  bool json_logs{true};
+    // [log]
+    std::string log_level{"info"};
+    bool json_logs{true};
 
-  // [storage]
-  std::filesystem::path storage_root{"/var/lib/ether"};
+    // [storage]
+    std::filesystem::path storage_root{"/var/lib/ether"};
 
-  // [db]
-  std::string db_dsn{"host=/run/postgresql dbname=ether"};
+    // [db]
+    std::string db_dsn{"host=/run/postgresql dbname=ether"};
 };
 
 struct config_error {
-  std::string message;
+    std::string message;
 };
 
 // Parse a configuration script. Absent fields keep their defaults;
@@ -43,4 +43,4 @@ struct config_error {
 // Read and parse a configuration file.
 [[nodiscard]] std::expected<config, config_error> load_config(const std::filesystem::path& path);
 
-}  // namespace ether::core
+} // namespace ether::core
