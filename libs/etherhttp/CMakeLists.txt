@@ -3,6 +3,7 @@ add_library(ether_http STATIC
   src/problem.cpp
   src/metrics.cpp
   src/server.cpp
+  src/static.cpp
   src/ws_hub.cpp)
 add_library(ether::http ALIAS ether_http)
 

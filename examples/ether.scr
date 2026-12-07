@@ -16,8 +16,13 @@ var config = {
   },
   db: {
     dsn: "host=/run/postgresql dbname=ether"
+  },
+  web: {
+    root: "apps/web/dist"
   }
 }
 
 # Optional keys: db.pool_size (1..64), server.health_port (0 disables the ops
 # listener), tls.cert + tls.key (both required) to enable a TLS listener.
+# Omit web.root to serve the API without the web UI; the path is resolved
+# relative to the etherd working directory.

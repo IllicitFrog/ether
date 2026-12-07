@@ -38,6 +38,9 @@ struct config {
 
     // [server] 0 disables the plain ops listener
     std::uint16_t health_port{8444};
+
+    // [web] filesystem root of the built SPA; empty = web ui disabled
+    std::string web_root;
 };
 
 struct config_error {

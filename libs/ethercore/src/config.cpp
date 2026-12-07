@@ -229,6 +229,11 @@ std::expected<config, config_error> parse_config(const std::string_view scrii_so
     cfg.chunk_avg_kib = static_cast<unsigned>(chunk_avg);
     cfg.chunk_max_kib = static_cast<unsigned>(chunk_max);
 
+    if (auto r = apply(engine, {"config", "web", "root"}, "web.root", cfg.web_root, as_string);
+        !r) {
+        return std::unexpected(r.error());
+    }
+
     if (auto r = apply(engine, {"config", "db", "dsn"}, "db.dsn", cfg.db_dsn, as_string); !r) {
         return std::unexpected(r.error());
     }
