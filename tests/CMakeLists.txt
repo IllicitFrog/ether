@@ -13,10 +13,12 @@ add_executable(ether_tests
   password_test.cpp
   plugin_host_test.cpp
   problem_test.cpp
+  repo_test.cpp
   router_test.cpp
-  store_test.cpp)
+  store_test.cpp
+  sync_e2e_test.cpp)
 target_link_libraries(ether_tests
-  PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store
+  PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync
           Catch2::Catch2WithMain)
 ether_enable_warnings(ether_tests)
 

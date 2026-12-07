@@ -22,7 +22,7 @@ TEST_CASE("migrations are idempotent") {
     const auto res = ether::test::run(pool.query("SELECT count(*) FROM schema_migrations"));
     REQUIRE(res.rows.size() == 1);
     REQUIRE(res.rows[0].cells.at(0).has_value());
-    CHECK(*res.rows[0].cells.at(0) == "3");
+    CHECK(*res.rows[0].cells.at(0) == "4");
 }
 
 TEST_CASE("duplicate emails are rejected with a unique violation") {
@@ -68,4 +68,29 @@ TEST_CASE("tokens are stored hashed, never in the clear") {
     const auto stored = res.rows[0].cells.at(0).value();
     CHECK(stored != token);
     CHECK(stored == auth::sha256_hex(token));
+}
+
+TEST_CASE("with_transaction commits and rolls back atomically") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    ether::test::run(pool.with_transaction([](db::session& tx) -> db::net::awaitable<void> {
+        co_await tx.query("INSERT INTO users (email, pass_hash) VALUES ('tx@example.com', 'h')");
+    }));
+    auto rows = ether::test::run(pool.query("SELECT count(*) FROM users"));
+    CHECK(*rows.rows[0].cells[0] == "1");
+
+    bool threw = false;
+    try {
+        ether::test::run(pool.with_transaction([](db::session& tx) -> db::net::awaitable<void> {
+            co_await tx.query(
+                "INSERT INTO users (email, pass_hash) VALUES ('gone@example.com', 'h')");
+            throw std::runtime_error{"abort"};
+        }));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    REQUIRE(threw);
+    rows = ether::test::run(pool.query("SELECT count(*) FROM users"));
+    CHECK(*rows.rows[0].cells[0] == "1");
 }

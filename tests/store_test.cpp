@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <ether/db/migrations.hpp>
+#include <ether/store/compress.hpp>
 #include <ether/store/hash.hpp>
 #include <ether/store/store.hpp>
 
@@ -61,7 +62,7 @@ std::string object_file(const std::filesystem::path& root, const std::string& he
 TEST_CASE("put chunks, stores rows and round-trips with encryption on") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -90,7 +91,7 @@ TEST_CASE("put chunks, stores rows and round-trips with encryption on") {
 TEST_CASE("objects on disk are encrypted envelopes, not plaintext") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -113,7 +114,7 @@ TEST_CASE("objects on disk are encrypted envelopes, not plaintext") {
 TEST_CASE("tampered objects fail verification on read") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -136,7 +137,7 @@ TEST_CASE("tampered objects fail verification on read") {
 TEST_CASE("duplicate puts do not duplicate chunks or touch refcounts") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -157,7 +158,7 @@ TEST_CASE("duplicate puts do not duplicate chunks or touch refcounts") {
 TEST_CASE("refcounts drive garbage collection") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -184,7 +185,7 @@ TEST_CASE("refcounts drive garbage collection") {
 TEST_CASE("open sweeps stale tmp files (crash recovery)") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     std::filesystem::create_directories(root.path / "tmp");
@@ -200,7 +201,7 @@ TEST_CASE("open sweeps stale tmp files (crash recovery)") {
 TEST_CASE("orphan object files are swept") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -219,7 +220,7 @@ TEST_CASE("orphan object files are swept") {
 TEST_CASE("encryption disabled stores and reads plain envelopes") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks"));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, false), pool};
@@ -236,4 +237,30 @@ TEST_CASE("encryption disabled stores and reads plain envelopes") {
     const std::size_t size = result.chunks[0].plain_size;
     CHECK(std::equal(plain.begin(), plain.end(), data.begin(),
                      data.begin() + static_cast<std::ptrdiff_t>(size)));
+}
+
+TEST_CASE("ingest_chunk stores verified compressed payloads") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+
+    store::store storage{small_params(root.path, true), pool};
+    ether::test::run(storage.open());
+
+    const auto plain = make_random(100 * 1024, 77);
+    const auto compressed = store::zstd_compress(plain, 3);
+    const auto hex = store::hash_hex(plain);
+
+    ether::test::run(storage.ingest_chunk(hex, compressed));
+
+    const auto rows = ether::test::run(
+        pool.query("SELECT size::text FROM chunks WHERE hash = decode($1, 'hex')", {hex}));
+    REQUIRE(rows.rows.size() == 1);
+    CHECK(*rows.rows[0].cells[0] == std::to_string(plain.size()));
+
+    const auto back = ether::test::run(storage.get(hex));
+    CHECK(back == plain);
+
+    CHECK_THROWS(ether::test::run(storage.ingest_chunk(std::string(64, '0'), compressed)));
 }
