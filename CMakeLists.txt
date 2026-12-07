@@ -59,6 +59,7 @@ add_subdirectory(libs/etherdb)
 add_subdirectory(libs/etherauth)
 add_subdirectory(libs/etherapi)
 add_subdirectory(libs/etherstore)
+add_subdirectory(libs/ethersync)
 add_subdirectory(apps/etherd)
 
 if(ETHER_BUILD_TESTS)
