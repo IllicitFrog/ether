@@ -2,11 +2,14 @@
   "name": "ether",
   "version-semver": "0.1.0",
   "dependencies": [
+    "argon2",
     "boost-asio",
     "boost-beast",
     "boost-json",
+    "boost-system",
     "boost-url",
     "catch2",
+    "libpq",
     "openssl",
     "spdlog"
   ]

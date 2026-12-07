@@ -25,7 +25,8 @@ docs/design/        design diagrams (draw.io, 7 pages)
 - CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 13+, Clang 16+)
 - Boost (asio, beast, url, json), OpenSSL, Catch2 — system packages
 - spdlog — used from the system when installed, fetched automatically otherwise
-- PostgreSQL (from M1 on)
+- libpq (Arch: `postgresql-libs`) and libargon2 — from M1 on
+- A local PostgreSQL for the DB-backed tests (they SKIP without one)
 
 ## The scrii engine
 
@@ -59,6 +60,20 @@ Presets: `debug` / `release` / `sanitize` (system dependencies) and
 ```sh
 ./build/debug/apps/etherd/etherd --config examples/ether.scr --check
 ```
+
+## Testing
+
+Unit tests run standalone. Database-backed tests (migrations, sessions, the
+TLS auth end-to-end suite) need a reachable PostgreSQL and otherwise SKIP:
+
+```sh
+createdb ether_test
+ctest --preset debug
+```
+
+Override the target database with `ETHER_TEST_DSN` (a libpq DSN), e.g. for a
+CI service container: `host=127.0.0.1 port=5432 dbname=ether_test user=ether
+password=ether`.
 
 ## CI
 

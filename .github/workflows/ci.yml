@@ -28,11 +28,26 @@ jobs:
       fail-fast: false
       matrix:
         compiler: [gcc, clang]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
       CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
+      ETHER_TEST_DSN: 'host=127.0.0.1 port=5432 dbname=ether_test user=ether password=ether'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,9 +71,24 @@ jobs:
 
   sanitize:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
+      ETHER_TEST_DSN: 'host=127.0.0.1 port=5432 dbname=ether_test user=ether password=ether'
     steps:
       - uses: actions/checkout@v4
         with:
