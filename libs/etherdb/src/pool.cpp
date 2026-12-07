@@ -1,36 +1,68 @@
 #include "ether/db/pool.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <condition_variable>
 #include <cstdlib>
 #include <format>
 #include <libpq-fe.h>
 #include <mutex>
 
 namespace ether::db {
+
 namespace net = boost::asio;
 
 namespace detail {
 
-struct pool_impl {
-    struct conn {
-        PGconn* pg{nullptr};
-        std::mutex mu;
-    };
+struct pool_conn {
+    PGconn* pg{nullptr};
+    std::mutex mu;
+    bool busy{false};
+};
 
-    explicit pool_impl(unsigned connections) : workers(connections) { conns.reserve(connections); }
+struct pool_impl {
+    explicit pool_impl(unsigned connections, std::string connection_dsn)
+        : workers(connections), dsn(std::move(connection_dsn)) {
+        conns.reserve(connections);
+    }
     ~pool_impl() {
-        for (auto& entry : conns) {
-            if (entry->pg != nullptr) {
-                PQfinish(entry->pg);
+        for (auto& conn : conns) {
+            if (conn->pg != nullptr) {
+                PQfinish(conn->pg);
             }
         }
     }
 
+    pool_conn& acquire() {
+        std::unique_lock lock{checkout_mu};
+        checkout_cv.wait(lock, [this] {
+            return std::any_of(conns.begin(), conns.end(),
+                               [](const std::unique_ptr<pool_conn>& c) { return !c->busy; });
+        });
+        for (auto& conn : conns) {
+            if (!conn->busy) {
+                conn->busy = true;
+                return *conn;
+            }
+        }
+        throw error{"pool invariant violated: no free connection after wait"};
+    }
+
+    void release(pool_conn& conn) {
+        {
+            const std::lock_guard lock{checkout_mu};
+            conn.busy = false;
+        }
+        checkout_cv.notify_all();
+    }
+
     net::thread_pool workers;
-    std::vector<std::unique_ptr<conn>> conns;
-    std::atomic<std::size_t> next{0};
+    std::string dsn;
+    std::vector<std::unique_ptr<pool_conn>> conns;
+    std::mutex checkout_mu;
+    std::condition_variable checkout_cv;
 };
 
 } // namespace detail
@@ -60,7 +92,7 @@ result collect(PGresult* res) {
         const int fields = PQnfields(res);
         out.rows.reserve(static_cast<std::size_t>(rows));
         for (int r = 0; r < rows; ++r) {
-            row row_value;
+            db::row row_value;
             row_value.cells.reserve(static_cast<std::size_t>(fields));
             for (int f = 0; f < fields; ++f) {
                 if (PQgetisnull(res, r, f) == 1) {
@@ -81,7 +113,7 @@ result collect(PGresult* res) {
     return out;
 }
 
-result exec_params_blocking(detail::pool_impl::conn& conn, const std::string& sql,
+result exec_params_blocking(detail::pool_conn& conn, const std::string& sql,
                             const std::vector<std::optional<std::string>>& params) {
     const std::lock_guard lock{conn.mu};
     std::vector<const char*> argv;
@@ -101,7 +133,7 @@ result exec_params_blocking(detail::pool_impl::conn& conn, const std::string& sq
     fail(res, conn.pg);
 }
 
-result exec_plain_blocking(detail::pool_impl::conn& conn, const std::string& sql) {
+result exec_plain_blocking(detail::pool_conn& conn, const std::string& sql) {
     const std::lock_guard lock{conn.mu};
     PGresult* res = PQexec(conn.pg, sql.c_str());
     if (res == nullptr) {
@@ -126,48 +158,39 @@ void exec_sql(PGconn* pg, const std::string& sql) {
     PQclear(res);
 }
 
-bool statement_applied(PGconn* pg, const std::string& name) {
-    const char* argv[] = {name.c_str()};
-    PGresult* res = PQexecParams(pg, "SELECT 1 FROM schema_migrations WHERE name = $1", 1, nullptr,
-                                 argv, nullptr, nullptr, 0);
-    if (res == nullptr) {
-        fail(nullptr, pg);
-    }
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        fail(res, pg);
-    }
-    const bool applied = PQntuples(res) > 0;
-    PQclear(res);
-    return applied;
-}
-
-void record_migration(PGconn* pg, const std::string& name) {
-    const char* argv[] = {name.c_str()};
-    PGresult* res = PQexecParams(pg, "INSERT INTO schema_migrations (name) VALUES ($1)", 1, nullptr,
-                                 argv, nullptr, nullptr, 0);
-    if (res == nullptr) {
-        fail(nullptr, pg);
-    }
-    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-        fail(res, pg);
-    }
-    PQclear(res);
-}
-
-void migrate_blocking(detail::pool_impl::conn& conn, std::span<const migration> migrations) {
+void migrate_blocking(detail::pool_conn& conn, std::span<const migration> migrations) {
     const std::lock_guard lock{conn.mu};
     PGconn* pg = conn.pg;
     exec_sql(pg, "CREATE TABLE IF NOT EXISTS schema_migrations "
                  "(name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
 
     for (const auto& migration : migrations) {
-        if (statement_applied(pg, migration.name)) {
+        const char* argv[] = {migration.name.c_str()};
+        PGresult* check = PQexecParams(pg, "SELECT 1 FROM schema_migrations WHERE name = $1", 1,
+                                       nullptr, argv, nullptr, nullptr, 0);
+        if (check == nullptr) {
+            fail(nullptr, pg);
+        }
+        if (PQresultStatus(check) != PGRES_TUPLES_OK) {
+            fail(check, pg);
+        }
+        const bool applied = PQntuples(check) > 0;
+        PQclear(check);
+        if (applied) {
             continue;
         }
         exec_sql(pg, "BEGIN");
         try {
             exec_sql(pg, migration.sql);
-            record_migration(pg, migration.name);
+            PGresult* record = PQexecParams(pg, "INSERT INTO schema_migrations (name) VALUES ($1)",
+                                            1, nullptr, argv, nullptr, nullptr, 0);
+            if (record == nullptr) {
+                fail(nullptr, pg);
+            }
+            if (PQresultStatus(record) != PGRES_COMMAND_OK) {
+                fail(record, pg);
+            }
+            PQclear(record);
             exec_sql(pg, "COMMIT");
         } catch (...) {
             try {
@@ -181,10 +204,21 @@ void migrate_blocking(detail::pool_impl::conn& conn, std::span<const migration> 
 
 } // namespace
 
+session::session(detail::pool_conn& conn) : conn_(conn) {}
+
+net::awaitable<result> session::query(std::string_view sql,
+                                      std::vector<std::optional<std::string>> params) {
+    co_return exec_params_blocking(conn_, std::string{sql}, params);
+}
+
+net::awaitable<result> session::exec(std::string_view sql) {
+    co_return exec_plain_blocking(conn_, std::string{sql});
+}
+
 pool::pool(std::string dsn, unsigned connections)
-    : impl_(std::make_unique<detail::pool_impl>(connections)) {
+    : impl_(std::make_unique<detail::pool_impl>(connections, dsn)) {
     for (unsigned i = 0; i < connections; ++i) {
-        auto conn = std::make_unique<detail::pool_impl::conn>();
+        auto conn = std::make_unique<detail::pool_conn>();
         conn->pg = PQconnectdb(dsn.c_str());
         if (conn->pg == nullptr || PQstatus(conn->pg) != CONNECTION_OK) {
             const std::string message =
@@ -205,31 +239,85 @@ pool& pool::operator=(pool&&) noexcept = default;
 
 net::awaitable<result> pool::query(std::string_view sql,
                                    std::vector<std::optional<std::string>> params) {
-    auto& conn = *impl_->conns[impl_->next.fetch_add(1) % impl_->conns.size()];
     co_return co_await net::co_spawn(
         impl_->workers,
-        [&conn, sql = std::string{sql}, params = std::move(params)]() -> net::awaitable<result> {
-            co_return exec_params_blocking(conn, sql, params);
+        [this, sql = std::string{sql}, params = std::move(params)]() -> net::awaitable<result> {
+            auto& conn = impl_->acquire();
+            result out;
+            try {
+                out = exec_params_blocking(conn, sql, params);
+            } catch (...) {
+                impl_->release(conn);
+                throw;
+            }
+            impl_->release(conn);
+            co_return out;
         },
         net::use_awaitable);
 }
 
 net::awaitable<result> pool::exec(std::string_view sql) {
-    auto& conn = *impl_->conns[impl_->next.fetch_add(1) % impl_->conns.size()];
     co_return co_await net::co_spawn(
         impl_->workers,
-        [&conn, sql = std::string{sql}]() -> net::awaitable<result> {
-            co_return exec_plain_blocking(conn, sql);
+        [this, sql = std::string{sql}]() -> net::awaitable<result> {
+            auto& conn = impl_->acquire();
+            result out;
+            try {
+                out = exec_plain_blocking(conn, sql);
+            } catch (...) {
+                impl_->release(conn);
+                throw;
+            }
+            impl_->release(conn);
+            co_return out;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<void>
+pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) {
+    co_await net::co_spawn(
+        impl_->workers,
+        [this, &fn]() -> net::awaitable<void> {
+            auto& conn = impl_->acquire();
+            {
+                const std::lock_guard lock{conn.mu};
+                exec_sql(conn.pg, "BEGIN");
+            }
+            session tx{conn};
+            try {
+                co_await fn(tx);
+                {
+                    const std::lock_guard lock{conn.mu};
+                    exec_sql(conn.pg, "COMMIT");
+                }
+            } catch (...) {
+                try {
+                    const std::lock_guard lock{conn.mu};
+                    exec_sql(conn.pg, "ROLLBACK");
+                } catch (const std::exception&) {
+                }
+                impl_->release(conn);
+                throw;
+            }
+            impl_->release(conn);
+            co_return;
         },
         net::use_awaitable);
 }
 
 net::awaitable<void> pool::migrate(std::span<const migration> migrations) {
-    auto& conn = *impl_->conns.front();
     co_await net::co_spawn(
         impl_->workers,
-        [&conn, migrations]() -> net::awaitable<void> {
-            migrate_blocking(conn, migrations);
+        [this, migrations]() -> net::awaitable<void> {
+            auto& conn = impl_->acquire();
+            try {
+                migrate_blocking(conn, migrations);
+            } catch (...) {
+                impl_->release(conn);
+                throw;
+            }
+            impl_->release(conn);
             co_return;
         },
         net::use_awaitable);
@@ -243,6 +331,10 @@ bool pool::healthy() const {
         }
     }
     return true;
+}
+
+const std::string& pool::dsn() const noexcept {
+    return impl_->dsn;
 }
 
 } // namespace ether::db

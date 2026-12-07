@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,11 +17,6 @@
 namespace ether::db {
 
 namespace net = boost::asio;
-
-namespace detail {
-// Opaque shared state: libpq connections plus the worker pool they run on.
-struct pool_impl;
-} // namespace detail
 
 // One result row: positional cells; nullopt cell = SQL NULL.
 struct row {
@@ -43,6 +39,25 @@ class error : public std::runtime_error {
     std::string sqlstate_;
 };
 
+namespace detail {
+struct pool_conn;
+struct pool_impl;
+} // namespace detail
+
+// Queries inside a with_transaction block. Runs on the transaction's
+// dedicated connection; do not use pool::query inside a transaction.
+class session {
+  public:
+    net::awaitable<result> query(std::string_view sql,
+                                 std::vector<std::optional<std::string>> params = {});
+    net::awaitable<result> exec(std::string_view sql);
+
+  private:
+    friend class pool;
+    explicit session(detail::pool_conn& conn);
+    detail::pool_conn& conn_;
+};
+
 // Fixed-size libpq connection pool. Queries run on an internal thread pool
 // (libpq is synchronous); callers co_await from any executor.
 class pool {
@@ -63,11 +78,16 @@ class pool {
     // Unparameterized execution; multi-statement SQL allowed (migrations).
     net::awaitable<result> exec(std::string_view sql);
 
+    // Runs fn inside BEGIN/COMMIT on one pinned connection; ROLLBACK on any
+    // exception. Use the passed session for statements.
+    net::awaitable<void> with_transaction(const std::function<net::awaitable<void>(session&)>& fn);
+
     // Applies pending migrations in order on one connection, each in its own
     // transaction; safe to call on every boot.
     net::awaitable<void> migrate(std::span<const migration> migrations);
 
     [[nodiscard]] bool healthy() const;
+    [[nodiscard]] const std::string& dsn() const noexcept;
 
   private:
     std::unique_ptr<detail::pool_impl> impl_;
