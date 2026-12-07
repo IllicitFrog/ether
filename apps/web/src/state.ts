@@ -1,0 +1,34 @@
+// Minimal pub/sub plus cross-view session state.
+
+type Handler = (data?: unknown) => void;
+const listeners = new Map<string, Set<Handler>>();
+
+export function on(event: string, handler: Handler): () => void {
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event)!.add(handler);
+  return () => listeners.get(event)?.delete(handler);
+}
+
+export function emit(event: string, data?: unknown): void {
+  for (const handler of listeners.get(event) ?? []) handler(data);
+}
+
+export interface UserInfo {
+  id: string;
+  email: string;
+  role: string;
+}
+
+export interface SharedEntryLite {
+  space_id: string;
+  node_id: string | null;
+  role: 'viewer' | 'editor';
+}
+
+export const state = {
+  user: null as UserInfo | null,
+  spaceId: '',
+  dirId: null as string | null,
+  ownedSpaceIds: new Set<string>(),
+  shared: [] as SharedEntryLite[],
+};

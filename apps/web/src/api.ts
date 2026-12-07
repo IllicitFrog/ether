@@ -1,0 +1,487 @@
+// Typed client for the etherd REST API. Errors surface as ApiError with the
+// RFC 9457 problem title/detail the server rendered.
+
+import { emit } from './state';
+
+const TOKEN_KEY = 'ether.token';
+const USER_KEY = 'ether.user';
+const CHUNK_SIZE = 4 * 1024 * 1024;
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly title: string,
+    readonly detail: string,
+  ) {
+    super(detail || title);
+  }
+}
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) ?? '';
+}
+
+export function setAuth(token: string, user: unknown): void {
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+export function cachedUser(): { id: string; email: string; role: string } | null {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    return raw ? (JSON.parse(raw) as { id: string; email: string; role: string }) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearAuth(): void {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+function asObj(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+const asArr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+async function req(
+  method: string,
+  path: string,
+  body?: unknown,
+  opts: { raw?: Uint8Array<ArrayBuffer>; headers?: Record<string, string> } = {},
+): Promise<unknown> {
+  const headers: Record<string, string> = { ...opts.headers };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let payload: BodyInit | undefined;
+  if (opts.raw) {
+    headers['Content-Type'] = 'application/octet-stream';
+    payload = opts.raw;
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(path, { method, headers, body: payload });
+  if (res.status === 401 && token) {
+    clearAuth();
+    emit('auth-expired');
+  }
+  if (!res.ok) {
+    let title = res.statusText;
+    let detail = '';
+    try {
+      const problem = asObj(await res.json());
+      title = typeof problem.title === 'string' ? problem.title : title;
+      detail = typeof problem.detail === 'string' ? problem.detail : '';
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(res.status, title, detail);
+  }
+  if (res.status === 204) return null;
+  const type = res.headers.get('Content-Type') ?? '';
+  return type.includes('json') ? res.json() : res.blob();
+}
+
+// ---- shapes -----------------------------------------------------------------
+
+export interface NodeInfo {
+  id: string;
+  space_id: string;
+  name: string;
+  is_dir: boolean;
+  size: number;
+  trashed: boolean;
+  parent_id: string | null;
+  current_version_id: string | null;
+}
+
+export interface SpaceInfo {
+  id: string;
+  name: string;
+  retention_versions: number;
+  seq: number;
+  created_at: string;
+}
+
+export interface ShareInfo {
+  id: string;
+  node_id: string;
+  perms: string;
+  has_password: boolean;
+  expires_at: string | null;
+  created_at?: string;
+  link_token?: string;
+}
+
+function node(value: unknown): NodeInfo {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    space_id: String(o.space_id ?? ''),
+    name: String(o.name ?? ''),
+    is_dir: o.is_dir === true,
+    size: Number(o.size ?? 0),
+    trashed: o.trashed === true,
+    parent_id: o.parent_id == null ? null : String(o.parent_id),
+    current_version_id:
+      o.current_version_id == null ? null : String(o.current_version_id),
+  };
+}
+
+function share(value: unknown): ShareInfo {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    node_id: String(o.node_id ?? ''),
+    perms: String(o.perms ?? 'read'),
+    has_password: o.has_password === true,
+    expires_at: o.expires_at == null ? null : String(o.expires_at),
+    created_at: o.created_at == null ? undefined : String(o.created_at),
+    link_token: o.link_token == null ? undefined : String(o.link_token),
+  };
+}
+
+export interface SharedEntry {
+  space_id: string;
+  space_name: string;
+  node_id: string | null;
+  node_name: string;
+  is_dir: boolean;
+  size: number;
+  role: 'viewer' | 'editor';
+  owner_email: string;
+}
+
+export interface GrantInfo {
+  id: string;
+  space_id: string;
+  node_id: string | null;
+  principal_type: 'user' | 'group';
+  principal_id: string;
+  principal_name: string;
+  role: 'viewer' | 'editor';
+  created_at: string;
+}
+
+export interface GroupInfo {
+  id: string;
+  name: string;
+  owned: boolean;
+  members: number;
+  created_at: string;
+}
+
+function sharedEntry(value: unknown): SharedEntry {
+  const o = asObj(value);
+  return {
+    space_id: String(o.space_id ?? ''),
+    space_name: String(o.space_name ?? ''),
+    node_id: o.node_id == null || o.node_id === '' ? null : String(o.node_id),
+    node_name: String(o.node_name ?? ''),
+    is_dir: o.is_dir === true,
+    size: Number(o.size ?? 0),
+    role: o.role === 'editor' ? 'editor' : 'viewer',
+    owner_email: String(o.owner_email ?? ''),
+  };
+}
+
+function grant(value: unknown): GrantInfo {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    space_id: String(o.space_id ?? ''),
+    node_id: o.node_id == null || o.node_id === '' ? null : String(o.node_id),
+    principal_type: o.principal_type === 'group' ? 'group' : 'user',
+    principal_id: String(o.principal_id ?? ''),
+    principal_name: String(o.principal_name ?? ''),
+    role: o.role === 'editor' ? 'editor' : 'viewer',
+    created_at: String(o.created_at ?? ''),
+  };
+}
+
+function group(value: unknown): GroupInfo {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    name: String(o.name ?? ''),
+    owned: o.owned === true,
+    members: Number(o.members ?? 0),
+    created_at: String(o.created_at ?? ''),
+  };
+}
+
+const nodeList = (value: unknown): NodeInfo[] => asArr(value).map(node);
+const space = (value: unknown): SpaceInfo => {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    name: String(o.name ?? ''),
+    retention_versions: Number(o.retention_versions ?? 0),
+    seq: Number(o.seq ?? 0),
+    created_at: String(o.created_at ?? ''),
+  };
+};
+
+// ---- auth -------------------------------------------------------------------
+
+export const api = {
+  async register(email: string, password: string) {
+    return asObj(await req('POST', '/api/v1/auth/register', { email, password }));
+  },
+  async login(email: string, password: string): Promise<{ token: string; user: unknown }> {
+    const out = asObj(await req('POST', '/api/v1/auth/login', { email, password }));
+    return { token: String(out.token ?? ''), user: out.user };
+  },
+  async me(): Promise<{ id: string; email: string; role: string }> {
+    const o = asObj(await req('GET', '/api/v1/me'));
+    return { id: String(o.id), email: String(o.email), role: String(o.role) };
+  },
+  async logout(): Promise<void> {
+    await req('POST', '/api/v1/auth/logout');
+  },
+
+  // ---- spaces ---------------------------------------------------------------
+  async createSpace(name: string): Promise<SpaceInfo> {
+    return space(await req('POST', '/api/v1/spaces', { name }));
+  },
+  async listSpaces(): Promise<SpaceInfo[]> {
+    return asArr(await req('GET', '/api/v1/spaces')).map(space);
+  },
+
+  // ---- nodes ----------------------------------------------------------------
+  async listChildren(
+    spaceId: string,
+    parentId: string | null,
+    trashed = false,
+  ): Promise<NodeInfo[]> {
+    const params = new URLSearchParams();
+    params.set('parent_id', parentId ?? 'root');
+    if (trashed) params.set('trashed', '1');
+    return nodeList(
+      await req('GET', `/api/v1/spaces/${spaceId}/nodes?${params.toString()}`),
+    );
+  },
+  async getNode(nodeId: string): Promise<NodeInfo> {
+    return node(await req('GET', `/api/v1/nodes/${nodeId}`));
+  },
+  async mkdir(spaceId: string, parentId: string | null, name: string): Promise<NodeInfo> {
+    const body: Record<string, unknown> = { name, kind: 'dir' };
+    if (parentId) body.parent_id = parentId;
+    return node(await req('POST', `/api/v1/spaces/${spaceId}/nodes`, body));
+  },
+  async rename(nodeId: string, name: string): Promise<NodeInfo> {
+    return node(await req('PATCH', `/api/v1/nodes/${nodeId}`, { name }));
+  },
+  async trash(nodeId: string): Promise<void> {
+    await req('DELETE', `/api/v1/nodes/${nodeId}`);
+  },
+  async restore(nodeId: string): Promise<NodeInfo> {
+    return node(await req('POST', `/api/v1/nodes/${nodeId}/restore`));
+  },
+  async versions(nodeId: string): Promise<unknown[]> {
+    return asArr(await req('GET', `/api/v1/nodes/${nodeId}/versions`));
+  },
+  async pathTo(nodeId: string): Promise<Array<{ id: string; name: string; is_dir: boolean }>> {
+    const chain: Array<{ id: string; name: string; is_dir: boolean }> = [];
+    let current: NodeInfo | null = await api.getNode(nodeId);
+    while (current) {
+      chain.unshift({ id: current.id, name: current.name, is_dir: current.is_dir });
+      if (!current.parent_id) break;
+      // Folder grantees cannot read above their grant; stop quietly there.
+      try {
+        current = await api.getNode(current.parent_id);
+      } catch {
+        break;
+      }
+    }
+    return chain;
+  },
+
+  // ---- upload / download ------------------------------------------------------
+  async uploadChunk(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+    const out = asObj(await req('POST', '/api/v1/chunks', undefined, { raw: bytes }));
+    return String(out.hash ?? '');
+  },
+  async uploadFile(
+    spaceId: string,
+    parentId: string | null,
+    file: File,
+    onProgress?: (sent: number, total: number) => void,
+  ): Promise<NodeInfo> {
+    const chunks: Array<{ hash: string; size: number; offset: number }> = [];
+    let offset = 0;
+    while (offset < file.size || (offset === 0 && file.size === 0)) {
+      const slice = file.slice(offset, offset + CHUNK_SIZE);
+      const hash = await api.uploadChunk(new Uint8Array(await slice.arrayBuffer()));
+      chunks.push({ hash, size: slice.size, offset });
+      offset += slice.size;
+      onProgress?.(Math.min(offset, file.size), file.size);
+      if (file.size === 0) break;
+    }
+    const body: Record<string, unknown> = {
+      name: file.name,
+      kind: 'file',
+      size: file.size,
+      chunks,
+    };
+    if (parentId) body.parent_id = parentId;
+    const out = asObj(await req('POST', `/api/v1/spaces/${spaceId}/nodes`, body));
+    return node(out.node);
+  },
+  async newVersion(
+    nodeId: string,
+    file: File,
+    baseVersion: string | null,
+    onProgress?: (sent: number, total: number) => void,
+  ): Promise<NodeInfo> {
+    const chunks: Array<{ hash: string; size: number; offset: number }> = [];
+    let offset = 0;
+    while (offset < file.size || (offset === 0 && file.size === 0)) {
+      const slice = file.slice(offset, offset + CHUNK_SIZE);
+      const hash = await api.uploadChunk(new Uint8Array(await slice.arrayBuffer()));
+      chunks.push({ hash, size: slice.size, offset });
+      offset += slice.size;
+      onProgress?.(Math.min(offset, file.size), file.size);
+      if (file.size === 0) break;
+    }
+    const body: Record<string, unknown> = { size: file.size, chunks };
+    if (baseVersion) body.base_version = baseVersion;
+    const out = asObj(await req('POST', `/api/v1/nodes/${nodeId}/versions`, body));
+    return node(out.node);
+  },
+  async download(nodeId: string): Promise<Blob> {
+    return (await req('GET', `/api/v1/nodes/${nodeId}/content`)) as Blob;
+  },
+
+  // ---- search -----------------------------------------------------------------
+  async search(spaceId: string, query: string): Promise<NodeInfo[]> {
+    const params = new URLSearchParams({ q: query });
+    return nodeList(
+      await req('GET', `/api/v1/spaces/${spaceId}/search?${params.toString()}`),
+    );
+  },
+
+  // ---- shares (owner side) ------------------------------------------------------
+  async createShare(
+    nodeId: string,
+    perms: string,
+    ttlSeconds: number | null,
+    password: string | null,
+  ): Promise<ShareInfo> {
+    const body: Record<string, unknown> = { perms };
+    if (ttlSeconds) body.ttl_seconds = ttlSeconds;
+    if (password) body.password = password;
+    return share(await req('POST', `/api/v1/nodes/${nodeId}/shares`, body));
+  },
+  async listShares(nodeId: string): Promise<ShareInfo[]> {
+    return asArr(await req('GET', `/api/v1/nodes/${nodeId}/shares`)).map(share);
+  },
+  async revokeShare(shareId: string): Promise<void> {
+    await req('DELETE', `/api/v1/shares/${shareId}`);
+  },
+
+  // ---- shares (public side) ------------------------------------------------------
+  async resolveShare(
+    token: string,
+    password?: string,
+  ): Promise<{ node: NodeInfo; perms: string; locked: boolean; expires_at: string | null }> {
+    const headers: Record<string, string> = {};
+    if (password) headers['X-Share-Password'] = password;
+    const o = asObj(await req('GET', `/api/v1/share/${token}`, undefined, { headers }));
+    return {
+      node: node(o.node),
+      perms: String(o.perms ?? 'read'),
+      locked: o.locked === true,
+      expires_at: o.expires_at == null ? null : String(o.expires_at),
+    };
+  },
+  async unlockShare(token: string, password: string): Promise<NodeInfo> {
+    const o = asObj(
+      await req('POST', `/api/v1/share/${token}/unlock`, { password }),
+    );
+    return node(o.node);
+  },
+  async shareChildren(
+    token: string,
+    parentId: string | null,
+    password?: string,
+  ): Promise<NodeInfo[]> {
+    const params = new URLSearchParams({ parent_id: parentId ?? 'root' });
+    const headers: Record<string, string> = {};
+    if (password) headers['X-Share-Password'] = password;
+    return nodeList(
+      await req('GET', `/api/v1/share/${token}/nodes?${params.toString()}`, undefined, {
+        headers,
+      }),
+    );
+  },
+  // ---- collaboration -----------------------------------------------------------
+  async sharedWithMe(): Promise<SharedEntry[]> {
+    return asArr(await req('GET', '/api/v1/shared-with-me')).map(sharedEntry);
+  },
+  async listNodeGrants(nodeId: string): Promise<GrantInfo[]> {
+    return asArr(await req('GET', `/api/v1/nodes/${nodeId}/grants`)).map(grant);
+  },
+  async listSpaceGrants(spaceId: string): Promise<GrantInfo[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/grants`)).map(grant);
+  },
+  async createGrant(
+    spaceId: string,
+    nodeId: string | null,
+    principalType: 'user' | 'group',
+    principal: string,
+    role: 'viewer' | 'editor',
+  ): Promise<GrantInfo> {
+    return grant(
+      await req('POST', '/api/v1/grants', {
+        space_id: spaceId,
+        ...(nodeId ? { node_id: nodeId } : {}),
+        principal_type: principalType,
+        principal,
+        role,
+      }),
+    );
+  },
+  async revokeGrant(grantId: string): Promise<void> {
+    await req('DELETE', `/api/v1/grants/${grantId}`);
+  },
+  async listGroups(): Promise<GroupInfo[]> {
+    return asArr(await req('GET', '/api/v1/groups')).map(group);
+  },
+  async createGroup(name: string): Promise<GroupInfo> {
+    return group(await req('POST', '/api/v1/groups', { name }));
+  },
+  async deleteGroup(groupId: string): Promise<void> {
+    await req('DELETE', `/api/v1/groups/${groupId}`);
+  },
+  async listGroupMembers(groupId: string): Promise<{ user_id: string; email: string }[]> {
+    return asArr(await req('GET', `/api/v1/groups/${groupId}/members`)).map((value) => {
+      const o = asObj(value);
+      return { user_id: String(o.user_id ?? ''), email: String(o.email ?? '') };
+    });
+  },
+  async addGroupMember(groupId: string, email: string): Promise<void> {
+    await req('POST', `/api/v1/groups/${groupId}/members`, { email });
+  },
+  async removeGroupMember(groupId: string, userId: string): Promise<void> {
+    await req('DELETE', `/api/v1/groups/${groupId}/members/${userId}`);
+  },
+  async shareDownload(token: string, nodeId: string, password?: string): Promise<Blob> {
+    const headers: Record<string, string> = {};
+    if (password) headers['X-Share-Password'] = password;
+    return (await req('GET', `/api/v1/share/${token}/nodes/${nodeId}/content`, undefined, {
+      headers,
+    })) as Blob;
+  },
+};
+
+export function saveBlob(name: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}

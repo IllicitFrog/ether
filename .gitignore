@@ -5,3 +5,8 @@ vcpkg_installed/
 compile_commands.json
 *.log
 AGENTS.md
+pallete
+node_modules/
+dist/
+run/
+apps/web/package-lock.json

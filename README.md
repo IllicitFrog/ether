@@ -12,6 +12,7 @@ architecture, deployment, security model and the full roadmap live in
 
 ```
 apps/etherd/        server daemon (entry point)
+apps/web/           web UI (TypeScript SPA, Vite build)
 libs/ethercore/     core library: config, logging, plugin host
 external/scrii/     vendored scrii engine (git submodule, engine-only build)
 external/blake3/    vendored BLAKE3 reference C library (git submodule)
@@ -67,6 +68,41 @@ Presets: `debug` / `release` / `sanitize` (system dependencies) and
 ```sh
 ./build/debug/apps/etherd/etherd --config examples/ether.scr --check
 ```
+
+## Web UI
+
+The web client (`apps/web`) is a dependency-free TypeScript SPA (Vite build,
+Web Components-style modules, hash routing). Build it and point etherd at the
+output — relative `web.root` paths resolve against the etherd working
+directory:
+
+```sh
+cd apps/web && npm install && npm run build   # -> apps/web/dist
+```
+
+```sh
+# ether.scr
+web: { root: "apps/web/dist" }
+```
+
+## Sharing model
+
+Two mechanisms, both enforced server-side on every node operation:
+
+- **Public links** — read-only token URLs per file or folder, optional
+  password (argon2id) and expiry. Anyone with the link can view/download.
+- **Grants** — share a whole space or a single subtree with a **user** or a
+  **group** as `viewer` (read-only) or `editor` (upload/commit/rename/trash).
+  Grants inherit down the tree; only the space owner manages grants and
+  groups. Grantee uploads count against the space owner's quota; the trash
+  bin and search stay owner-only. WebSocket journal events fan out to every
+  grant holder of a space.
+
+Served with a strict security header set: CSP (`default-src 'self'`, no
+inline script/style), `X-Content-Type-Options`, `frame-ancestors 'none'`,
+`Referrer-Policy: no-referrer`, `Permissions-Policy`. Hashed assets under
+`/assets/` are cached immutable; everything else revalidates. API paths under
+`/api/` never fall through to the SPA.
 
 ## Testing
 

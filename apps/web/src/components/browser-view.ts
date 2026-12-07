@@ -1,0 +1,283 @@
+// File browser: breadcrumbs, listing, drag-drop upload, mkdir, node actions.
+
+import { api, ApiError, type NodeInfo } from '../api';
+import { clear, h } from '../dom';
+import { fmtBytes } from '../format';
+import { icon } from '../icons';
+import { on, state } from '../state';
+
+// Write access: owned space, a space-level grant, or a grant on the dir or an
+// ancestor. The server enforces the same rule; this only grooms the UI.
+function canWriteIn(spaceId: string, chainIds: string[]): boolean {
+  if (state.ownedSpaceIds.has(spaceId)) return true;
+  for (const entry of state.shared) {
+    if (entry.space_id !== spaceId) continue;
+    if (entry.node_id === null || chainIds.includes(entry.node_id)) {
+      if (entry.role === 'editor') return true;
+    }
+  }
+  return false;
+}
+import { downloadNode, go } from './app-shell';
+import { promptDialog } from './dialog';
+import { shareDialog } from './share-dialog';
+import { toast } from './toast';
+
+interface UploadJob {
+  el: HTMLElement;
+  fill: HTMLElement;
+  label: HTMLElement;
+}
+
+const uploadHost = (() => {
+  let host: HTMLElement | null = null;
+  return () => {
+    if (!host) {
+      host = h('div', { class: 'toasts uploads' });
+      document.body.append(host);
+    }
+    return host;
+  };
+})();
+
+function trackUpload(name: string): UploadJob {
+  const fill = h('div', { class: 'progress-fill' });
+  const label = h('span', null, name);
+  const el = h(
+    'div',
+    { class: 'toast' },
+    icon('upload'),
+    h('div', null, label, h('div', { class: 'progress' }, fill)),
+  );
+  uploadHost().append(el);
+  return { el, fill, label };
+}
+
+function withProgress(job: UploadJob, name: string) {
+  return (sent: number, total: number) => {
+    job.fill.style.width = `${total ? Math.round((sent / total) * 100) : 100}%`;
+    job.label.textContent = `${name} · ${fmtBytes(sent)} / ${fmtBytes(total)}`;
+  };
+}
+
+export async function browserView(
+  root: HTMLElement,
+  spaceId: string,
+  dirId: string | null,
+): Promise<void> {
+  state.spaceId = spaceId;
+  state.dirId = dirId;
+
+  // Breadcrumb chain: walk parents so deep links and search jumps work.
+  let chain: Array<{ id: string; name: string }> = [];
+  if (dirId) {
+    try {
+      chain = (await api.pathTo(dirId)).map((n) => ({ id: n.id, name: n.name }));
+    } catch {
+      chain = [{ id: dirId, name: '…' }];
+    }
+  }
+  const writable = canWriteIn(spaceId, dirId ? chain.map((c) => c.id) : []);
+  const owned = state.ownedSpaceIds.has(spaceId);
+
+  const crumbs = h('div', { class: 'breadcrumbs' }, h(
+    'button',
+    {
+      class: `crumb${dirId ? '' : ' here'}`,
+      onClick: () => go(`#/s/${spaceId}`),
+    },
+    'Home',
+  ));
+  chain.forEach((entry, index) => {
+    const last = index === chain.length - 1;
+    crumbs.append(
+      h('span', { class: 'crumb-sep' }, icon('chevron')),
+      h('button', {
+        class: `crumb${last ? ' here' : ''}`,
+        onClick: () => go(`#/s/${spaceId}/n/${entry.id}`),
+      }, entry.name),
+    );
+  });
+
+  const toolbar = h('div', { class: 'row-between' }, crumbs, h('div', { class: 'row-between' }));
+
+  const fileInput = h('input', {
+    type: 'file',
+    multiple: 'multiple',
+    class: 'hidden',
+    onChange: () => {
+      void handleFiles(Array.from((fileInput as HTMLInputElement).files ?? []));
+      (fileInput as HTMLInputElement).value = '';
+    },
+  });
+
+  const dropOverlay = h('div', { class: 'drop-overlay' }, 'Drop files to upload');
+
+  const body = h('tbody');
+  const table = h('table', { class: 'file-table' },
+    h('thead', null, h('tr', null,
+      h('th', null, 'Name'),
+      h('th', null, 'Size'),
+      h('th', null, 'Actions'),
+    )),
+    body,
+  );
+  const card = h('div', { class: 'card' }, table);
+
+  const toolbarButtons = h('div', { class: 'row-between' },
+    writable ? h('button', {
+      class: 'btn ghost',
+      onClick: async () => {
+        const name = await promptDialog('New folder', 'Folder name');
+        if (!name) return;
+        try {
+          await api.mkdir(spaceId, dirId, name);
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      },
+    }, icon('plus'), 'New folder') : h('span', { class: 'badge soft' }, 'view-only'),
+    writable ? h('button', {
+      class: 'btn',
+      onClick: () => (fileInput as HTMLInputElement).click(),
+    }, icon('upload'), 'Upload') : null,
+  );
+  toolbar.append(toolbarButtons);
+
+  function rowFor(node: NodeInfo): HTMLTableRowElement {
+    const nameCell = h(
+      'td',
+      null,
+      h('span', { class: 'node-name' }, icon(node.is_dir ? 'folder' : 'file'), h('span', null, node.name)),
+    );
+    const actions = h(
+      'td',
+      { class: 'cell-actions' },
+      node.is_dir
+        ? h('span')
+        : h('button', {
+            class: 'icon-btn',
+            title: 'Download',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              void downloadNode(node.id, node.name);
+            },
+          }, icon('download')),
+      owned
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Share',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              void shareDialog(node);
+            },
+          }, icon('share'))
+        : null,
+      writable
+        ? h('button', {
+            class: 'icon-btn danger',
+            title: 'Move to trash',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              try {
+                await api.trash(node.id);
+                toast(`“${node.name}” moved to trash`);
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('trash'))
+        : null,
+    );
+    const row = h('tr', { class: 'row' }, nameCell, h('td', { class: 'cell-size' },
+      node.is_dir ? '—' : fmtBytes(node.size)), actions);
+    row.addEventListener('click', () => {
+      if (node.is_dir) go(`#/s/${spaceId}/n/${node.id}`);
+    });
+    return row;
+  }
+
+  async function refresh(): Promise<void> {
+    try {
+      const children = await api.listChildren(spaceId, dirId, false);
+      clear(body);
+      if (children.length === 0) {
+        body.append(h('tr', null, h('td', { colspan: '3' },
+          h('div', { class: 'empty-state' }, icon('folder'),
+            h('strong', null, 'Nothing here yet'),
+            h('span', { class: 'drop-hint' },
+              writable ? 'Drop files anywhere or use Upload' : 'This folder is empty')))));
+      } else {
+        children.sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
+        for (const node of children) body.append(rowFor(node));
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        go(`#/s/${spaceId}`);
+        return;
+      }
+      toast((err as Error).message, 'error');
+    }
+  }
+
+  async function handleFiles(files: File[]): Promise<void> {
+    for (const file of files) {
+      const job = trackUpload(file.name);
+      try {
+        // Same name in this folder? -> new version of the existing file.
+        const existing = (await api.listChildren(spaceId, dirId, false))
+          .find((n) => !n.is_dir && n.name === file.name);
+        if (existing?.current_version_id) {
+          await api.newVersion(existing.id, file, existing.current_version_id,
+            withProgress(job, file.name));
+        } else {
+          await api.uploadFile(spaceId, dirId, file, withProgress(job, file.name));
+        }
+        job.label.textContent = `${file.name} · done`;
+        setTimeout(() => job.el.remove(), 1800);
+      } catch (err) {
+        job.el.remove();
+        toast(`Upload failed: ${(err as Error).message}`, 'error');
+      }
+    }
+  }
+
+  let dragDepth = 0;
+  const shell = h('div', null,
+    h('div', { class: 'page-head' }, toolbar),
+    fileInput,
+    card,
+    dropOverlay,
+  );
+  shell.addEventListener('dragenter', (event) => {
+    if (event.dataTransfer?.types.includes('Files')) {
+      dragDepth += 1;
+      dropOverlay.classList.add('on');
+    }
+  });
+  shell.addEventListener('dragover', (event) => event.preventDefault());
+  shell.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.remove('on');
+  });
+  shell.addEventListener('drop', (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.remove('on');
+    if (!writable) {
+      toast('You have view-only access to this folder', 'error');
+      return;
+    }
+    void handleFiles(Array.from(event.dataTransfer?.files ?? []));
+  });
+  clear(root);
+  root.append(shell);
+  await refresh();
+  const off = on('refresh', () => {
+    if (state.spaceId === spaceId) void refresh();
+  });
+  const offNav = on('nav-away', () => {
+    off();
+    offNav();
+  });
+}

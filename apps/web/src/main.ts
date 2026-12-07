@@ -1,0 +1,147 @@
+// Ether SPA entry: hash router + auth guard + view mounting.
+//
+// Routes:
+//   #/login                          auth view
+//   #/s/:space                       file browser (space root)
+//   #/s/:space/n/:node               file browser (directory)
+//   #/s/:space/trash                 trash
+//   #/s/:space/search?q=...          search
+//   #/share/:token[ /n/:node ]       public share
+
+import './theme.css';
+import { api, cachedUser, clearAuth, getToken } from './api';
+import { clear, h } from './dom';
+import { appShell, type Nav } from './components/app-shell';
+import { authView } from './components/auth-view';
+import { browserView } from './components/browser-view';
+import { searchView } from './components/search-view';
+import { shareView } from './components/share-view';
+import { sharingView } from './components/sharing-view';
+import { toast } from './components/toast';
+import { trashView } from './components/trash-view';
+import { emit, on, state } from './state';
+import { disconnect, watchSpace } from './ws';
+
+const appRoot = document.getElementById('app')!;
+
+interface Route {
+  space?: string;
+  node?: string;
+  view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing';
+  token?: string;
+  query?: string;
+}
+
+function parseHash(): Route {
+  const raw = location.hash.replace(/^#\/?/, '');
+  const [pathPart, queryPart] = raw.split('?');
+  const segments = pathPart.split('/').filter(Boolean);
+  const query = new URLSearchParams(queryPart ?? '');
+  if (segments[0] === 'share') {
+    return { view: 'share', token: segments[1] ?? '', node: segments[3] };
+  }
+  if (segments[0] === 'sharing') {
+    return { view: 'sharing' };
+  }
+  if (segments[0] === 's' && segments[1]) {
+    if (segments[2] === 'trash') return { view: 'trash', space: segments[1] };
+    if (segments[2] === 'search') {
+      return { view: 'search', space: segments[1], query: query.get('q') ?? '' };
+    }
+    if (segments[2] === 'n' && segments[3]) {
+      return { view: 'files', space: segments[1], node: segments[3] };
+    }
+    return { view: 'files', space: segments[1] };
+  }
+  return { view: 'auth' };
+}
+
+async function render(): Promise<void> {
+  emit('nav-away');
+  const route = parseHash();
+
+  if (route.view === 'share' && route.token) {
+    disconnect();
+    await shareView(appRoot, route.token, route.node ?? null);
+    return;
+  }
+
+  if (!getToken()) {
+    disconnect();
+    clearAuth();
+    state.user = null;
+    authView(appRoot);
+    return;
+  }
+
+  try {
+    if (!state.user) state.user = cachedUser() ?? (await api.me());
+  } catch {
+    authView(appRoot);
+    return;
+  }
+
+  const [spaces, shared] = await Promise.all([api.listSpaces(), api.sharedWithMe()]);
+  state.shared = shared.map((entry) => ({
+    space_id: entry.space_id,
+    node_id: entry.node_id,
+    role: entry.role,
+  }));
+  const nav: Nav = {
+    spaceId: route.space ?? spaces[0]?.id ?? '',
+    view: route.view === 'trash' || route.view === 'search' ? route.view : 'files',
+  };
+  if (route.view === 'sharing') {
+    disconnect();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    await sharingView(main);
+    return;
+  }
+  if (!nav.spaceId) {
+    // Fresh account: an empty sidebar invites creating the first space.
+    const main = appShell(appRoot, { spaceId: '', view: 'files' }, spaces, state.user, shared);
+    clear(main);
+    main.append(
+      h('div', { class: 'empty-state' },
+        h('strong', null, 'Welcome!'),
+        h('span', null, 'Create your first space with “New space” to start uploading.')),
+    );
+    return;
+  }
+  if (!route.space) {
+    location.hash = `#/s/${nav.spaceId}`;
+    return;
+  }
+
+  watchSpace(nav.spaceId);
+  const main = appShell(appRoot, nav, spaces, state.user, shared);
+  if (nav.view === 'trash') {
+    await trashView(main, nav.spaceId);
+  } else if (nav.view === 'search') {
+    await searchView(main, nav.spaceId, route.query ?? '');
+  } else {
+    await browserView(main, nav.spaceId, route.node ?? null);
+  }
+}
+
+function navigate(hash: string): void {
+  if (location.hash === hash) void render();
+  else location.hash = hash;
+}
+
+on('auth-ok', () => navigate('#/'));
+on('auth-expired', () => {
+  state.user = null;
+  navigate('#/login');
+});
+on('spaces-changed', () => void render());
+
+window.addEventListener('hashchange', () => void render());
+window.addEventListener('error', (event) => {
+  if (event.message) toast(event.message, 'error');
+});
+
+void render().catch((err: unknown) => {
+  toast(`Failed to start: ${(err as Error).message}`, 'error');
+});
