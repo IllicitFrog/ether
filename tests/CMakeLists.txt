@@ -2,6 +2,7 @@ find_package(Catch2 CONFIG REQUIRED)
 list(APPEND CMAKE_MODULE_PATH ${Catch2_DIR})
 
 add_executable(ether_tests
+  admin_e2e_test.cpp
   auth_e2e_test.cpp
   chunker_test.cpp
   compress_test.cpp
