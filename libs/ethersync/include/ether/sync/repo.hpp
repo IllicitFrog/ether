@@ -226,6 +226,57 @@ create_post(db::pool& pool, const auth::user& actor, std::string_view sid, std::
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view pid);
 
+// ---- calendar spaces ----------------------------------------------------------
+
+struct calendar_event {
+    std::string id;
+    std::string title;
+    std::string description;
+    std::string starts_at;
+    std::optional<std::string> ends_at;
+    bool all_day{false};
+    std::string author_email;
+    std::string created_at;
+    bool can_delete{false};
+};
+
+struct calendar_poll_option {
+    std::string id;
+    std::string date;
+    std::vector<std::string> voters;
+};
+
+struct calendar_poll {
+    std::string id;
+    std::string question;
+    std::string author_email;
+    std::string created_at;
+    bool closed{false};
+    bool can_delete{false};
+    std::vector<calendar_poll_option> options;
+};
+
+net::awaitable<std::vector<calendar_event>> list_events(db::pool& pool, const auth::user& actor,
+                                                        std::string_view sid);
+net::awaitable<calendar_event>
+create_event(db::pool& pool, const auth::user& actor, std::string_view sid, std::string_view title,
+             std::string_view description, std::string_view starts_at,
+             const std::optional<std::string>& ends_at, bool all_day);
+net::awaitable<void> delete_event(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                  std::string_view eid);
+net::awaitable<std::vector<calendar_poll>> list_polls(db::pool& pool, const auth::user& actor,
+                                                      std::string_view sid);
+net::awaitable<calendar_poll> create_poll(db::pool& pool, const auth::user& actor,
+                                          std::string_view sid, std::string_view question,
+                                          const std::vector<std::string>& dates);
+net::awaitable<void> delete_poll(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view pid);
+net::awaitable<void> set_poll_votes(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                    std::string_view pid,
+                                    const std::vector<std::string>& option_ids);
+net::awaitable<void> set_poll_closed(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     std::string_view pid, bool closed);
+
 // Photo metadata extracted on commit in pictures spaces.
 struct stored_photo_meta {
     std::string taken_at;

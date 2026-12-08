@@ -18,6 +18,7 @@ import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
 import { boardView } from './components/board-view';
 import { browserView } from './components/browser-view';
+import { calendarView } from './components/calendar-view';
 import { photosView } from './components/photos-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
@@ -152,6 +153,8 @@ async function render(): Promise<void> {
     await photosView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'board') {
     await boardView(main, nav.spaceId);
+  } else if (route.node == null && spaceKind === 'calendar') {
+    await calendarView(main, nav.spaceId);
   } else {
     await browserView(main, nav.spaceId, route.node ?? null);
   }
