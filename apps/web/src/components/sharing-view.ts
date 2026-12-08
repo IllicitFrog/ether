@@ -13,7 +13,9 @@ export async function sharingView(root: HTMLElement): Promise<void> {
   const groupsBox = h('div');
 
   async function renderSpaces(): Promise<void> {
-    const [spaces, groups] = await Promise.all([api.listSpaces(), api.listGroups()]);
+    const [spaces, groups, users] = await Promise.all([
+      api.listSpaces(), api.listGroups(), api.listUsers(),
+    ]);
     const myGroups = groups.filter((group: GroupInfo) => group.owned);
     clear(spacesBox);
     spacesBox.append(h('h2', { class: 'page-title' }, 'Shared spaces'));
@@ -24,10 +26,10 @@ export async function sharingView(root: HTMLElement): Promise<void> {
     }
     for (const space of spaces) {
       const rows = h('div');
-      const principal = h('input', {
-        type: 'text',
-        placeholder: 'user email, or group id',
-      }) as HTMLInputElement;
+      const userSelect = h('select', null,
+        h('option', { value: '' }, users.length > 0 ? '— pick a user —' : '— no other users —'),
+        ...users.map((u) => h('option', { value: u.email }, u.email)),
+      ) as HTMLSelectElement;
       const role = h('select', null,
         h('option', { value: 'viewer' }, 'Viewer — read only'),
         h('option', { value: 'editor' }, 'Editor — can upload')) as HTMLSelectElement;
@@ -35,8 +37,11 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('option', { value: '' }, '— one of your groups —'),
         ...myGroups.map((group: GroupInfo) => h('option', { value: group.id }, group.name)),
       ) as HTMLSelectElement;
+      userSelect.addEventListener('change', () => {
+        if (userSelect.value) groupSelect.value = '';
+      });
       groupSelect.addEventListener('change', () => {
-        if (groupSelect.value) principal.value = groupSelect.value;
+        if (groupSelect.value) userSelect.value = '';
       });
 
       const renderGrants = async () => {
@@ -75,13 +80,14 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('form', {
           onSubmit: async (event: Event) => {
             event.preventDefault();
-            const value = principal.value.trim();
+            const isGroup = Boolean(groupSelect.value);
+            const value = isGroup ? groupSelect.value : userSelect.value;
             if (!value) return;
-            const asGroup = myGroups.some((group: GroupInfo) => group.id === value);
             try {
-              await api.createGrant(space.id, null, asGroup ? 'group' : 'user', value,
+              await api.createGrant(space.id, null, isGroup ? 'group' : 'user', value,
                 role.value as 'viewer' | 'editor');
-              principal.value = '';
+              userSelect.value = '';
+              groupSelect.value = '';
               toast(`“${space.name}” shared`, 'success');
               await renderGrants();
             } catch (err) {
@@ -90,7 +96,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
           },
         },
           h('div', { class: 'grid-2' },
-            h('div', { class: 'field' }, h('label', null, 'User email'), principal),
+            h('div', { class: 'field' }, h('label', null, 'User'), userSelect),
             h('div', { class: 'field' }, h('label', null, 'Role'), role)),
           myGroups.length > 0
             ? h('div', { class: 'field' }, h('label', null, 'Or pick one of your groups'), groupSelect)
@@ -102,7 +108,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
   }
 
   async function renderGroups(): Promise<void> {
-    const groups = await api.listGroups();
+    const [groups, users] = await Promise.all([api.listGroups(), api.listUsers()]);
     clear(groupsBox);
     groupsBox.append(h('h2', { class: 'page-title' }, 'Groups'));
     groupsBox.append(h('button', {
@@ -154,13 +160,19 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         const members = await api.listGroupMembers(group.id);
         clear(membersBox);
         if (group.owned) {
-          const email = h('input', { type: 'text', placeholder: 'user email' }) as HTMLInputElement;
+          const memberIds = new Set(members.map((m) => m.user_id));
+          const available = users.filter((u) => !memberIds.has(u.id));
+          const userPick = h('select', null,
+            h('option', { value: '' },
+              available.length > 0 ? '— pick a user —' : '— no users to add —'),
+            ...available.map((u) => h('option', { value: u.email }, u.email)),
+          ) as HTMLSelectElement;
           membersBox.append(h('form', {
             onSubmit: async (event: Event) => {
               event.preventDefault();
+              if (!userPick.value) return;
               try {
-                await api.addGroupMember(group.id, email.value.trim());
-                email.value = '';
+                await api.addGroupMember(group.id, userPick.value);
                 await loadMembers();
                 toast('Member added', 'success');
               } catch (err) {
@@ -169,7 +181,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
             },
           },
             h('div', { class: 'grid-2' },
-              h('div', { class: 'field' }, h('label', null, 'Add member'), email),
+              h('div', { class: 'field' }, h('label', null, 'Add member'), userPick),
               h('div', { class: 'field' }, h('label', null, '\u00a0'),
                 h('button', { class: 'btn soft', type: 'submit' }, icon('plus'), 'Add')))));
         }

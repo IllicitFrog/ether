@@ -135,15 +135,31 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
 
 net::awaitable<instance_settings> read_settings(db::pool& pool) {
     instance_settings out;
-    auto rows =
-        co_await pool.query("SELECT value::text FROM settings WHERE key = 'space_grace_days'");
-    if (!rows.rows.empty() && rows.rows[0].cells[0].has_value()) {
-        try {
-            out.space_grace_days = std::stoi(*rows.rows[0].cells[0]);
-        } catch (const std::exception&) {
+    auto rows = co_await pool.query(
+        "SELECT key, value #>> '{}' FROM settings "
+        "WHERE key IN ('space_grace_days', 'user_grace_days', 'registration_mode')");
+    for (const auto& row : rows.rows) {
+        if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
+            continue;
+        }
+        const std::string& key = *row.cells[0];
+        const std::string& val = *row.cells[1];
+        if (key == "space_grace_days") {
+            try {
+                out.space_grace_days = std::stoi(val);
+            } catch (const std::exception&) {
+            }
+        } else if (key == "user_grace_days") {
+            try {
+                out.user_grace_days = std::stoi(val);
+            } catch (const std::exception&) {
+            }
+        } else if (key == "registration_mode" && (val == "public" || val == "approval")) {
+            out.registration_mode = val;
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
+    out.user_grace_days = std::clamp(out.user_grace_days, 0, 3650);
     co_return out;
 }
 
@@ -152,6 +168,22 @@ net::awaitable<void> write_space_grace_days(db::pool& pool, int days) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('space_grace_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_user_grace_days(db::pool& pool, int days) {
+    days = std::clamp(days, 0, 3650);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('user_grace_days', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode) {
+    const std::string normalized = mode == "approval" ? "\"approval\"" : "\"public\"";
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('registration_mode', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {normalized});
     co_return;
 }
 
@@ -241,6 +273,14 @@ net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
 net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool) {
     const int grace = (co_await read_settings(pool)).space_grace_days;
     auto res = co_await pool.query("DELETE FROM spaces WHERE deleted_at IS NOT NULL "
+                                   "AND deleted_at <= now() - ($1::int * interval '1 day')",
+                                   {std::to_string(grace)});
+    co_return static_cast<std::int64_t>(res.affected);
+}
+
+net::awaitable<std::int64_t> purge_expired_users(db::pool& pool) {
+    const int grace = (co_await read_settings(pool)).user_grace_days;
+    auto res = co_await pool.query("DELETE FROM users WHERE deleted_at IS NOT NULL "
                                    "AND deleted_at <= now() - ($1::int * interval '1 day')",
                                    {std::to_string(grace)});
     co_return static_cast<std::int64_t>(res.affected);

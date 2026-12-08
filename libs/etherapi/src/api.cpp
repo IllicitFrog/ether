@@ -90,9 +90,17 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                                                     "registration throttled; retry in a minute");
                    }
                    const std::string hash = auth::hash_password(password, pw_params);
+                   // In 'approval' mode new accounts wait for an admin before they can sign in.
+                   bool approved = true;
+                   auto mode_rows = co_await pool.query(
+                       "SELECT value #>> '{}' FROM settings WHERE key = 'registration_mode'");
+                   if (!mode_rows.rows.empty() && mode_rows.rows[0].cells[0].has_value() &&
+                       *mode_rows.rows[0].cells[0] == "approval") {
+                       approved = false;
+                   }
                    auth::user user;
                    try {
-                       user = co_await auth::create_user(pool, email, hash);
+                       user = co_await auth::create_user(pool, email, hash, approved);
                    } catch (const db::error& err) {
                        if (err.sqlstate() == "23505") {
                            co_return http::make_problem(http::status::conflict,
@@ -100,7 +108,9 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                        }
                        throw;
                    }
-                   co_return http::make_json(http::status::created, user_json(user));
+                   auto out = user_json(user);
+                   out.as_object()["approved"] = approved;
+                   co_return http::make_json(http::status::created, out);
                });
 
     routes.add(
@@ -120,6 +130,11 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
             const bool verified = auth::verify_password(password, hash);
             if (!record.has_value() || !verified) {
                 co_return http::make_problem(http::status::unauthorized, "Invalid credentials");
+            }
+            if (!record->approved) {
+                co_return http::make_problem(
+                    http::status::forbidden, "Account pending approval",
+                    "Your account is waiting for an administrator to approve it.");
             }
             const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
             co_return http::make_json(

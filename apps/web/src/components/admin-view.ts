@@ -4,6 +4,7 @@
 import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
 interface AdminUser {
@@ -11,9 +12,18 @@ interface AdminUser {
   email: string;
   role: string;
   disabled: boolean;
+  approved: boolean;
+  deleted_at: string | null;
+  days_left: number | null;
   quota_bytes: number;
   used_bytes: number;
   created_at: string;
+}
+
+interface AdminSettings {
+  space_grace_days: number;
+  user_grace_days: number;
+  registration_mode: 'public' | 'approval';
 }
 
 interface AuditRow {
@@ -82,35 +92,73 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return box;
   };
 
+  let currentSettings: AdminSettings = {
+    space_grace_days: 30,
+    user_grace_days: 30,
+    registration_mode: 'public',
+  };
+
   const renderInstance = async () => {
-    const settings = await getJson<{ space_grace_days: number }>('/api/v1/admin/settings');
+    currentSettings = await getJson<AdminSettings>('/api/v1/admin/settings');
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Instance settings')));
 
-    const days = h('input', {
+    const regMode = h('select', { class: 'input' },
+      h('option', { value: 'public', selected: currentSettings.registration_mode === 'public' },
+        'Public — accounts activate immediately'),
+      h('option', { value: 'approval', selected: currentSettings.registration_mode === 'approval' },
+        'Approval required — admin must approve new accounts'),
+    ) as HTMLSelectElement;
+
+    const spaceDays = h('input', {
       class: 'input admin-quota',
       type: 'number',
       min: '0',
       max: '3650',
-      value: String(settings.space_grace_days),
+      value: String(currentSettings.space_grace_days),
     }) as HTMLInputElement;
-    const save = h('button', { class: 'btn primary' }, 'Save');
+
+    const userDays = h('input', {
+      class: 'input admin-quota',
+      type: 'number',
+      min: '0',
+      max: '3650',
+      value: String(currentSettings.user_grace_days),
+    }) as HTMLInputElement;
+
+    const save = h('button', { class: 'btn primary' }, 'Save settings');
     save.addEventListener('click', async () => {
       try {
-        const res = await api.adminPatch<{ space_grace_days: number }>('/api/v1/admin/settings', {
-          space_grace_days: Number(days.value),
+        currentSettings = await api.adminPatch<AdminSettings>('/api/v1/admin/settings', {
+          registration_mode: regMode.value,
+          space_grace_days: Number(spaceDays.value),
+          user_grace_days: Number(userDays.value),
         });
-        toast(`Deleted spaces are kept for ${res.space_grace_days} day(s)`, 'success');
+        toast('Instance settings saved', 'success');
       } catch (err) {
         toast((err as Error).message, 'error');
       }
     });
-    const row = h('div', { class: 'settings-row' },
+
+    const regRow = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Account registration'),
+        h('span', { class: 'p-muted' }, 'In approval mode, new users wait in the Users table until approved')),
+      h('span', { class: 'admin-actions' }, regMode));
+
+    const spaceRow = h('div', { class: 'settings-row' },
       h('span', { class: 'settings-row-name' },
         h('span', null, 'Keep deleted spaces recoverable for'),
         h('span', { class: 'p-muted' }, '0 disables recovery; purged hourly and on GC')),
-      h('span', { class: 'admin-actions' }, days, ' day(s) ', save));
-    wrap.append(h('div', { class: 'settings-card-body' }, row));
+      h('span', { class: 'admin-actions' }, spaceDays, ' day(s)'));
+
+    const userRow = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Keep deleted users and their content for'),
+        h('span', { class: 'p-muted' }, '0 wipes immediately; otherwise purged after the grace period')),
+      h('span', { class: 'admin-actions' }, userDays, ' day(s)', save));
+
+    wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow));
     return wrap;
   };
 
@@ -181,12 +229,69 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           toast((err as Error).message, 'error');
         }
       });
-      const row = h('tr', { class: u.disabled ? 'admin-row-disabled' : '' },
+      const actions: Array<HTMLElement | null> = [];
+      if (!u.approved && !u.deleted_at) {
+        const approve = h('button', { class: 'btn primary' }, 'Approve');
+        approve.addEventListener('click', async () => {
+          try {
+            await api.adminPatch(`/api/v1/admin/users/${u.id}`, { approved: true });
+            toast(`Approved ${u.email}`, 'success');
+            render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        actions.push(approve);
+      }
+      if (u.deleted_at) {
+        const restore = h('button', { class: 'btn soft' }, icon('restore'), 'Restore');
+        restore.addEventListener('click', async () => {
+          try {
+            await api.adminPost(`/api/v1/admin/users/${u.id}/restore`, {});
+            toast(`Restored ${u.email}`, 'success');
+            render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        actions.push(restore);
+      } else {
+        actions.push(promote, toggle, save);
+        if (u.id !== me.id) {
+          const del = h('button', {
+            class: 'icon-btn danger',
+            title: 'Delete user',
+            'aria-label': `Delete ${u.email}`,
+          }, icon('trash'));
+          del.addEventListener('click', async () => {
+            const detail = currentSettings.user_grace_days === 0
+              ? `Permanently delete “${u.email}” and wipe all their spaces and content immediately?`
+              : `Delete “${u.email}”? Their sessions will be revoked and all spaces and content will be permanently wiped after ${currentSettings.user_grace_days} day(s).`;
+            const ok = await confirmDialog('Delete user', detail, 'Delete user');
+            if (!ok) return;
+            try {
+              await api.adminDelete(`/api/v1/admin/users/${u.id}`);
+              toast(`Deleted ${u.email}`, 'success');
+              render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          });
+          actions.push(del);
+        }
+      }
+
+      const badges: Array<HTMLElement | null> = [h('span', { class: 'p-badge' }, u.role)];
+      if (!u.approved) badges.push(h('span', { class: 'p-badge' }, 'pending'));
+      if (u.deleted_at) {
+        badges.push(h('span', { class: 'p-badge' }, `deleted (${u.days_left ?? 0}d left)`));
+      }
+      const row = h('tr', { class: u.disabled || u.deleted_at ? 'admin-row-disabled' : '' },
         h('td', null, u.email + (u.id === me.id ? ' (you)' : '')),
-        h('td', null, h('span', { class: 'p-badge' }, u.role)),
+        h('td', null, ...badges),
         h('td', null, quotaInput, ' GiB'),
         h('td', null, bytes(u.used_bytes)),
-        h('td', { class: 'admin-actions' }, promote, toggle, save));
+        h('td', { class: 'admin-actions' }, ...actions));
       table.append(row);
     }
     wrap.append(table);

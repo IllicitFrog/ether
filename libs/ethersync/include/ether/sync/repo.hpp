@@ -99,10 +99,14 @@ struct deleted_space {
 
 struct instance_settings {
     int space_grace_days{30};
+    int user_grace_days{30};
+    std::string registration_mode{"public"}; // "public" | "approval"
 };
 
 net::awaitable<instance_settings> read_settings(db::pool& pool);
 net::awaitable<void> write_space_grace_days(db::pool& pool, int days);
+net::awaitable<void> write_user_grace_days(db::pool& pool, int days);
+net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode);
 
 // Owner-only soft delete: hides the space until restored or purged.
 net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
@@ -115,6 +119,7 @@ net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
 // Hard-deletes spaces past their grace window; returns how many were purged.
 // Callers should run chunk GC afterwards (chunk_refs cascade with spaces).
 net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool);
+net::awaitable<std::int64_t> purge_expired_users(db::pool& pool);
 
 net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::string_view sid,
                                 const std::optional<std::string>& parent_id, std::string_view name);

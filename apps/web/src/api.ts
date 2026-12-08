@@ -294,6 +294,15 @@ export const api = {
   async adminPatch<T>(path: string, body: Record<string, unknown>): Promise<T> {
     return (await req('PATCH', path, body)) as T;
   },
+  async adminDelete(path: string): Promise<void> {
+    await req('DELETE', path);
+  },
+  async listUsers(): Promise<Array<{ id: string; email: string }>> {
+    return asArr(await req('GET', '/api/v1/users')).map((v) => {
+      const o = asObj(v);
+      return { id: String(o.id ?? ''), email: String(o.email ?? '') };
+    });
+  },
   async logout(): Promise<void> {
     await req('POST', '/api/v1/auth/logout');
   },

@@ -906,26 +906,55 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                           {"storage_bytes", std::stoll(*c[4])}});
                });
 
-    routes.add(http::verb::get, "/api/v1/admin/users",
-               [&pool, require_admin](const request& req,
-                                      const params&) -> http::net::awaitable<response> {
-                   (void)co_await require_admin(req);
-                   auto rows = co_await pool.query(
-                       "SELECT u.id::text, u.email::text, u.role::text, u.disabled::int::text, "
-                       "u.quota_bytes::text, u.used_bytes::text, u.created_at::text "
-                       "FROM users u ORDER BY u.created_at");
+    // Directory of active accounts on this instance (for sharing & group dropdowns).
+    routes.add(http::verb::get, "/api/v1/users",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows =
+                       co_await pool.query("SELECT id::text, email::text FROM users "
+                                           "WHERE NOT disabled AND approved AND deleted_at IS NULL "
+                                           "AND id <> $1::uuid ORDER BY email",
+                                           {actor.id});
                    json::array out;
                    for (const auto& r : rows.rows) {
-                       out.push_back(json::object{{"id", *r.cells[0]},
-                                                  {"email", *r.cells[1]},
-                                                  {"role", *r.cells[2]},
-                                                  {"disabled", *r.cells[3] == "1"},
-                                                  {"quota_bytes", std::stoll(*r.cells[4])},
-                                                  {"used_bytes", std::stoll(*r.cells[5])},
-                                                  {"created_at", *r.cells[6]}});
+                       out.push_back(json::object{{"id", *r.cells[0]}, {"email", *r.cells[1]}});
                    }
                    co_return http::make_json(http::status::ok, out);
                });
+
+    routes.add(
+        http::verb::get, "/api/v1/admin/users",
+        [&pool, require_admin](const request& req,
+                               const params&) -> http::net::awaitable<response> {
+            (void)co_await require_admin(req);
+            const int grace = (co_await read_settings(pool)).user_grace_days;
+            auto rows = co_await pool.query(
+                "SELECT u.id::text, u.email::text, u.role::text, u.disabled::int::text, "
+                "u.quota_bytes::text, u.used_bytes::text, u.created_at::text, "
+                "u.approved::int::text, u.deleted_at::text, "
+                "CASE WHEN u.deleted_at IS NULL THEN NULL ELSE "
+                "GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
+                "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END "
+                "FROM users u ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
+                {std::to_string(grace)});
+            json::array out;
+            for (const auto& r : rows.rows) {
+                json::object item{{"id", *r.cells[0]},
+                                  {"email", *r.cells[1]},
+                                  {"role", *r.cells[2]},
+                                  {"disabled", *r.cells[3] == "1"},
+                                  {"quota_bytes", std::stoll(*r.cells[4])},
+                                  {"used_bytes", std::stoll(*r.cells[5])},
+                                  {"created_at", *r.cells[6]},
+                                  {"approved", *r.cells[7] == "1"}};
+                item["deleted_at"] =
+                    r.cells[8].has_value() ? json::value{*r.cells[8]} : json::value{};
+                item["days_left"] =
+                    r.cells[9].has_value() ? json::value{std::stoi(*r.cells[9])} : json::value{};
+                out.push_back(std::move(item));
+            }
+            co_return http::make_json(http::status::ok, out);
+        });
 
     routes.add(
         http::verb::post, "/api/v1/admin/users",
@@ -975,100 +1004,193 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                    {"created_at", *r[6]}});
         });
 
+    routes.add(http::verb::patch, "/api/v1/admin/users/{uid}",
+               [&pool, require_admin, record_audit](
+                   const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await require_admin(req);
+                   const std::string uid = p.at("uid");
+                   const auto body = http::require_object(req);
+                   auto cur = co_await pool.query(
+                       "SELECT email::text, role::text, disabled::int::text, quota_bytes::text, "
+                       "approved::int::text FROM users WHERE id = $1::uuid",
+                       {uid});
+                   if (cur.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "User not found");
+                   }
+                   std::string role = *cur.rows[0].cells[1];
+                   bool disabled = *cur.rows[0].cells[2] == "1";
+                   std::int64_t quota = std::stoll(*cur.rows[0].cells[3]);
+                   bool approved = *cur.rows[0].cells[4] == "1";
+                   if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
+                       role = std::string{r->as_string()};
+                       if (role != "user" && role != "admin") {
+                           co_return http::make_problem(http::status::bad_request, "Invalid role");
+                       }
+                   }
+                   if (const auto* d = body.if_contains("disabled"); d != nullptr && d->is_bool()) {
+                       disabled = d->as_bool();
+                       if (disabled && uid == actor.id) {
+                           co_return http::make_problem(http::status::bad_request,
+                                                        "Cannot disable yourself");
+                       }
+                   }
+                   if (const auto* q = body.if_contains("quota_bytes");
+                       q != nullptr && q->is_int64()) {
+                       quota = q->as_int64();
+                   }
+                   if (const auto* a = body.if_contains("approved"); a != nullptr && a->is_bool()) {
+                       approved = a->as_bool();
+                   }
+                   auto updated = co_await pool.query(
+                       "UPDATE users SET role = $2, disabled = $3, quota_bytes = $4, approved = $5 "
+                       "WHERE id = $1::uuid "
+                       "RETURNING id::text, email::text, role::text, disabled::int::text, "
+                       "quota_bytes::text, used_bytes::text, created_at::text, approved::int::text",
+                       {uid, role, disabled ? "true" : "false", std::to_string(quota),
+                        approved ? "true" : "false"});
+                   const auto& r = updated.rows[0].cells;
+                   co_await record_audit(actor, "admin.user.update", *r[1],
+                                         json::object{{"role", role},
+                                                      {"disabled", disabled},
+                                                      {"quota_bytes", quota},
+                                                      {"approved", approved}});
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"id", *r[0]},
+                                                          {"email", *r[1]},
+                                                          {"role", *r[2]},
+                                                          {"disabled", *r[3] == "1"},
+                                                          {"quota_bytes", std::stoll(*r[4])},
+                                                          {"used_bytes", std::stoll(*r[5])},
+                                                          {"created_at", *r[6]},
+                                                          {"approved", *r[7] == "1"}});
+               });
+
     routes.add(
-        http::verb::patch, "/api/v1/admin/users/{uid}",
+        http::verb::delete_, "/api/v1/admin/users/{uid}",
+        [&pool, &storage, require_admin,
+         record_audit](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await require_admin(req);
+            const std::string uid = p.at("uid");
+            if (uid == actor.id) {
+                co_return http::make_problem(http::status::bad_request, "Cannot delete yourself");
+            }
+            auto cur =
+                co_await pool.query("SELECT email::text FROM users WHERE id = $1::uuid", {uid});
+            if (cur.rows.empty()) {
+                co_return http::make_problem(http::status::not_found, "User not found");
+            }
+            const std::string target_email = *cur.rows[0].cells[0];
+            const int grace = (co_await read_settings(pool)).user_grace_days;
+            co_await pool.query("DELETE FROM sessions WHERE user_id = $1::uuid", {uid});
+            if (grace == 0) {
+                co_await pool.query("DELETE FROM users WHERE id = $1::uuid", {uid});
+                co_await storage.gc();
+            } else {
+                co_await pool.query("UPDATE users SET deleted_at = now() WHERE id = $1::uuid AND "
+                                    "deleted_at IS NULL",
+                                    {uid});
+            }
+            co_await record_audit(actor, "admin.user.delete", target_email,
+                                  json::object{{"grace_days", grace}});
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/admin/users/{uid}/restore",
         [&pool, require_admin, record_audit](const request& req,
                                              const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await require_admin(req);
             const std::string uid = p.at("uid");
-            const auto body = http::require_object(req);
-            auto cur = co_await pool.query(
-                "SELECT email::text, role::text, disabled::int::text, quota_bytes::text "
-                "FROM users WHERE id = $1::uuid",
+            auto restored = co_await pool.query(
+                "UPDATE users SET deleted_at = NULL WHERE id = $1::uuid AND deleted_at IS NOT NULL "
+                "RETURNING email::text",
                 {uid});
-            if (cur.rows.empty()) {
-                co_return http::make_problem(http::status::not_found, "User not found");
+            if (restored.rows.empty()) {
+                co_return http::make_problem(http::status::not_found, "Deleted user not found");
             }
-            std::string role = *cur.rows[0].cells[1];
-            bool disabled = *cur.rows[0].cells[2] == "1";
-            std::int64_t quota = std::stoll(*cur.rows[0].cells[3]);
-            if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
-                role = std::string{r->as_string()};
-                if (role != "user" && role != "admin") {
-                    co_return http::make_problem(http::status::bad_request, "Invalid role");
-                }
-            }
-            if (const auto* d = body.if_contains("disabled"); d != nullptr && d->is_bool()) {
-                disabled = d->as_bool();
-                if (disabled && uid == actor.id) {
-                    co_return http::make_problem(http::status::bad_request,
-                                                 "Cannot disable yourself");
-                }
-            }
-            if (const auto* q = body.if_contains("quota_bytes"); q != nullptr && q->is_int64()) {
-                quota = q->as_int64();
-            }
-            auto updated = co_await pool.query(
-                "UPDATE users SET role = $2, disabled = $3, quota_bytes = $4 "
-                "WHERE id = $1::uuid "
-                "RETURNING id::text, email::text, role::text, disabled::int::text, "
-                "quota_bytes::text, used_bytes::text, created_at::text",
-                {uid, role, disabled ? "true" : "false", std::to_string(quota)});
-            const auto& r = updated.rows[0].cells;
-            co_await record_audit(
-                actor, "admin.user.update", *r[1],
-                json::object{{"role", role}, {"disabled", disabled}, {"quota_bytes", quota}});
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"id", *r[0]},
-                                                   {"email", *r[1]},
-                                                   {"role", *r[2]},
-                                                   {"disabled", *r[3] == "1"},
-                                                   {"quota_bytes", std::stoll(*r[4])},
-                                                   {"used_bytes", std::stoll(*r[5])},
-                                                   {"created_at", *r[6]}});
+            co_await record_audit(actor, "admin.user.restore", *restored.rows[0].cells[0],
+                                  json::object{});
+            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
         });
 
     routes.add(http::verb::post, "/api/v1/admin/gc",
                [&pool, &storage, require_admin,
                 record_audit](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await require_admin(req);
-                   const std::int64_t purged = co_await purge_expired_spaces(pool);
+                   const std::int64_t purged_spaces = co_await purge_expired_spaces(pool);
+                   const std::int64_t purged_users = co_await purge_expired_users(pool);
                    co_await storage.gc();
                    co_await record_audit(actor, "admin.gc", "storage",
-                                         json::object{{"spaces_purged", purged}});
+                                         json::object{{"spaces_purged", purged_spaces},
+                                                      {"users_purged", purged_users}});
                    co_return http::make_json(http::status::ok,
-                                             json::object{{"ok", true}, {"spaces_purged", purged}});
+                                             json::object{{"ok", true},
+                                                          {"spaces_purged", purged_spaces},
+                                                          {"users_purged", purged_users}});
                });
+
+    auto settings_json = [](const instance_settings& s) {
+        return json::object{{"space_grace_days", s.space_grace_days},
+                            {"user_grace_days", s.user_grace_days},
+                            {"registration_mode", s.registration_mode}};
+    };
 
     routes.add(http::verb::get, "/api/v1/admin/settings",
-               [&pool, require_admin](const request& req,
-                                      const params&) -> http::net::awaitable<response> {
+               [&pool, require_admin, settings_json](
+                   const request& req, const params&) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
-                   const auto settings = co_await read_settings(pool);
-                   co_return http::make_json(
-                       http::status::ok,
-                       json::object{{"space_grace_days", settings.space_grace_days}});
+                   co_return http::make_json(http::status::ok,
+                                             settings_json(co_await read_settings(pool)));
                });
 
-    routes.add(http::verb::patch, "/api/v1/admin/settings",
-               [&pool, require_admin,
-                record_audit](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await require_admin(req);
-                   const auto body = http::require_object(req);
-                   const auto* days = body.if_contains("space_grace_days");
-                   if (days == nullptr || !days->is_int64() || days->as_int64() < 0 ||
-                       days->as_int64() > 3650) {
-                       co_return http::make_problem(http::status::bad_request, "Invalid setting",
-                                                    "space_grace_days must be 0..3650");
-                   }
-                   co_await write_space_grace_days(pool, static_cast<int>(days->as_int64()));
-                   co_await record_audit(actor, "admin.settings.update", "space_grace_days",
-                                         json::object{{"value", days->as_int64()}});
-                   const auto settings = co_await read_settings(pool);
-                   co_return http::make_json(
-                       http::status::ok,
-                       json::object{{"space_grace_days", settings.space_grace_days}});
-               });
+    routes.add(
+        http::verb::patch, "/api/v1/admin/settings",
+        [&pool, require_admin, record_audit,
+         settings_json](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await require_admin(req);
+            const auto body = http::require_object(req);
+            bool changed = false;
+            if (const auto* days = body.if_contains("space_grace_days"); days != nullptr) {
+                if (!days->is_int64() || days->as_int64() < 0 || days->as_int64() > 3650) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "space_grace_days must be 0..3650");
+                }
+                co_await write_space_grace_days(pool, static_cast<int>(days->as_int64()));
+                co_await record_audit(actor, "admin.settings.update", "space_grace_days",
+                                      json::object{{"value", days->as_int64()}});
+                changed = true;
+            }
+            if (const auto* udays = body.if_contains("user_grace_days"); udays != nullptr) {
+                if (!udays->is_int64() || udays->as_int64() < 0 || udays->as_int64() > 3650) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "user_grace_days must be 0..3650");
+                }
+                co_await write_user_grace_days(pool, static_cast<int>(udays->as_int64()));
+                co_await record_audit(actor, "admin.settings.update", "user_grace_days",
+                                      json::object{{"value", udays->as_int64()}});
+                changed = true;
+            }
+            if (const auto* mode = body.if_contains("registration_mode"); mode != nullptr) {
+                if (!mode->is_string() ||
+                    (mode->as_string() != "public" && mode->as_string() != "approval")) {
+                    co_return http::make_problem(
+                        http::status::bad_request, "Invalid setting",
+                        "registration_mode must be 'public' or 'approval'");
+                }
+                co_await write_registration_mode(pool, mode->as_string());
+                co_await record_audit(actor, "admin.settings.update", "registration_mode",
+                                      json::object{{"value", mode->as_string()}});
+                changed = true;
+            }
+            if (!changed) {
+                co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                             "no recognized setting provided");
+            }
+            co_return http::make_json(http::status::ok,
+                                      settings_json(co_await read_settings(pool)));
+        });
 
     routes.add(
         http::verb::get, "/api/v1/admin/audit",

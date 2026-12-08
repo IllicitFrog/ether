@@ -50,10 +50,15 @@ export function authView(root: HTMLElement): void {
             setAuth(token, user);
             state.user = await api.me();
           } else {
-            await api.register(
+            const created = await api.register(
               (email as HTMLInputElement).value.trim(),
               (password as HTMLInputElement).value,
             );
+            if (created.approved === false) {
+              toast('Account created — waiting for admin approval before you can sign in.', 'success');
+              switchMode('login');
+              return;
+            }
             const { token, user } = await api.login(
               (email as HTMLInputElement).value.trim(),
               (password as HTMLInputElement).value,

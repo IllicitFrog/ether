@@ -47,11 +47,12 @@ std::string sha256_hex(std::string_view data) {
     return to_hex(md, len);
 }
 
-net::awaitable<user> create_user(db::pool& pool, std::string_view email,
-                                 std::string_view pass_hash) {
-    const auto res = co_await pool.query("INSERT INTO users (email, pass_hash) VALUES ($1, $2) "
-                                         "RETURNING id::text, email::text, role::text",
-                                         {std::string{email}, std::string{pass_hash}});
+net::awaitable<user> create_user(db::pool& pool, std::string_view email, std::string_view pass_hash,
+                                 bool approved) {
+    const auto res = co_await pool.query(
+        "INSERT INTO users (email, pass_hash, approved) VALUES ($1, $2, $3) "
+        "RETURNING id::text, email::text, role::text",
+        {std::string{email}, std::string{pass_hash}, approved ? "true" : "false"});
     if (res.rows.size() != 1) {
         throw std::runtime_error{"create_user: unexpected result set"};
     }
@@ -60,14 +61,17 @@ net::awaitable<user> create_user(db::pool& pool, std::string_view email,
 
 net::awaitable<std::optional<user_record>> find_user_by_email(db::pool& pool,
                                                               std::string_view email) {
-    const auto res = co_await pool.query("SELECT id::text, email::text, role::text, pass_hash "
-                                         "FROM users WHERE email = $1 AND NOT disabled",
-                                         {std::string{email}});
+    const auto res = co_await pool.query(
+        "SELECT id::text, email::text, role::text, pass_hash, approved::int::text "
+        "FROM users WHERE email = $1 AND NOT disabled AND deleted_at IS NULL",
+        {std::string{email}});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
     auto found = parse_user(res.rows[0]);
-    co_return user_record{.u = std::move(found), .pass_hash = *res.rows[0].cells.at(3)};
+    const bool approved = res.rows[0].cells.size() < 5 || res.rows[0].cells[4].value_or("1") == "1";
+    co_return user_record{
+        .u = std::move(found), .pass_hash = *res.rows[0].cells.at(3), .approved = approved};
 }
 
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,
@@ -83,7 +87,8 @@ net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_
     const auto res =
         co_await pool.query("SELECT u.id::text, u.email::text, u.role::text "
                             "FROM sessions s JOIN users u ON u.id = s.user_id "
-                            "WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled",
+                            "WHERE s.token_hash = $1 AND s.expires_at > now() "
+                            "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
                             {sha256_hex(token)});
     if (res.rows.empty()) {
         co_return std::nullopt;

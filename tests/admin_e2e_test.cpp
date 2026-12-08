@@ -164,6 +164,60 @@ TEST_CASE("admin api manages users, gc and audit log") {
                json::serialize(json::object{{"name", "Notes"}, {"kind", "board"}}))
               .result_int() == 201);
 
+    // Approval mode: new registrations wait for admin approval before login.
+    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", boss_token,
+                 json::serialize(json::object{{"registration_mode", "approval"}}))
+                .result_int() == 200);
+    const auto pending = send(
+        s.port, http::verb::post, "/api/v1/auth/register", "",
+        json::serialize(json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}));
+    REQUIRE(pending.result_int() == 201);
+    const auto pending_obj = json::parse(pending.body()).as_object();
+    CHECK(!pending_obj.at("approved").as_bool());
+    const std::string new_id = std::string{pending_obj.at("id").as_string()};
+    CHECK(send(s.port, http::verb::post, "/api/v1/auth/login", "",
+               json::serialize(
+                   json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}))
+              .result_int() == 403);
+    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/users/" + new_id, boss_token,
+                 json::serialize(json::object{{"approved", true}}))
+                .result_int() == 200);
+    const auto new_login = send(
+        s.port, http::verb::post, "/api/v1/auth/login", "",
+        json::serialize(json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}));
+    REQUIRE(new_login.result_int() == 200);
+    const std::string new_token =
+        std::string{json::parse(new_login.body()).as_object().at("token").as_string()};
+
+    // User directory lists active approved non-deleted users excluding self.
+    const auto dir = send(s.port, http::verb::get, "/api/v1/users", boss_token);
+    REQUIRE(dir.result_int() == 200);
+    CHECK(dir.body().find("new@example.com") != std::string::npos);
+    CHECK(dir.body().find("bob@example.com") == std::string::npos); // disabled
+
+    // User soft-delete revokes sessions and blocks login; restore brings them back;
+    // grace = 0 wipes the user and their spaces immediately.
+    REQUIRE(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + new_id, boss_token)
+                .result_int() == 204);
+    CHECK(send(s.port, http::verb::get, "/api/v1/me", new_token).result_int() == 401);
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/users/" + new_id + "/restore", boss_token,
+                 "{}")
+                .result_int() == 200);
+    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", boss_token,
+                 json::serialize(json::object{{"user_grace_days", 0}}))
+                .result_int() == 200);
+    REQUIRE(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + new_id, boss_token)
+                .result_int() == 204);
+    CHECK(send(s.port, http::verb::post, "/api/v1/admin/users/" + new_id + "/restore", boss_token,
+               "{}")
+              .result_int() == 404);
+
+    // Restore defaults so subsequent tests sharing the DB start in public mode.
+    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", boss_token,
+                 json::serialize(
+                     json::object{{"registration_mode", "public"}, {"user_grace_days", 30}}))
+                .result_int() == 200);
+
     // GC.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/gc", boss_token, "{}").result_int() ==
             200);

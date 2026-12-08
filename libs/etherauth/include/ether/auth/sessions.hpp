@@ -21,6 +21,7 @@ struct user {
 struct user_record {
     user u;
     std::string pass_hash;
+    bool approved{true};
 };
 
 // 32 random bytes, hex-encoded. Bearer form for the client; only the
@@ -28,8 +29,8 @@ struct user_record {
 std::string new_session_token();
 std::string sha256_hex(std::string_view data);
 
-net::awaitable<user> create_user(db::pool& pool, std::string_view email,
-                                 std::string_view pass_hash);
+net::awaitable<user> create_user(db::pool& pool, std::string_view email, std::string_view pass_hash,
+                                 bool approved = true);
 net::awaitable<std::optional<user_record>> find_user_by_email(db::pool& pool,
                                                               std::string_view email);
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,
