@@ -9,6 +9,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -20,6 +22,7 @@ struct loaded_plugin {
     std::string name; // display name
     std::string icon; // UI icon hint ("photo", "board", "book", "file", ...)
     int version{1};
+    bool enabled{true};
     std::string path; // bundle script path
 };
 
@@ -77,11 +80,14 @@ class manager {
     manager(const manager&) = delete;
     manager& operator=(const manager&) = delete;
 
-    // Scans the root; returns the bundles that failed to load with reasons.
+    // Scans the root (also used for hot-reload); returns bundles that failed.
     std::vector<std::string> load_all();
 
-    [[nodiscard]] const std::vector<loaded_plugin>& plugins() const noexcept { return loaded_; }
+    [[nodiscard]] std::vector<loaded_plugin> plugins() const;
     [[nodiscard]] bool knows_kind(const std::string& kind) const;
+    [[nodiscard]] bool has_plugin(const std::string& kind) const;
+    [[nodiscard]] bool is_enabled(const std::string& kind) const;
+    void set_enabled(const std::string& kind, bool enabled);
     [[nodiscard]] std::string kind_name(const std::string& kind) const;
 
     void on_commit(const std::string& kind, const call_context& ctx, const commit_event& event,
@@ -97,9 +103,11 @@ class manager {
   private:
     struct engine_box; // pimpl: keeps scrii headers out of this header
 
+    mutable std::shared_mutex mu_;
     std::filesystem::path root_;
     std::vector<loaded_plugin> loaded_;
-    std::map<std::string, std::unique_ptr<engine_box>> engines_;
+    std::map<std::string, std::shared_ptr<engine_box>> engines_;
+    std::set<std::string> disabled_;
 };
 
 } // namespace ether::plugin

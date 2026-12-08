@@ -317,14 +317,43 @@ manager::manager(const std::filesystem::path& root) : root_{root} {}
 
 manager::~manager() = default;
 
+std::vector<loaded_plugin> manager::plugins() const {
+    std::shared_lock lock{mu_};
+    std::vector<loaded_plugin> out = loaded_;
+    for (auto& p : out) {
+        p.enabled = !disabled_.contains(p.kind);
+    }
+    return out;
+}
+
+bool manager::has_plugin(const std::string& kind) const {
+    std::shared_lock lock{mu_};
+    return engines_.contains(kind);
+}
+
+bool manager::is_enabled(const std::string& kind) const {
+    std::shared_lock lock{mu_};
+    return kind == "files" || (engines_.contains(kind) && !disabled_.contains(kind));
+}
+
+void manager::set_enabled(const std::string& kind, bool enabled) {
+    std::unique_lock lock{mu_};
+    if (enabled) {
+        disabled_.erase(kind);
+    } else {
+        disabled_.insert(kind);
+    }
+}
+
 bool manager::knows_kind(const std::string& kind) const {
-    return kind == "files" || engines_.contains(kind);
+    return is_enabled(kind);
 }
 
 std::string manager::kind_name(const std::string& kind) const {
     if (kind == "files") {
         return "Files";
     }
+    std::shared_lock lock{mu_};
     for (const auto& plugin : loaded_) {
         if (plugin.kind == kind) {
             return plugin.name;
@@ -335,86 +364,98 @@ std::string manager::kind_name(const std::string& kind) const {
 
 std::vector<std::string> manager::load_all() {
     std::vector<std::string> failures;
-    loaded_.clear();
-    engines_.clear();
+    std::vector<loaded_plugin> next_loaded;
+    std::map<std::string, std::shared_ptr<engine_box>> next_engines;
 
     std::error_code ec;
-    if (!std::filesystem::is_directory(root_, ec)) {
-        return failures;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator{root_, ec}) {
-        if (!entry.is_directory()) {
-            continue;
-        }
-        const std::filesystem::path script = entry.path() / "plugin.scr";
-        if (!std::filesystem::is_regular_file(script, ec)) {
-            continue;
-        }
-        auto box = std::make_unique<engine_box>();
-        // Generous wall clock: host db calls inside a render count against it.
-        box->engine = std::make_unique<scrii::scrii>(
-            1, scrii::SandboxLimits{256ull * 1024 * 1024, 5'000'000, 60'000});
-        box->engine->insert("image_meta", scrii::Var{var::function{&service_image_meta}},
-                            "image_meta(bytes): decode exif/dimensions");
-        box->engine->insert("db_put", scrii::Var{var::function{&service_db_put}},
-                            "db_put(type, data, opts?): store plugin record");
-        box->engine->insert("db_query", scrii::Var{var::function{&service_db_query}},
-                            "db_query(type, opts?): query plugin records");
-        box->engine->insert("db_delete", scrii::Var{var::function{&service_db_delete}},
-                            "db_delete(id): delete plugin record");
-        box->engine->insert("text_diff", scrii::Var{var::function{&service_text_diff}},
-                            "text_diff(old, new): line-level diff");
+    if (std::filesystem::is_directory(root_, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator{root_, ec}) {
+            if (!entry.is_directory()) {
+                continue;
+            }
+            const std::filesystem::path script = entry.path() / "plugin.scr";
+            if (!std::filesystem::is_regular_file(script, ec)) {
+                continue;
+            }
+            auto box = std::make_shared<engine_box>();
+            // Generous wall clock: host db calls inside a render count against it.
+            box->engine = std::make_unique<scrii::scrii>(
+                1, scrii::SandboxLimits{256ull * 1024 * 1024, 5'000'000, 60'000});
+            box->engine->insert("image_meta", scrii::Var{var::function{&service_image_meta}},
+                                "image_meta(bytes): decode exif/dimensions");
+            box->engine->insert("db_put", scrii::Var{var::function{&service_db_put}},
+                                "db_put(type, data, opts?): store plugin record");
+            box->engine->insert("db_query", scrii::Var{var::function{&service_db_query}},
+                                "db_query(type, opts?): query plugin records");
+            box->engine->insert("db_delete", scrii::Var{var::function{&service_db_delete}},
+                                "db_delete(id): delete plugin record");
+            box->engine->insert("text_diff", scrii::Var{var::function{&service_text_diff}},
+                                "text_diff(old, new): line-level diff");
 
-        const auto run = box->engine->exec_file(script);
-        if (!run.ok()) {
-            failures.push_back(script.string() + ": " + run.status_name() + ": " + run.msg());
-            continue;
-        }
-        loaded_plugin meta;
-        meta.path = script.string();
-        try {
-            scrii::Var manifest = box->engine->at("plugin");
-            if (manifest.type_of() != scrii::var_type::OBJECT) {
-                throw std::runtime_error{"missing top-level `plugin` object"};
+            const auto run = box->engine->exec_file(script);
+            if (!run.ok()) {
+                failures.push_back(script.string() + ": " + run.status_name() + ": " + run.msg());
+                continue;
             }
-            const var::table fields = manifest.get<var::table>();
-            meta.kind = string_field(fields, "kind");
-            meta.name = string_field(fields, "name");
-            meta.icon = string_field(fields, "icon");
-            if (meta.icon.empty()) {
-                meta.icon = "file";
+            loaded_plugin meta;
+            meta.path = script.string();
+            try {
+                scrii::Var manifest = box->engine->at("plugin");
+                if (manifest.type_of() != scrii::var_type::OBJECT) {
+                    throw std::runtime_error{"missing top-level `plugin` object"};
+                }
+                const var::table fields = manifest.get<var::table>();
+                meta.kind = string_field(fields, "kind");
+                meta.name = string_field(fields, "name");
+                meta.icon = string_field(fields, "icon");
+                if (meta.icon.empty()) {
+                    meta.icon = "file";
+                }
+                meta.version = int_field(fields, "version", 1);
+            } catch (const std::exception& err) {
+                failures.push_back(script.string() + ": " + err.what());
+                continue;
             }
-            meta.version = int_field(fields, "version", 1);
-        } catch (const std::exception& err) {
-            failures.push_back(script.string() + ": " + err.what());
-            continue;
+            if (meta.kind.empty() || meta.kind == "files") {
+                failures.push_back(script.string() + ": kind must be set and not 'files'");
+                continue;
+            }
+            if (meta.name.empty()) {
+                meta.name = meta.kind;
+            }
+            spdlog::info("plugin loaded: kind={} name={} ({})", meta.kind, meta.name, meta.path);
+            next_engines[meta.kind] = std::move(box);
+            next_loaded.push_back(std::move(meta));
         }
-        if (meta.kind.empty() || meta.kind == "files") {
-            failures.push_back(script.string() + ": kind must be set and not 'files'");
-            continue;
-        }
-        if (meta.name.empty()) {
-            meta.name = meta.kind;
-        }
-        spdlog::info("plugin loaded: kind={} name={} ({})", meta.kind, meta.name, meta.path);
-        engines_[meta.kind] = std::move(box);
-        loaded_.push_back(std::move(meta));
     }
-    std::sort(loaded_.begin(), loaded_.end(),
+    std::sort(next_loaded.begin(), next_loaded.end(),
               [](const loaded_plugin& a, const loaded_plugin& b) { return a.kind < b.kind; });
+    {
+        std::unique_lock lock{mu_};
+        loaded_ = std::move(next_loaded);
+        engines_ = std::move(next_engines);
+    }
     return failures;
 }
 
 void manager::on_commit(const std::string& kind, const call_context& ctx, const commit_event& event,
                         const host_callbacks& host) {
-    const auto it = engines_.find(kind);
-    if (it == engines_.end()) {
-        return;
+    std::shared_ptr<engine_box> box;
+    {
+        std::shared_lock lock{mu_};
+        if (disabled_.contains(kind)) {
+            return;
+        }
+        const auto it = engines_.find(kind);
+        if (it == engines_.end()) {
+            return;
+        }
+        box = it->second;
     }
-    std::scoped_lock lock{it->second->mu};
+    std::scoped_lock lock{box->mu};
     host_guard guard{&host};
     try {
-        scrii::Var hook = it->second->engine->at("on_commit");
+        scrii::Var hook = box->engine->at("on_commit");
         if (hook.type_of() != scrii::var_type::FUNCTION) {
             return;
         }
@@ -434,14 +475,22 @@ void manager::on_commit(const std::string& kind, const call_context& ctx, const 
 
 json::value manager::render(const std::string& kind, const call_context& ctx,
                             const host_callbacks& host) {
-    const auto it = engines_.find(kind);
-    if (it == engines_.end()) {
-        return json::object{{"type", "empty"}, {"title", "Plugin not loaded"}};
+    std::shared_ptr<engine_box> box;
+    {
+        std::shared_lock lock{mu_};
+        if (disabled_.contains(kind)) {
+            return json::object{{"type", "empty"}, {"title", "Plugin disabled"}};
+        }
+        const auto it = engines_.find(kind);
+        if (it == engines_.end()) {
+            return json::object{{"type", "empty"}, {"title", "Plugin not loaded"}};
+        }
+        box = it->second;
     }
-    std::scoped_lock lock{it->second->mu};
+    std::scoped_lock lock{box->mu};
     host_guard guard{&host};
     try {
-        scrii::Var hook = it->second->engine->at("render");
+        scrii::Var hook = box->engine->at("render");
         if (hook.type_of() != scrii::var_type::FUNCTION) {
             return json::object{{"type", "empty"}, {"title", "Plugin has no render() hook"}};
         }
@@ -458,14 +507,23 @@ action_result manager::on_action(const std::string& kind, const call_context& ct
                                  const host_callbacks& host) {
     action_result out;
     out.state = ctx.state;
-    const auto it = engines_.find(kind);
-    if (it == engines_.end()) {
-        return out;
+    std::shared_ptr<engine_box> box;
+    {
+        std::shared_lock lock{mu_};
+        if (disabled_.contains(kind)) {
+            out.toast = "Plugin is disabled";
+            return out;
+        }
+        const auto it = engines_.find(kind);
+        if (it == engines_.end()) {
+            return out;
+        }
+        box = it->second;
     }
-    std::scoped_lock lock{it->second->mu};
+    std::scoped_lock lock{box->mu};
     host_guard guard{&host};
     try {
-        scrii::Var hook = it->second->engine->at("on_action");
+        scrii::Var hook = box->engine->at("on_action");
         if (hook.type_of() != scrii::var_type::FUNCTION) {
             return out;
         }

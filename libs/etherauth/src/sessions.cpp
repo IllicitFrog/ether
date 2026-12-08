@@ -60,9 +60,9 @@ net::awaitable<user> create_user(db::pool& pool, std::string_view email,
 
 net::awaitable<std::optional<user_record>> find_user_by_email(db::pool& pool,
                                                               std::string_view email) {
-    const auto res = co_await pool.query(
-        "SELECT id::text, email::text, role::text, pass_hash FROM users WHERE email = $1",
-        {std::string{email}});
+    const auto res = co_await pool.query("SELECT id::text, email::text, role::text, pass_hash "
+                                         "FROM users WHERE email = $1 AND NOT disabled",
+                                         {std::string{email}});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
@@ -80,10 +80,11 @@ net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_
 }
 
 net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_view token) {
-    const auto res = co_await pool.query("SELECT u.id::text, u.email::text, u.role::text "
-                                         "FROM sessions s JOIN users u ON u.id = s.user_id "
-                                         "WHERE s.token_hash = $1 AND s.expires_at > now()",
-                                         {sha256_hex(token)});
+    const auto res =
+        co_await pool.query("SELECT u.id::text, u.email::text, u.role::text "
+                            "FROM sessions s JOIN users u ON u.id = s.user_id "
+                            "WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled",
+                            {sha256_hex(token)});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
