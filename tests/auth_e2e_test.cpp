@@ -153,7 +153,8 @@ struct server_stack {
         tls.use_certificate(net::const_buffer{kCert.data(), kCert.size()}, ssl::context::pem);
         tls.use_private_key(net::const_buffer{kKey.data(), kKey.size()}, ssl::context::pem);
 
-        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
+        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
+                                {.login_per_min = 3, .register_per_min = 3});
         etherd::wire_ops_routes(ops, pool, metrics);
 
         api_server = std::make_unique<ether::http::server>(
@@ -286,6 +287,40 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(tls_request(api_host, stack.api_port(),
                                    authorized(http::verb::get, "/api/v1/me", token)),
                        401);
+    }
+
+    SECTION("login brute force is throttled per email") {
+        const json::object credentials{{"email", "brute@example.com"},
+                                       {"password", "correct horse battery"}};
+        REQUIRE(tls_request(api_host, stack.api_port(),
+                            make_request(http::verb::post, "/api/v1/auth/register",
+                                         json::serialize(credentials)))
+                    .result_int() == 201);
+
+        const auto attempt = [&](const std::string& password) {
+            return tls_request(
+                api_host, stack.api_port(),
+                make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", "brute@example.com"},
+                                                          {"password", password}})));
+        };
+        // Budget is 3/min: three failures consume it, the fourth is a 429
+        // even with the correct password.
+        expect_problem(attempt("wrong pass one"), 401);
+        expect_problem(attempt("wrong pass two"), 401);
+        expect_problem(attempt("wrong pass three"), 401);
+        expect_problem(attempt("correct horse battery"), 429);
+
+        // Buckets are per email: a different account is unaffected.
+        const json::object other{{"email", "free@example.com"}, {"password", "other pass 12"}};
+        REQUIRE(tls_request(
+                    api_host, stack.api_port(),
+                    make_request(http::verb::post, "/api/v1/auth/register", json::serialize(other)))
+                    .result_int() == 201);
+        REQUIRE(tls_request(
+                    api_host, stack.api_port(),
+                    make_request(http::verb::post, "/api/v1/auth/login", json::serialize(other)))
+                    .result_int() == 200);
     }
 
     SECTION("the API listener serves no ops endpoints") {

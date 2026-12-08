@@ -72,6 +72,10 @@ add_subdirectory(libs/etherstore)
 add_subdirectory(libs/ethersync)
 add_subdirectory(apps/etherd)
 add_subdirectory(apps/etherctl)
+add_subdirectory(apps/etherbench)
+
+# Opt-in libFuzzer harness (clang only); see tests/CMakeLists.txt.
+option(ETHER_ENABLE_FUZZING "Build the libFuzzer target (requires clang)" OFF)
 
 find_package(
   Qt6

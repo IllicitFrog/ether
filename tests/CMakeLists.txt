@@ -29,5 +29,39 @@ target_include_directories(ether_tests PRIVATE ${PROJECT_SOURCE_DIR}/external/st
 target_compile_definitions(ether_tests PRIVATE ETHER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 ether_enable_warnings(ether_tests)
 
+# ---- fuzz harness ---------------------------------------------------------------
+# Corpus replay driver (portable: runs in ctest) + optional libFuzzer target
+# when the compiler supports it (clang). No fuzzing dependency is pinned; the
+# flag set is only applied when the probe below succeeds.
+add_executable(ether_fuzz fuzz/fuzz_parsers.cpp)
+target_link_libraries(ether_fuzz PRIVATE ether::content ether::http ether::image)
+ether_enable_warnings(ether_fuzz)
+
+file(GLOB ETHER_FUZZ_CORPUS ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/*)
+add_test(
+  NAME "fuzz corpus replay"
+  COMMAND ether_fuzz ${ETHER_FUZZ_CORPUS})
+
+include(CheckCXXSourceCompiles)
+# Declared in the top-level CMakeLists so it shows up in cmake-gui:
+#   cmake --preset debug -DETHER_ENABLE_FUZZING=ON
+# check_cxx_source_compiles cannot probe the flag (CMake injects main(),
+# which collides with libFuzzer's), so clang is required explicitly.
+if(ETHER_ENABLE_FUZZING)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "ETHER_ENABLE_FUZZING requires clang (libFuzzer runtime)")
+  endif()
+  add_executable(ether_fuzz_libfuzzer fuzz/fuzz_parsers.cpp)
+  target_compile_definitions(ether_fuzz_libfuzzer PRIVATE ETHER_FUZZ)
+  target_compile_options(ether_fuzz_libfuzzer PRIVATE -fsanitize=fuzzer)
+  target_link_options(ether_fuzz_libfuzzer PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(ether_fuzz_libfuzzer PRIVATE ether::content ether::http ether::image)
+  # Short bounded run keeps CI honest without a fuzzing budget.
+  add_test(
+    NAME "fuzz libfuzzer 5s smoke"
+    COMMAND ether_fuzz_libfuzzer -max_total_time=5 -rss_limit_mb=2048
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus)
+endif()
+
 include(Catch)
 catch_discover_tests(ether_tests)
