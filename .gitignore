@@ -10,3 +10,4 @@ node_modules/
 dist/
 run/
 apps/web/package-lock.json
+run/
