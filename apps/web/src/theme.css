@@ -1591,3 +1591,42 @@ button {
   overflow-x: auto;
 }
 
+.shared-item {
+  cursor: pointer;
+}
+
+.shared-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shared-leave {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9e8a7c;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.shared-leave .icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.shared-leave:hover {
+  background: #fde3e3;
+  color: #991b1b;
+  opacity: 1;
+}
+

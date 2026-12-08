@@ -5,7 +5,7 @@ import { api, getToken, saveBlob, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { emit, state, type UserInfo } from '../state';
-import { promptDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
 export interface Nav {
@@ -48,25 +48,77 @@ export function appShell(
     );
   }
 
-  const sharedList = h('div', { class: 'spaces' });
-  if (shared.length > 0) {
-    for (const entry of shared.slice(0, 8)) {
-      sharedList.append(
-        h(
-          'button',
-          {
-            class: 'space-item',
-            title: `shared by ${entry.owner_email}`,
-            onClick: () =>
-              go(entry.node_id ? `#/s/${entry.space_id}/n/${entry.node_id}` : `#/s/${entry.space_id}`),
-          },
-          icon(entry.node_id ? 'folder' : 'ether'),
-          h('span', null, entry.node_id ? entry.node_name : entry.space_name),
-        ),
-      );
+  const directShares = shared.filter((e) => !e.group_name);
+  const groupShares = new Map<string, SharedEntry[]>();
+  for (const entry of shared) {
+    if (!entry.group_name) continue;
+    const list = groupShares.get(entry.group_name) ?? [];
+    list.push(entry);
+    groupShares.set(entry.group_name, list);
+  }
+
+  const sharedRow = (entry: SharedEntry, removable: boolean) => {
+    const label = entry.node_id ? entry.node_name : entry.space_name;
+    let leave: HTMLElement | null = null;
+    if (removable) {
+      leave = h('button', {
+        type: 'button',
+        class: 'shared-leave',
+        title: 'Remove from Shared with me',
+        'aria-label': `Remove ${label} from Shared with me`,
+      }, icon('close'));
+      leave.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const ok = await confirmDialog(
+          'Remove shared item',
+          `You will lose access to “${label}” unless ${entry.owner_email} shares it again.`,
+          'Remove',
+        );
+        if (!ok) return;
+        try {
+          await api.revokeGrant(entry.grant_id);
+          toast(`Removed “${label}”`, 'success');
+          if (nav.spaceId === entry.space_id) go('#/');
+          emit('spaces-changed');
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
     }
-  } else {
-    sharedList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
+    return h(
+      'div',
+      {
+        class: `space-item shared-item${entry.space_id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
+        role: 'button',
+        tabindex: '0',
+        title: `shared by ${entry.owner_email}`,
+        onClick: () =>
+          go(entry.node_id ? `#/s/${entry.space_id}/n/${entry.node_id}` : `#/s/${entry.space_id}`),
+      },
+      icon(entry.node_id ? 'folder' : 'ether'),
+      h('span', { class: 'shared-name' }, label),
+      leave,
+    );
+  };
+
+  const sharedSections: HTMLElement[] = [];
+  if (directShares.length > 0 || groupShares.size === 0) {
+    const directList = h('div', { class: 'spaces' });
+    if (directShares.length > 0) {
+      for (const entry of directShares.slice(0, 8)) {
+        directList.append(sharedRow(entry, true));
+      }
+    } else {
+      directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
+    }
+    sharedSections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
+  }
+  for (const [groupName, entries] of groupShares) {
+    const list = h('div', { class: 'spaces' });
+    for (const entry of entries.slice(0, 8)) {
+      list.append(sharedRow(entry, false));
+    }
+    sharedSections.push(h('div', { class: 'side-label' }, groupName), list);
   }
 
   const newSpace = h('button', {
@@ -139,8 +191,7 @@ export function appShell(
               }, icon('lock'), 'Admin')]
             : []),
         ),
-        h('div', { class: 'side-label' }, 'Shared with me'),
-        sharedList,
+        ...sharedSections,
         h(
           'div',
           { class: 'side-foot' },

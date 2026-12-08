@@ -84,7 +84,8 @@ json::value grant_json(const grant_info& grant) {
 }
 
 json::value shared_json(const shared_entry& entry) {
-    json::object out{{"space_id", entry.space_id},
+    json::object out{{"grant_id", entry.grant_id},
+                     {"space_id", entry.space_id},
                      {"space_name", entry.space_name},
                      {"space_kind", entry.space_kind},
                      {"node_name", entry.node_name},
@@ -92,6 +93,8 @@ json::value shared_json(const shared_entry& entry) {
                      {"size", entry.size},
                      {"role", entry.role},
                      {"owner_email", entry.owner_email}};
+    out["group_name"] =
+        entry.group_name.has_value() ? json::value{*entry.group_name} : json::value{};
     out["node_id"] = entry.node_id.has_value() ? json::value{*entry.node_id} : json::value{};
     return out;
 }

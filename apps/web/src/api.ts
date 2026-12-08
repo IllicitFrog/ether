@@ -173,6 +173,8 @@ function share(value: unknown): ShareInfo {
 }
 
 export interface SharedEntry {
+  grant_id: string;
+  group_name: string | null;
   space_id: string;
   space_name: string;
   node_id: string | null;
@@ -205,6 +207,8 @@ export interface GroupInfo {
 function sharedEntry(value: unknown): SharedEntry {
   const o = asObj(value);
   return {
+    grant_id: String(o.grant_id ?? ''),
+    group_name: o.group_name == null || o.group_name === '' ? null : String(o.group_name),
     space_id: String(o.space_id ?? ''),
     space_name: String(o.space_name ?? ''),
     node_id: o.node_id == null || o.node_id === '' ? null : String(o.node_id),

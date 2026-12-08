@@ -4,6 +4,7 @@ import { api, type GrantInfo, type GroupInfo } from '../api';
 import { clear, h } from '../dom';
 import { fmtWhen } from '../format';
 import { icon } from '../icons';
+import { emit, state } from '../state';
 import { promptDialog } from './dialog';
 import { toast } from './toast';
 
@@ -173,22 +174,30 @@ export async function sharingView(root: HTMLElement): Promise<void> {
                 h('button', { class: 'btn soft', type: 'submit' }, icon('plus'), 'Add')))));
         }
         for (const member of members) {
+          const isSelf = member.user_id === state.user?.id;
+          const canRemove = group.owned || isSelf;
           membersBox.append(h('div', { class: 'share-row' },
             icon('ether'),
             h('span', { class: 'share-meta' }, member.email),
-            h('button', {
+            canRemove ? h('button', {
               class: 'icon-btn danger',
-              title: 'Remove',
+              title: isSelf && !group.owned ? 'Leave group' : 'Remove',
               onClick: async () => {
                 try {
                   await api.removeGroupMember(group.id, member.user_id);
-                  await loadMembers();
-                  toast('Member removed');
+                  if (isSelf && !group.owned) {
+                    toast(`Left “${group.name}”`);
+                    await renderGroups();
+                    emit('spaces-changed');
+                  } else {
+                    await loadMembers();
+                    toast('Member removed');
+                  }
                 } catch (err) {
                   toast((err as Error).message, 'error');
                 }
               },
-            }, icon('close'))));
+            }, icon('close')) : null));
         }
         if (members.length === 0 && !group.owned) {
           membersBox.append(h('div', { class: 'share-row' }, 'No members'));

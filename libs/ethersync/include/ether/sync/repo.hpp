@@ -252,6 +252,8 @@ struct grant_info {
 };
 
 struct shared_entry {
+    std::string grant_id;
+    std::optional<std::string> group_name; // nullopt = direct user share
     std::string space_id;
     std::string space_name;
     std::string space_kind{"files"};

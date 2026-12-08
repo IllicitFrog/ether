@@ -545,5 +545,24 @@ TEST_CASE("grants let groups and friends share spaces") {
         const auto trash =
             request(s.port, authorized(http::verb::delete_, "/api/v1/nodes/" + folder_id, carol));
         CHECK(trash.result_int() == 403);
+
+        // Grantee can remove themselves from Shared with me; third parties cannot.
+        const auto shared =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", carol));
+        REQUIRE(shared.result_int() == 200);
+        const auto entries = json::parse(shared.body()).as_array();
+        REQUIRE(entries.size() == 1);
+        const std::string grant_id =
+            std::string{entries.at(0).as_object().at("grant_id").as_string()};
+        CHECK(!grant_id.empty());
+        CHECK(request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + grant_id, bob))
+                  .result_int() == 403);
+        CHECK(request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + grant_id, carol))
+                  .result_int() == 204);
+        CHECK(json::parse(
+                  request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", carol))
+                      .body())
+                  .as_array()
+                  .empty());
     }
 }

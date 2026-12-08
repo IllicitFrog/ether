@@ -1216,29 +1216,41 @@ net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const 
 }
 
 net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::string_view id) {
-    auto rows = co_await pool.query("SELECT space_id::text FROM grants WHERE id = $1::uuid",
-                                    {std::string{id}});
+    auto rows = co_await pool.query(
+        "SELECT space_id::text, principal_type, principal_id::text FROM grants WHERE id = $1::uuid",
+        {std::string{id}});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Grant not found"};
     }
-    co_await require_space_owner(pool, actor, *rows.rows[0].cells[0]);
-    co_await pool.query("DELETE FROM grants WHERE id = $1::uuid", {std::string{id}});
-    co_return;
+    const std::string space_id = *rows.rows[0].cells[0];
+    const std::string ptype = *rows.rows[0].cells[1];
+    const std::string pid = *rows.rows[0].cells[2];
+
+    // Space owner revokes any grant; a direct grantee can remove themselves.
+    // Group shares are left by removing yourself from the group.
+    if ((co_await role_on_space(pool, actor, space_id)) >= access_role::owner ||
+        (ptype == "user" && pid == actor.id)) {
+        co_await pool.query("DELETE FROM grants WHERE id = $1::uuid", {std::string{id}});
+        co_return;
+    }
+    throw http::http_error{http::status::forbidden, "Forbidden", "not your grant"};
 }
 
 net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, g.node_id::text, COALESCE(n.name, ''), "
         "COALESCE(n.is_dir::int, 1)::int, COALESCE((SELECT size FROM versions WHERE id = "
-        "n.current_version_id), 0)::text, g.role, u.email, s.kind "
+        "n.current_version_id), 0)::text, g.role, u.email, s.kind, g.id::text, gr.name "
         "FROM grants g "
         "JOIN spaces s ON s.id = g.space_id "
         "JOIN users u ON u.id = s.owner_id "
         "LEFT JOIN nodes n ON n.id = g.node_id AND n.deleted_at IS NULL "
-        "WHERE s.deleted_at IS NULL AND (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
-        "   OR (g.principal_type = 'group' AND g.principal_id IN"
-        "       (SELECT group_id FROM group_members WHERE user_id = $1::uuid)) "
-        "ORDER BY s.name, 4",
+        "LEFT JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
+        "WHERE s.deleted_at IS NULL AND ("
+        "  (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
+        "  OR (g.principal_type = 'group' AND g.principal_id IN"
+        "      (SELECT group_id FROM group_members WHERE user_id = $1::uuid))"
+        ") ORDER BY gr.name NULLS FIRST, s.name, 4",
         {actor.id});
     std::vector<shared_entry> out;
     for (const auto& row : rows.rows) {
@@ -1252,6 +1264,8 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         entry.role = *row.cells[6];
         entry.owner_email = *row.cells[7];
         entry.space_kind = row.cells.size() > 8 ? row.cells[8].value_or("files") : "files";
+        entry.grant_id = row.cells.size() > 9 ? row.cells[9].value_or("") : "";
+        entry.group_name = row.cells.size() > 10 ? row.cells[10] : std::nullopt;
         out.push_back(entry);
     }
     co_return out;
