@@ -7,7 +7,8 @@ endif()
 add_library(ether_sync STATIC
   src/notifier.cpp
   src/repo.cpp
-  src/routes.cpp)
+  src/routes.cpp
+  src/scraper.cpp)
 add_library(ether::sync ALIAS ether_sync)
 
 target_include_directories(ether_sync PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

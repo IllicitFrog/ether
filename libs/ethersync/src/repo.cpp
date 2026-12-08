@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include <argon2.h>
+#include <boost/json.hpp>
 #include <ether/auth/password.hpp>
 #include <ether/http/problem.hpp>
 
@@ -17,6 +18,7 @@ namespace http = ether::http;
 namespace auth = ether::auth;
 namespace db = ether::db;
 namespace store = ether::store;
+namespace json = boost::json;
 
 namespace {
 
@@ -105,7 +107,7 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
     validate_name(name);
     if (!known_space_kind(kind)) {
         throw http::http_error{http::status::bad_request, "Unknown space kind",
-                               "kind must be one of: files, gallery, board, calendar"};
+                               "kind must be one of: files, gallery, board, calendar, recipe"};
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -1517,7 +1519,8 @@ net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::
 // ---- native space kinds -------------------------------------------------------
 
 bool known_space_kind(std::string_view kind) {
-    return kind == "files" || kind == "gallery" || kind == "board" || kind == "calendar";
+    return kind == "files" || kind == "gallery" || kind == "board" || kind == "calendar" ||
+           kind == "recipe";
 }
 
 namespace {
@@ -1962,6 +1965,307 @@ net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std
         "width = EXCLUDED.width, height = EXCLUDED.height, updated_at = now()",
         {std::string{nid}, std::string{sid}, meta.taken_at, opt_num(meta.lat), opt_num(meta.lon),
          meta.make, meta.model, std::to_string(meta.width), std::to_string(meta.height)});
+    co_return;
+}
+
+// ---- recipe book spaces ---------------------------------------------------------
+
+namespace {
+
+std::vector<std::string> split_tags(const std::string& joined) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= joined.size()) {
+        const std::size_t comma = joined.find(',', start);
+        const std::string tag =
+            joined.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!tag.empty()) {
+            out.push_back(tag);
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return out;
+}
+
+recipe parse_recipe(const db::row& row, bool can_delete) {
+    recipe r;
+    r.id = *row.cells[0];
+    r.book_id = row.cells[1].has_value() ? std::optional<std::string>{*row.cells[1]} : std::nullopt;
+    r.title = *row.cells[2];
+    r.description = *row.cells[3];
+    const auto json_list = [](const std::string& text) {
+        std::vector<std::string> out;
+        boost::system::error_code ec;
+        const auto parsed = json::parse(text, ec);
+        if (!ec && parsed.is_array()) {
+            for (const auto& item : parsed.as_array()) {
+                if (item.is_string()) {
+                    out.push_back(std::string{item.as_string()});
+                }
+            }
+        }
+        return out;
+    };
+    r.ingredients = json_list(*row.cells[4]);
+    r.steps = json_list(*row.cells[5]);
+    for (const auto& tag : split_tags(*row.cells[6])) {
+        r.tags.push_back(tag);
+    }
+    r.servings = *row.cells[7];
+    if (row.cells[8].has_value() && !row.cells[8]->empty()) {
+        r.prep_minutes = std::stoi(*row.cells[8]);
+    }
+    if (row.cells[9].has_value() && !row.cells[9]->empty()) {
+        r.cook_minutes = std::stoi(*row.cells[9]);
+    }
+    r.source_url = *row.cells[10];
+    r.image_url = *row.cells[11];
+    r.author_email = *row.cells[12];
+    r.created_at = *row.cells[13];
+    r.can_delete = can_delete;
+    return r;
+}
+
+constexpr auto kRecipeSelect =
+    "SELECT id::text, book_id::text, title, description, ingredients::text, steps::text, "
+    "array_to_string(tags, ','), servings, prep_minutes::text, cook_minutes::text, source_url, "
+    "image_url, author_email, created_at::text FROM recipes ";
+
+constexpr std::size_t kMaxIngredients = 100;
+constexpr std::size_t kMaxSteps = 100;
+constexpr std::size_t kMaxTags = 20;
+
+// Tags double as a postgres array literal parameter, so the charset is closed.
+bool valid_tag(std::string_view tag) {
+    return !tag.empty() && tag.size() <= 30 &&
+           tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 -") ==
+               std::string_view::npos;
+}
+
+std::string tags_array_literal(const std::vector<std::string>& tags) {
+    std::string out = "{";
+    for (std::size_t i = 0; i < tags.size(); i++) {
+        if (i > 0) {
+            out += ",";
+        }
+        out += tags[i];
+    }
+    return out + "}";
+}
+
+const recipe_input& validate_recipe(const recipe_input& input) {
+    if (input.title.empty() || input.title.size() > 200) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe",
+                               "title must be 1..200 characters"};
+    }
+    if (input.description.size() > 8 * 1024) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe",
+                               "description must be at most 8192 characters"};
+    }
+    if (input.ingredients.size() > kMaxIngredients) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe",
+                               "at most 100 ingredients"};
+    }
+    for (const auto& ingredient : input.ingredients) {
+        if (ingredient.size() > 500) {
+            throw http::http_error{http::status::bad_request, "Invalid recipe",
+                                   "ingredient lines must be at most 500 characters"};
+        }
+    }
+    if (input.steps.size() > kMaxSteps) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe", "at most 100 steps"};
+    }
+    for (const auto& step : input.steps) {
+        if (step.size() > 4000) {
+            throw http::http_error{http::status::bad_request, "Invalid recipe",
+                                   "step lines must be at most 4000 characters"};
+        }
+    }
+    if (input.tags.size() > kMaxTags) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe", "at most 20 tags"};
+    }
+    for (const auto& tag : input.tags) {
+        if (!valid_tag(tag)) {
+            throw http::http_error{
+                http::status::bad_request, "Invalid tag",
+                "tags are 1..30 characters of lowercase letters, digits, spaces and hyphens"};
+        }
+    }
+    if (input.servings.size() > 50) {
+        throw http::http_error{http::status::bad_request, "Invalid recipe",
+                               "servings must be at most 50 characters"};
+    }
+    for (const std::string_view url :
+         {std::string_view{input.source_url}, std::string_view{input.image_url}}) {
+        if (url.size() > 2000 || (!url.empty() && url.substr(0, 4) != "http")) {
+            throw http::http_error{http::status::bad_request, "Invalid recipe",
+                                   "source and image URLs must be http(s) and under 2000 chars"};
+        }
+    }
+    return input;
+}
+
+json::value string_list(const std::vector<std::string>& items) {
+    json::array out;
+    for (const auto& item : items) {
+        out.push_back(json::value{item});
+    }
+    return out;
+}
+
+} // namespace
+
+net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::user& actor,
+                                                 std::string_view sid, std::string_view q,
+                                                 std::string_view tag, std::string_view book) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    const bool can_delete_any = role >= access_role::owner || actor.role == "admin";
+    std::string book_filter{book};
+    if (book_filter.empty()) {
+        book_filter = "all";
+    }
+    auto rows = co_await pool.query(
+        std::string{kRecipeSelect} +
+            "WHERE space_id = $1::uuid "
+            "AND ($2 = '' OR title ILIKE '%' || $2 || '%' OR description ILIKE '%' || $2 || '%') "
+            "AND ($3 = '' OR $3 = ANY(tags)) "
+            "AND ($4 = 'all' OR ($4 = 'none' AND book_id IS NULL) OR book_id::text = $4) "
+            "ORDER BY created_at DESC LIMIT 500",
+        {[&] {
+            std::vector<std::optional<std::string>> params;
+            params.reserve(4);
+            params.emplace_back(std::string{sid});
+            params.emplace_back(std::string{q});
+            params.emplace_back(std::string{tag});
+            params.emplace_back(std::move(book_filter));
+            return params;
+        }()});
+    std::vector<recipe> out;
+    for (const auto& row : rows.rows) {
+        auto r = parse_recipe(row, can_delete_any);
+        r.can_delete = can_delete_any || r.author_email == actor.email;
+        out.push_back(std::move(r));
+    }
+    co_return out;
+}
+
+net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     const recipe_input& input) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    validate_recipe(input);
+    if (input.book_id.has_value()) {
+        auto book = co_await pool.query(
+            "SELECT 1 FROM recipe_books WHERE id = $1::uuid AND space_id = $2::uuid",
+            {*input.book_id, std::string{sid}});
+        if (book.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid recipe",
+                                   "book_id must be a book in this space"};
+        }
+    }
+    auto rows = co_await pool.query(
+        "INSERT INTO recipes (space_id, book_id, title, description, ingredients, steps, tags, "
+        "servings, prep_minutes, cook_minutes, source_url, image_url, author_email) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6::jsonb, $7::text[], $8, $9, $10, $11, "
+        "$12, $13) RETURNING id::text, book_id::text, title, description, ingredients::text, "
+        "steps::text, array_to_string(tags, ','), servings, prep_minutes::text, "
+        "cook_minutes::text, "
+        "source_url, image_url, author_email, created_at::text",
+        {[&] {
+            std::vector<std::optional<std::string>> params;
+            params.reserve(13);
+            params.emplace_back(std::string{sid});
+            params.emplace_back(input.book_id);
+            params.emplace_back(input.title);
+            params.emplace_back(input.description);
+            params.emplace_back(json::serialize(string_list(input.ingredients)));
+            params.emplace_back(json::serialize(string_list(input.steps)));
+            params.emplace_back(tags_array_literal(input.tags));
+            params.emplace_back(input.servings);
+            params.emplace_back(
+                input.prep_minutes.has_value()
+                    ? std::optional<std::string>{std::to_string(*input.prep_minutes)}
+                    : std::nullopt);
+            params.emplace_back(
+                input.cook_minutes.has_value()
+                    ? std::optional<std::string>{std::to_string(*input.cook_minutes)}
+                    : std::nullopt);
+            params.emplace_back(input.source_url);
+            params.emplace_back(input.image_url);
+            params.emplace_back(actor.email);
+            return params;
+        }()});
+    co_return parse_recipe(rows.rows[0], true);
+}
+
+net::awaitable<void> delete_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                   std::string_view rid) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        "DELETE FROM recipes WHERE id = $1::uuid AND space_id = $2::uuid "
+        "AND ($3 OR author_email = $4 OR $5) RETURNING 1",
+        {std::string{rid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
+         actor.email, actor.role == "admin" ? "true" : "false"});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Recipe not found"};
+    }
+    co_return;
+}
+
+net::awaitable<std::vector<recipe_book>> list_recipe_books(db::pool& pool, const auth::user& actor,
+                                                           std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows =
+        co_await pool.query("SELECT b.id::text, b.name, "
+                            "(SELECT count(*) FROM recipes r WHERE r.book_id = b.id)::text "
+                            "FROM recipe_books b WHERE b.space_id = $1::uuid ORDER BY b.name",
+                            {std::string{sid}});
+    std::vector<recipe_book> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(recipe_book{
+            .id = *row.cells[0], .name = *row.cells[1], .recipes = std::stoll(*row.cells[2])});
+    }
+    co_return out;
+}
+
+net::awaitable<recipe_book> create_recipe_book(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view name) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    validate_name(name);
+    auto rows =
+        co_await pool.query("INSERT INTO recipe_books (space_id, name) VALUES ($1::uuid, $2) "
+                            "RETURNING id::text, name, '0'::text",
+                            {std::string{sid}, std::string{name}});
+    const auto& r = rows.rows[0].cells;
+    co_return recipe_book{.id = *r[0], .name = *r[1], .recipes = 0};
+}
+
+net::awaitable<void> delete_recipe_book(db::pool& pool, const auth::user& actor,
+                                        std::string_view sid, std::string_view bid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    // Deleting a book leaves its recipes filed as "none" (book_id SET NULL).
+    auto rows = co_await pool.query(
+        "DELETE FROM recipe_books WHERE id = $1::uuid AND space_id = $2::uuid RETURNING 1",
+        {std::string{bid}, std::string{sid}});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Book not found"};
+    }
     co_return;
 }
 

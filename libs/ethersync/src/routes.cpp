@@ -1,5 +1,6 @@
 #include "ether/sync/routes.hpp"
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <ether/http/problem.hpp>
 #include <ether/image/image.hpp>
 #include <ether/sync/repo.hpp>
+#include <ether/sync/scraper.hpp>
 
 namespace ether::sync {
 
@@ -938,6 +940,216 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_await set_poll_closed(pool, actor, p.at("sid"), p.at("pid"),
                                             closed->as_bool());
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // ---- recipe book spaces: recipes, books, scraping -------------------------
+
+    const auto json_list = [](const std::vector<std::string>& items) {
+        json::array out;
+        for (const auto& item : items) {
+            out.push_back(json::value{item});
+        }
+        return out;
+    };
+
+    auto recipe_json = [json_list](const recipe& r) {
+        json::object out{{"id", r.id},
+                         {"title", r.title},
+                         {"description", r.description},
+                         {"ingredients", json_list(r.ingredients)},
+                         {"steps", json_list(r.steps)},
+                         {"tags", json_list(r.tags)},
+                         {"servings", r.servings},
+                         {"source_url", r.source_url},
+                         {"image_url", r.image_url},
+                         {"author_email", r.author_email},
+                         {"created_at", r.created_at},
+                         {"can_delete", r.can_delete}};
+        out["book_id"] = r.book_id.has_value() ? json::value{*r.book_id} : json::value{};
+        out["prep_minutes"] =
+            r.prep_minutes.has_value() ? json::value{*r.prep_minutes} : json::value{};
+        out["cook_minutes"] =
+            r.cook_minutes.has_value() ? json::value{*r.cook_minutes} : json::value{};
+        return out;
+    };
+
+    const auto string_list_from = [](const json::object& body, const char* key,
+                                     std::vector<std::string>& out) {
+        const auto* value = body.if_contains(key);
+        if (value == nullptr || !value->is_array()) {
+            return;
+        }
+        for (const auto& item : value->as_array()) {
+            if (item.is_string()) {
+                out.push_back(std::string{item.as_string()});
+            }
+        }
+    };
+
+    const auto recipe_input_from = [&string_list_from](const json::object& body) -> recipe_input {
+        recipe_input input;
+        if (const auto* value = body.if_contains("book_id");
+            value != nullptr && value->is_string() && !value->get_string().empty()) {
+            input.book_id = std::string{value->get_string()};
+        }
+        if (const auto* value = body.if_contains("description");
+            value != nullptr && value->is_string()) {
+            input.description = std::string{value->get_string()};
+        }
+        string_list_from(body, "ingredients", input.ingredients);
+        string_list_from(body, "steps", input.steps);
+        string_list_from(body, "tags", input.tags);
+        if (const auto* value = body.if_contains("servings");
+            value != nullptr && value->is_string()) {
+            input.servings = std::string{value->get_string()};
+        }
+        const auto minutes = [&body](const char* key) -> std::optional<int> {
+            const auto* value = body.if_contains(key);
+            if (value == nullptr || !value->is_int64() || value->as_int64() <= 0 ||
+                value->as_int64() > 100000) {
+                return std::nullopt;
+            }
+            return static_cast<int>(value->as_int64());
+        };
+        input.prep_minutes = minutes("prep_minutes");
+        input.cook_minutes = minutes("cook_minutes");
+        if (const auto* value = body.if_contains("source_url");
+            value != nullptr && value->is_string()) {
+            input.source_url = std::string{value->get_string()};
+        }
+        if (const auto* value = body.if_contains("image_url");
+            value != nullptr && value->is_string()) {
+            input.image_url = std::string{value->get_string()};
+        }
+        return input;
+    };
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/recipes",
+               [&pool, recipe_json](const request& req,
+                                    const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   std::string q, tag, book;
+                   if (const auto value = query_param(req, "q"); value.has_value()) {
+                       q = *value;
+                   }
+                   if (const auto value = query_param(req, "tag"); value.has_value()) {
+                       tag = *value;
+                   }
+                   if (const auto value = query_param(req, "book"); value.has_value()) {
+                       book = *value;
+                   }
+                   json::array out;
+                   for (const auto& r :
+                        co_await list_recipes(pool, actor, p.at("sid"), q, tag, book)) {
+                       out.push_back(recipe_json(r));
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/recipes",
+               [&pool, recipe_json, recipe_input_from](
+                   const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   recipe_input input = recipe_input_from(body);
+                   input.title = http::require_string(body, "title");
+                   co_return http::make_json(
+                       http::status::created,
+                       recipe_json(co_await create_recipe(pool, actor, p.at("sid"), input)));
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/recipes/{rid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_recipe(pool, actor, p.at("sid"), p.at("rid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/recipes/scrape",
+        [&pool, recipe_json, recipe_input_from](const request& req,
+                                                const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto url = http::require_string(body, "url");
+            const auto scraped = co_await scrape_recipe(url);
+            if (!scraped.found) {
+                co_return http::make_problem(http::status::unprocessable_entity,
+                                             "Could not scrape a recipe", scraped.error);
+            }
+            recipe_input input = recipe_input_from(body);
+            input.title = scraped.title;
+            input.description = scraped.description;
+            input.ingredients = scraped.ingredients;
+            input.steps = scraped.steps;
+            input.servings = scraped.servings;
+            if (scraped.prep_minutes > 0) {
+                input.prep_minutes = scraped.prep_minutes;
+            }
+            if (scraped.cook_minutes > 0) {
+                input.cook_minutes = scraped.cook_minutes;
+            }
+            input.source_url = std::string{url};
+            input.image_url = scraped.image_url;
+            for (auto& tag : scraped.tags) {
+                // Keywords arrive free-form: split on commas, normalize.
+                std::string lower_tag;
+                for (const char c : tag) {
+                    if (c == ',') {
+                        if (!lower_tag.empty()) {
+                            input.tags.push_back(lower_tag);
+                            lower_tag.clear();
+                        }
+                    } else if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' ||
+                               c == '-') {
+                        lower_tag.push_back(
+                            static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                    }
+                }
+                if (!lower_tag.empty()) {
+                    input.tags.push_back(lower_tag);
+                }
+            }
+            input.tags.erase(std::unique(input.tags.begin(), input.tags.end()), input.tags.end());
+            if (input.tags.size() > 20) {
+                input.tags.resize(20);
+            }
+            co_return http::make_json(http::status::created, recipe_json(co_await create_recipe(
+                                                                 pool, actor, p.at("sid"), input)));
+        });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/recipe-books",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& book : co_await list_recipe_books(pool, actor, p.at("sid"))) {
+                       out.push_back(json::object{
+                           {"id", book.id}, {"name", book.name}, {"recipes", book.recipes}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/recipe-books",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto book = co_await create_recipe_book(pool, actor, p.at("sid"),
+                                                          http::require_string(body, "name"));
+            co_return http::make_json(
+                http::status::created,
+                json::object{{"id", book.id}, {"name", book.name}, {"recipes", book.recipes}});
+        });
+
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/recipe-books/{bid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_recipe_book(pool, actor, p.at("sid"), p.at("bid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
                });
 
     routes.add(

@@ -134,6 +134,30 @@ export interface CalendarPoll {
   options: CalendarPollOption[];
 }
 
+export interface Recipe {
+  id: string;
+  book_id: string | null;
+  title: string;
+  description: string;
+  ingredients: string[];
+  steps: string[];
+  tags: string[];
+  servings: string;
+  prep_minutes: number | null;
+  cook_minutes: number | null;
+  source_url: string;
+  image_url: string;
+  author_email: string;
+  created_at: string;
+  can_delete: boolean;
+}
+
+export interface RecipeBook {
+  id: string;
+  name: string;
+  recipes: number;
+}
+
 export interface BoardPost {
   id: string;
   parent_id: string | null;
@@ -302,6 +326,42 @@ function calendarEvent(value: unknown): CalendarEvent {
   };
 }
 
+function recipe(value: unknown): Recipe {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    book_id: o.book_id == null || o.book_id === '' ? null : String(o.book_id),
+    title: String(o.title ?? ''),
+    description: String(o.description ?? ''),
+    ingredients: asArr(o.ingredients).map((v) => String(v ?? '')),
+    steps: asArr(o.steps).map((v) => String(v ?? '')),
+    tags: asArr(o.tags).map((v) => String(v ?? '')),
+    servings: String(o.servings ?? ''),
+    prep_minutes: typeof o.prep_minutes === 'number' ? o.prep_minutes : null,
+    cook_minutes: typeof o.cook_minutes === 'number' ? o.cook_minutes : null,
+    source_url: String(o.source_url ?? ''),
+    image_url: String(o.image_url ?? ''),
+    author_email: String(o.author_email ?? ''),
+    created_at: String(o.created_at ?? ''),
+    can_delete: Boolean(o.can_delete),
+  };
+}
+
+function recipePayload(input: Partial<Recipe> & { title: string }): Record<string, unknown> {
+  return {
+    title: input.title,
+    ...(input.book_id ? { book_id: input.book_id } : {}),
+    ...(input.description ? { description: input.description } : {}),
+    ...(input.ingredients && input.ingredients.length > 0 ? { ingredients: input.ingredients } : {}),
+    ...(input.steps && input.steps.length > 0 ? { steps: input.steps } : {}),
+    ...(input.tags && input.tags.length > 0
+      ? { tags: input.tags.map((t) => t.toLowerCase().trim()).filter(Boolean) } : {}),
+    ...(input.servings ? { servings: input.servings } : {}),
+    ...(input.prep_minutes != null ? { prep_minutes: input.prep_minutes } : {}),
+    ...(input.cook_minutes != null ? { cook_minutes: input.cook_minutes } : {}),
+  };
+}
+
 function calendarPoll(value: unknown): CalendarPoll {
   const o = asObj(value);
   return {
@@ -467,6 +527,49 @@ export const api = {
   },
   async setPollClosed(spaceId: string, pollId: string, closed: boolean): Promise<void> {
     await req('PATCH', `/api/v1/spaces/${spaceId}/calendar/polls/${pollId}`, { closed });
+  },
+  async listRecipes(
+    spaceId: string,
+    opts: { q?: string; tag?: string; book?: string } = {},
+  ): Promise<Recipe[]> {
+    const params = new URLSearchParams();
+    if (opts.q) params.set('q', opts.q);
+    if (opts.tag) params.set('tag', opts.tag);
+    if (opts.book) params.set('book', opts.book);
+    const suffix = params.size > 0 ? `?${params.toString()}` : '';
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/recipes${suffix}`)).map(recipe);
+  },
+  async createRecipe(
+    spaceId: string,
+    input: Partial<Recipe> & { title: string },
+  ): Promise<Recipe> {
+    return recipe(await req('POST', `/api/v1/spaces/${spaceId}/recipes`, recipePayload(input)));
+  },
+  async deleteRecipe(spaceId: string, recipeId: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${spaceId}/recipes/${recipeId}`);
+  },
+  async scrapeRecipe(
+    spaceId: string,
+    url: string,
+    opts: { book_id?: string } = {},
+  ): Promise<Recipe> {
+    return recipe(await req('POST', `/api/v1/spaces/${spaceId}/recipes/scrape`, {
+      url,
+      ...(opts.book_id ? { book_id: opts.book_id } : {}),
+    }));
+  },
+  async listRecipeBooks(spaceId: string): Promise<RecipeBook[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/recipe-books`)).map((v) => {
+      const o = asObj(v);
+      return { id: String(o.id ?? ''), name: String(o.name ?? ''), recipes: Number(o.recipes ?? 0) };
+    });
+  },
+  async createRecipeBook(spaceId: string, name: string): Promise<RecipeBook> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-books`, { name }));
+    return { id: String(o.id ?? ''), name: String(o.name ?? ''), recipes: Number(o.recipes ?? 0) };
+  },
+  async deleteRecipeBook(spaceId: string, bookId: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${spaceId}/recipe-books/${bookId}`);
   },
   async listSpaces(): Promise<SpaceInfo[]> {
     return asArr(await req('GET', '/api/v1/spaces')).map(space);

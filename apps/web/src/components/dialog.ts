@@ -70,6 +70,7 @@ export function newSpaceDialog(): Promise<{ name: string; kind: 'files' | 'galle
       h('option', { value: 'gallery' }, 'Gallery — photos & videos'),
       h('option', { value: 'board' }, 'Message board — threads & replies'),
       h('option', { value: 'calendar' }, 'Calendar — events & date polls'),
+      h('option', { value: 'recipe' }, 'Recipe book — recipes, tags & scraping'),
     ) as HTMLSelectElement;
     const errorBox = h('div', { class: 'form-error' });
     const done = (value: { name: string; kind: 'files' | 'gallery' | 'board' } | null) => {

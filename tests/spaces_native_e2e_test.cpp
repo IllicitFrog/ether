@@ -167,7 +167,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     REQUIRE(!token.empty());
 
     SECTION("space kinds are a closed native set") {
-        for (const char* kind : {"files", "gallery", "board", "calendar"}) {
+        for (const char* kind : {"files", "gallery", "board", "calendar", "recipe"}) {
             CAPTURE(kind);
             REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
                          json::serialize(json::object{{"name", "Ok"}, {"kind", kind}}))
@@ -416,6 +416,90 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                       .body())
                   .as_array()
                   .empty());
+    }
+
+    SECTION("recipes: books, tags, search and scrape validation") {
+        const auto created =
+            send(s.port, http::verb::post, "/api/v1/spaces", token,
+                 json::serialize(json::object{{"name", "Kitchen"}, {"kind", "recipe"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        // Books organize recipes; deleting one unfiles, not deletes.
+        const auto book = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-books",
+                               token, json::serialize(json::object{{"name", "Desserts"}}));
+        REQUIRE(book.result_int() == 201);
+        const std::string book_id =
+            std::string{json::parse(book.body()).as_object().at("id").as_string()};
+
+        const auto add = [&](const char* title, const char* tag, const char* in_book) {
+            json::object payload{{"title", title},
+                                 {"ingredients", json::array{"flour", "milk"}},
+                                 {"steps", json::array{"mix", "fry"}},
+                                 {"tags", json::array{tag}},
+                                 {"servings", "4"}};
+            if (std::string_view{in_book} != "") {
+                payload["book_id"] = book_id;
+            }
+            return send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                        json::serialize(payload));
+        };
+        REQUIRE(add("Pancakes", "breakfast", "").result_int() == 201);
+        REQUIRE(add("Waffles", "breakfast", "yes").result_int() == 201);
+        REQUIRE(add(" Chili ", "dinner", "").result_int() == 201); // title trimmed? stored verbatim
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                   json::serialize(json::object{{"title", "No ingredients"},
+                                                {"ingredients", json::array{"x"}}}))
+                  .result_int() == 201);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                   json::serialize(json::object{{"title", ""}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                   json::serialize(json::object{{"title", "Bad tag"},
+                                                {"tags", json::array{"Sweet Potatoes!"}}}))
+                  .result_int() == 400);
+
+        // Search and tag/book filters compose.
+        const auto by_q =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?q=waffle", token);
+        REQUIRE(by_q.result_int() == 200);
+        CHECK(json::parse(by_q.body()).as_array().size() == 1);
+        const auto by_tag = send(s.port, http::verb::get,
+                                 "/api/v1/spaces/" + sid + "/recipes?tag=breakfast", token);
+        CHECK(json::parse(by_tag.body()).as_array().size() == 2);
+        const auto by_book = send(s.port, http::verb::get,
+                                  "/api/v1/spaces/" + sid + "/recipes?book=" + book_id, token);
+        CHECK(json::parse(by_book.body()).as_array().size() == 1);
+        const auto unfiled =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?book=none", token);
+        CHECK(json::parse(unfiled.body()).as_array().size() == 3);
+
+        // Scrape rejects non-http URLs up front (no network in tests).
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes/scrape", token,
+                   json::serialize(json::object{{"url", "file:///etc/passwd"}}))
+                  .result_int() == 422);
+
+        // Deleting the book unfiles its recipes.
+        CHECK(send(s.port, http::verb::delete_,
+                   "/api/v1/spaces/" + sid + "/recipe-books/" + book_id, token)
+                  .result_int() == 204);
+        const auto after_book =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?book=none", token);
+        CHECK(json::parse(after_book.body()).as_array().size() == 4);
+
+        // Author can delete their recipe.
+        const std::string first_id = std::string{
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes", token).body())
+                .as_array()
+                .at(0)
+                .as_object()
+                .at("id")
+                .as_string()};
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/recipes/" + first_id,
+                   token)
+                  .result_int() == 204);
     }
 
     SECTION("gallery: commit indexes exif and photo-meta serves it") {

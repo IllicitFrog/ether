@@ -20,6 +20,7 @@ import { boardView } from './components/board-view';
 import { browserView } from './components/browser-view';
 import { calendarView } from './components/calendar-view';
 import { photosView } from './components/photos-view';
+import { recipeView } from './components/recipe-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
 import { shareView } from './components/share-view';
@@ -155,6 +156,8 @@ async function render(): Promise<void> {
     await boardView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'calendar') {
     await calendarView(main, nav.spaceId);
+  } else if (route.node == null && spaceKind === 'recipe') {
+    await recipeView(main, nav.spaceId);
   } else {
     await browserView(main, nav.spaceId, route.node ?? null);
   }

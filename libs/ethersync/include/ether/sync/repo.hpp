@@ -277,6 +277,61 @@ net::awaitable<void> set_poll_votes(db::pool& pool, const auth::user& actor, std
 net::awaitable<void> set_poll_closed(db::pool& pool, const auth::user& actor, std::string_view sid,
                                      std::string_view pid, bool closed);
 
+// ---- recipe book spaces --------------------------------------------------------
+
+struct recipe {
+    std::string id;
+    std::optional<std::string> book_id;
+    std::string title;
+    std::string description;
+    std::vector<std::string> ingredients;
+    std::vector<std::string> steps;
+    std::vector<std::string> tags;
+    std::string servings;
+    std::optional<int> prep_minutes;
+    std::optional<int> cook_minutes;
+    std::string source_url;
+    std::string image_url;
+    std::string author_email;
+    std::string created_at;
+    bool can_delete{false};
+};
+
+struct recipe_input {
+    std::optional<std::string> book_id;
+    std::string title;
+    std::string description;
+    std::vector<std::string> ingredients;
+    std::vector<std::string> steps;
+    std::vector<std::string> tags;
+    std::string servings;
+    std::optional<int> prep_minutes;
+    std::optional<int> cook_minutes;
+    std::string source_url;
+    std::string image_url;
+};
+
+struct recipe_book {
+    std::string id;
+    std::string name;
+    std::int64_t recipes{0};
+};
+
+// `book` is "all", "none" (unfiled) or a book id; empty `q`/`tag` skip filters.
+net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::user& actor,
+                                                 std::string_view sid, std::string_view q,
+                                                 std::string_view tag, std::string_view book);
+net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     const recipe_input& input);
+net::awaitable<void> delete_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                   std::string_view rid);
+net::awaitable<std::vector<recipe_book>> list_recipe_books(db::pool& pool, const auth::user& actor,
+                                                           std::string_view sid);
+net::awaitable<recipe_book> create_recipe_book(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view name);
+net::awaitable<void> delete_recipe_book(db::pool& pool, const auth::user& actor,
+                                        std::string_view sid, std::string_view bid);
+
 // Photo metadata extracted on commit in pictures spaces.
 struct stored_photo_meta {
     std::string taken_at;
