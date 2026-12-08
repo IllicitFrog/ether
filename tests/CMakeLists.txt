@@ -9,6 +9,8 @@ add_executable(ether_tests
   crypt_test.cpp
   db_test.cpp
   hash_test.cpp
+  image_test.cpp
+  plugin_pictures_test.cpp
   object_store_test.cpp
   password_test.cpp
   plugin_host_test.cpp
@@ -21,7 +23,9 @@ add_executable(ether_tests
   web_e2e_test.cpp)
 target_link_libraries(ether_tests
   PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync
-          ether::client Catch2::Catch2WithMain)
+          ether::client ether::image ether::plugin Catch2::Catch2WithMain)
+target_include_directories(ether_tests PRIVATE ${PROJECT_SOURCE_DIR}/external/stb)
+target_compile_definitions(ether_tests PRIVATE ETHER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 ether_enable_warnings(ether_tests)
 
 include(Catch)

@@ -29,17 +29,19 @@ find_package(spdlog CONFIG QUIET)
 if(NOT spdlog_FOUND)
   message(STATUS "spdlog not found on system — fetching it (bundled fmt)")
   include(FetchContent)
-  FetchContent_Declare(spdlog
-                       GIT_REPOSITORY https://github.com/gabime/spdlog.git
-                       GIT_TAG main)
+  FetchContent_Declare(
+    spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG main)
   FetchContent_MakeAvailable(spdlog)
 endif()
 
 # ---- scrii (bundled, engine-only: no interpreter, no tests, no benchmarks) --
 
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/scrii/CMakeLists.txt)
-  message(FATAL_ERROR
-    "scrii engine missing — run: git submodule update --init external/scrii")
+  message(
+    FATAL_ERROR
+      "scrii engine missing — run: git submodule update --init external/scrii")
 endif()
 
 set(PACKAGE_INTERPRETER OFF)
@@ -49,6 +51,10 @@ add_subdirectory(external/scrii scrii-build EXCLUDE_FROM_ALL)
 message(STATUS "scrii engine vendored (target: Scrii)")
 
 add_subdirectory(external/blake3/c blake3-build EXCLUDE_FROM_ALL)
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/stb/stb_image.h)
+  message(
+    FATAL_ERROR "stb missing — run: git submodule update --init external/stb")
+endif()
 message(STATUS "blake3 vendored (target: blake3)")
 
 # ---- First-party targets ----------------------------------------------------
@@ -58,18 +64,25 @@ add_subdirectory(libs/etherhttp)
 add_subdirectory(libs/etherdb)
 add_subdirectory(libs/etherauth)
 add_subdirectory(libs/etherapi)
+add_subdirectory(libs/etherimage)
+add_subdirectory(libs/etherplugin)
 add_subdirectory(libs/ethercontent)
 add_subdirectory(libs/etherclient)
 add_subdirectory(libs/etherstore)
 add_subdirectory(libs/ethersync)
 add_subdirectory(apps/etherd)
 
-find_package(Qt6 COMPONENTS Widgets QUIET)
+find_package(
+  Qt6
+  COMPONENTS Widgets
+  QUIET)
 if(Qt6_FOUND)
   message(STATUS "Qt6 found — building the tray client")
   add_subdirectory(apps/ether-tray)
 else()
-  message(STATUS "Qt6 not found — skipping the tray client (install qt6-base to build it)")
+  message(
+    STATUS
+      "Qt6 not found — skipping the tray client (install qt6-base to build it)")
 endif()
 
 if(ETHER_BUILD_TESTS)

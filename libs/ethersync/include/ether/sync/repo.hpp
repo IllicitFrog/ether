@@ -19,9 +19,25 @@ namespace net = boost::asio;
 struct space_info {
     std::string id;
     std::string name;
+    std::string kind{"files"};
     std::int64_t retention_versions{10};
     std::int64_t seq{0};
     std::string created_at;
+};
+
+// One photo row for gallery queries (join of nodes + photo_meta).
+struct photo_row {
+    std::string node_id;
+    std::string version_id;
+    std::string name;
+    std::int64_t size{0};
+    std::optional<std::string> taken_at;
+    std::optional<double> lat;
+    std::optional<double> lon;
+    std::string make;
+    std::string model;
+    int width{0};
+    int height{0};
 };
 
 struct node_info {
@@ -78,7 +94,7 @@ struct journal_entry {
 // and quota breaches throw ether::http::http_error for problem+json rendering.
 
 net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
-                                        std::string_view name);
+                                        std::string_view name, std::string_view kind = "files");
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor);
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor, std::string_view sid);
 
@@ -151,6 +167,21 @@ net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::stor
 net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
                                                     std::string_view sid, std::string_view query);
 
+// ---- pictures plugin storage ---------------------------------------------------
+
+net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view node_id,
+                                       std::string_view version_id, std::string_view taken_at,
+                                       const std::optional<double>& lat,
+                                       const std::optional<double>& lon, std::string_view make,
+                                       std::string_view model, int width, int height);
+net::awaitable<std::vector<photo_row>> list_photos(db::pool& pool, const auth::user& actor,
+                                                   std::string_view sid, std::int64_t limit,
+                                                   std::int64_t offset);
+net::awaitable<std::optional<std::vector<std::byte>>>
+cached_thumbnail(db::pool& pool, std::string_view version_id, int size);
+net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id, int size,
+                                     std::span<const std::byte> jpeg);
+
 // ---- collaboration: grants, groups, shared-with-me ---------------------------
 
 enum class access_role { none = 0, viewer = 1, editor = 2, owner = 3 };
@@ -169,6 +200,7 @@ struct grant_info {
 struct shared_entry {
     std::string space_id;
     std::string space_name;
+    std::string space_kind{"files"};
     std::optional<std::string> node_id; // nullopt = whole space
     std::string node_name;
     bool is_dir{true};

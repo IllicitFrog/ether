@@ -6,10 +6,13 @@
 #include <optional>
 #include <string>
 
+#include <spdlog/spdlog.h>
+
 #include <ether/auth/http.hpp>
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/image/image.hpp>
 #include <ether/sync/repo.hpp>
 
 namespace ether::sync {
@@ -52,11 +55,20 @@ std::int64_t query_int(const request& req, std::string_view key, std::int64_t fa
 }
 
 json::value space_json(const space_info& space) {
-    return json::object{{"id", space.id},
-                        {"name", space.name},
-                        {"retention_versions", space.retention_versions},
-                        {"seq", space.seq},
-                        {"created_at", space.created_at}};
+    return json::object{{"id", space.id},     {"name", space.name},
+                        {"kind", space.kind}, {"retention_versions", space.retention_versions},
+                        {"seq", space.seq},   {"created_at", space.created_at}};
+}
+
+json::value photo_json(const photo_row& photo) {
+    json::object out{{"node_id", photo.node_id}, {"version_id", photo.version_id},
+                     {"name", photo.name},       {"size", photo.size},
+                     {"make", photo.make},       {"model", photo.model},
+                     {"width", photo.width},     {"height", photo.height}};
+    out["taken_at"] = photo.taken_at.has_value() ? json::value{*photo.taken_at} : json::value{};
+    out["lat"] = photo.lat.has_value() ? json::value{*photo.lat} : json::value{};
+    out["lon"] = photo.lon.has_value() ? json::value{*photo.lon} : json::value{};
+    return out;
 }
 
 json::value node_json(const node_info& node) {
@@ -84,6 +96,7 @@ json::value grant_json(const grant_info& grant) {
 json::value shared_json(const shared_entry& entry) {
     json::object out{{"space_id", entry.space_id},
                      {"space_name", entry.space_name},
+                     {"space_kind", entry.space_kind},
                      {"node_name", entry.node_name},
                      {"is_dir", entry.is_dir},
                      {"size", entry.size},
@@ -132,15 +145,59 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
 
 } // namespace
 
-void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage) {
-    routes.add(http::verb::post, "/api/v1/spaces",
-               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   const auto name = http::require_string(body, "name");
-                   co_return http::make_json(http::status::created,
-                                             space_json(co_await create_space(pool, actor, name)));
-               });
+namespace {
+
+constexpr std::int64_t kMaxExtractBytes = 32 * 1024 * 1024;
+
+// Runs the plugin on_commit hook for image files in plugin-typed spaces and
+// stores the extracted metadata. Failures degrade to a logged warning.
+http::net::awaitable<void> extract_photo_meta(db::pool& pool, store::store& storage,
+                                              plugin::manager* plugins, const auth::user& actor,
+                                              const std::string& space_id, const node_info& node) {
+    if (plugins == nullptr || node.is_dir || !image::image_extension(node.name) ||
+        node.size > kMaxExtractBytes || !node.current_version_id.has_value()) {
+        co_return;
+    }
+    auto kind = co_await pool.query("SELECT kind FROM spaces WHERE id = $1::uuid", {space_id});
+    if (kind.rows.empty() || *kind.rows[0].cells[0] != "pictures") {
+        co_return;
+    }
+    try {
+        const auto content = co_await node_content(pool, storage, actor, node.id);
+        const auto meta = plugins->on_commit("pictures", node.name, content);
+        if (meta.has_value()) {
+            co_await upsert_photo_meta(pool, node.id, *node.current_version_id, meta->taken_at,
+                                       meta->lat, meta->lon, meta->make, meta->model, meta->width,
+                                       meta->height);
+        }
+    } catch (const std::exception& err) {
+        spdlog::warn("photo extraction failed for {}: {}", node.name, err.what());
+    }
+    co_return;
+}
+
+} // namespace
+
+void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
+                      plugin::manager* plugins) {
+    routes.add(
+        http::verb::post, "/api/v1/spaces",
+        [&pool, plugins](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto name = http::require_string(body, "name");
+            std::string kind = "files";
+            if (const auto* value = body.if_contains("kind");
+                value != nullptr && value->is_string()) {
+                kind = std::string{value->get_string()};
+            }
+            if (plugins != nullptr && !plugins->knows_kind(kind)) {
+                co_return http::make_problem(http::status::bad_request, "Unknown space kind",
+                                             "no installed plugin provides kind '" + kind + "'");
+            }
+            co_return http::make_json(http::status::created,
+                                      space_json(co_await create_space(pool, actor, name, kind)));
+        });
 
     routes.add(http::verb::get, "/api/v1/spaces",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -161,7 +218,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/nodes",
-        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+        [&pool, &storage, plugins](const request& req,
+                                   const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             const auto name = http::require_string(body, "name");
@@ -187,6 +245,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             commit_req.chunks = parse_manifest(body, size);
             commit_req.size = size;
             const auto result = co_await commit(pool, storage, actor, p.at("sid"), commit_req);
+            co_await extract_photo_meta(pool, storage, plugins, actor, p.at("sid"), result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
                                                    {"version_id", result.version_id},
@@ -268,26 +327,29 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                                    pool, actor, p.at("nid"))));
                });
 
-    routes.add(
-        http::verb::post, "/api/v1/nodes/{nid}/versions",
-        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const auto body = http::require_object(req);
-            std::uint64_t size = 0;
-            commit_request commit_req;
-            commit_req.node_id = p.at("nid");
-            commit_req.chunks = parse_manifest(body, size);
-            commit_req.size = size;
-            if (const auto* base = body.if_contains("base_version");
-                base != nullptr && base->is_string()) {
-                commit_req.base_version = std::string{base->get_string()};
-            }
-            const auto result = co_await commit(pool, storage, actor, "", commit_req);
-            co_return http::make_json(http::status::created,
-                                      json::object{{"node", node_json(result.node)},
-                                                   {"version_id", result.version_id},
-                                                   {"conflict_copied", result.conflict_copied}});
-        });
+    routes.add(http::verb::post, "/api/v1/nodes/{nid}/versions",
+               [&pool, &storage, plugins](const request& req,
+                                          const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::uint64_t size = 0;
+                   commit_request commit_req;
+                   commit_req.node_id = p.at("nid");
+                   commit_req.chunks = parse_manifest(body, size);
+                   commit_req.size = size;
+                   if (const auto* base = body.if_contains("base_version");
+                       base != nullptr && base->is_string()) {
+                       commit_req.base_version = std::string{base->get_string()};
+                   }
+                   const auto result = co_await commit(pool, storage, actor, "", commit_req);
+                   co_await extract_photo_meta(pool, storage, plugins, actor, result.node.space_id,
+                                               result.node);
+                   co_return http::make_json(
+                       http::status::created,
+                       json::object{{"node", node_json(result.node)},
+                                    {"version_id", result.version_id},
+                                    {"conflict_copied", result.conflict_copied}});
+               });
 
     routes.add(http::verb::get, "/api/v1/nodes/{nid}/versions",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -612,6 +674,65 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    res.prepare_payload();
                    co_return res;
                });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/photos",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto limit = std::min<std::int64_t>(query_int(req, "limit", 500), 1000);
+                   const auto offset = query_int(req, "offset", 0);
+                   json::array photos;
+                   for (const auto& photo :
+                        co_await list_photos(pool, actor, p.at("sid"), limit, offset)) {
+                       photos.push_back(photo_json(photo));
+                   }
+                   co_return http::make_json(http::status::ok, photos);
+               });
+
+    routes.add(
+        http::verb::get, "/api/v1/nodes/{nid}/thumb",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            // <img> tags cannot send headers; accept ?token= like the events socket
+            std::optional<std::string> bearer;
+            const auto auth_header = req[http::field::authorization];
+            if (!auth_header.empty()) {
+                bearer = std::string{auth_header}.substr(7);
+            } else if (const auto query_token = query_param(req, "token");
+                       query_token.has_value()) {
+                bearer = query_token;
+            }
+            auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
+            if (!actor.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            std::int64_t size_raw = query_int(req, "size", 256);
+            const int size = size_raw == 1024 ? 1024 : 256;
+            const node_info node = co_await get_node(pool, *actor, p.at("nid"));
+            if (node.is_dir || !node.current_version_id.has_value()) {
+                co_return http::make_problem(http::status::not_found, "No thumbnail");
+            }
+            const std::string version_id = *node.current_version_id;
+            if (auto cached = co_await cached_thumbnail(pool, version_id, size);
+                cached.has_value()) {
+                response res{http::status::ok, 11};
+                res.set(http::field::content_type, "image/jpeg");
+                res.set(http::field::cache_control, "private, max-age=86400");
+                res.body().assign(reinterpret_cast<const char*>(cached->data()), cached->size());
+                res.prepare_payload();
+                co_return res;
+            }
+            const auto content = co_await node_content(pool, storage, *actor, node.id);
+            const auto thumb = image::make_thumbnail(content, size);
+            if (!thumb.has_value()) {
+                co_return http::make_problem(http::status::not_found, "Not an image");
+            }
+            co_await store_thumbnail(pool, version_id, size, *thumb);
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, "image/jpeg");
+            res.set(http::field::cache_control, "private, max-age=86400");
+            res.body().assign(reinterpret_cast<const char*>(thumb->data()), thumb->size());
+            res.prepare_payload();
+            co_return res;
+        });
 
     routes.add(http::verb::get, "/api/v1/chunks/{hash}",
                [&storage](const request&, const params& p) -> http::net::awaitable<response> {

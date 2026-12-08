@@ -15,7 +15,7 @@ target_compile_features(ether_sync PUBLIC cxx_std_23)
 target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
-  PUBLIC ether::http ether::db ether::store ether::auth
+  PUBLIC ether::http ether::db ether::store ether::auth ether::plugin ether::image
   PRIVATE ${PQ_LIBRARY})
 
 ether_enable_warnings(ether_sync)

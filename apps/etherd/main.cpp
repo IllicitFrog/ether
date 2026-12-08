@@ -18,6 +18,7 @@
 #include <ether/http/metrics.hpp>
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
+#include <ether/plugin/manager.hpp>
 #include <ether/store/store.hpp>
 #include <ether/sync/notifier.hpp>
 #include <ether/sync/repo.hpp>
@@ -82,7 +83,12 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
 
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
-    ether::sync::wire_sync_routes(api_routes, pool, storage);
+    ether::plugin::manager plugins{"plugins"};
+    for (const auto& failure : plugins.load_all()) {
+        spdlog::warn("plugin failed to load: {}", failure);
+    }
+
+    ether::sync::wire_sync_routes(api_routes, pool, storage, &plugins);
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
         ether::http::serve_directory(api_routes, cfg.web_root);
         spdlog::info("web ui served from {}", cfg.web_root);
