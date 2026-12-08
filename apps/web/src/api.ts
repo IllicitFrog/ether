@@ -100,9 +100,24 @@ export interface NodeInfo {
 export interface SpaceInfo {
   id: string;
   name: string;
+  kind: string;
   retention_versions: number;
   seq: number;
   created_at: string;
+}
+
+export interface PhotoRow {
+  node_id: string;
+  version_id: string;
+  name: string;
+  size: number;
+  taken_at: string | null;
+  lat: number | null;
+  lon: number | null;
+  make: string;
+  model: string;
+  width: number;
+  height: number;
 }
 
 export interface ShareInfo {
@@ -218,11 +233,29 @@ const space = (value: unknown): SpaceInfo => {
   return {
     id: String(o.id ?? ''),
     name: String(o.name ?? ''),
+    kind: String(o.kind ?? 'files'),
     retention_versions: Number(o.retention_versions ?? 0),
     seq: Number(o.seq ?? 0),
     created_at: String(o.created_at ?? ''),
   };
 };
+
+function photo(value: unknown): PhotoRow {
+  const o = asObj(value);
+  return {
+    node_id: String(o.node_id ?? ''),
+    version_id: String(o.version_id ?? ''),
+    name: String(o.name ?? ''),
+    size: Number(o.size ?? 0),
+    taken_at: o.taken_at == null || o.taken_at === '' ? null : String(o.taken_at),
+    lat: o.lat == null || o.lat === '' ? null : Number(o.lat),
+    lon: o.lon == null || o.lon === '' ? null : Number(o.lon),
+    make: String(o.make ?? ''),
+    model: String(o.model ?? ''),
+    width: Number(o.width ?? 0),
+    height: Number(o.height ?? 0),
+  };
+}
 
 // ---- auth -------------------------------------------------------------------
 
@@ -243,8 +276,14 @@ export const api = {
   },
 
   // ---- spaces ---------------------------------------------------------------
-  async createSpace(name: string): Promise<SpaceInfo> {
-    return space(await req('POST', '/api/v1/spaces', { name }));
+  async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
+    return space(await req('POST', '/api/v1/spaces', { name, kind }));
+  },
+  async listPhotos(spaceId: string): Promise<PhotoRow[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/photos`)).map(photo);
+  },
+  thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256): string {
+    return `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;
   },
   async listSpaces(): Promise<SpaceInfo[]> {
     return asArr(await req('GET', '/api/v1/spaces')).map(space);

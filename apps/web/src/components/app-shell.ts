@@ -74,8 +74,13 @@ export function appShell(
     onClick: async () => {
       const name = await promptDialog('New space', 'Space name');
       if (!name) return;
+      const kind = (await promptDialog('Space kind', 'files or pictures', 'files')) ?? 'files';
+      if (kind !== 'files' && kind !== 'pictures') {
+        toast('Kind must be files or pictures', 'error');
+        return;
+      }
       try {
-        const space = await api.createSpace(name);
+        const space = await api.createSpace(name, kind);
         toast(`Space “${space.name}” created`, 'success');
         go(`#/s/${space.id}`);
         emit('spaces-changed');

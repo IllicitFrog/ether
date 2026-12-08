@@ -14,6 +14,7 @@ import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
 import { authView } from './components/auth-view';
 import { browserView } from './components/browser-view';
+import { galleryView } from './components/gallery-view';
 import { searchView } from './components/search-view';
 import { shareView } from './components/share-view';
 import { sharingView } from './components/sharing-view';
@@ -120,6 +121,8 @@ async function render(): Promise<void> {
     await trashView(main, nav.spaceId);
   } else if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
+  } else if (route.node == null && spaces.find((sp) => sp.id === nav.spaceId)?.kind === 'pictures') {
+    await galleryView(main, spaces.find((sp) => sp.id === nav.spaceId)!);
   } else {
     await browserView(main, nav.spaceId, route.node ?? null);
   }
