@@ -5,9 +5,10 @@
 
 #include <filesystem>
 
-SyncWorker::SyncWorker(QString host, QString port, QString token, QObject* parent)
+SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QObject* parent)
     : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)} {
-    api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString());
+    api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString(),
+                                                       tls, false);
     api_->set_token(token_.toStdString());
     connect(&ticker_, &QTimer::timeout, this, &SyncWorker::sync_all);
     ticker_.setInterval(std::chrono::seconds{5});

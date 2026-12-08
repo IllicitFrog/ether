@@ -16,8 +16,9 @@
 
 #include <ether/client/api.hpp>
 
-SyncPage::SyncPage(QString host, QString port, QString token, QWidget* parent)
-    : QWidget{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)} {
+SyncPage::SyncPage(QString host, QString port, QString token, bool tls, QWidget* parent)
+    : QWidget{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
+      tls_{tls} {
     auto* title = new QLabel{tr("Folder sync"), this};
     title->setObjectName("page-title");
 
@@ -105,7 +106,7 @@ void SyncPage::refresh_bindings(const QJsonObject& state) {
 }
 
 void SyncPage::add_binding() {
-    ether::client::api_client api{host_.toStdString(), port_.toStdString()};
+    ether::client::api_client api{host_.toStdString(), port_.toStdString(), tls_, false};
     api.set_token(token_.toStdString());
     std::vector<ether::client::remote_space> spaces;
     try {

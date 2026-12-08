@@ -6,6 +6,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -56,6 +57,7 @@ QIcon tray_icon() {
 struct Connection {
     QString host{"127.0.0.1"};
     QString port{"8080"};
+    bool tls{true}; // https/wss; self-signed LAN certs are accepted
     QString token;
     QString email;
 };
@@ -64,7 +66,8 @@ bool sign_in(QWidget* parent, Connection& conn) {
     // Stored session first: no dialog when the token still works.
     if (!conn.token.isEmpty()) {
         try {
-            ether::client::api_client api{conn.host.toStdString(), conn.port.toStdString()};
+            ether::client::api_client api{conn.host.toStdString(), conn.port.toStdString(),
+                                          conn.tls, false};
             api.set_token(conn.token.toStdString());
             if (api.token_valid()) {
                 return true;
@@ -78,11 +81,14 @@ bool sign_in(QWidget* parent, Connection& conn) {
     auto* form = new QFormLayout{&dialog};
     auto* host = new QLineEdit{conn.host, &dialog};
     auto* port = new QLineEdit{conn.port, &dialog};
+    auto* tls = new QCheckBox{QApplication::tr("Use HTTPS (TLS)"), &dialog};
+    tls->setChecked(conn.tls);
     auto* email = new QLineEdit{conn.email, &dialog};
     auto* password = new QLineEdit{&dialog};
     password->setEchoMode(QLineEdit::Password);
     form->addRow(QApplication::tr("Server host"), host);
     form->addRow(QApplication::tr("Port"), port);
+    form->addRow(QString{}, tls);
     form->addRow(QApplication::tr("Email"), email);
     form->addRow(QApplication::tr("Password"), password);
     auto* status = new QLabel{&dialog};
@@ -93,13 +99,14 @@ bool sign_in(QWidget* parent, Connection& conn) {
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     while (dialog.exec() == QDialog::Accepted) {
-        auto api = std::make_unique<ether::client::api_client>(host->text().toStdString(),
-                                                               port->text().toStdString());
+        auto api = std::make_unique<ether::client::api_client>(
+            host->text().toStdString(), port->text().toStdString(), tls->isChecked(), false);
         try {
             api->register_account(email->text().toStdString(), password->text().toStdString());
             api->login(email->text().toStdString(), password->text().toStdString());
             conn.host = host->text();
             conn.port = port->text();
+            conn.tls = tls->isChecked();
             conn.token = QString::fromStdString(api->token());
             conn.email = QString::fromStdString(api->email());
             return true;
@@ -123,6 +130,7 @@ int main(int argc, char** argv) {
     Connection conn;
     conn.host = settings.value("host", "127.0.0.1").toString();
     conn.port = settings.value("port", "8080").toString();
+    conn.tls = settings.value("tls", true).toBool();
     conn.token = settings.value("token").toString();
     conn.email = settings.value("email").toString();
     if (!sign_in(nullptr, conn)) {
@@ -130,12 +138,13 @@ int main(int argc, char** argv) {
     }
     settings.setValue("host", conn.host);
     settings.setValue("port", conn.port);
+    settings.setValue("tls", conn.tls);
     settings.setValue("token", conn.token);
     settings.setValue("email", conn.email);
 
     // worker thread
     auto* thread = new QThread{&app};
-    auto* worker = new SyncWorker{conn.host, conn.port, conn.token};
+    auto* worker = new SyncWorker{conn.host, conn.port, conn.token, conn.tls};
     worker->moveToThread(thread);
     QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
     thread->start();
@@ -160,7 +169,7 @@ int main(int argc, char** argv) {
     QObject::connect(worker, &SyncWorker::bindings_changed,
                      [&](const QJsonObject&) { rebind_watches(); });
 
-    MainWindow window{conn.host, conn.port, conn.token, conn.email, worker};
+    MainWindow window{conn.host, conn.port, conn.token, conn.email, worker, conn.tls};
 
     QSystemTrayIcon tray{tray_icon()};
     QMenu menu;

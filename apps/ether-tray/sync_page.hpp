@@ -13,7 +13,7 @@ class SyncPage : public QWidget {
     Q_OBJECT
 
   public:
-    SyncPage(QString host, QString port, QString token, QWidget* parent = nullptr);
+    SyncPage(QString host, QString port, QString token, bool tls, QWidget* parent = nullptr);
 
     void refresh_bindings(const QJsonObject& state);
 
@@ -29,6 +29,7 @@ class SyncPage : public QWidget {
     QString host_;
     QString port_;
     QString token_;
+    bool tls_{false};
     QLabel* header_{nullptr};
     QTreeWidget* tree_{nullptr};
     QPushButton* pause_button_{nullptr};

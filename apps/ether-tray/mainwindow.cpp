@@ -52,9 +52,9 @@ constexpr const char* kPalette =
 } // namespace
 
 MainWindow::MainWindow(QString host, QString port, QString token, QString email, SyncWorker* worker,
-                       QWidget* parent)
+                       bool tls, QWidget* parent)
     : QMainWindow{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
-      email_{std::move(email)}, worker_{worker} {
+      email_{std::move(email)}, tls_{tls}, worker_{worker} {
     setWindowTitle(tr("Ether — %1").arg(email_));
     resize(1020, 640);
     setStyleSheet(kPalette);
@@ -101,7 +101,7 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     plugin_page_ = new PluginPage{worker_, this};
     admin_page_ = new AdminPage{worker_, this};
     groups_page_ = new GroupsPage{worker_, this};
-    sync_page_ = new SyncPage{host_, port_, token_, this};
+    sync_page_ = new SyncPage{host_, port_, token_, tls, this};
     stack_ = new QStackedWidget{this};
     stack_->addWidget(browser_);
     stack_->addWidget(plugin_page_);

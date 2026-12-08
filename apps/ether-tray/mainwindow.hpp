@@ -23,7 +23,7 @@ class MainWindow : public QMainWindow {
 
   public:
     MainWindow(QString host, QString port, QString token, QString email, SyncWorker* worker,
-               QWidget* parent = nullptr);
+               bool tls = false, QWidget* parent = nullptr);
 
     void open_space(const QString& space_id, const QString& space_name);
 
@@ -43,6 +43,7 @@ class MainWindow : public QMainWindow {
     QString port_;
     QString token_;
     QString email_;
+    bool tls_{false};
     SyncWorker* worker_;
     QListWidget* spaces_{nullptr};
     QMap<QString, QString> spaces_kinds_;

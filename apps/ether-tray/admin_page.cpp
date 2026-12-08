@@ -168,14 +168,14 @@ void AdminPage::show_users(const QByteArray& body) {
         table->setCellWidget(i, 4, actions);
 
         connect(save, &QPushButton::clicked, this, [this, uid, role, quota]() {
-            const QJsonObject body{{"role", role->currentText()},
-                                   {"quota_bytes", quota->value() * 1024LL * 1024 * 1024}};
-            QMetaObject::invokeMethod(worker_, [this, uid, body]() {
+            const QJsonObject patch{{"role", role->currentText()},
+                                    {"quota_bytes", quota->value() * 1024LL * 1024 * 1024}};
+            QMetaObject::invokeMethod(worker_, [this, uid, patch]() {
                 QString error;
                 try {
                     worker_->api().admin_send(
                         "PATCH", "/api/v1/admin/users/" + uid.toStdString(),
-                        QString::fromUtf8(QJsonDocument{body}.toJson(QJsonDocument::Compact))
+                        QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                             .toStdString());
                 } catch (const std::exception& err) {
                     error = QString::fromLocal8Bit(err.what());
@@ -190,13 +190,13 @@ void AdminPage::show_users(const QByteArray& body) {
         });
         connect(
             toggle, &QPushButton::clicked, this, [this, uid, disabled = u["disabled"].toBool()]() {
-                const QJsonObject body{{"disabled", !disabled}};
-                QMetaObject::invokeMethod(worker_, [this, uid, body]() {
+                const QJsonObject patch{{"disabled", !disabled}};
+                QMetaObject::invokeMethod(worker_, [this, uid, patch]() {
                     QString error;
                     try {
                         worker_->api().admin_send(
                             "PATCH", "/api/v1/admin/users/" + uid.toStdString(),
-                            QString::fromUtf8(QJsonDocument{body}.toJson(QJsonDocument::Compact))
+                            QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                                 .toStdString());
                     } catch (const std::exception& err) {
                         error = QString::fromLocal8Bit(err.what());
@@ -277,13 +277,13 @@ void AdminPage::show_plugins(const QByteArray& body) {
 
         connect(
             toggle, &QPushButton::clicked, this, [this, kind, enabled = p["enabled"].toBool()]() {
-                const QJsonObject body{{"enabled", !enabled}};
-                QMetaObject::invokeMethod(worker_, [this, kind, body]() {
+                const QJsonObject patch{{"enabled", !enabled}};
+                QMetaObject::invokeMethod(worker_, [this, kind, patch]() {
                     QString error;
                     try {
                         worker_->api().admin_send(
                             "PATCH", "/api/v1/admin/plugins/" + kind.toStdString(),
-                            QString::fromUtf8(QJsonDocument{body}.toJson(QJsonDocument::Compact))
+                            QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                                 .toStdString());
                     } catch (const std::exception& err) {
                         error = QString::fromLocal8Bit(err.what());

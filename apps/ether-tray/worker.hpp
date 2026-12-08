@@ -28,7 +28,8 @@ class SyncWorker : public QObject {
         ether::client::sync_engine::stats last_stats{};
     };
 
-    explicit SyncWorker(QString host, QString port, QString token, QObject* parent = nullptr);
+    explicit SyncWorker(QString host, QString port, QString token, bool tls,
+                        QObject* parent = nullptr);
 
     // Shared api client. Call only from this object's thread (the worker
     // thread): functors invoked via QMetaObject::invokeMethod(this) qualify.
