@@ -1,4 +1,6 @@
 qt_add_executable(ether_tray
+  admin_page.cpp
+  admin_page.hpp
   browser_page.cpp
   browser_page.hpp
   groups_page.cpp

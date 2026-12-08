@@ -6,6 +6,7 @@
 
 #include <ether/client/api.hpp>
 
+#include "admin_page.hpp"
 #include "browser_page.hpp"
 #include "groups_page.hpp"
 #include "plugin_page.hpp"
@@ -48,6 +49,7 @@ class MainWindow : public QMainWindow {
     QStackedWidget* stack_{nullptr};
     BrowserPage* browser_{nullptr};
     PluginPage* plugin_page_{nullptr};
+    AdminPage* admin_page_{nullptr};
     GroupsPage* groups_page_{nullptr};
     SyncPage* sync_page_{nullptr};
 };
