@@ -94,6 +94,38 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return box;
   };
 
+  const renderInstance = async () => {
+    const settings = await getJson<{ space_grace_days: number }>('/api/v1/admin/settings');
+    const wrap = h('div', { class: 'card' });
+    wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Instance settings')));
+
+    const days = h('input', {
+      class: 'input admin-quota',
+      type: 'number',
+      min: '0',
+      max: '3650',
+      value: String(settings.space_grace_days),
+    }) as HTMLInputElement;
+    const save = h('button', { class: 'btn primary' }, 'Save');
+    save.addEventListener('click', async () => {
+      try {
+        const res = await api.adminPatch<{ space_grace_days: number }>('/api/v1/admin/settings', {
+          space_grace_days: Number(days.value),
+        });
+        toast(`Deleted spaces are kept for ${res.space_grace_days} day(s)`, 'success');
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    const row = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Keep deleted spaces recoverable for'),
+        h('span', { class: 'p-muted' }, '0 disables recovery; purged hourly and on GC')),
+      h('span', { class: 'admin-actions' }, days, ' day(s) ', save));
+    wrap.append(h('div', { class: 'settings-card-body' }, row));
+    return wrap;
+  };
+
   const renderUsers = async () => {
     const users = await getJson<AdminUser[]>('/api/v1/admin/users');
     const wrap = h('div', { class: 'card' });
@@ -247,6 +279,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     body.replaceChildren();
     body.append(h('h1', { class: 'page-title' }, 'Admin'));
     body.append(await refreshStats());
+    body.append(await renderInstance());
     body.append(await renderUsers());
     body.append(await renderPlugins());
     body.append(await renderAudit());

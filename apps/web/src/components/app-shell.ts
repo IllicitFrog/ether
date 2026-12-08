@@ -130,6 +130,10 @@ export function appShell(
             class: 'side-link',
             onClick: () => go('#/sharing'),
           }, icon('share'), 'Sharing & groups'),
+          h('button', {
+            class: 'side-link',
+            onClick: () => go('#/settings'),
+          }, icon('lock'), 'Settings'),
           ...(user && user.role === 'admin'
             ? [h('button', {
                 class: 'side-link',

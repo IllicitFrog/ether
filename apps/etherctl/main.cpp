@@ -13,6 +13,7 @@
 //   plugins disable KIND            disable a plugin (existing data kept)
 //   plugins reload                  hot-reload bundles from the plugins dir
 //   gc                              run chunk GC + retention prune
+//   settings [get | grace N]        read/set the deleted-space grace days
 //   audit [--limit N]               tail the audit log (newest first)
 
 #include <boost/json.hpp>
@@ -41,7 +42,7 @@ struct settings {
 void usage() {
     std::cerr << "usage: etherctl [--host H] [--port P] [--token T | --email E --password P] "
                  "health | stats | users [list|create|patch] | plugins [list|enable|disable|reload]"
-                 " | gc | audit [--limit N]\n";
+                 " | gc | settings [get | grace N] | audit [--limit N]\n";
 }
 
 std::string pretty(const std::string& raw) {
@@ -247,6 +248,19 @@ int run(int argc, char** argv) {
     }
     if (cmd == "gc") {
         std::cout << pretty(api.admin_send("POST", "/api/v1/admin/gc", "{}")) << "\n";
+        return 0;
+    }
+    if (cmd == "settings" && (args.size() == 1 || args[1] == "get")) {
+        const json::object settings =
+            json::parse(api.admin_get("/api/v1/admin/settings")).as_object();
+        std::cout << "space_grace_days: " << settings.at("space_grace_days") << "\n";
+        return 0;
+    }
+    if (cmd == "settings" && args.size() == 3 && args[1] == "grace") {
+        const json::object body{{"space_grace_days", std::stoll(args[2])}};
+        std::cout << pretty(
+                         api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
+                  << "\n";
         return 0;
     }
     if (cmd == "audit") {

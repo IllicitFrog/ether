@@ -83,6 +83,36 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor);
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor, std::string_view sid);
 
+// ---- soft-deleted spaces & instance settings ----------------------------------
+
+// A deleted space owned by the caller, with the days of grace remaining.
+struct deleted_space {
+    std::string id;
+    std::string name;
+    std::string kind;
+    std::string deleted_at;
+    int days_left{0};
+};
+
+struct instance_settings {
+    int space_grace_days{30};
+};
+
+net::awaitable<instance_settings> read_settings(db::pool& pool);
+net::awaitable<void> write_space_grace_days(db::pool& pool, int days);
+
+// Owner-only soft delete: hides the space until restored or purged.
+net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid);
+// Owner-only restore while inside the grace window.
+net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std::string_view sid);
+// The caller's deleted spaces still inside the grace window.
+net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
+                                                               const auth::user& actor);
+// Hard-deletes spaces past their grace window; returns how many were purged.
+// Callers should run chunk GC afterwards (chunk_refs cascade with spaces).
+net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool);
+
 net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::string_view sid,
                                 const std::optional<std::string>& parent_id, std::string_view name);
 net::awaitable<node_info> get_node(db::pool& pool, const auth::user& actor, std::string_view nid);

@@ -156,6 +156,34 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
             co_return res;
         });
 
+    routes.add(http::verb::post, "/api/v1/auth/password",
+               [&pool, pw_params](const request& req, const std::map<std::string, std::string>&)
+                   -> http::net::awaitable<response> {
+                   const auto token = bearer_token(req);
+                   const auto actor = co_await auth::resolve_session(pool, token.value_or(""));
+                   if (!actor.has_value()) {
+                       co_return http::make_problem(http::status::unauthorized,
+                                                    "Invalid or expired session");
+                   }
+                   const auto body = http::require_object(req);
+                   const auto current = http::require_string(body, "current");
+                   const auto next = http::require_string(body, "next");
+                   if (next.size() < 8 || next.size() > 1024) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid password",
+                                                    "password must be 8..1024 characters");
+                   }
+                   const auto record = co_await auth::find_user_by_email(pool, actor->email);
+                   if (!record.has_value() || !auth::verify_password(current, record->pass_hash)) {
+                       co_return http::make_problem(http::status::unauthorized,
+                                                    "Current password is wrong");
+                   }
+                   co_await auth::replace_password(
+                       pool, actor->id, auth::hash_password(next, pw_params), token.value_or(""));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
     routes.add(
         http::verb::get, "/api/v1/admin/ping",
         [&pool](const request& req,

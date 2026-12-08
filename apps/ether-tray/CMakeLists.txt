@@ -10,6 +10,8 @@ qt_add_executable(ether_tray
   mainwindow.hpp
   plugin_page.cpp
   plugin_page.hpp
+  settings_page.cpp
+  settings_page.hpp
   sync_page.cpp
   sync_page.hpp
   worker.cpp

@@ -194,6 +194,39 @@ remote_space api_client::create_space(std::string_view name, std::string_view ki
     return space;
 }
 
+void api_client::delete_space(std::string_view space_id) {
+    check(send("DELETE", "/api/v1/spaces/" + std::string{space_id}, {}, ""));
+}
+
+void api_client::restore_space(std::string_view space_id) {
+    check(send_json("/api/v1/spaces/" + std::string{space_id} + "/restore", "{}"));
+}
+
+std::vector<api_client::deleted_space_row> api_client::deleted_spaces() {
+    const auto res = send("GET", "/api/v1/deleted-spaces", {}, "");
+    check(res);
+    std::vector<deleted_space_row> out;
+    const auto parsed = json::parse(res.body);
+    for (const auto& value : parsed.as_array()) {
+        const auto& obj = value.as_object();
+        deleted_space_row row;
+        row.id = opt_string(obj, "id");
+        row.name = opt_string(obj, "name");
+        row.kind = opt_string(obj, "kind");
+        row.deleted_at = opt_string(obj, "deleted_at");
+        if (const auto& d = field(obj, "days_left"); d.is_int64()) {
+            row.days_left = static_cast<int>(d.as_int64());
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+void api_client::change_password(std::string_view current, std::string_view next) {
+    const json::object body{{"current", std::string{current}}, {"next", std::string{next}}};
+    check(send_json("/api/v1/auth/password", json::serialize(body)));
+}
+
 std::vector<remote_node> api_client::list_children(std::string_view space_id,
                                                    const std::optional<std::string>& parent_id) {
     std::string target = "/api/v1/spaces/" + std::string{space_id} + "/nodes?parent_id=";

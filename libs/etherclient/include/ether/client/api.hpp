@@ -79,6 +79,18 @@ class api_client {
     std::vector<remote_plugin> list_plugins();
     std::vector<remote_space> list_spaces();
     remote_space create_space(std::string_view name, std::string_view kind = "files");
+    // Owner soft delete; the space stays recoverable for the grace window.
+    void delete_space(std::string_view space_id);
+    void restore_space(std::string_view space_id);
+    struct deleted_space_row {
+        std::string id;
+        std::string name;
+        std::string kind;
+        std::string deleted_at;
+        int days_left{0};
+    };
+    std::vector<deleted_space_row> deleted_spaces();
+    void change_password(std::string_view current, std::string_view next);
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);

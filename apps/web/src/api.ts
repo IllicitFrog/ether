@@ -113,6 +113,14 @@ export interface PluginInfo {
   version: number;
 }
 
+export interface DeletedSpaceRow {
+  id: string;
+  name: string;
+  kind: string;
+  deleted_at: string;
+  days_left: number;
+}
+
 export interface UiNode {
   type: string;
   [key: string]: unknown;
@@ -280,6 +288,9 @@ export const api = {
   async logout(): Promise<void> {
     await req('POST', '/api/v1/auth/logout');
   },
+  async changePassword(current: string, next: string): Promise<void> {
+    await req('POST', '/api/v1/auth/password', { current, next });
+  },
 
   // ---- spaces & plugins -----------------------------------------------------
   async listPlugins(): Promise<PluginInfo[]> {
@@ -287,6 +298,24 @@ export const api = {
   },
   async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
     return space(await req('POST', '/api/v1/spaces', { name, kind }));
+  },
+  async deleteSpace(id: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${id}`);
+  },
+  async restoreSpace(id: string): Promise<void> {
+    await req('POST', `/api/v1/spaces/${id}/restore`);
+  },
+  async deletedSpaces(): Promise<DeletedSpaceRow[]> {
+    return asArr(await req('GET', '/api/v1/deleted-spaces')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        name: String(o.name ?? ''),
+        kind: String(o.kind ?? ''),
+        deleted_at: String(o.deleted_at ?? ''),
+        days_left: Number(o.days_left ?? 0),
+      };
+    });
   },
   async pluginView(
     spaceId: string,

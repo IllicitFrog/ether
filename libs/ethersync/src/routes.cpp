@@ -317,6 +317,39 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return http::make_json(http::status::ok, spaces);
                });
 
+    // Deleted-but-recoverable spaces of the caller (inside the grace window).
+    routes.add(http::verb::get, "/api/v1/deleted-spaces",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& s : co_await list_deleted_spaces(pool, actor)) {
+                       out.push_back(json::object{{"id", s.id},
+                                                  {"name", s.name},
+                                                  {"kind", s.kind},
+                                                  {"deleted_at", s.deleted_at},
+                                                  {"days_left", s.days_left}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await soft_delete_space(pool, actor, p.at("sid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/restore",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await restore_space(pool, actor, p.at("sid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
     routes.add(http::verb::get, "/api/v1/spaces/{sid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
@@ -1203,12 +1236,45 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                });
 
     routes.add(http::verb::post, "/api/v1/admin/gc",
-               [&storage, require_admin,
+               [&pool, &storage, require_admin,
                 record_audit](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await require_admin(req);
+                   const std::int64_t purged = co_await purge_expired_spaces(pool);
                    co_await storage.gc();
-                   co_await record_audit(actor, "admin.gc", "storage");
-                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+                   co_await record_audit(actor, "admin.gc", "storage",
+                                         json::object{{"spaces_purged", purged}});
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"ok", true}, {"spaces_purged", purged}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/admin/settings",
+               [&pool, require_admin](const request& req,
+                                      const params&) -> http::net::awaitable<response> {
+                   (void)co_await require_admin(req);
+                   const auto settings = co_await read_settings(pool);
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"space_grace_days", settings.space_grace_days}});
+               });
+
+    routes.add(http::verb::patch, "/api/v1/admin/settings",
+               [&pool, require_admin,
+                record_audit](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await require_admin(req);
+                   const auto body = http::require_object(req);
+                   const auto* days = body.if_contains("space_grace_days");
+                   if (days == nullptr || !days->is_int64() || days->as_int64() < 0 ||
+                       days->as_int64() > 3650) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                    "space_grace_days must be 0..3650");
+                   }
+                   co_await write_space_grace_days(pool, static_cast<int>(days->as_int64()));
+                   co_await record_audit(actor, "admin.settings.update", "space_grace_days",
+                                         json::object{{"value", days->as_int64()}});
+                   const auto settings = co_await read_settings(pool);
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"space_grace_days", settings.space_grace_days}});
                });
 
     routes.add(

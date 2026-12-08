@@ -20,6 +20,9 @@
 
 namespace {
 
+// Tables want room, but full-window width makes rows unreadable.
+constexpr int kContentWidth = 920;
+
 QString human_bytes(std::int64_t n) {
     const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
     double v = static_cast<double>(n);
@@ -31,18 +34,54 @@ QString human_bytes(std::int64_t n) {
     return QString{"%1 %2"}.arg(v, 0, 'f', 1).arg(units[unit]);
 }
 
+// Uniform card: soft surface, heading, padded body returned via body layout.
+QVBoxLayout* card(const QString& title, QWidget* parent) {
+    auto* frame = new QFrame{parent};
+    frame->setStyleSheet(
+        "QFrame { background: #FFFBF7; border: 1px solid #EADFD5; border-radius: 10px; }");
+    auto* outer = new QVBoxLayout{frame};
+    outer->setContentsMargins(16, 12, 16, 14);
+    outer->setSpacing(10);
+    auto* head = new QLabel{title, frame};
+    head->setStyleSheet("font-weight: 600; font-size: 15px; border: none;");
+    outer->addWidget(head);
+    auto* body = new QVBoxLayout{};
+    body->setSpacing(8);
+    outer->addLayout(body);
+    parent->layout()->addWidget(frame);
+    return body;
+}
+
+void clear_layout(QVBoxLayout* lay) {
+    while (QLayoutItem* item = lay->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->deleteLater();
+        }
+        delete item;
+    }
+}
+
+QLabel* muted(const QString& text, QWidget* parent) {
+    auto* label = new QLabel{text, parent};
+    label->setStyleSheet("color: #7A6B63; border: none;");
+    label->setWordWrap(true);
+    return label;
+}
+
 } // namespace
 
 AdminPage::AdminPage(SyncWorker* worker, QWidget* parent) : QWidget{parent}, worker_{worker} {
     container_ = new QWidget{this};
+    container_->setMaximumWidth(kContentWidth);
     root_layout_ = new QVBoxLayout{container_};
-    root_layout_->setContentsMargins(0, 0, 0, 0);
-    root_layout_->setSpacing(14);
+    root_layout_->setContentsMargins(16, 16, 16, 24);
+    root_layout_->setSpacing(16);
 
     scroll_ = new QScrollArea{this};
     scroll_->setWidgetResizable(true);
     scroll_->setWidget(container_);
     scroll_->setStyleSheet("QScrollArea { border: none; background: transparent; }");
+    scroll_->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
 
     auto* outer = new QVBoxLayout{this};
     outer->setContentsMargins(0, 0, 0, 0);
@@ -74,25 +113,32 @@ void AdminPage::admin_get(const char* path, void (AdminPage::*on_success)(const 
 }
 
 void AdminPage::load_all() {
-    while (QLayoutItem* item = root_layout_->takeAt(0)) {
-        if (QWidget* w = item->widget()) {
-            w->deleteLater();
-        }
-        delete item;
-    }
+    clear_layout(root_layout_);
     auto* title = new QLabel{tr("Admin"), container_};
     title->setObjectName("page-title");
     root_layout_->addWidget(title);
+
+    // Fixed slots: async sections land in a stable order regardless of which
+    // response arrives first.
+    stats_body_ = card(tr("Overview"), container_);
+    settings_body_ = card(tr("Instance settings"), container_);
+    users_body_ = card(tr("Users"), container_);
+    plugins_body_ = card(tr("Plugins"), container_);
+    audit_body_ = card(tr("Audit log"), container_);
+    root_layout_->addStretch(1);
+
     admin_get("/api/v1/admin/stats", &AdminPage::show_stats);
+    admin_get("/api/v1/admin/settings", &AdminPage::show_settings);
     admin_get("/api/v1/admin/users", &AdminPage::show_users);
     admin_get("/api/v1/admin/plugins", &AdminPage::show_plugins);
     admin_get("/api/v1/admin/audit?limit=100", &AdminPage::show_audit);
-    root_layout_->addStretch(1);
 }
 
 void AdminPage::show_stats(const QByteArray& body) {
+    clear_layout(stats_body_);
     const QJsonObject stats = QJsonDocument::fromJson(body).object();
     auto* grid = new QGridLayout{};
+    grid->setSpacing(10);
     const std::vector<std::pair<QString, QString>> cards = {
         {"Users", QString::number(stats["users"].toInt())},
         {"Spaces", QString::number(stats["spaces"].toInt())},
@@ -108,8 +154,10 @@ void AdminPage::show_stats(const QByteArray& body) {
     for (const auto& [label, value] : cards) {
         auto* box = new QFrame{container_};
         box->setStyleSheet(
-            "QFrame { background: #FFFBF7; border: 1px solid #EADFD5; border-radius: 10px; }");
+            "QFrame { background: #FFFFFF; border: 1px solid #F0E6DB; border-radius: 8px; }");
         auto* lay = new QVBoxLayout{box};
+        lay->setContentsMargins(12, 10, 12, 10);
+        lay->setSpacing(2);
         auto* v = new QLabel{value, box};
         v->setStyleSheet("font-size: 20px; font-weight: 700; border: none;");
         auto* l = new QLabel{label, box};
@@ -122,20 +170,69 @@ void AdminPage::show_stats(const QByteArray& body) {
             ++row;
         }
     }
-    auto* wrap = new QWidget{container_};
-    wrap->setLayout(grid);
-    root_layout_->insertWidget(1, wrap);
+    stats_body_->addLayout(grid);
+}
+
+void AdminPage::show_settings(const QByteArray& body) {
+    clear_layout(settings_body_);
+    const QJsonObject settings = QJsonDocument::fromJson(body).object();
+
+    auto* line = new QFrame{container_};
+    line->setStyleSheet(
+        "QFrame { background: #FFFFFF; border: 1px solid #F0E6DB; border-radius: 8px; }");
+    auto* row = new QHBoxLayout{line};
+    row->setContentsMargins(12, 8, 12, 8);
+    row->setSpacing(12);
+    auto* label = new QLabel{tr("Keep deleted spaces recoverable for"), line};
+    label->setStyleSheet("border: none;");
+    auto* days = new QSpinBox{line};
+    days->setRange(0, 3650);
+    days->setValue(settings["space_grace_days"].toInt());
+    days->setSuffix(tr(" day(s)"));
+    days->setMaximumWidth(150);
+    auto* save = new QPushButton{tr("Save"), line};
+    save->setMaximumWidth(96);
+    row->addWidget(label, 1);
+    row->addWidget(days);
+    row->addWidget(save);
+    settings_body_->addWidget(line);
+    settings_body_->addWidget(
+        muted(tr("0 disables recovery; expired spaces purge hourly and on GC."), container_));
+
+    connect(save, &QPushButton::clicked, this, [this, days]() {
+        const QJsonObject patch{{"space_grace_days", days->value()}};
+        QMetaObject::invokeMethod(worker_, [this, patch]() {
+            QString failure;
+            try {
+                worker_->api().admin_send(
+                    "PATCH", "/api/v1/admin/settings",
+                    QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
+                        .toStdString());
+            } catch (const std::exception& err) {
+                failure = QString::fromLocal8Bit(err.what());
+            }
+            QMetaObject::invokeMethod(this, [this, failure]() {
+                if (!failure.isEmpty()) {
+                    QMessageBox::warning(this, tr("Ether"), failure);
+                }
+                load_all();
+            });
+        });
+    });
 }
 
 void AdminPage::show_users(const QByteArray& body) {
+    clear_layout(users_body_);
     const QJsonArray users = QJsonDocument::fromJson(body).array();
     auto* table = new QTableWidget{static_cast<int>(users.size()), 5, container_};
     table->setHorizontalHeaderLabels({tr("Email"), tr("Role"), tr("Quota (GiB)"), tr("Used"), ""});
     table->horizontalHeader()->setStretchLastSection(false);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->verticalHeader()->setVisible(false);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setWordWrap(false);
+    table->setAlternatingRowColors(true);
 
     for (int i = 0; i < users.size(); ++i) {
         const QJsonObject u = users[i].toObject();
@@ -158,8 +255,8 @@ void AdminPage::show_users(const QByteArray& body) {
 
         auto* actions = new QWidget{table};
         auto* row = new QHBoxLayout{actions};
-        row->setContentsMargins(2, 2, 2, 2);
-        row->setSpacing(4);
+        row->setContentsMargins(4, 2, 4, 2);
+        row->setSpacing(6);
         auto* save = new QPushButton{tr("Save"), actions};
         auto* toggle =
             new QPushButton{u["disabled"].toBool() ? tr("Enable") : tr("Disable"), actions};
@@ -171,18 +268,18 @@ void AdminPage::show_users(const QByteArray& body) {
             const QJsonObject patch{{"role", role->currentText()},
                                     {"quota_bytes", quota->value() * 1024LL * 1024 * 1024}};
             QMetaObject::invokeMethod(worker_, [this, uid, patch]() {
-                QString error;
+                QString failure;
                 try {
                     worker_->api().admin_send(
                         "PATCH", "/api/v1/admin/users/" + uid.toStdString(),
                         QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                             .toStdString());
                 } catch (const std::exception& err) {
-                    error = QString::fromLocal8Bit(err.what());
+                    failure = QString::fromLocal8Bit(err.what());
                 }
-                QMetaObject::invokeMethod(this, [this, error]() {
-                    if (!error.isEmpty()) {
-                        QMessageBox::warning(this, tr("Ether"), error);
+                QMetaObject::invokeMethod(this, [this, failure]() {
+                    if (!failure.isEmpty()) {
+                        QMessageBox::warning(this, tr("Ether"), failure);
                     }
                     load_all();
                 });
@@ -192,61 +289,51 @@ void AdminPage::show_users(const QByteArray& body) {
             toggle, &QPushButton::clicked, this, [this, uid, disabled = u["disabled"].toBool()]() {
                 const QJsonObject patch{{"disabled", !disabled}};
                 QMetaObject::invokeMethod(worker_, [this, uid, patch]() {
-                    QString error;
+                    QString failure;
                     try {
                         worker_->api().admin_send(
                             "PATCH", "/api/v1/admin/users/" + uid.toStdString(),
                             QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                                 .toStdString());
                     } catch (const std::exception& err) {
-                        error = QString::fromLocal8Bit(err.what());
+                        failure = QString::fromLocal8Bit(err.what());
                     }
-                    QMetaObject::invokeMethod(this, [this, error]() {
-                        if (!error.isEmpty()) {
-                            QMessageBox::warning(this, tr("Ether"), error);
+                    QMetaObject::invokeMethod(this, [this, failure]() {
+                        if (!failure.isEmpty()) {
+                            QMessageBox::warning(this, tr("Ether"), failure);
                         }
                         load_all();
                     });
                 });
             });
     }
-    auto* wrap = new QWidget{container_};
-    auto* lay = new QVBoxLayout{wrap};
-    lay->setContentsMargins(0, 0, 0, 0);
-    auto* heading = new QLabel{tr("Users"), wrap};
-    heading->setObjectName("hint");
-    lay->addWidget(heading);
-    lay->addWidget(table);
-    root_layout_->insertWidget(2, wrap);
+    users_body_->addWidget(table);
 }
 
 void AdminPage::show_plugins(const QByteArray& body) {
+    clear_layout(plugins_body_);
     const QJsonArray plugins = QJsonDocument::fromJson(body).array();
-    auto* wrap = new QWidget{container_};
-    auto* lay = new QVBoxLayout{wrap};
-    lay->setContentsMargins(0, 0, 0, 0);
 
-    auto* head = new QWidget{wrap};
+    auto* head = new QWidget{container_};
     auto* head_lay = new QHBoxLayout{head};
     head_lay->setContentsMargins(0, 0, 0, 0);
-    auto* heading = new QLabel{tr("Plugins"), head};
-    heading->setObjectName("hint");
+    head_lay->setSpacing(8);
+    head_lay->addStretch(1);
     auto* reload_btn = new QPushButton{tr("Reload all"), head};
-    head_lay->addWidget(heading, 1);
     head_lay->addWidget(reload_btn);
-    lay->addWidget(head);
+    plugins_body_->addWidget(head);
 
     connect(reload_btn, &QPushButton::clicked, this, [this]() {
         QMetaObject::invokeMethod(worker_, [this]() {
-            QString error;
+            QString failure;
             try {
                 worker_->api().admin_send("POST", "/api/v1/admin/plugins/reload", "{}");
             } catch (const std::exception& err) {
-                error = QString::fromLocal8Bit(err.what());
+                failure = QString::fromLocal8Bit(err.what());
             }
-            QMetaObject::invokeMethod(this, [this, error]() {
-                if (!error.isEmpty()) {
-                    QMessageBox::warning(this, tr("Ether"), error);
+            QMetaObject::invokeMethod(this, [this, failure]() {
+                if (!failure.isEmpty()) {
+                    QMessageBox::warning(this, tr("Ether"), failure);
                 }
                 load_all();
             });
@@ -256,51 +343,55 @@ void AdminPage::show_plugins(const QByteArray& body) {
     for (const auto& value : plugins) {
         const QJsonObject p = value.toObject();
         const QString kind = p["kind"].toString();
-        auto* row = new QWidget{wrap};
-        auto* row_lay = new QHBoxLayout{row};
-        row_lay->setContentsMargins(0, 4, 0, 4);
-        row_lay->setSpacing(10);
+        auto* line = new QFrame{container_};
+        line->setStyleSheet(
+            "QFrame { background: #FFFFFF; border: 1px solid #F0E6DB; border-radius: 8px; }");
+        auto* row = new QHBoxLayout{line};
+        row->setContentsMargins(12, 8, 12, 8);
+        row->setSpacing(12);
         auto* name = new QLabel{
-            QString{"%1  (v%2)"}.arg(p["name"].toString()).arg(p["version"].toInt()), row};
-        auto* kind_lbl = new QLabel{kind, row};
-        kind_lbl->setStyleSheet("font-family: monospace; color: #7A6B63;");
-        auto* status = new QLabel{p["enabled"].toBool() ? tr("enabled") : tr("DISABLED"), row};
-        status->setStyleSheet(p["enabled"].toBool() ? "color: #166534;"
-                                                    : "color: #991b1b; font-weight: 600;");
-        auto* toggle = new QPushButton{p["enabled"].toBool() ? tr("Disable") : tr("Enable"), row};
-        row_lay->addWidget(name);
-        row_lay->addWidget(kind_lbl);
-        row_lay->addStretch(1);
-        row_lay->addWidget(status);
-        row_lay->addWidget(toggle);
-        lay->addWidget(row);
+            QString{"%1  (v%2)"}.arg(p["name"].toString()).arg(p["version"].toInt()), line};
+        auto* kind_lbl = new QLabel{kind, line};
+        kind_lbl->setStyleSheet("font-family: monospace; color: #7A6B63; border: none;");
+        auto* status = new QLabel{p["enabled"].toBool() ? tr("enabled") : tr("DISABLED"), line};
+        status->setStyleSheet(p["enabled"].toBool() ? "color: #166534; border: none;"
+                                                    : "color: #991b1b; font-weight: 600; "
+                                                      "border: none;");
+        auto* toggle = new QPushButton{p["enabled"].toBool() ? tr("Disable") : tr("Enable"), line};
+        toggle->setMaximumWidth(96);
+        row->addWidget(name);
+        row->addWidget(kind_lbl);
+        row->addStretch(1);
+        row->addWidget(status);
+        row->addWidget(toggle);
+        plugins_body_->addWidget(line);
 
         connect(
             toggle, &QPushButton::clicked, this, [this, kind, enabled = p["enabled"].toBool()]() {
                 const QJsonObject patch{{"enabled", !enabled}};
                 QMetaObject::invokeMethod(worker_, [this, kind, patch]() {
-                    QString error;
+                    QString failure;
                     try {
                         worker_->api().admin_send(
                             "PATCH", "/api/v1/admin/plugins/" + kind.toStdString(),
                             QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
                                 .toStdString());
                     } catch (const std::exception& err) {
-                        error = QString::fromLocal8Bit(err.what());
+                        failure = QString::fromLocal8Bit(err.what());
                     }
-                    QMetaObject::invokeMethod(this, [this, error]() {
-                        if (!error.isEmpty()) {
-                            QMessageBox::warning(this, tr("Ether"), error);
+                    QMetaObject::invokeMethod(this, [this, failure]() {
+                        if (!failure.isEmpty()) {
+                            QMessageBox::warning(this, tr("Ether"), failure);
                         }
                         load_all();
                     });
                 });
             });
     }
-    root_layout_->insertWidget(3, wrap);
 }
 
 void AdminPage::show_audit(const QByteArray& body) {
+    clear_layout(audit_body_);
     const QJsonArray rows = QJsonDocument::fromJson(body).array();
     auto* table = new QTableWidget{static_cast<int>(rows.size()), 4, container_};
     table->setHorizontalHeaderLabels({tr("When"), tr("Actor"), tr("Action"), tr("Target")});
@@ -308,9 +399,11 @@ void AdminPage::show_audit(const QByteArray& body) {
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    table->verticalHeader()->setVisible(false);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setWordWrap(false);
+    table->setAlternatingRowColors(true);
     for (int i = 0; i < rows.size(); ++i) {
         const QJsonObject r = rows[i].toObject();
         table->setItem(i, 0,
@@ -319,12 +412,5 @@ void AdminPage::show_audit(const QByteArray& body) {
         table->setItem(i, 2, new QTableWidgetItem{r["action"].toString()});
         table->setItem(i, 3, new QTableWidgetItem{r["target"].toString()});
     }
-    auto* wrap = new QWidget{container_};
-    auto* lay = new QVBoxLayout{wrap};
-    lay->setContentsMargins(0, 0, 0, 0);
-    auto* heading = new QLabel{tr("Audit log"), wrap};
-    heading->setObjectName("hint");
-    lay->addWidget(heading);
-    lay->addWidget(table);
-    root_layout_->insertWidget(4, wrap);
+    audit_body_->addWidget(table);
 }

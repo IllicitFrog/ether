@@ -60,6 +60,11 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
         if (removed > 0) {
             spdlog::info("retention: pruned {} versions", removed);
         }
+        const auto purged = co_await ether::sync::purge_expired_spaces(pool);
+        if (purged > 0) {
+            spdlog::info("retention: purged {} deleted spaces past grace", purged);
+            co_await storage.gc();
+        }
         timer->expires_after(std::chrono::hours{1});
         boost::system::error_code ec;
         co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));

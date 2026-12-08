@@ -85,6 +85,8 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     sync_nav->setData(Qt::UserRole, "sync");
     auto* admin_nav = new QListWidgetItem{tr("Admin"), nav};
     admin_nav->setData(Qt::UserRole, "admin");
+    auto* settings_nav = new QListWidgetItem{tr("Settings"), nav};
+    settings_nav->setData(Qt::UserRole, "settings");
 
     auto* side_layout = new QVBoxLayout{sidebar};
     side_layout->setContentsMargins(14, 18, 14, 14);
@@ -100,12 +102,14 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     browser_ = new BrowserPage{worker_, this};
     plugin_page_ = new PluginPage{worker_, this};
     admin_page_ = new AdminPage{worker_, this};
+    settings_page_ = new SettingsPage{worker_, this};
     groups_page_ = new GroupsPage{worker_, this};
     sync_page_ = new SyncPage{host_, port_, token_, tls, this};
     stack_ = new QStackedWidget{this};
     stack_->addWidget(browser_);
     stack_->addWidget(plugin_page_);
     stack_->addWidget(admin_page_);
+    stack_->addWidget(settings_page_);
     stack_->addWidget(groups_page_);
     stack_->addWidget(sync_page_);
 
@@ -137,6 +141,9 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
         } else if (target == "admin") {
             stack_->setCurrentWidget(admin_page_);
             admin_page_->reload();
+        } else if (target == "settings") {
+            stack_->setCurrentWidget(settings_page_);
+            settings_page_->reload();
         } else {
             stack_->setCurrentWidget(sync_page_);
         }

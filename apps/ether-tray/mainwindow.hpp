@@ -10,6 +10,7 @@
 #include "browser_page.hpp"
 #include "groups_page.hpp"
 #include "plugin_page.hpp"
+#include "settings_page.hpp"
 #include "sync_page.hpp"
 
 class QListWidget;
@@ -51,6 +52,7 @@ class MainWindow : public QMainWindow {
     BrowserPage* browser_{nullptr};
     PluginPage* plugin_page_{nullptr};
     AdminPage* admin_page_{nullptr};
+    SettingsPage* settings_page_{nullptr};
     GroupsPage* groups_page_{nullptr};
     SyncPage* sync_page_{nullptr};
 };

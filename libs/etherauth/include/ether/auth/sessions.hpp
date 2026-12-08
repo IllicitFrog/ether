@@ -36,5 +36,9 @@ net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_
                                           std::chrono::seconds ttl);
 net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_view token);
 net::awaitable<bool> revoke_session(db::pool& pool, std::string_view token);
+// Replaces the password hash and drops every session except `keep_token`
+// (empty string revokes all). Returns false when the user vanished.
+net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
+                                      std::string_view new_pass_hash, std::string_view keep_token);
 
 } // namespace ether::auth

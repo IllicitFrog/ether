@@ -126,8 +126,8 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, s.retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind FROM spaces s WHERE s.owner_id = $1::uuid ORDER BY "
-        "s.created_at",
+        "s.created_at::text, s.kind FROM spaces s "
+        "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL ORDER BY s.created_at",
         {actor.id});
     std::vector<space_info> out;
     for (const auto& row : rows.rows) {
@@ -136,11 +136,109 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
     co_return out;
 }
 
+// ---- soft-deleted spaces & instance settings ----------------------------------
+
+net::awaitable<instance_settings> read_settings(db::pool& pool) {
+    instance_settings out;
+    auto rows =
+        co_await pool.query("SELECT value::text FROM settings WHERE key = 'space_grace_days'");
+    if (!rows.rows.empty() && rows.rows[0].cells[0].has_value()) {
+        try {
+            out.space_grace_days = std::stoi(*rows.rows[0].cells[0]);
+        } catch (const std::exception&) {
+        }
+    }
+    out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
+    co_return out;
+}
+
+net::awaitable<void> write_space_grace_days(db::pool& pool, int days) {
+    days = std::clamp(days, 0, 3650);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('space_grace_days', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid) {
+    // Checks ownership directly: role_on_space returns none once deleted.
+    auto rows = co_await pool.query(
+        "UPDATE spaces SET deleted_at = now() "
+        "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NULL RETURNING 1",
+        {std::string{sid}, actor.id});
+    if (rows.rows.empty()) {
+        auto still = co_await pool.query(
+            "SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid AND "
+            "deleted_at IS NOT NULL",
+            {std::string{sid}, actor.id});
+        if (still.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        throw http::http_error{http::status::conflict, "Already deleted"};
+    }
+    co_return;
+}
+
+net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std::string_view sid) {
+    const int grace = (co_await read_settings(pool)).space_grace_days;
+    auto rows = co_await pool.query(
+        "UPDATE spaces SET deleted_at = NULL "
+        "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NOT NULL "
+        "AND deleted_at > now() - ($3::int * interval '1 day') RETURNING 1",
+        {std::string{sid}, actor.id, std::to_string(grace)});
+    if (rows.rows.empty()) {
+        auto exists = co_await pool.query(
+            "SELECT deleted_at < now() - ($3::int * interval '1 day') FROM spaces "
+            "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NOT NULL",
+            {std::string{sid}, actor.id, std::to_string(grace)});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        throw http::http_error{http::status::gone, "Grace period expired",
+                               "the space was permanently deleted"};
+    }
+    co_return;
+}
+
+net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
+                                                               const auth::user& actor) {
+    const int grace = (co_await read_settings(pool)).space_grace_days;
+    auto rows = co_await pool.query(
+        "SELECT id::text, name, kind, deleted_at::text, "
+        "CEIL(EXTRACT(EPOCH FROM (deleted_at + ($2::int * interval '1 day') - now())) / "
+        "86400.0)::int::text "
+        "FROM spaces WHERE owner_id = $1::uuid AND deleted_at IS NOT NULL "
+        "AND deleted_at > now() - ($2::int * interval '1 day') "
+        "ORDER BY deleted_at DESC",
+        {actor.id, std::to_string(grace)});
+    std::vector<deleted_space> out;
+    for (const auto& row : rows.rows) {
+        deleted_space s;
+        s.id = *row.cells[0];
+        s.name = *row.cells[1];
+        s.kind = *row.cells[2];
+        s.deleted_at = *row.cells[3];
+        s.days_left = row.cells[4].has_value() ? std::max(0, std::stoi(*row.cells[4])) : 0;
+        out.push_back(std::move(s));
+    }
+    co_return out;
+}
+
+net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool) {
+    const int grace = (co_await read_settings(pool)).space_grace_days;
+    auto res = co_await pool.query("DELETE FROM spaces WHERE deleted_at IS NOT NULL "
+                                   "AND deleted_at <= now() - ($1::int * interval '1 day')",
+                                   {std::to_string(grace)});
+    co_return static_cast<std::int64_t>(res.affected);
+}
+
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
                                      std::string_view sid) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
-        auto exists =
-            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {std::string{sid}});
+        // Deleted spaces 404 like unknown ones: their existence is owner-only.
+        auto exists = co_await pool.query(
+            "SELECT 1 FROM spaces WHERE id = $1::uuid AND deleted_at IS NULL", {std::string{sid}});
         if (exists.rows.empty()) {
             throw http::http_error{http::status::not_found, "Space not found"};
         }
@@ -941,9 +1039,11 @@ net::awaitable<access_role> role_on_node(db::pool& pool, const auth::user& actor
 
 net::awaitable<access_role> role_on_space(db::pool& pool, const auth::user& actor,
                                           std::string_view sid) {
-    auto owner =
-        co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM spaces WHERE id = $1::uuid",
-                            {std::string{sid}, actor.id});
+    // Soft-deleted spaces are invisible to every route; restore is the one
+    // owner-only path that bypasses this gate.
+    auto owner = co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM spaces "
+                                     "WHERE id = $1::uuid AND deleted_at IS NULL",
+                                     {std::string{sid}, actor.id});
     if (owner.rows.empty()) {
         co_return access_role::none;
     }
@@ -1122,7 +1222,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         "JOIN spaces s ON s.id = g.space_id "
         "JOIN users u ON u.id = s.owner_id "
         "LEFT JOIN nodes n ON n.id = g.node_id AND n.deleted_at IS NULL "
-        "WHERE (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
+        "WHERE s.deleted_at IS NULL AND (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
         "   OR (g.principal_type = 'group' AND g.principal_id IN"
         "       (SELECT group_id FROM group_members WHERE user_id = $1::uuid)) "
         "ORDER BY s.name, 4",

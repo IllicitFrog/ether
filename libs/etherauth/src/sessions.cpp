@@ -97,4 +97,16 @@ net::awaitable<bool> revoke_session(db::pool& pool, std::string_view token) {
     co_return res.affected > 0;
 }
 
+net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
+                                      std::string_view new_pass_hash, std::string_view keep_token) {
+    co_await pool.query("UPDATE users SET pass_hash = $2 WHERE id = $1::uuid",
+                        {std::string{user_id}, std::string{new_pass_hash}});
+    // Drop other sessions; the caller keeps the token it presented.
+    co_await pool.query("DELETE FROM sessions WHERE user_id = $1::uuid AND token_hash <> $2",
+                        {std::string{user_id}, sha256_hex(keep_token)});
+    auto left =
+        co_await pool.query("SELECT 1 FROM users WHERE id = $1::uuid", {std::string{user_id}});
+    co_return !left.rows.empty();
+}
+
 } // namespace ether::auth

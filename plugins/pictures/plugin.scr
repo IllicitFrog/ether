@@ -2,142 +2,180 @@
 # generic Ether primitives (db_put, db_query, image_meta, UI tree).
 
 var plugin = {
-    kind: "pictures",
-    name: "Pictures",
-    icon: "photo",
-    version: 2
+  kind: "pictures",
+  name: "Pictures",
+  icon: "photo",
+  version: 2
 }
 
 fn on_commit(ctx, event) {
-    var m = image_meta(event.bytes)
-    if (m == nil) {
-        return nil
-    }
-    var taken = m.taken_at
-    if (taken == nil) {
-        taken = ""
-    }
-    db_put("photo", {
-        node_id: event.node_id,
-        name: event.name,
-        size: event.size,
-        taken_at: taken,
-        lat: m.lat,
-        lon: m.lon,
-        make: m.make,
-        model: m.model,
-        width: m.width,
-        height: m.height
-    }, {
-        node_id: event.node_id,
-        sort_key: taken
-    })
+  var m = image_meta(event.bytes)
+  if (m == nil) {
     return nil
+  }
+  var taken = m.taken_at
+  if (taken == nil) {
+    taken = ""
+  }
+  db_put("photo", {
+    node_id: event.node_id,
+    name: event.name,
+    size: event.size,
+    taken_at: taken,
+    lat: m.lat,
+    lon: m.lon,
+    make: m.make,
+    model: m.model,
+    width: m.width,
+    height: m.height
+  }, {
+    node_id: event.node_id,
+    sort_key: taken
+  })
+  return nil
 }
 
 fn on_action(ctx, action, payload) {
-    if (action == "select") {
-        return { state: { selected: payload.id } }
+  if (action == "select") {
+    return {
+      state: {
+        selected: payload.id
+      }
     }
-    if (action == "close_modal") {
-        return { state: {} }
+  }
+  if (action == "close_modal") {
+    return {
+      state: {}
     }
-    return { state: ctx.state }
+  }
+  return {
+    state: ctx.state
+  }
 }
 
 fn render(ctx) {
-    var photos = db_query("photo", { limit: 500 })
-    var children = []
-    var selected_id = nil
-    if (ctx.state != nil) {
-        if (has(ctx.state, "selected")) {
-            selected_id = ctx.state.selected
-        }
+  var photos = db_query("photo", {
+    limit: 500
+  })
+  var children = []
+  var selected_id = nil
+  if (ctx.state != nil) {
+    if (has(ctx.state, "selected")) {
+      selected_id = ctx.state.selected
     }
+  }
 
+  children += ({
+    type: "hstack",
+    align: "between",
+    children: [{
+      type: "text",
+      value: ctx.space_name,
+      variant: "title"
+    }, {
+      type: "upload",
+      label: "Upload photos",
+      accept: "image/*"
+    }]
+  })
+
+  if (len(photos) == 0) {
     children += ({
-        type: "hstack",
-        align: "between",
-        children: [
-            { type: "text", value: ctx.space_name, variant: "title" },
-            { type: "upload", label: "Upload photos", accept: "image/*" }
-        ]
+      type: "empty",
+      title: "No photos yet",
+      subtitle: "Upload JPEGs or PNGs — the Pictures plugin extracts dates, camera "
+                  "info and GPS coordinates."
     })
-
-    if (len(photos) == 0) {
-        children += ({
-            type: "empty",
-            title: "No photos yet",
-            subtitle: "Upload JPEGs or PNGs — the Pictures plugin extracts dates, camera info and GPS coordinates."
-        })
-        return { type: "vstack", gap: 16, children: children }
+    return {
+      type: "vstack",
+      gap: 16,
+      children: children
     }
+  }
 
-    var tiles = []
-    var selected_photo = nil
+  var tiles = []
+  var selected_photo = nil
 
-    var i = 0
-    while (i < len(photos)) {
-        var rec = photos[i]
-        var d = rec.data
-        if (selected_id != nil && rec.id == selected_id) {
-            selected_photo = d
-        }
-        tiles += ({
-            type: "img",
-            node_id: d.node_id,
-            size: 256,
-            alt: d.name,
-            aspect: "square",
-            action: "select",
-            payload: { id: rec.id }
-        })
-        i = i + 1
+  var i = 0
+  while (i < len(photos)) {
+    var rec = photos[i]
+    var d = rec.data
+    if (selected_id != nil && rec.id == selected_id) {
+      selected_photo = d
     }
+    tiles += ({
+      type: "img",
+      node_id: d.node_id,
+      size: 256,
+      alt: d.name,
+      aspect: "square",
+      action: "select",
+      payload: {
+        id: rec.id
+      }
+    })
+    i = i + 1
+  }
 
+  children += ({
+    type: "grid",
+    min_width: 160,
+    gap: 10,
+    children: tiles
+  })
+
+  if (selected_photo != nil) {
+    var dims = "—"
+    if (selected_photo.width > 0 && selected_photo.height > 0) {
+      dims = "" + selected_photo.width + " × " + selected_photo.height
+    }
+    var cam = "—"
+    if (selected_photo.make != "" || selected_photo.model != "") {
+      cam = selected_photo.make + " " + selected_photo.model
+    }
+    var taken = "—"
+    if (selected_photo.taken_at != "") {
+      taken = selected_photo.taken_at
+    }
+    var loc = "—"
+    if (selected_photo.lat != nil && selected_photo.lon != nil) {
+      loc = "" + selected_photo.lat + ", " + selected_photo.lon
+    }
     children += ({
-        type: "grid",
-        min_width: 160,
-        gap: 10,
-        children: tiles
+      type: "modal",
+      title: selected_photo.name,
+      close_action: "close_modal",
+      children: [{
+        type: "img",
+        node_id: selected_photo.node_id,
+        size: 1024,
+        alt: selected_photo.name,
+        aspect: "auto"
+      }, {
+        type: "kv",
+        rows: [{
+          key: "File",
+          value: selected_photo.name
+        }, {
+          key: "Dimensions",
+          value: dims
+        }, {
+          key: "Camera",
+          value: cam
+        }, {
+          key: "Taken",
+          value: taken
+        }, {
+          key: "Location",
+          value: loc
+        }]
+      }]
     })
+  }
 
-    if (selected_photo != nil) {
-        var dims = "—"
-        if (selected_photo.width > 0 && selected_photo.height > 0) {
-            dims = "" + selected_photo.width + " × " + selected_photo.height
-        }
-        var cam = "—"
-        if (selected_photo.make != "" || selected_photo.model != "") {
-            cam = selected_photo.make + " " + selected_photo.model
-        }
-        var taken = "—"
-        if (selected_photo.taken_at != "") {
-            taken = selected_photo.taken_at
-        }
-        var loc = "—"
-        if (selected_photo.lat != nil && selected_photo.lon != nil) {
-            loc = "" + selected_photo.lat + ", " + selected_photo.lon
-        }
-        children += ({
-            type: "modal",
-            title: selected_photo.name,
-            close_action: "close_modal",
-            children: [
-                { type: "img", node_id: selected_photo.node_id, size: 1024, alt: selected_photo.name, aspect: "auto" },
-                {
-                    type: "kv",
-                    rows: [
-                        { key: "File", value: selected_photo.name },
-                        { key: "Dimensions", value: dims },
-                        { key: "Camera", value: cam },
-                        { key: "Taken", value: taken },
-                        { key: "Location", value: loc }
-                    ]
-                }
-            ]
-        })
-    }
-
-    return { type: "vstack", gap: 16, children: children }
+  return {
+    type: "vstack",
+    gap: 16,
+    children: children
+  }
 }

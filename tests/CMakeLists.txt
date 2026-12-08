@@ -18,6 +18,7 @@ add_executable(ether_tests
   problem_test.cpp
   repo_test.cpp
   router_test.cpp
+  settings_e2e_test.cpp
   store_test.cpp
   sync_agent_test.cpp
   sync_e2e_test.cpp
