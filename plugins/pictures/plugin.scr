@@ -1,0 +1,26 @@
+# Ether "pictures" plugin: turns a space into a photo library.
+# The host feeds on_commit(file bytes) through the guarded engine; the
+# native image_meta service does the decoding. The hook decides what the
+# space should remember about each picture.
+
+var plugin = {
+  kind: "pictures",
+  name: "Pictures",
+  version: 1
+}
+
+fn on_commit(event) {
+  var m = image_meta(event.bytes)
+  if (m == nil) {
+    return nil
+  }
+  return {
+    taken_at: m.taken_at,
+    lat: m.lat,
+    lon: m.lon,
+    make: m.make,
+    model: m.model,
+    width: m.width,
+    height: m.height
+  }
+}
