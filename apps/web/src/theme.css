@@ -342,6 +342,14 @@ button {
   color: var(--c-ink);
 }
 
+.btn.danger {
+  background: #c0392b;
+}
+
+.btn.danger:hover {
+  background: #a93226;
+}
+
 .btn.ghost:hover {
   border-color: var(--c-orange);
   color: var(--c-primary-dark);
@@ -1108,6 +1116,7 @@ button {
 
 .photo-folder {
   aspect-ratio: 1;
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1119,6 +1128,31 @@ button {
   color: inherit;
   cursor: pointer;
   font-size: 13px;
+}
+
+.tile-del {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid rgba(43, 31, 26, 0.12);
+  border-radius: 999px;
+  background: #fffbf7;
+  color: #7a6b63;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.tile-del:hover {
+  background: #fde3e3;
+  border-color: #e7a9a9;
+  color: #991b1b;
+  opacity: 1;
 }
 
 .photo-folder span {
@@ -1150,6 +1184,36 @@ button {
 
 .crumb-sep {
   color: #b9a898;
+}
+
+.photo-tile-video {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #2b1f1a;
+  color: #f3e4da;
+}
+
+.photo-tile-video .icon svg {
+  width: 40px;
+  height: 40px;
+}
+
+.photo-tile-name {
+  font-size: 12px;
+  max-width: 85%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lightbox-video {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 8px;
+  background: #000;
 }
 
 .lightbox {
@@ -1217,29 +1281,186 @@ button {
 .board {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
+}
+
+.board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+
+.board-unread-count {
+  display: inline-block;
+  margin-left: 10px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #e35336;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  vertical-align: middle;
 }
 
 .board-threads {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+  margin-top: 4px;
 }
 
 .board-thread {
+  position: relative;
+  padding: 16px 18px;
   cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
+}
+
+.board-thread:hover {
+  border-color: #e8b99a;
+  box-shadow: 0 2px 10px rgba(43, 31, 26, 0.07);
+  transform: translateY(-1px);
+}
+
+.board-thread-unread {
+  border-color: #e8b99a;
+  background: #fffdfb;
+}
+
+.thread-unread-dot {
+  position: absolute;
+  top: 18px;
+  left: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: #e35336;
+  box-shadow: 0 0 0 3px #fffbf7;
+}
+
+.thread-new-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #c74126;
 }
 
 .board-thread-head {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+  padding-right: 34px;
 }
 
 .board-thread-title {
   font-size: 17px;
   margin: 0;
+}
+
+.board-thread-unread .board-thread-title {
+  font-weight: 800;
+}
+
+.board-thread-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 10px;
+  font-size: 13px;
+}
+
+.thread-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: #f5e0c8;
+  color: #7a4a1e;
+  font-size: 12px;
+  font-weight: 700;
+  flex: none;
+}
+
+.thread-last-reply {
+  color: #8a7365;
+  font-size: 12px;
+  background: #f8f1ea;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.board-thread-preview {
+  position: relative;
+  max-height: 76px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, black 60%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, black 60%, transparent);
+}
+
+.board-thread-preview .board-md {
+  color: #6b5a4f;
+  font-size: 13.5px;
+}
+
+.board-thread-preview img {
+  max-height: 60px;
+}
+
+/* Open thread: original post vs indented replies. */
+.board-op {
+  position: relative;
+  padding: 18px 20px;
+}
+
+.board-op .board-thread-title {
+  font-size: 21px;
+  margin: 6px 0 10px;
+}
+
+.board-replies {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-left: 26px;
+}
+
+.board-reply {
+  position: relative;
+  border-left: 3px solid #f5b673;
+  padding: 12px 16px;
+  cursor: default;
+}
+
+.board-del {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9e8a7c;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.board-del:hover {
+  background: #fde3e3;
+  border-color: #e7a9a9;
+  color: #991b1b;
+  opacity: 1;
 }
 
 .board-md {
@@ -1291,6 +1512,82 @@ button {
   align-self: flex-end;
 }
 
-.board-reply {
-  cursor: default;
+/* Rich text composer (contenteditable + formatting toolbar). */
+.rich-editor {
+  background: #ffffff;
+  border: 1px solid #e2d4c8;
+  border-radius: 10px;
+  overflow: hidden;
 }
+
+.rich-editor:focus-within {
+  border-color: #c74126;
+  box-shadow: 0 0 0 3px rgba(199, 65, 38, 0.12);
+}
+
+.rich-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid #f0e2d6;
+  background: #fffbf7;
+}
+
+.rich-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #5a4a40;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rich-btn:hover {
+  background: #f5e9df;
+  color: #c74126;
+}
+
+.rich-area {
+  min-height: 96px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.rich-area:empty::before {
+  content: attr(data-placeholder);
+  color: #a9988a;
+  pointer-events: none;
+}
+
+.rich-area img {
+  max-width: 100%;
+  border-radius: 6px;
+  margin: 6px 0;
+}
+
+.rich-area blockquote {
+  border-left: 3px solid #f5b673;
+  margin: 6px 0;
+  padding: 2px 10px;
+  color: #7a6b63;
+}
+
+.rich-area pre {
+  background: #f5ece4;
+  border-radius: 6px;
+  padding: 8px;
+  overflow-x: auto;
+}
+

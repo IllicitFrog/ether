@@ -147,7 +147,7 @@ std::string upload_file(const std::string& port, const std::string& token, const
 
 } // namespace
 
-TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
+TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
@@ -167,7 +167,7 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
     REQUIRE(!token.empty());
 
     SECTION("space kinds are a closed native set") {
-        for (const char* kind : {"files", "pictures", "board"}) {
+        for (const char* kind : {"files", "gallery", "board"}) {
             CAPTURE(kind);
             REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
                          json::serialize(json::object{{"name", "Ok"}, {"kind", kind}}))
@@ -175,6 +175,22 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
         }
         CHECK(send(s.port, http::verb::post, "/api/v1/spaces", token,
                    json::serialize(json::object{{"name", "Nope"}, {"kind", "recipes"}}))
+                  .result_int() == 400);
+
+        // Owners can rename a space; grantees and strangers cannot.
+        const std::string sid =
+            std::string{json::parse(send(s.port, http::verb::get, "/api/v1/spaces", token).body())
+                            .as_array()
+                            .at(0)
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        const auto renamed = send(s.port, http::verb::patch, "/api/v1/spaces/" + sid, token,
+                                  json::serialize(json::object{{"name", "Renamed"}}));
+        REQUIRE(renamed.result_int() == 200);
+        CHECK(json::parse(renamed.body()).as_object().at("name").as_string() == "Renamed");
+        CHECK(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid, token,
+                   json::serialize(json::object{{"name", "bad/name"}}))
                   .result_int() == 400);
     }
 
@@ -186,18 +202,18 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
         const std::string sid =
             std::string{json::parse(created.body()).as_object().at("id").as_string()};
 
-        // Threads need a title; bodies carry markdown verbatim.
+        // Threads need a title; bodies carry rich HTML verbatim.
         CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
-                   json::serialize(json::object{{"body_md", "no title"}}))
+                   json::serialize(json::object{{"body", "no title"}}))
                   .result_int() == 400);
-        const auto thread =
-            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
-                 json::serialize(
-                     json::object{{"title", "Release plan"},
-                                  {"body_md", "**bold** plan with `code`\n\n- one\n- two"}}));
+        const auto thread = send(
+            s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+            json::serialize(json::object{
+                {"title", "Release plan"},
+                {"body", "<p><b>bold</b> plan with <code>code</code></p><ul><li>one</li></ul>"}}));
         REQUIRE(thread.result_int() == 201);
         const auto thread_obj = json::parse(thread.body()).as_object();
-        CHECK(thread_obj.at("body_md").as_string().find("**bold**") != std::string::npos);
+        CHECK(thread_obj.at("body").as_string().find("<b>bold</b>") != std::string::npos);
         const std::string tid = std::string{thread_obj.at("id").as_string()};
 
         // A second user with a viewer grant can read but not post.
@@ -216,19 +232,20 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
         CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy).result_int() ==
               200);
         CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
-                   json::serialize(json::object{{"title", "x"}, {"body_md", "y"}}))
+                   json::serialize(json::object{{"title", "x"}, {"body", "y"}}))
                   .result_int() == 403);
 
         // Promoted to editor: replies attach to threads, not to replies.
         ether::test::run(pool.exec("UPDATE grants SET role = 'editor' WHERE principal_id = "
                                    "(SELECT id FROM users WHERE email = 'ivy@example.com')"));
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
-                     json::serialize(
-                         json::object{{"body_md", "> quoting **you**"}, {"parent_id", tid}}))
-                    .result_int() == 201);
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                 json::serialize(json::object{
+                     {"body", "<blockquote>quoting <b>you</b></blockquote>"}, {"parent_id", tid}}))
+                .result_int() == 201);
         CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
                    json::serialize(json::object{
-                       {"body_md", "bad"}, {"parent_id", "00000000-0000-0000-0000-000000000000"}}))
+                       {"body", "bad"}, {"parent_id", "00000000-0000-0000-0000-000000000000"}}))
                   .result_int() == 400);
 
         const auto listed =
@@ -238,12 +255,22 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
         REQUIRE(rows.size() == 2);
         int replies = 0;
         for (const auto& row : rows) {
+            CHECK(row.as_object().at("can_delete").as_bool());
             if (row.as_object().at("parent_id").is_string()) {
                 ++replies;
                 CHECK(row.as_object().at("author_email").as_string() == "ivy@example.com");
             }
         }
         CHECK(replies == 1);
+
+        const auto ivy_listed =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy);
+        REQUIRE(ivy_listed.result_int() == 200);
+        for (const auto& row : json::parse(ivy_listed.body()).as_array()) {
+            const auto& obj = row.as_object();
+            CHECK(obj.at("can_delete").as_bool() ==
+                  (obj.at("author_email").as_string() == "ivy@example.com"));
+        }
 
         // Authors may delete their own posts; non-authors may not. The space
         // owner can delete anything (thread deletion cascades to replies).
@@ -271,10 +298,10 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
                   .empty());
     }
 
-    SECTION("pictures: commit indexes exif and photo-meta serves it") {
+    SECTION("gallery: commit indexes exif and photo-meta serves it") {
         const auto created =
             send(s.port, http::verb::post, "/api/v1/spaces", token,
-                 json::serialize(json::object{{"name", "Snaps"}, {"kind", "pictures"}}));
+                 json::serialize(json::object{{"name", "Snaps"}, {"kind", "gallery"}}));
         REQUIRE(created.result_int() == 201);
         const std::string sid =
             std::string{json::parse(created.body()).as_object().at("id").as_string()};
@@ -310,10 +337,20 @@ TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
             send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/thumb?size=256", token);
         CHECK(thumb.result_int() == 200);
 
-        // A pictures space is still a node tree: files listing works.
+        // A gallery space is still a node tree: files listing works.
         const auto children =
             send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?parent_id=root", token);
         REQUIRE(children.result_int() == 200);
         CHECK(json::parse(children.body()).as_array().size() == 3);
+
+        // Regression: request bodies past Beast's 1 MiB default request limit
+        // must be accepted (the server configures a larger body_limit).
+        std::vector<std::byte> big(1536 * 1024);
+        for (std::size_t i = 0; i < big.size(); ++i) {
+            big[i] = static_cast<std::byte>(i & 0xFF);
+        }
+        const std::string big_id = upload_file(s.port, token, sid, "big.bin", big);
+        const auto big_meta = send(s.port, http::verb::get, "/api/v1/nodes/" + big_id, token);
+        CHECK(big_meta.result_int() == 200);
     }
 }

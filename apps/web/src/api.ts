@@ -111,8 +111,9 @@ export interface BoardPost {
   parent_id: string | null;
   author_email: string;
   title: string;
-  body_md: string;
+  body: string;
   created_at: string;
+  can_delete: boolean;
 }
 
 export interface DeletedSpaceRow {
@@ -260,8 +261,9 @@ function boardPost(value: unknown): BoardPost {
     parent_id: o.parent_id == null ? null : String(o.parent_id),
     author_email: String(o.author_email ?? ''),
     title: String(o.title ?? ''),
-    body_md: String(o.body_md ?? ''),
+    body: String(o.body ?? ''),
     created_at: String(o.created_at ?? ''),
+    can_delete: Boolean(o.can_delete),
   };
 }
 
@@ -342,11 +344,14 @@ export const api = {
   ): Promise<BoardPost> {
     return boardPost(
       await req('POST', `/api/v1/spaces/${spaceId}/posts`, {
-        body_md: body,
+        body,
         title: opts.title ?? '',
         ...(opts.parentId ? { parent_id: opts.parentId } : {}),
       }),
     );
+  },
+  async deletePost(spaceId: string, postId: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${spaceId}/posts/${postId}`);
   },
   async listSpaces(): Promise<SpaceInfo[]> {
     return asArr(await req('GET', '/api/v1/spaces')).map(space);

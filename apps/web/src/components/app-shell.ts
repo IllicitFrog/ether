@@ -74,9 +74,9 @@ export function appShell(
     onClick: async () => {
       const name = await promptDialog('New space', 'Space name');
       if (!name) return;
-      const kind = (await promptDialog('Space kind', 'files, pictures, board', 'files')) ?? 'files';
-      if (!['files', 'pictures', 'board'].includes(kind)) {
-        toast('Kind must be one of: files, pictures, board', 'error');
+      const kind = (await promptDialog('Space kind', 'files, gallery, board', 'files')) ?? 'files';
+      if (!['files', 'gallery', 'board'].includes(kind)) {
+        toast('Kind must be one of: files, gallery, board', 'error');
         return;
       }
       try {

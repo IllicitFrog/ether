@@ -20,6 +20,16 @@ const ICONS = {
   check: `<svg viewBox="0 0 24 24" ${stroke}><path d="M20 6 9 17l-5-5"/></svg>`,
   photo: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 15-4.6-4.6a2 2 0 0 0-2.8 0L5 19"/></svg>`,
   board: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10"/><path d="M7 13h6"/></svg>`,
+  video: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>`,
+  bold: `<svg viewBox="0 0 24 24" ${stroke}><path d="M7 4h6a3.5 3.5 0 0 1 0 7H7z"/><path d="M7 11h7a3.5 3.5 0 0 1 0 7H7z"/></svg>`,
+  italic: `<svg viewBox="0 0 24 24" ${stroke}><line x1="19" y1="4" x2="10" y2="4"/><line x1="14" y1="20" x2="5" y2="20"/><line x1="15" y1="4" x2="9" y2="20"/></svg>`,
+  strike: `<svg viewBox="0 0 24 24" ${stroke}><path d="M5 12h14"/><path d="M16 7c0-2-2-3-4-3s-4 1-4 3 2 2.5 4 3 4 1 4 3-2 3-4 3-4-1-4-3"/></svg>`,
+  heading: `<svg viewBox="0 0 24 24" ${stroke}><path d="M6 4v16"/><path d="M18 4v16"/><path d="M6 12h12"/></svg>`,
+  listUl: `<svg viewBox="0 0 24 24" ${stroke}><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/></svg>`,
+  listOl: `<svg viewBox="0 0 24 24" ${stroke}><line x1="10" y1="6" x2="20" y2="6"/><line x1="10" y1="12" x2="20" y2="12"/><line x1="10" y1="18" x2="20" y2="18"/><path d="M4 6h1v4"/></svg>`,
+  quote: `<svg viewBox="0 0 24 24" ${stroke}><path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v8a4 4 0 0 1-4 4"/><path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v8a4 4 0 0 1-4 4"/></svg>`,
+  code: `<svg viewBox="0 0 24 24" ${stroke}><path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/></svg>`,
+  codeBlock: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m9 10-2 2 2 2"/><path d="m15 10 2 2-2 2"/></svg>`,
   ether: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C9.5 5.7 7 8.9 7 12.2a5 5 0 0 0 10 0C17 8.9 14.5 5.7 12 2z"/></svg>`,
 } as const;
 

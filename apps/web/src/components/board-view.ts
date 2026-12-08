@@ -1,22 +1,25 @@
-// Native message board for board spaces: threads and replies with markdown
-// bodies (rendered with marked, sanitized with DOMPurify). Mirrors the Qt
-// board page.
+// Native message board for board spaces: threads and replies with rich text
+// bodies (HTML authored by the WYSIWYG editor, sanitized with DOMPurify).
+// Threads carry read/new-activity indicators (tracked per device in localStorage).
 
-import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { api, type BoardPost } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { confirmDialog } from './dialog';
+import { authorizeBoardImages, createRichEditor } from './rich-editor';
 import { toast } from './toast';
 
-marked.setOptions({ gfm: true, breaks: true });
-
-function renderMarkdown(text: string): HTMLElement {
-  // Board bodies are user input: sanitize the rendered HTML before it touches
-  // the DOM.
-  const dirty = marked.parse(text, { async: false });
+function renderBody(html: string): HTMLElement {
+  // Board bodies are user input: sanitize the HTML before it touches the DOM,
+  // then authorize embedded node images for the current viewer.
   const box = h('div', { class: 'board-md' });
-  box.innerHTML = DOMPurify.sanitize(dirty);
+  box.innerHTML = DOMPurify.sanitize(html, { ADD_ATTR: ['target'] });
+  box.querySelectorAll('a[href]').forEach(a => {
+    (a as HTMLAnchorElement).target = '_blank';
+    (a as HTMLAnchorElement).rel = 'noopener noreferrer';
+  });
+  authorizeBoardImages(box);
   return box;
 }
 
@@ -30,36 +33,115 @@ function when(created: string): string {
   return new Date(ts).toLocaleDateString();
 }
 
+// ---- read tracking (per device) ------------------------------------------------
+
+const READ_KEY = 'ether.board.read';
+
+function readMarks(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(READ_KEY) ?? '{}') as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+function writeMarks(marks: Record<string, number>): void {
+  localStorage.setItem(READ_KEY, JSON.stringify(marks));
+}
+
+function threadActivity(thread: BoardPost, replies: BoardPost[]): number {
+  let latest = Date.parse(thread.created_at);
+  for (const reply of replies) {
+    const at = Date.parse(reply.created_at);
+    if (!Number.isNaN(at) && at > latest) latest = at;
+  }
+  return latest;
+}
+
+// A thread is unread when it (or any reply) is newer than the last time this
+// device read it — classic forum "new activity" behavior.
+function isUnread(spaceId: string, thread: BoardPost, replies: BoardPost[]): boolean {
+  const readAt = readMarks()[`${spaceId}:${thread.id}`];
+  return readAt == null || readAt < threadActivity(thread, replies);
+}
+
+function markRead(spaceId: string, threads: Array<[BoardPost, BoardPost[]]>): void {
+  const marks = readMarks();
+  const now = Date.now();
+  for (const [thread] of threads) {
+    marks[`${spaceId}:${thread.id}`] = now;
+  }
+  writeMarks(marks);
+}
+
+function initialOf(email: string): string {
+  const first = email.trim().charAt(0).toUpperCase();
+  return first || '?';
+}
+
 export async function boardView(main: HTMLElement, spaceId: string): Promise<void> {
   const body = h('div', { class: 'board' });
   let open: string | null = null; // open thread id, null = thread list
+
+  const deleteButton = (post: BoardPost, isThread: boolean): HTMLElement | null => {
+    if (!post.can_delete) return null;
+    const label = isThread ? 'Delete thread' : 'Delete message';
+    const btn = h('button', {
+      type: 'button',
+      class: 'board-del',
+      title: label,
+      'aria-label': label,
+    }, icon('trash'));
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const ok = await confirmDialog(
+        label,
+        isThread
+          ? 'This thread and all its replies will be permanently deleted.'
+          : 'This message will be permanently deleted.',
+        'Delete');
+      if (!ok) return;
+      try {
+        await api.deletePost(spaceId, post.id);
+        if (isThread && open === post.id) open = null;
+        toast(isThread ? 'Thread deleted' : 'Message deleted', 'success');
+        await refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    return btn;
+  };
 
   const composeCard = (isReply: boolean) => {
     const title = h('input', {
       class: 'input', placeholder: isReply ? '' : 'Thread title',
       type: 'text',
     }) as HTMLInputElement;
-    const input = h('textarea', {
-      class: 'input', rows: isReply ? '3' : '4',
-      placeholder: 'Write in **markdown**…',
-    }) as HTMLTextAreaElement;
+    const editor = createRichEditor(
+      spaceId,
+      isReply ? 'Write a reply… (rich text, images)'
+        : 'Start the conversation… (rich text, images)');
     const form = h('form', { class: 'board-compose' },
       isReply ? null : title,
-      input,
+      editor.el,
       h('button', { class: 'btn primary', type: 'submit' },
         icon('board'), isReply ? 'Post reply' : 'New thread'));
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      if (!input.value.trim() || (!isReply && !title.value.trim())) {
+      const body = editor.getBody();
+      if (!body || (!isReply && !title.value.trim())) {
         toast('Title and message are required', 'error');
         return;
       }
       try {
-        await api.createPost(spaceId, input.value, {
+        await api.createPost(spaceId, body, {
           parentId: isReply && open ? open : undefined,
           title: isReply ? '' : title.value,
         });
         toast(isReply ? 'Reply posted' : 'Thread posted', 'success');
+        title.value = '';
+        editor.clear();
         await refresh();
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -69,26 +151,59 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
   };
 
   const renderThreads = (posts: BoardPost[]) => {
-    const threads = posts.filter((p) => p.parent_id === null);
-    body.replaceChildren(h('h1', { class: 'page-title' }, 'Message board'), composeCard(false));
-    if (threads.length === 0) {
+    const pairs = posts
+      .filter((p) => p.parent_id === null)
+      .map(thread => [thread, posts.filter((p) => p.parent_id === thread.id)] as [BoardPost, BoardPost[]])
+      .sort((a, b) => threadActivity(b[0], b[1]) - threadActivity(a[0], a[1]));
+    const unreadCount = pairs.filter(([t, r]) => isUnread(spaceId, t, r)).length;
+
+    const markAll = h('button', { class: 'btn ghost' }, icon('check'), 'Mark all read');
+    markAll.addEventListener('click', () => {
+      markRead(spaceId, pairs);
+      void refresh();
+    });
+
+    body.replaceChildren(
+      h('div', { class: 'board-head' },
+        h('h1', { class: 'page-title' }, 'Message board',
+          unreadCount > 0 ? h('span', { class: 'board-unread-count' }, `${unreadCount} new`) : null),
+        unreadCount > 0 ? markAll : null),
+      composeCard(false));
+
+    if (pairs.length === 0) {
       body.append(h('div', { class: 'empty-state' }, icon('board'),
         h('strong', null, 'No threads yet'),
         h('span', { class: 'drop-hint' }, 'Start the first conversation above.')));
       return;
     }
+
     const list = h('div', { class: 'board-threads' });
-    for (const thread of threads) {
-      const replies = posts.filter((p) => p.parent_id === thread.id);
-      const card = h('article', { class: 'card board-thread' },
+    for (const [thread, replies] of pairs) {
+      const unread = isUnread(spaceId, thread, replies);
+      const latest = replies.length > 0
+        ? replies.reduce((a, b) => (a.created_at > b.created_at ? a : b))
+        : null;
+      const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
+        h('span', { class: 'thread-unread-dot', title: unread ? 'New activity' : '' }),
+        deleteButton(thread, true),
         h('div', { class: 'board-thread-head' },
           h('h2', { class: 'board-thread-title' }, thread.title),
-          h('span', { class: 'p-muted' },
-            `by ${thread.author_email} · ${when(thread.created_at)} · `),
-          h('span', { class: 'p-badge' }, `${replies.length}`)),
-        renderMarkdown(thread.body_md));
+          h('span', { class: 'p-badge' },
+            `${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`),
+          unread ? h('span', { class: 'thread-new-label' }, 'new') : null),
+        h('div', { class: 'board-thread-meta' },
+          h('span', { class: 'thread-avatar' }, initialOf(thread.author_email)),
+          h('span', { class: 'p-muted' }, thread.author_email),
+          h('span', { class: 'crumb-sep' }, '·'),
+          h('span', { class: 'p-muted' }, when(thread.created_at)),
+          latest != null
+            ? h('span', { class: 'thread-last-reply' },
+                `last reply ${when(latest.created_at)} by ${latest.author_email}`)
+            : null),
+        h('div', { class: 'board-thread-preview' }, renderBody(thread.body)));
       card.addEventListener('click', () => {
         open = thread.id;
+        markRead(spaceId, [[thread, replies]]);
         void refresh();
       });
       list.append(card);
@@ -110,15 +225,29 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     body.replaceChildren(
       h('div', { class: 'browser-head' }, h('div', { class: 'crumbs' }, back)),
-      h('article', { class: 'card board-thread' },
-        h('div', { class: 'board-thread-head' },
-          h('h1', { class: 'board-thread-title' }, thread.title),
-          h('span', { class: 'p-muted' }, `by ${thread.author_email} · ${when(thread.created_at)}`)),
-        renderMarkdown(thread.body_md)));
-    for (const reply of posts.filter((p) => p.parent_id === thread.id)) {
-      body.append(h('article', { class: 'card board-reply' },
-        h('div', { class: 'p-muted' }, `by ${reply.author_email} · ${when(reply.created_at)}`),
-        renderMarkdown(reply.body_md)));
+      h('article', { class: 'card board-op' },
+        deleteButton(thread, true),
+        h('div', { class: 'board-thread-meta' },
+          h('span', { class: 'thread-avatar' }, initialOf(thread.author_email)),
+          h('strong', null, thread.author_email),
+          h('span', { class: 'crumb-sep' }, '·'),
+          h('span', { class: 'p-muted' }, when(thread.created_at))),
+        h('h1', { class: 'board-thread-title' }, thread.title),
+        renderBody(thread.body)));
+    const replies = posts.filter((p) => p.parent_id === thread.id);
+    if (replies.length > 0) {
+      const list = h('div', { class: 'board-replies' });
+      for (const reply of replies) {
+        list.append(h('article', { class: 'card board-reply' },
+          deleteButton(reply, false),
+          h('div', { class: 'board-thread-meta' },
+            h('span', { class: 'thread-avatar' }, initialOf(reply.author_email)),
+            h('strong', null, reply.author_email),
+            h('span', { class: 'crumb-sep' }, '·'),
+            h('span', { class: 'p-muted' }, when(reply.created_at))),
+          renderBody(reply.body)));
+      }
+      body.append(list);
     }
     body.append(composeCard(true));
   };

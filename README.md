@@ -2,7 +2,7 @@
 
 Self-hosted file sync and share service. C++23, Boost.Asio/Beast coroutines,
 PostgreSQL, files stored content-addressed and compressed (zstd), a native Qt 6
-client, a web UI, and native space kinds (files, pictures, message board).
+client, a web UI, and native space kinds (files, gallery, message board).
 
 Status: **M0 — foundation**. Architecture, data model, sync protocol,
 deployment, security model and the full roadmap live in
@@ -97,9 +97,9 @@ clients (the Qt app mirrors the web — hard rule):
 
 - **files** — the classic browser: chunked upload with dedup, versions, trash,
   search, sharing.
-- **pictures** — a photo gallery over the same node tree: folders, thumbnail
-  grid, click-to-enlarge lightbox with EXIF details (indexed on upload into
-  `photo_meta`).
+- **gallery** — a media gallery over the same node tree: folders, thumbnail
+  grid, click-to-enlarge lightbox with EXIF details for photos (indexed on
+  upload into `photo_meta`) and inline playback for videos.
 - **board** — a message board with threads and replies; bodies are
   **markdown** (web: marked + DOMPurify, Qt: QTextDocument markdown).
 

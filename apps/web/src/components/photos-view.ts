@@ -1,13 +1,19 @@
-// Native gallery for pictures spaces: folder navigation over the node tree,
-// a responsive thumbnail grid, and a click-to-enlarge lightbox with EXIF
-// details. Mirrors the Qt photos page.
+// Native media view for gallery spaces: folder navigation over the node tree,
+// a responsive thumbnail grid (photos + videos), and a click-to-enlarge
+// lightbox — <img> for photos, <video> for videos — with EXIF details.
+// Mirrors the Qt photos page.
 
 import { api, getToken, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
 const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|webp)$/i;
+const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv)$/i;
+const isPhoto = (n: NodeInfo) => !n.is_dir && IMAGE_EXT.test(n.name);
+const isVideo = (n:NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
+const isMedia = (n: NodeInfo) => isPhoto(n) || isVideo(n);
 
 interface Crumb {
   id: string | null; // null = space root
@@ -18,31 +24,57 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
   const body = h('div', { class: 'photos' });
   let path: Crumb[] = [];
 
+  const contentUrl = (nodeId: string): string =>
+    `/api/v1/nodes/${nodeId}/content?token=${encodeURIComponent(getToken())}`;
+
   const renderFolder = async (parent: string | null) => {
     const nodes = await api.listChildren(spaceId, parent);
     const folders = nodes.filter((n) => n.is_dir);
-    const photos = nodes.filter((n) => !n.is_dir && IMAGE_EXT.test(n.name));
+    const media = nodes.filter(isMedia);
 
     const grid = h('div', { class: 'photo-grid' });
     for (const folder of folders) {
-      const tile = h('button', { class: 'photo-folder', title: folder.name },
-        icon('folder'),
-        h('span', null, folder.name));
-      tile.addEventListener('click', () => {
-        path.push({ id: folder.id, name: folder.name });
-        void refresh();
-      });
-      grid.append(tile);
+      grid.append(folderTile(folder));
     }
-    for (const photo of photos) {
-      grid.append(thumbTile(photo, photos));
+    for (const node of media) {
+      grid.append(isVideo(node) ? videoTile(node, media) : thumbTile(node, media));
     }
-    if (folders.length === 0 && photos.length === 0) {
+    if (folders.length === 0 && media.length === 0) {
       grid.append(h('div', { class: 'empty-state' }, icon('photo'),
-        h('strong', null, 'No photos here yet'),
-        h('span', { class: 'drop-hint' }, 'Add photos with the button above.')));
+        h('strong', null, 'Nothing here yet'),
+        h('span', { class: 'drop-hint' }, 'Add photos or videos with the button above.')));
     }
     return grid;
+  };
+
+  const folderTile = (folder: NodeInfo) => {
+    // The tile navigates on click; the corner button deletes (trashes) the
+    // folder without entering it.
+    const del = h('button', { class: 'tile-del', title: 'Delete folder', 'aria-label': `Delete folder ${folder.name}` },
+      icon('trash'));
+    del.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const ok = await confirmDialog('Delete folder',
+        `“${folder.name}” and the photos inside move to the trash and can be restored from there.`,
+        'Delete folder');
+      if (!ok) return;
+      try {
+        await api.trash(folder.id);
+        toast(`Folder “${folder.name}” deleted`, 'success');
+        await refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    const tile = h('div', { class: 'photo-folder', role: 'button', tabindex: '0', title: folder.name },
+      icon('folder'),
+      h('span', null, folder.name),
+      del);
+    tile.addEventListener('click', () => {
+      path.push({ id: folder.id, name: folder.name });
+      void refresh();
+    });
+    return tile;
   };
 
   const thumbTile = (photo: NodeInfo, siblings: NodeInfo[]) => {
@@ -58,26 +90,56 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     return tile;
   };
 
-  const openLightbox = (photo: NodeInfo, siblings: NodeInfo[]) => {
-    const order = siblings.filter((n) => !n.is_dir && IMAGE_EXT.test(n.name));
-    let index = order.findIndex((n) => n.id === photo.id);
+  // No server-side poster generation for videos: a film-icon tile.
+  const videoTile = (video: NodeInfo, siblings: NodeInfo[]) => {
+    const tile = h('button', {
+      class: 'photo-tile photo-tile-video',
+      title: `${video.name} — click to play`,
+    },
+      icon('video'),
+      h('span', { class: 'photo-tile-name' }, video.name));
+    tile.addEventListener('click', () => openLightbox(video, siblings));
+    return tile;
+  };
 
-    const img = h('img', { class: 'lightbox-img', alt: photo.name }) as HTMLImageElement;
+  const openLightbox = (start: NodeInfo, siblings: NodeInfo[]) => {
+    const order = siblings.filter(isMedia);
+    let index = order.findIndex((n) => n.id === start.id);
+
+    const stage = h('div', { class: 'lightbox-stage' });
     const meta = h('div', { class: 'lightbox-meta p-muted' });
     const counter = h('span', { class: 'lightbox-counter' }, `${index + 1} / ${order.length}`);
 
     const show = () => {
       const current = order[index];
-      img.src = api.thumbUrl(current.id, getToken(), 1024);
+      stage.replaceChildren();
       counter.textContent = `${index + 1} / ${order.length}`;
+      if (isVideo(current)) {
+        stage.append(h('video', {
+          class: 'lightbox-video',
+          controls: '',
+          preload: 'metadata',
+          src: contentUrl(current.id),
+        }));
+        meta.replaceChildren(h('span', null, current.name));
+        return;
+      }
+      const img = h('img', { class: 'lightbox-img', alt: current.name }) as HTMLImageElement;
+      img.src = api.thumbUrl(current.id, getToken(), 1024);
+      stage.append(img);
       meta.replaceChildren(h('span', null, '…'));
       api.photoMeta(current.id)
         .then((info) => {
           if (order[index].id !== current.id) return;
+          // EXIF strings can be empty or carry control characters (synthetic
+          // or damaged files): only show printable, plausible values.
+          const printable = (v: string) =>
+            v.trim().length > 0 && /^[ -~]+$/.test(v.trim()) ? v.trim() : null;
           const bits = [
-            info.taken_at && `Taken ${info.taken_at}`,
-            (info.make || info.model) && `Camera ${info.make} ${info.model}`.trim(),
-            `${info.width} × ${info.height}`,
+            printable(info.taken_at) && `Taken ${printable(info.taken_at)}`,
+            (printable(info.make) || printable(info.model)) &&
+              `Camera ${[printable(info.make), printable(info.model)].filter(Boolean).join(' ')}`,
+            (info.width > 0 || info.height > 0) && `${info.width} × ${info.height}`,
             info.lat != null && info.lon != null &&
               `Location ${info.lat.toFixed(4)}, ${info.lon.toFixed(4)}`,
           ].filter(Boolean);
@@ -101,10 +163,13 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     prev.addEventListener('click', () => step(-1));
     next.addEventListener('click', () => step(1));
     del.addEventListener('click', async () => {
-      if (!confirm(`Delete “${order[index].name}”?`)) return;
+      const current = order[index];
+      const ok = await confirmDialog('Delete',
+        `“${current.name}” moves to the trash and can be restored from there.`);
+      if (!ok) return;
       try {
-        await api.trash(order[index].id);
-        toast('Photo deleted', 'success');
+        await api.trash(current.id);
+        toast('Deleted', 'success');
         close();
         await refresh();
       } catch (err) {
@@ -120,7 +185,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     const closer = h('button', { class: 'lightbox-close', title: 'Close' }, icon('close'));
     closer.addEventListener('click', close);
     const overlay = h('div', { class: 'lightbox' },
-      h('div', { class: 'lightbox-stage' }, img),
+      stage,
       h('div', { class: 'lightbox-bar' }, prev, counter, next, del),
       closer,
       meta);
@@ -141,7 +206,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
           path = [];
           void refresh();
         },
-      }, 'All photos'));
+      }, 'All media'));
     path.forEach((step, i) => {
       crumbs.append(h('span', { class: 'crumb-sep' }, '›'));
       crumbs.append(h('button', {
@@ -154,9 +219,11 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     });
 
     const grid = await renderFolder(parent);
-    const upload = h('button', { class: 'btn primary' }, icon('upload'), 'Add photos');
+    const upload = h('button', { class: 'btn primary' }, icon('upload'), 'Add photos or videos');
     upload.addEventListener('click', async () => {
-      const input = h('input', { type: 'file', multiple: '', accept: 'image/*' }) as HTMLInputElement;
+      const input = h('input', {
+        type: 'file', multiple: '', accept: 'image/*,video/*',
+      }) as HTMLInputElement;
       input.click();
       input.addEventListener('change', async () => {
         for (const file of input.files ?? []) {
@@ -167,14 +234,14 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
             return;
           }
         }
-        toast('Photos uploaded', 'success');
+        toast('Upload complete', 'success');
         await refresh();
       });
     });
 
     const newFolder = h('button', { class: 'btn soft' }, icon('folder'), 'New folder');
     newFolder.addEventListener('click', async () => {
-      const name = prompt('Folder name');
+      const name = await promptDialog('New folder', 'Folder name');
       if (!name) return;
       try {
         await api.mkdir(spaceId, path.length > 0 ? path[path.length - 1].id : null, name);

@@ -196,6 +196,24 @@ net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std:
     co_return;
 }
 
+net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
+                                        std::string_view sid, std::string_view name) {
+    validate_name(name);
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::owner) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "only the owner renames"};
+    }
+    auto rows = co_await pool.query(
+        "UPDATE spaces SET name = $2 WHERE id = $1::uuid AND deleted_at IS NULL "
+        "RETURNING id::text, name, retention_versions::text, "
+        "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = $1::uuid)::text, "
+        "created_at::text, kind",
+        {std::string{sid}, std::string{name}});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
+    co_return parse_space(rows.rows[0]);
+}
+
 net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
                                                                const auth::user& actor) {
     const int grace = (co_await read_settings(pool)).space_grace_days;
@@ -1443,7 +1461,7 @@ net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::
 // ---- native space kinds -------------------------------------------------------
 
 bool known_space_kind(std::string_view kind) {
-    return kind == "files" || kind == "pictures" || kind == "board";
+    return kind == "files" || kind == "gallery" || kind == "board";
 }
 
 namespace {
@@ -1455,40 +1473,44 @@ board_post parse_post(const db::row& row) {
         row.cells[1].has_value() ? std::optional<std::string>{*row.cells[1]} : std::nullopt;
     post.author_email = *row.cells[2];
     post.title = *row.cells[3];
-    post.body_md = *row.cells[4];
+    post.body = *row.cells[4];
     post.created_at = *row.cells[5];
     return post;
 }
 
 constexpr auto kPostSelect =
-    "SELECT id::text, parent_id::text, author_email, title, body_md, created_at::text "
+    "SELECT id::text, parent_id::text, author_email, title, body, created_at::text "
     "FROM board_posts ";
 
 } // namespace
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
                                                    std::string_view sid) {
-    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::viewer) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
+    const bool space_owner = role >= access_role::owner || actor.role == "admin";
     auto rows = co_await pool.query(std::string{kPostSelect} +
                                         "WHERE space_id = $1::uuid ORDER BY created_at LIMIT 500",
                                     {std::string{sid}});
     std::vector<board_post> out;
     for (const auto& row : rows.rows) {
-        out.push_back(parse_post(row));
+        auto post = parse_post(row);
+        post.can_delete = space_owner || post.author_email == actor.email;
+        out.push_back(std::move(post));
     }
     co_return out;
 }
 
 net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                        std::string_view sid, std::string_view title,
-                                       std::string_view body_md,
+                                       std::string_view body,
                                        const std::optional<std::string>& parent_id) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
-    if (body_md.empty() || body_md.size() > 32 * 1024) {
+    if (body.empty() || body.size() > 32 * 1024) {
         throw http::http_error{http::status::bad_request, "Invalid post",
                                "body must be 1..32768 characters"};
     }
@@ -1510,11 +1532,13 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::bad_request, "Invalid post", "title is required"};
     }
     auto rows = co_await pool.query(
-        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body_md) "
+        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body) "
         "VALUES ($1::uuid, $2::uuid, $3, $4, $5) "
-        "RETURNING id::text, parent_id::text, author_email, title, body_md, created_at::text",
-        {std::string{sid}, parent_id, actor.email, title_text, std::string{body_md}});
-    co_return parse_post(rows.rows[0]);
+        "RETURNING id::text, parent_id::text, author_email, title, body, created_at::text",
+        {std::string{sid}, parent_id, actor.email, title_text, std::string{body}});
+    auto post = parse_post(rows.rows[0]);
+    post.can_delete = true;
+    co_return post;
 }
 
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,

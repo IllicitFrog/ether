@@ -127,7 +127,7 @@ void BoardPage::load_posts() {
 }
 
 void BoardPage::render_threads() {
-    QString md;
+    QString html;
     for (const auto& post : posts_) {
         if (post.parent_id.has_value()) {
             continue;
@@ -136,16 +136,18 @@ void BoardPage::render_threads() {
             posts_.begin(), posts_.end(), [&post](const ether::client::remote_post& reply) {
                 return reply.parent_id.has_value() && *reply.parent_id == post.id;
             }));
-        md += QString("### [%1](ether://thread/%2)\n\n%3 · %4 · %5\n\n---\n\n")
-                  .arg(QString::fromStdString(post.title), QString::fromStdString(post.id),
-                       QString::fromStdString(post.author_email),
-                       ago(QString::fromStdString(post.created_at)),
-                       tr("%n reply/replies", "", replies));
+        html += QString("<h3><a href=\"ether://thread/%2\">%1</a></h3>"
+                        "<p>%3 · %4 · %5</p><hr>")
+                    .arg(QString::fromStdString(post.title).toHtmlEscaped(),
+                         QString::fromStdString(post.id),
+                         QString::fromStdString(post.author_email).toHtmlEscaped(),
+                         ago(QString::fromStdString(post.created_at)),
+                         tr("%n reply/replies", "", replies));
     }
-    if (md.isEmpty()) {
-        md = tr("*No threads yet — start the first conversation.*\n");
+    if (html.isEmpty()) {
+        html = tr("<p><i>No threads yet — start the first conversation.</i></p>");
     }
-    body_->setMarkdown(md);
+    body_->setHtml(html);
 }
 
 void BoardPage::show_thread(const QString& post_id) {
@@ -160,23 +162,23 @@ void BoardPage::render_thread() {
         render_threads();
         return;
     }
-    // Bodies are markdown already: thread body, then every reply, verbatim.
-    QString md = tr("[← All threads](ether://thread/back)\n\n"
-                    "## %1\n\n*by %2 · %3*\n\n%4\n\n---\n\n")
-                     .arg(QString::fromStdString(thread->title),
-                          QString::fromStdString(thread->author_email),
-                          ago(QString::fromStdString(thread->created_at)),
-                          QString::fromStdString(thread->body_md));
+    // Bodies are HTML from the rich editor: thread body, then every reply.
+    QString html = tr("<p><a href=\"ether://thread/back\">← All threads</a></p>"
+                      "<h2>%1</h2><p><i>by %2 · %3</i></p><div>%4</div><hr>")
+                       .arg(QString::fromStdString(thread->title).toHtmlEscaped(),
+                            QString::fromStdString(thread->author_email).toHtmlEscaped(),
+                            ago(QString::fromStdString(thread->created_at)),
+                            QString::fromStdString(thread->body));
     for (const auto& post : posts_) {
         if (post.parent_id.has_value() && *post.parent_id == thread->id) {
-            md += tr("*by %1 · %2*\n\n%3\n\n---\n\n")
-                      .arg(QString::fromStdString(post.author_email),
-                           ago(QString::fromStdString(post.created_at)),
-                           QString::fromStdString(post.body_md));
+            html += tr("<p><i>by %1 · %2</i></p><div>%3</div><hr>")
+                        .arg(QString::fromStdString(post.author_email).toHtmlEscaped(),
+                             ago(QString::fromStdString(post.created_at)),
+                             QString::fromStdString(post.body));
         }
     }
-    md += tr("*Use “Reply” above to respond.*\n");
-    body_->setMarkdown(md);
+    html += tr("<p><i>Use “Reply” above to respond.</i></p>");
+    body_->setHtml(html);
 }
 
 void BoardPage::post(bool reply) {
@@ -191,8 +193,8 @@ void BoardPage::post(bool reply) {
         thread_id_.clear();
     }
     bool ok = false;
-    const QString body = QInputDialog::getMultiLineText(
-        this, reply ? tr("Reply") : tr("Message"), tr("Markdown is supported"), QString{}, &ok);
+    const QString body = QInputDialog::getMultiLineText(this, reply ? tr("Reply") : tr("Message"),
+                                                        tr("Message"), QString{}, &ok);
     if (!ok || body.trimmed().isEmpty()) {
         return;
     }

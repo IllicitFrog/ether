@@ -148,7 +148,7 @@ async function render(): Promise<void> {
     await trashView(main, nav.spaceId);
   } else if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
-  } else if (route.node == null && spaceKind === 'pictures') {
+  } else if (route.node == null && spaceKind === 'gallery') {
     await photosView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'board') {
     await boardView(main, nav.spaceId);

@@ -46,7 +46,7 @@ struct remote_post {
     std::optional<std::string> parent_id; // nullopt = thread root
     std::string author_email;
     std::string title;
-    std::string body_md;
+    std::string body;
     std::string created_at;
 };
 
@@ -109,7 +109,7 @@ class api_client {
 
     // Native spaces: message board (markdown bodies) and photo metadata.
     std::vector<remote_post> list_posts(std::string_view space_id);
-    remote_post create_post(std::string_view space_id, std::string_view body_md,
+    remote_post create_post(std::string_view space_id, std::string_view body,
                             const std::optional<std::string>& parent_id = std::nullopt,
                             std::string_view title = "");
     remote_photo_meta photo_meta(std::string_view node_id);

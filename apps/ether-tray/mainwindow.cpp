@@ -158,7 +158,7 @@ void MainWindow::open_space(const QString& space_id, const QString& space_name) 
 void MainWindow::open_kind_space(const QString& kind, const QString& space_id,
                                  const QString& space_name) {
     // Hard rule: the Qt app mirrors the web — every native kind has a page.
-    if (kind == "pictures") {
+    if (kind == "gallery") {
         stack_->setCurrentWidget(photos_page_);
         photos_page_->open_space(space_id, space_name);
     } else if (kind == "board") {
@@ -207,7 +207,7 @@ void MainWindow::create_space() {
     if (!ok || name.trimmed().isEmpty()) {
         return;
     }
-    static const QStringList kKinds{"files", "pictures", "board"};
+    static const QStringList kKinds{"files", "gallery", "board"};
     bool kind_ok = false;
     const QString kind = QInputDialog::getItem(this, tr("Space kind"), tr("Choose space type"),
                                                kKinds, 0, false, &kind_ok);

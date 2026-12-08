@@ -133,13 +133,31 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
     return out;
 }
 
+// Content types for the download/media route; unknown extensions stay
+// generic (browsers download instead of playing).
+std::string_view content_mime(std::string_view name) {
+    static constexpr std::pair<std::string_view, std::string_view> kTypes[] = {
+        {".mp4", "video/mp4"},       {".m4v", "video/mp4"},        {".webm", "video/webm"},
+        {".mov", "video/quicktime"}, {".mkv", "video/x-matroska"}, {".jpg", "image/jpeg"},
+        {".jpeg", "image/jpeg"},     {".png", "image/png"},        {".gif", "image/gif"},
+        {".webp", "image/webp"},     {".bmp", "image/bmp"},        {".pdf", "application/pdf"},
+        {".txt", "text/plain"},      {".md", "text/markdown"},
+    };
+    for (const auto& [ext, type] : kTypes) {
+        if (name.size() >= ext.size() && name.substr(name.size() - ext.size()) == ext) {
+            return type;
+        }
+    }
+    return "application/octet-stream";
+}
+
 } // namespace
 
 namespace {
 
 constexpr std::int64_t kMaxImageBytes = 32 * 1024 * 1024;
 
-// Extracts EXIF for files committed into pictures spaces. Uploads never fail
+// Extracts EXIF for files committed into gallery spaces. Uploads never fail
 // because of indexing problems — a bad image just gets no metadata row.
 http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storage,
                                             const auth::user& actor, const std::string& space_id,
@@ -161,11 +179,9 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
 }
 
 json::value post_json(const board_post& post) {
-    json::object out{{"id", post.id},
-                     {"author_email", post.author_email},
-                     {"title", post.title},
-                     {"body_md", post.body_md},
-                     {"created_at", post.created_at}};
+    json::object out{
+        {"id", post.id},     {"author_email", post.author_email}, {"title", post.title},
+        {"body", post.body}, {"created_at", post.created_at},     {"can_delete", post.can_delete}};
     out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};
     return out;
 }
@@ -236,6 +252,16 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await auth::require_user(pool, req);
                    co_return http::make_json(
                        http::status::ok, space_json(co_await get_space(pool, actor, p.at("sid"))));
+               });
+
+    routes.add(http::verb::patch, "/api/v1/spaces/{sid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   co_return http::make_json(
+                       http::status::ok,
+                       space_json(co_await rename_space(pool, actor, p.at("sid"),
+                                                        http::require_string(body, "name"))));
                });
 
     routes.add(
@@ -385,10 +411,25 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     routes.add(
         http::verb::get, "/api/v1/nodes/{nid}/content",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const auto content = co_await node_content(pool, storage, actor, p.at("nid"));
+            // Media elements cannot send headers; accept ?token= like the
+            // thumb route (gallery lightbox <video> playback).
+            std::optional<std::string> bearer;
+            const auto auth_header = req[http::field::authorization];
+            if (!auth_header.empty()) {
+                bearer = std::string{auth_header}.substr(7);
+            } else if (const auto query_token = query_param(req, "token");
+                       query_token.has_value()) {
+                bearer = query_token;
+            }
+            const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
+            if (!actor.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            const auto content = co_await node_content(pool, storage, *actor, p.at("nid"));
+            const node_info node = co_await get_node(pool, *actor, p.at("nid"));
             response res{http::status::ok, 11};
-            res.set(http::field::content_type, "application/octet-stream");
+            // Media elements refuse to play unknown types; map common ones.
+            res.set(http::field::content_type, content_mime(node.name));
             res.body().assign(reinterpret_cast<const char*>(content.data()), content.size());
             res.prepare_payload();
             co_return res;
@@ -720,10 +761,10 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                        value != nullptr && value->is_string()) {
                        parent = std::string{value->get_string()};
                    }
-                   co_return http::make_json(http::status::created,
-                                             post_json(co_await create_post(
-                                                 pool, actor, p.at("sid"), title,
-                                                 http::require_string(body, "body_md"), parent)));
+                   co_return http::make_json(
+                       http::status::created,
+                       post_json(co_await create_post(pool, actor, p.at("sid"), title,
+                                                      http::require_string(body, "body"), parent)));
                });
 
     routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/posts/{pid}",

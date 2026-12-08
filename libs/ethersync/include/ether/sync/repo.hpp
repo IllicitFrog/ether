@@ -82,6 +82,8 @@ struct journal_entry {
 net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
                                         std::string_view name, std::string_view kind = "files");
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor);
+net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
+                                        std::string_view sid, std::string_view name);
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor, std::string_view sid);
 
 // ---- soft-deleted spaces & instance settings ----------------------------------
@@ -192,25 +194,27 @@ net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id
 
 // ---- native space kinds -------------------------------------------------------
 
-// Native kinds shipped by etherd: "files" (plain browser), "pictures" (EXIF
-// indexing + gallery clients), "board" (markdown message board).
+// Native kinds shipped by etherd: "files" (plain browser), "gallery" (EXIF
+// indexing + media clients), "board" (markdown message board).
 bool known_space_kind(std::string_view kind);
 
 // Message board: threads are posts with no parent; replies reference one.
+// Bodies are rich text (HTML from the WYSIWYG editor; sanitized at render).
 struct board_post {
     std::string id;
     std::optional<std::string> parent_id;
     std::string author_email;
     std::string title;
-    std::string body_md;
+    std::string body;
     std::string created_at;
+    bool can_delete{false};
 };
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
                                                    std::string_view sid);
 net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                        std::string_view sid, std::string_view title,
-                                       std::string_view body_md,
+                                       std::string_view body,
                                        const std::optional<std::string>& parent_id);
 // Author, space owner or admin may delete; replies cascade with their thread.
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,

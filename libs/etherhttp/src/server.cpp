@@ -105,7 +105,10 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             set_idle_timeout(stream);
             http::request_parser<http::string_body> parser;
             parser.body_limit(ctx.max_body_bytes);
-            co_await http::async_read(stream, buffer, parser.get());
+            // Pass the parser itself: async_read(stream, buf, parser.get())
+            // would resolve to the message overload, whose internal parser
+            // enforces Beast's 1 MiB default request body limit.
+            co_await http::async_read(stream, buffer, parser);
             const request req = parser.release();
 
             if (ctx.hub != nullptr && ctx.ws != nullptr && websocket::is_upgrade(req)) {
@@ -152,8 +155,10 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             boost::system::error_code ec;
             stream.socket().shutdown(tcp::socket::shutdown_send, ec);
         }
-    } catch (const std::exception&) {
-        // Connection-level failures (EOF, reset, timeout, bad TLS) end the session.
+    } catch (const std::exception& err) {
+        // Connection-level failures (EOF, reset, timeout, bad TLS) end the
+        // session; they are routine for keep-alive sockets, so debug level.
+        spdlog::debug("http session ended: {}", err.what());
     }
 }
 

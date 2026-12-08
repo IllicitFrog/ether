@@ -241,17 +241,17 @@ std::vector<remote_post> api_client::list_posts(std::string_view space_id) {
         }
         post.author_email = opt_string(obj, "author_email");
         post.title = opt_string(obj, "title");
-        post.body_md = opt_string(obj, "body_md");
+        post.body = opt_string(obj, "body");
         post.created_at = opt_string(obj, "created_at");
         out.push_back(std::move(post));
     }
     return out;
 }
 
-remote_post api_client::create_post(std::string_view space_id, std::string_view body_md,
+remote_post api_client::create_post(std::string_view space_id, std::string_view body_text,
                                     const std::optional<std::string>& parent_id,
                                     std::string_view title) {
-    json::object body{{"body_md", std::string{body_md}}, {"title", std::string{title}}};
+    json::object body{{"body", std::string{body_text}}, {"title", std::string{title}}};
     if (parent_id.has_value()) {
         body["parent_id"] = std::string{*parent_id};
     }
@@ -268,7 +268,7 @@ remote_post api_client::create_post(std::string_view space_id, std::string_view 
     }
     post.author_email = opt_string(obj, "author_email");
     post.title = opt_string(obj, "title");
-    post.body_md = opt_string(obj, "body_md");
+    post.body = opt_string(obj, "body");
     post.created_at = opt_string(obj, "created_at");
     return post;
 }

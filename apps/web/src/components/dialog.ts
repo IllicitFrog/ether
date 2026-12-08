@@ -36,3 +36,27 @@ export function promptDialog(title: string, placeholder: string, initial = ''): 
     input.focus();
   });
 }
+
+// In-app replacement for window.confirm: palette-styled modal with a danger
+// action. Resolves true when confirmed.
+export function confirmDialog(title: string, message: string, action = 'Delete'): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (value: boolean) => {
+      backdrop.remove();
+      resolve(value);
+    };
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const box = h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, title)),
+      h('p', { class: 'p-muted' }, message),
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(false) }, 'Cancel'),
+        h('button', { class: 'btn danger', type: 'button', onClick: () => done(true) }, action)));
+    backdrop.append(box);
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done(false);
+    });
+    document.body.append(backdrop);
+    (box.querySelector('button.danger') as HTMLButtonElement | null)?.focus();
+  });
+}
