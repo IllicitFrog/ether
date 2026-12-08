@@ -96,10 +96,12 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     side_layout->addWidget(nav);
 
     browser_ = new BrowserPage{worker_, this};
+    gallery_ = new GalleryPage{worker_, this};
     groups_page_ = new GroupsPage{worker_, this};
     sync_page_ = new SyncPage{host_, port_, token_, this};
     stack_ = new QStackedWidget{this};
     stack_->addWidget(browser_);
+    stack_->addWidget(gallery_);
     stack_->addWidget(groups_page_);
     stack_->addWidget(sync_page_);
 
@@ -113,7 +115,13 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     setCentralWidget(body);
 
     connect(spaces_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
-        open_space(item->data(Qt::UserRole).toString(), item->text());
+        const QString id = item->data(Qt::UserRole).toString();
+        if (spaces_kinds_.value(id) == "pictures") {
+            stack_->setCurrentWidget(gallery_);
+            gallery_->open_space(id, item->text());
+        } else {
+            open_space(id, item->text());
+        }
     });
     connect(new_space, &QPushButton::clicked, this, &MainWindow::create_space);
     connect(nav, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
@@ -155,10 +163,12 @@ void MainWindow::refresh_spaces() {
                 return;
             }
             spaces_->clear();
+            spaces_kinds_.clear();
             for (const auto& value : payload) {
                 const QJsonObject space = value.toObject();
                 auto* item = new QListWidgetItem{space["name"].toString(), spaces_};
                 item->setData(Qt::UserRole, space["id"].toString());
+                spaces_kinds_[space["id"].toString()] = space["kind"].toString();
             }
         });
     });

@@ -40,6 +40,20 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
+struct remote_photo {
+    std::string node_id;
+    std::string version_id;
+    std::string name;
+    std::int64_t size{0};
+    std::string taken_at;
+    std::optional<double> lat;
+    std::optional<double> lon;
+    std::string make;
+    std::string model;
+    int width{0};
+    int height{0};
+};
+
 struct remote_group {
     std::string id;
     std::string name;
@@ -71,6 +85,9 @@ class api_client {
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);
+    // JPEG thumbnail via the cache endpoint (token-in-query mirrors <img>).
+    std::vector<std::byte> thumbnail(std::string_view node_id, int size = 256);
+    std::vector<remote_photo> list_photos(std::string_view space_id);
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.

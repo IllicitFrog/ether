@@ -2,10 +2,12 @@
 
 #include <QJsonObject>
 #include <QMainWindow>
+#include <QMap>
 
 #include <ether/client/api.hpp>
 
 #include "browser_page.hpp"
+#include "gallery_page.hpp"
 #include "groups_page.hpp"
 #include "sync_page.hpp"
 
@@ -42,8 +44,10 @@ class MainWindow : public QMainWindow {
     QString email_;
     SyncWorker* worker_;
     QListWidget* spaces_{nullptr};
+    QMap<QString, QString> spaces_kinds_;
     QStackedWidget* stack_{nullptr};
     BrowserPage* browser_{nullptr};
+    GalleryPage* gallery_{nullptr};
     GroupsPage* groups_page_{nullptr};
     SyncPage* sync_page_{nullptr};
 };

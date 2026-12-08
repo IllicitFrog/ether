@@ -185,6 +185,38 @@ std::vector<std::byte> api_client::download(std::string_view node_id) {
             reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
+std::vector<remote_photo> api_client::list_photos(std::string_view space_id) {
+    const auto res =
+        send("GET", "/api/v1/spaces/" + std::string{space_id} + "/photos?limit=1000", {}, "");
+    check(res);
+    std::vector<remote_photo> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto& obj = value.as_object();
+        remote_photo photo;
+        photo.node_id = opt_string(obj, "node_id");
+        photo.version_id = opt_string(obj, "version_id");
+        photo.name = opt_string(obj, "name");
+        if (const auto& size = field(obj, "size"); size.is_int64()) {
+            photo.size = size.as_int64();
+        }
+        photo.taken_at = opt_string(obj, "taken_at");
+        const auto& lat = field(obj, "lat");
+        photo.lat = lat.is_double() ? std::optional{lat.as_double()} : std::nullopt;
+        const auto& lon = field(obj, "lon");
+        photo.lon = lon.is_double() ? std::optional{lon.as_double()} : std::nullopt;
+        photo.make = opt_string(obj, "make");
+        photo.model = opt_string(obj, "model");
+        if (const auto& w = field(obj, "width"); w.is_int64()) {
+            photo.width = static_cast<int>(w.as_int64());
+        }
+        if (const auto& h = field(obj, "height"); h.is_int64()) {
+            photo.height = static_cast<int>(h.as_int64());
+        }
+        out.push_back(std::move(photo));
+    }
+    return out;
+}
+
 bool api_client::chunk_exists(std::string_view hash_hex) {
     const auto res = send("HEAD", "/api/v1/chunks/" + std::string{hash_hex}, {}, "");
     if (res.status == 200) {
@@ -195,6 +227,15 @@ bool api_client::chunk_exists(std::string_view hash_hex) {
     }
     check(res);
     return false;
+}
+
+std::vector<std::byte> api_client::thumbnail(std::string_view node_id, int size) {
+    const auto res =
+        send("GET", "/api/v1/nodes/" + std::string{node_id} + "/thumb?size=" + std::to_string(size),
+             {}, "");
+    check(res);
+    return {reinterpret_cast<const std::byte*>(res.body.data()),
+            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
 void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed) {

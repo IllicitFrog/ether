@@ -99,6 +99,18 @@ Two mechanisms, both enforced server-side on every node operation:
   bin and search stay owner-only. WebSocket journal events fan out to every
   grant holder of a space.
 
+## Plugin host
+
+Plugins live in `plugins/<kind>/plugin.scr` — a scrii bundle that assigns a
+`plugin` object (`kind`, `name`) and defines hooks such as
+`fn on_commit(event)`. Etherd loads every bundle into its own guarded
+scrii engine (budgets, no stdlib) at boot and registers native services:
+`image_meta(bytes)` decodes EXIF (dates, GPS, camera, dimensions). The
+bundled **pictures** plugin extracts photo metadata on commit; spaces of
+kind `pictures` then serve `/spaces/{id}/photos` and cached JPEG
+thumbnails via `/nodes/{id}/thumb`, and both the web UI and the Qt client
+render such spaces as photo galleries grouped by capture date.
+
 ## Native sync client
 
 `libs/etherclient` is a Qt-free core (Boost.Beast HTTP, typed API, folder
