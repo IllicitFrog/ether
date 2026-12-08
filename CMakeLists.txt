@@ -71,6 +71,7 @@ add_subdirectory(libs/etherclient)
 add_subdirectory(libs/etherstore)
 add_subdirectory(libs/ethersync)
 add_subdirectory(apps/etherd)
+add_subdirectory(apps/etherctl)
 
 find_package(
   Qt6

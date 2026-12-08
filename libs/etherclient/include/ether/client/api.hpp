@@ -112,6 +112,12 @@ class api_client {
     group_member add_group_member(std::string_view group_id, std::string_view email);
     void remove_group_member(std::string_view group_id, std::string_view user_id);
 
+    // Raw admin passthrough: the caller parses the JSON payload (etherctl
+    // prints it; the Qt/Web consoles shape it themselves).
+    std::string admin_get(std::string_view path);
+    std::string admin_send(std::string_view method, std::string_view path,
+                           std::string_view body_json);
+
     [[nodiscard]] const std::string& email() const noexcept { return email_; }
 
   private:

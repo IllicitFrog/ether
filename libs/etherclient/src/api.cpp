@@ -455,4 +455,24 @@ void api_client::remove_group_member(std::string_view group_id, std::string_view
                ""));
 }
 
+std::string api_client::admin_get(std::string_view path) {
+    const auto res = send("GET", std::string{path}, {}, "");
+    check(res);
+    return res.body;
+}
+
+std::string api_client::admin_send(std::string_view method, std::string_view path,
+                                   std::string_view body_json) {
+    http_response res;
+    if (body_json.empty()) {
+        res = send(std::string{method}, std::string{path}, {}, "");
+    } else {
+        const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(body_json.data()),
+                                               body_json.size()};
+        res = send(std::string{method}, std::string{path}, bytes, "application/json");
+    }
+    check(res);
+    return res.body;
+}
+
 } // namespace ether::client
