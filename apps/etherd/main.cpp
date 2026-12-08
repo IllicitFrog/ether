@@ -87,6 +87,10 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     for (const auto& failure : plugins.load_all()) {
         spdlog::warn("plugin failed to load: {}", failure);
     }
+    const auto pstates = co_await pool.query("SELECT kind, enabled::int::text FROM plugin_state");
+    for (const auto& r : pstates.rows) {
+        plugins.set_enabled(*r.cells[0], *r.cells[1] == "1");
+    }
 
     ether::sync::wire_sync_routes(api_routes, pool, storage, &plugins);
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
