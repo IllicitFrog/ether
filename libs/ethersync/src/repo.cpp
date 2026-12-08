@@ -101,9 +101,14 @@ std::string conflict_suffix() {
 net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
                                         std::string_view name, std::string_view kind) {
     validate_name(name);
-    if (kind != "files" && kind != "pictures") {
-        throw http::http_error{http::status::bad_request, "Unknown space kind",
-                               "kind must be 'files' or 'pictures'"};
+    if (kind.empty() || kind.size() > 64) {
+        throw http::http_error{http::status::bad_request, "Unknown space kind"};
+    }
+    for (char c : kind) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            throw http::http_error{http::status::bad_request, "Invalid space kind"};
+        }
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -1254,105 +1259,47 @@ net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor
     co_return;
 }
 
-// EXIF dates use "YYYY:MM:DD HH:MM:SS"; postgres wants "YYYY-MM-DD ...".
-std::string normalize_exif_time(std::string_view raw) {
-    std::string out{raw};
-    // EXIF uses "YYYY:MM:DD"; postgres needs dashes. A bare time is dropped.
-    if (out.size() >= 10 && out[4] == ':' && out[7] == ':') {
-        out[4] = '-';
-        out[7] = '-';
-        return out;
+namespace {
+
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
     }
-    return out.size() >= 10 && out[4] == '-' ? out : std::string{};
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
 }
 
-net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view node_id,
-                                       std::string_view version_id, std::string_view taken_at,
-                                       const std::optional<double>& lat,
-                                       const std::optional<double>& lon, std::string_view make,
-                                       std::string_view model, int width, int height) {
-    const std::string stamp = taken_at.empty() ? std::string{} : normalize_exif_time(taken_at);
-    std::optional<std::string> lat_str;
-    if (lat.has_value()) {
-        lat_str = std::to_string(*lat);
-    }
-    std::optional<std::string> lon_str;
-    if (lon.has_value()) {
-        lon_str = std::to_string(*lon);
-    }
-    std::optional<std::string> stamp_opt;
-    if (!stamp.empty()) {
-        stamp_opt = stamp;
-    }
-    const std::vector<std::optional<std::string>> args{
-        std::string{node_id}, std::string{version_id}, std::move(stamp_opt),
-        std::move(lat_str),   std::move(lon_str),      std::string{make},
-        std::string{model},   std::to_string(width),   std::to_string(height)};
-    co_await pool.query(
-        "INSERT INTO photo_meta (node_id, version_id, taken_at, lat, lon, make, model, width, "
-        "height) VALUES ($1::uuid, $2::uuid, $3::timestamptz, $4, $5, $6, $7, $8, $9) "
-        "ON CONFLICT (node_id) DO UPDATE SET version_id = EXCLUDED.version_id, taken_at = "
-        "EXCLUDED.taken_at, lat = EXCLUDED.lat, lon = EXCLUDED.lon, make = EXCLUDED.make, "
-        "model = EXCLUDED.model, width = EXCLUDED.width, height = EXCLUDED.height, extracted_at "
-        "= now()",
-        args);
-    co_return;
-}
-
-net::awaitable<std::vector<photo_row>> list_photos(db::pool& pool, const auth::user& actor,
-                                                   std::string_view sid, std::int64_t limit,
-                                                   std::int64_t offset) {
-    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
-        auto exists =
-            co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {std::string{sid}});
-        if (exists.rows.empty()) {
-            throw http::http_error{http::status::not_found, "Space not found"};
-        }
-        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
-    }
-    auto rows = co_await pool.query(
-        "SELECT n.id::text, COALESCE(v.id::text, ''), n.name, "
-        "COALESCE((SELECT size FROM versions WHERE id = n.current_version_id), 0)::text, "
-        "p.taken_at::text, p.lat::text, p.lon::text, p.make, p.model, p.width::text, "
-        "p.height::text "
-        "FROM nodes n JOIN photo_meta p ON p.node_id = n.id "
-        "LEFT JOIN versions v ON v.id = n.current_version_id "
-        "WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL "
-        "ORDER BY p.taken_at DESC NULLS LAST, n.name LIMIT $2 OFFSET $3",
-        {std::string{sid}, std::to_string(limit), std::to_string(offset)});
-    std::vector<photo_row> out;
-    for (const auto& row : rows.rows) {
-        photo_row photo;
-        photo.node_id = *row.cells[0];
-        photo.version_id = *row.cells[1];
-        photo.name = *row.cells[2];
-        photo.size = std::stoll(*row.cells[3]);
-        photo.taken_at = row.cells[4];
-        photo.lat =
-            row.cells[5].has_value() ? std::optional{std::stod(*row.cells[5])} : std::nullopt;
-        photo.lon =
-            row.cells[6].has_value() ? std::optional{std::stod(*row.cells[6])} : std::nullopt;
-        photo.make = row.cells[7].value_or("");
-        photo.model = row.cells[8].value_or("");
-        photo.width = std::stoi(*row.cells[9]);
-        photo.height = std::stoi(*row.cells[10]);
-        out.push_back(std::move(photo));
-    }
-    co_return out;
-}
+} // namespace
 
 net::awaitable<std::optional<std::vector<std::byte>>>
 cached_thumbnail(db::pool& pool, std::string_view version_id, int size) {
     auto rows = co_await pool.query(
-        "SELECT content FROM photo_thumbnails WHERE version_id = $1::uuid AND size = $2",
+        "SELECT encode(content, 'hex') FROM photo_thumbnails WHERE version_id = $1::uuid AND "
+        "size = $2",
         {std::string{version_id}, std::to_string(size)});
     if (rows.rows.empty() || !rows.rows[0].cells[0].has_value()) {
         co_return std::nullopt;
     }
-    const std::string& bytes = *rows.rows[0].cells[0];
-    co_return std::vector<std::byte>{reinterpret_cast<const std::byte*>(bytes.data()),
-                                     reinterpret_cast<const std::byte*>(bytes.data()) +
-                                         bytes.size()};
+    const std::string& hex = *rows.rows[0].cells[0];
+    if (hex.size() % 2 != 0) {
+        co_return std::nullopt;
+    }
+    std::vector<std::byte> out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = hex_nibble(hex[i]);
+        const int lo = hex_nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) {
+            co_return std::nullopt;
+        }
+        out.push_back(static_cast<std::byte>((hi << 4) | lo));
+    }
+    co_return out;
 }
 
 net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id, int size,
