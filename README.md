@@ -155,6 +155,32 @@ Override the target database with `ETHER_TEST_DSN` (a libpq DSN), e.g. for a
 CI service container: `host=127.0.0.1 port=5432 dbname=ether_test user=ether
 password=ether`.
 
+The untrusted-input parsers (EXIF, chunker, URL router) have a fuzz harness:
+a seed-corpus replay runs inside `ctest`, and a libFuzzer build is available
+with clang:
+
+```sh
+cmake -S . -B build/fuzz -DETHER_ENABLE_FUZZING=ON -G Ninja
+cmake --build build/fuzz --target ether_fuzz_libfuzzer
+./build/fuzz/tests/ether_fuzz_libfuzzer -max_total_time=300 tests/fuzz/corpus
+```
+
+Performance budgets (p95 < 50 ms small API ops, ≥ 125 MiB/s chunk pipeline)
+are checked by `apps/etherbench`, which boots the full stack in-process:
+
+```sh
+./build/debug/apps/etherbench/etherbench ops=200 size_mib=8
+```
+
+## Documentation
+
+The operator and plugin-author book lives in `docs/book` (render with
+`mdbook build docs/book`): quickstart, admin guide, plugin SDK, performance
+and security. The security posture is documented in
+[docs/security/threat-model.md](docs/security/threat-model.md) (STRIDE) and
+[docs/security/asvs-checklist.md](docs/security/asvs-checklist.md) (OWASP
+ASVS L2).
+
 ## CI
 
 GitHub Actions on every push/PR: clang-format check, build + test matrix
