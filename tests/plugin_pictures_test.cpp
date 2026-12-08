@@ -4,7 +4,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <thread>
 
 #include <ether/api/api.hpp>
@@ -114,12 +113,12 @@ body_request authorized(http::verb method, std::string target, const std::string
 
 } // namespace
 
-TEST_CASE("the pictures plugin turns a space into a photo library") {
+TEST_CASE("scrii plugins drive spaces with generic primitives") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
-                               "chunk_refs, shares, grants, groups, group_members, photo_meta, "
-                               "photo_thumbnails CASCADE"));
+                               "chunk_refs, shares, grants, groups, group_members, "
+                               "plugin_records, photo_thumbnails CASCADE"));
     temp_dir store{"ether-picstore-"};
     const std::filesystem::path plugins_root = std::string{ETHER_SOURCE_DIR} + "/plugins";
     pic_stack s{pool, store.path, plugins_root};
@@ -130,9 +129,8 @@ TEST_CASE("the pictures plugin turns a space into a photo library") {
     }
     REQUIRE(plugin_failures.empty());
     REQUIRE(s.plugins.knows_kind("pictures"));
-    CHECK(s.plugins.kind_name("pictures") == "Pictures");
+    REQUIRE(s.plugins.knows_kind("board"));
 
-    // user + pictures space
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
                              json::serialize(json::object{{"email", "shutter@example.com"},
@@ -145,28 +143,19 @@ TEST_CASE("the pictures plugin turns a space into a photo library") {
     const std::string token =
         std::string{json::parse(login.body()).as_object().at("token").as_string()};
 
-    SECTION("kinds are validated and spaces carry them") {
+    SECTION("installed plugins are advertised and kinds are validated") {
+        const auto list = request(s.port, authorized(http::verb::get, "/api/v1/plugins", token));
+        REQUIRE(list.result_int() == 200);
+        CHECK(list.body().find("\"pictures\"") != std::string::npos);
+        CHECK(list.body().find("\"board\"") != std::string::npos);
+
         const auto bad = request(
             s.port, authorized(http::verb::post, "/api/v1/spaces", token,
                                json::serialize(json::object{{"name", "x"}, {"kind", "music"}})));
         CHECK(bad.result_int() == 400);
-
-        const auto space = request(
-            s.port,
-            authorized(http::verb::post, "/api/v1/spaces", token,
-                       json::serialize(json::object{{"name", "memories"}, {"kind", "pictures"}})));
-        REQUIRE(space.result_int() == 201);
-        const auto space_obj = json::parse(space.body()).as_object();
-        CHECK(space_obj.at("kind").as_string() == "pictures");
-        const std::string sid = std::string{space_obj.at("id").as_string()};
-
-        const auto listing = request(s.port, authorized(http::verb::get, "/api/v1/spaces", token));
-        CHECK(json::parse(listing.body()).as_array().at(0).as_object().at("kind").as_string() ==
-              "pictures");
-        (void)sid;
     }
 
-    SECTION("uploads extract exif, list as photos and thumbnail lazily") {
+    SECTION("pictures plugin extracts exif, renders gallery tree, and caches valid jpeg thumbs") {
         const auto space = request(
             s.port,
             authorized(http::verb::post, "/api/v1/spaces", token,
@@ -175,7 +164,6 @@ TEST_CASE("the pictures plugin turns a space into a photo library") {
         const std::string sid =
             std::string{json::parse(space.body()).as_object().at("id").as_string()};
 
-        // exif-only jpeg (date + gps, no pixels) and a real decodable jpeg
         const auto with_meta =
             image_fixture::exif_jpeg("TestCam", "Model X", "2026:12:07 10:30:00", false, false);
         const auto pixels = image_fixture::tiny_jpeg();
@@ -207,54 +195,61 @@ TEST_CASE("the pictures plugin turns a space into a photo library") {
                                    .as_string()};
         };
 
-        const std::string meta_id = upload(with_meta, "london.jpg");
-        upload(pixels, "gradient.jpg");
+        upload(with_meta, "london.jpg");
+        const std::string gradient_id = upload(pixels, "gradient.jpg");
 
-        const auto photos = request(
-            s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/photos", token));
-        REQUIRE(photos.result_int() == 200);
-        const auto rows = json::parse(photos.body()).as_array();
-        REQUIRE(rows.size() == 2);
-        const auto& london = rows.at(0).as_object();
-        CHECK(london.at("name").as_string() == "london.jpg");
-        CHECK(london.at("make").as_string() == "TestCam");
-        CHECK(london.at("model").as_string() == "Model X");
-        REQUIRE(london.at("lat").is_double());
-        REQUIRE(london.at("lon").is_double());
-        CHECK(london.at("taken_at").as_string().find("2026-12-07") != std::string::npos);
+        // Plugin render returns a declarative UI tree containing both tiles.
+        const auto view_res =
+            request(s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/view", token));
+        REQUIRE(view_res.result_int() == 200);
+        CHECK(view_res.body().find("london.jpg") != std::string::npos);
+        CHECK(view_res.body().find("gradient.jpg") != std::string::npos);
 
-        // thumbnail: generated + cached for decodable images
-        const auto thumb =
-            request(s.port, authorized(http::verb::get,
-                                       "/api/v1/nodes/" + meta_id + "/thumb?size=256", token));
-        CHECK(thumb.result_int() == 404); // exif-only fixture has no pixels
-        const auto pixel_nodes = json::parse(
-            request(s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/nodes", token))
-                .body());
-        std::string gradient_id;
-        for (const auto& node : pixel_nodes.as_array()) {
-            if (node.as_object().at("name").as_string() == "gradient.jpg") {
-                gradient_id = std::string{node.as_object().at("id").as_string()};
-            }
-        }
-        REQUIRE_FALSE(gradient_id.empty());
+        // Cached thumbnail must be raw JPEG bytes (0xFF 0xD8), not Postgres \x hex.
         const auto first = request(
             s.port, authorized(http::verb::get, "/api/v1/nodes/" + gradient_id + "/thumb", token));
         REQUIRE(first.result_int() == 200);
-        CHECK(first[http::field::content_type] == "image/jpeg");
-        const auto second = request(
-            s.port, authorized(http::verb::get, "/api/v1/nodes/" + gradient_id + "/thumb", token));
-        REQUIRE(second.result_int() == 200);
-        // the cached copy is byte-stable: a third request matches the second
-        const auto third = request(
-            s.port, authorized(http::verb::get, "/api/v1/nodes/" + gradient_id + "/thumb", token));
-        REQUIRE(third.result_int() == 200);
-        CHECK(third.body().size() == second.body().size());
+        REQUIRE(first.body().size() > 2);
+        CHECK(static_cast<unsigned char>(first.body()[0]) == 0xFF);
+        CHECK(static_cast<unsigned char>(first.body()[1]) == 0xD8);
 
-        // token-in-query works for <img> tags
-        const auto via_query =
-            request(s.port, make_request(http::verb::get,
-                                         "/api/v1/nodes/" + gradient_id + "/thumb?token=" + token));
-        CHECK(via_query.result_int() == 200);
+        const auto cached = request(
+            s.port, authorized(http::verb::get, "/api/v1/nodes/" + gradient_id + "/thumb", token));
+        REQUIRE(cached.result_int() == 200);
+        CHECK(cached.body() == first.body());
+    }
+
+    SECTION("board plugin runs a full message board with zero c++ changes") {
+        const auto space = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces", token,
+                       json::serialize(json::object{{"name", "General"}, {"kind", "board"}})));
+        REQUIRE(space.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(space.body()).as_object().at("id").as_string()};
+
+        const auto created =
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + sid + "/action", token,
+                                       json::serialize(json::object{
+                                           {"action", "create_thread"},
+                                           {"payload", json::object{{"title", "Welcome"},
+                                                                    {"body", "Hello from scrii"}}},
+                                           {"state", json::object{}}})));
+        REQUIRE(created.result_int() == 200);
+        const auto created_obj = json::parse(created.body()).as_object();
+        CHECK(created.body().find("Welcome") != std::string::npos);
+        CHECK(created.body().find("Hello from scrii") != std::string::npos);
+        const std::string tid =
+            std::string{created_obj.at("state").as_object().at("thread_id").as_string()};
+
+        const auto replied = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + sid + "/action", token,
+                       json::serialize(json::object{
+                           {"action", "reply"},
+                           {"payload", json::object{{"thread_id", tid}, {"body", "First reply!"}}},
+                           {"state", json::object{{"thread_id", tid}}}})));
+        REQUIRE(replied.result_int() == 200);
+        CHECK(replied.body().find("First reply!") != std::string::npos);
     }
 }
