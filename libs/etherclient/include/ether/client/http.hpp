@@ -32,11 +32,12 @@ struct http_response {
     std::string body;
 };
 
-// Synchronous HTTP/1.1 client over Boost.Beast (plain http; TLS listeners are
-// not dialed yet). Blocking calls are meant to run on a worker thread.
+// Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS. One connection
+// per request; blocking calls are meant to run on a worker thread. `verify`
+// controls certificate verification — off for self-signed LAN deployments.
 class http_transport {
   public:
-    http_transport(std::string host, std::string port);
+    http_transport(std::string host, std::string port, bool tls = false, bool verify = true);
     ~http_transport();
 
     http_transport(const http_transport&) = delete;
@@ -59,6 +60,8 @@ class http_transport {
   private:
     std::string host_;
     std::string port_;
+    bool tls_{false};
+    bool verify_{true};
 };
 
 } // namespace ether::client

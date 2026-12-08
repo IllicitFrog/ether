@@ -64,7 +64,9 @@ struct group_member {
 // non-2xx responses.
 class api_client {
   public:
-    api_client(std::string host, std::string port);
+    // tls=true dials https (wss for events); verify=false accepts self-signed
+    // certificates — the LAN deployment default.
+    api_client(std::string host, std::string port, bool tls = false, bool verify = true);
 
     [[nodiscard]] const std::string& token() const noexcept { return token_; }
     void set_token(std::string token) { token_ = std::move(token); }

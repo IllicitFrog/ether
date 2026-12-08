@@ -7,6 +7,7 @@
 #include <thread>
 
 #include <ether/api/api.hpp>
+#include <ether/client/api.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/metrics.hpp>
 #include <ether/http/server.hpp>
@@ -287,6 +288,17 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(tls_request(api_host, stack.api_port(),
                                    authorized(http::verb::get, "/api/v1/me", token)),
                        401);
+    }
+
+    SECTION("the typed client speaks TLS to the secure listener") {
+        ether::client::api_client api{api_host, stack.api_port(), /*tls=*/true,
+                                      /*verify=*/false};
+        api.register_account("typed@example.com", "correct horse battery");
+        api.login("typed@example.com", "correct horse battery");
+        CHECK(api.token_valid());
+        CHECK(api.email() == "typed@example.com");
+        api.logout();
+        CHECK_FALSE(api.token_valid());
     }
 
     SECTION("login brute force is throttled per email") {

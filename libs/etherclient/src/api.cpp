@@ -71,8 +71,8 @@ remote_node parse_node(const json::object& obj) {
 
 } // namespace
 
-api_client::api_client(std::string host, std::string port)
-    : http_(std::move(host), std::move(port)) {}
+api_client::api_client(std::string host, std::string port, bool tls, bool verify)
+    : http_(std::move(host), std::move(port), tls, verify) {}
 
 http_response api_client::send_json(std::string_view target, std::string_view body_text) {
     const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(body_text.data()),
