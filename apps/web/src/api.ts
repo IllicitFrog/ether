@@ -106,18 +106,22 @@ export interface SpaceInfo {
   created_at: string;
 }
 
-export interface PhotoRow {
-  node_id: string;
-  version_id: string;
+export interface PluginInfo {
+  kind: string;
   name: string;
-  size: number;
-  taken_at: string | null;
-  lat: number | null;
-  lon: number | null;
-  make: string;
-  model: string;
-  width: number;
-  height: number;
+  icon: string;
+  version: number;
+}
+
+export interface UiNode {
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface PluginViewResponse {
+  view: UiNode;
+  state: Record<string, unknown>;
+  toast?: string;
 }
 
 export interface ShareInfo {
@@ -240,20 +244,13 @@ const space = (value: unknown): SpaceInfo => {
   };
 };
 
-function photo(value: unknown): PhotoRow {
+function pluginInfo(value: unknown): PluginInfo {
   const o = asObj(value);
   return {
-    node_id: String(o.node_id ?? ''),
-    version_id: String(o.version_id ?? ''),
+    kind: String(o.kind ?? ''),
     name: String(o.name ?? ''),
-    size: Number(o.size ?? 0),
-    taken_at: o.taken_at == null || o.taken_at === '' ? null : String(o.taken_at),
-    lat: o.lat == null || o.lat === '' ? null : Number(o.lat),
-    lon: o.lon == null || o.lon === '' ? null : Number(o.lon),
-    make: String(o.make ?? ''),
-    model: String(o.model ?? ''),
-    width: Number(o.width ?? 0),
-    height: Number(o.height ?? 0),
+    icon: String(o.icon ?? 'file'),
+    version: Number(o.version ?? 1),
   };
 }
 
@@ -275,12 +272,39 @@ export const api = {
     await req('POST', '/api/v1/auth/logout');
   },
 
-  // ---- spaces ---------------------------------------------------------------
+  // ---- spaces & plugins -----------------------------------------------------
+  async listPlugins(): Promise<PluginInfo[]> {
+    return asArr(await req('GET', '/api/v1/plugins')).map(pluginInfo);
+  },
   async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
     return space(await req('POST', '/api/v1/spaces', { name, kind }));
   },
-  async listPhotos(spaceId: string): Promise<PhotoRow[]> {
-    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/photos`)).map(photo);
+  async pluginView(
+    spaceId: string,
+    state: Record<string, unknown> = {},
+  ): Promise<PluginViewResponse> {
+    const q =
+      Object.keys(state).length > 0 ? `?state=${encodeURIComponent(JSON.stringify(state))}` : '';
+    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/view${q}`));
+    return {
+      view: asObj(o.view) as UiNode,
+      state: asObj(o.state),
+    };
+  },
+  async pluginAction(
+    spaceId: string,
+    action: string,
+    payload: Record<string, unknown> = {},
+    state: Record<string, unknown> = {},
+  ): Promise<PluginViewResponse> {
+    const o = asObj(
+      await req('POST', `/api/v1/spaces/${spaceId}/action`, { action, payload, state }),
+    );
+    return {
+      view: asObj(o.view) as UiNode,
+      state: asObj(o.state),
+      toast: o.toast ? String(o.toast) : undefined,
+    };
   },
   thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256): string {
     return `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;

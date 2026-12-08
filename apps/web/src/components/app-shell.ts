@@ -74,9 +74,11 @@ export function appShell(
     onClick: async () => {
       const name = await promptDialog('New space', 'Space name');
       if (!name) return;
-      const kind = (await promptDialog('Space kind', 'files or pictures', 'files')) ?? 'files';
-      if (kind !== 'files' && kind !== 'pictures') {
-        toast('Kind must be files or pictures', 'error');
+      const plugins = await api.listPlugins().catch(() => [{ kind: 'files', name: 'Files', icon: 'folder', version: 1 }]);
+      const choices = plugins.map((p) => p.kind).join(', ');
+      const kind = (await promptDialog('Space kind', choices, 'files')) ?? 'files';
+      if (!plugins.some((p) => p.kind === kind)) {
+        toast(`Kind must be one of: ${choices}`, 'error');
         return;
       }
       try {
