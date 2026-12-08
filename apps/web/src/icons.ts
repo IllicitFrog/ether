@@ -17,6 +17,8 @@ export const ICONS = {
   chevron: `<svg viewBox="0 0 24 24" ${stroke}><path d="m9 18 6-6-6-6"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" ${stroke}><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`,
   logout: `<svg viewBox="0 0 24 24" ${stroke}><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>`,
+  check: `<svg viewBox="0 0 24 24" ${stroke}><path d="M20 6 9 17l-5-5"/></svg>`,
+  refresh: `<svg viewBox="0 0 24 24" ${stroke}><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>`,
   ether: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C9.5 5.7 7 8.9 7 12.2a5 5 0 0 0 10 0C17 8.9 14.5 5.7 12 2z"/></svg>`,
 } as const;
 

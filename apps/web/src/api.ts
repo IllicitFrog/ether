@@ -268,6 +268,15 @@ export const api = {
     const o = asObj(await req('GET', '/api/v1/me'));
     return { id: String(o.id), email: String(o.email), role: String(o.role) };
   },
+  async adminGet<T>(path: string): Promise<T> {
+    return (await req('GET', path)) as T;
+  },
+  async adminPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    return (await req('POST', path, body)) as T;
+  },
+  async adminPatch<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    return (await req('PATCH', path, body)) as T;
+  },
   async logout(): Promise<void> {
     await req('POST', '/api/v1/auth/logout');
   },

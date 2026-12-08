@@ -7,11 +7,13 @@
 //   #/s/:space/trash                 trash
 //   #/s/:space/search?q=...          search
 //   #/share/:token[ /n/:node ]       public share
+//   #/admin                          admin console (role === admin)
 
 import './theme.css';
 import { api, cachedUser, clearAuth, getToken } from './api';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
+import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
 import { browserView } from './components/browser-view';
 import { pluginView } from './components/plugin-view';
@@ -28,7 +30,7 @@ const appRoot = document.getElementById('app')!;
 interface Route {
   space?: string;
   node?: string;
-  view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing';
+  view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing' | 'admin';
   token?: string;
   query?: string;
 }
@@ -43,6 +45,9 @@ function parseHash(): Route {
   }
   if (segments[0] === 'sharing') {
     return { view: 'sharing' };
+  }
+  if (segments[0] === 'admin') {
+    return { view: 'admin' };
   }
   if (segments[0] === 's' && segments[1]) {
     if (segments[2] === 'trash') return { view: 'trash', space: segments[1] };
@@ -97,6 +102,13 @@ async function render(): Promise<void> {
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
     await sharingView(main);
+    return;
+  }
+  if (route.view === 'admin') {
+    disconnect();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    await adminView(main, state.user);
     return;
   }
   if (!nav.spaceId) {
