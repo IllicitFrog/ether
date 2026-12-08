@@ -185,6 +185,8 @@ json::value post_json(const board_post& post) {
     json::object out{
         {"id", post.id},     {"author_email", post.author_email}, {"title", post.title},
         {"body", post.body}, {"created_at", post.created_at},     {"can_delete", post.can_delete}};
+    out["cover_node_id"] =
+        post.cover_node_id.has_value() ? json::value{*post.cover_node_id} : json::value{};
     out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};
     return out;
 }
@@ -750,25 +752,31 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return http::make_json(http::status::ok, out);
                });
 
-    routes.add(http::verb::post, "/api/v1/spaces/{sid}/posts",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   std::string title;
-                   if (const auto* value = body.if_contains("title");
-                       value != nullptr && value->is_string()) {
-                       title = std::string{value->get_string()};
-                   }
-                   std::optional<std::string> parent;
-                   if (const auto* value = body.if_contains("parent_id");
-                       value != nullptr && value->is_string()) {
-                       parent = std::string{value->get_string()};
-                   }
-                   co_return http::make_json(
-                       http::status::created,
-                       post_json(co_await create_post(pool, actor, p.at("sid"), title,
-                                                      http::require_string(body, "body"), parent)));
-               });
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/posts",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::string title;
+            if (const auto* value = body.if_contains("title");
+                value != nullptr && value->is_string()) {
+                title = std::string{value->get_string()};
+            }
+            std::optional<std::string> parent;
+            if (const auto* value = body.if_contains("parent_id");
+                value != nullptr && value->is_string()) {
+                parent = std::string{value->get_string()};
+            }
+            std::optional<std::string> cover;
+            if (const auto* value = body.if_contains("cover_node_id");
+                value != nullptr && value->is_string()) {
+                cover = std::string{value->get_string()};
+            }
+            co_return http::make_json(
+                http::status::created,
+                post_json(co_await create_post(pool, actor, p.at("sid"), title,
+                                               http::require_string(body, "body"), parent, cover)));
+        });
 
     routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/posts/{pid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {

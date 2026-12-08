@@ -1630,3 +1630,66 @@ button {
   opacity: 1;
 }
 
+.settings-foot {
+  justify-content: flex-end;
+  border-top: 1px solid #f0e2d6;
+  padding-top: 12px;
+}
+
+.board-title-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.board-title-row .input {
+  flex: 1;
+}
+
+.board-cover-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.board-cover-preview:empty {
+  display: none;
+}
+
+.board-cover-mini {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid #eadfd5;
+}
+
+.board-thread-row {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.board-thread-thumb {
+  width: 84px;
+  height: 84px;
+  object-fit: cover;
+  border-radius: 10px;
+  flex: none;
+  border: 1px solid #eadfd5;
+}
+
+.board-thread-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.board-op-cover {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: cover;
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+

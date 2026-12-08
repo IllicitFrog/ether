@@ -211,16 +211,17 @@ struct board_post {
     std::string author_email;
     std::string title;
     std::string body;
+    std::optional<std::string> cover_node_id;
     std::string created_at;
     bool can_delete{false};
 };
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
                                                    std::string_view sid);
-net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
-                                       std::string_view sid, std::string_view title,
-                                       std::string_view body,
-                                       const std::optional<std::string>& parent_id);
+net::awaitable<board_post>
+create_post(db::pool& pool, const auth::user& actor, std::string_view sid, std::string_view title,
+            std::string_view body, const std::optional<std::string>& parent_id,
+            const std::optional<std::string>& cover_node_id = std::nullopt);
 // Author, space owner or admin may delete; replies cascade with their thread.
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view pid);

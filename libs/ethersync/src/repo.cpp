@@ -1529,12 +1529,14 @@ board_post parse_post(const db::row& row) {
     post.title = *row.cells[3];
     post.body = *row.cells[4];
     post.created_at = *row.cells[5];
+    post.cover_node_id = row.cells.size() > 6 && row.cells[6].has_value()
+                             ? std::optional<std::string>{*row.cells[6]}
+                             : std::nullopt;
     return post;
 }
 
-constexpr auto kPostSelect =
-    "SELECT id::text, parent_id::text, author_email, title, body, created_at::text "
-    "FROM board_posts ";
+constexpr auto kPostSelect = "SELECT id::text, parent_id::text, author_email, title, body, "
+                             "created_at::text, cover_node_id::text FROM board_posts ";
 
 } // namespace
 
@@ -1560,7 +1562,8 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
 net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                        std::string_view sid, std::string_view title,
                                        std::string_view body,
-                                       const std::optional<std::string>& parent_id) {
+                                       const std::optional<std::string>& parent_id,
+                                       const std::optional<std::string>& cover_node_id) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
@@ -1585,11 +1588,23 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
     } else if (title_text.empty()) {
         throw http::http_error{http::status::bad_request, "Invalid post", "title is required"};
     }
+    // Cover images live in the board space's node tree, like embedded images.
+    if (cover_node_id.has_value()) {
+        auto cover =
+            co_await pool.query("SELECT 1 FROM nodes WHERE id = $1::uuid AND space_id = $2::uuid "
+                                "AND deleted_at IS NULL AND is_dir = false",
+                                {*cover_node_id, std::string{sid}});
+        if (cover.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid post",
+                                   "cover_node_id must be a file node in this space"};
+        }
+    }
     auto rows = co_await pool.query(
-        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body) "
-        "VALUES ($1::uuid, $2::uuid, $3, $4, $5) "
-        "RETURNING id::text, parent_id::text, author_email, title, body, created_at::text",
-        {std::string{sid}, parent_id, actor.email, title_text, std::string{body}});
+        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body, cover_node_id) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
+        "RETURNING id::text, parent_id::text, author_email, title, body, created_at::text, "
+        "cover_node_id::text",
+        {std::string{sid}, parent_id, actor.email, title_text, std::string{body}, cover_node_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     co_return post;

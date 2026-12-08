@@ -48,28 +48,9 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
   };
 
   const folderTile = (folder: NodeInfo) => {
-    // The tile navigates on click; the corner button deletes (trashes) the
-    // folder without entering it.
-    const del = h('button', { class: 'tile-del', title: 'Delete folder', 'aria-label': `Delete folder ${folder.name}` },
-      icon('trash'));
-    del.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const ok = await confirmDialog('Delete folder',
-        `“${folder.name}” and the photos inside move to the trash and can be restored from there.`,
-        'Delete folder');
-      if (!ok) return;
-      try {
-        await api.trash(folder.id);
-        toast(`Folder “${folder.name}” deleted`, 'success');
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    });
-    const tile = h('div', { class: 'photo-folder', role: 'button', tabindex: '0', title: folder.name },
+    const tile = h('button', { class: 'photo-folder', title: folder.name },
       icon('folder'),
-      h('span', null, folder.name),
-      del);
+      h('span', null, folder.name));
     tile.addEventListener('click', () => {
       path.push({ id: folder.id, name: folder.name });
       void refresh();
@@ -251,10 +232,35 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
       }
     });
 
+    let deleteFolderBtn: HTMLElement | null = null;
+    if (path.length > 0) {
+      const current = path[path.length - 1];
+      deleteFolderBtn = h('button', {
+        class: 'btn soft danger-hover',
+        title: 'Delete folder',
+      }, icon('trash'), 'Delete folder');
+      deleteFolderBtn.addEventListener('click', async () => {
+        const ok = await confirmDialog(
+          'Delete folder',
+          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
+          'Delete folder',
+        );
+        if (!ok || !current.id) return;
+        try {
+          await api.trash(current.id);
+          toast(`Folder “${current.name}” deleted`, 'success');
+          path.pop();
+          await refresh();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+    }
+
     body.replaceChildren(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
-        h('div', { class: 'browser-actions' }, newFolder, upload)),
+        h('div', { class: 'browser-actions' }, newFolder, upload, deleteFolderBtn)),
       grid);
   }
 

@@ -3,7 +3,7 @@
 // Threads carry read/new-activity indicators (tracked per device in localStorage).
 
 import DOMPurify from 'dompurify';
-import { api, type BoardPost } from '../api';
+import { api, getToken, type BoardPost } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
@@ -118,12 +118,53 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       class: 'input', placeholder: isReply ? '' : 'Thread title',
       type: 'text',
     }) as HTMLInputElement;
+    let coverNodeId: string | undefined;
+    const coverPreview = h('div', { class: 'board-cover-preview' });
+    const renderCoverPreview = () => {
+      clear(coverPreview);
+      if (!coverNodeId) return;
+      const clearBtn = h('button', {
+        type: 'button',
+        class: 'btn ghost',
+        title: 'Remove title image',
+      }, icon('close'), 'Remove');
+      clearBtn.addEventListener('click', () => {
+        coverNodeId = undefined;
+        renderCoverPreview();
+      });
+      coverPreview.append(
+        h('img', {
+          class: 'board-cover-mini',
+          src: api.thumbUrl(coverNodeId, getToken(), 256),
+          alt: 'Title image',
+        }),
+        clearBtn,
+      );
+    };
+    const coverBtn = h('button', { type: 'button', class: 'btn soft' },
+      icon('photo'), 'Title image');
+    coverBtn.addEventListener('click', () => {
+      const input = h('input', { type: 'file', accept: 'image/*' }) as HTMLInputElement;
+      input.click();
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        try {
+          const node = await api.uploadFile(spaceId, null, file);
+          coverNodeId = node.id;
+          renderCoverPreview();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+    });
     const editor = createRichEditor(
       spaceId,
       isReply ? 'Write a reply… (rich text, images)'
         : 'Start the conversation… (rich text, images)');
     const form = h('form', { class: 'board-compose' },
-      isReply ? null : title,
+      isReply ? null : h('div', { class: 'board-title-row' }, title, coverBtn),
+      isReply ? null : coverPreview,
       editor.el,
       h('button', { class: 'btn primary', type: 'submit' },
         icon('board'), isReply ? 'Post reply' : 'New thread'));
@@ -138,9 +179,12 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         await api.createPost(spaceId, body, {
           parentId: isReply && open ? open : undefined,
           title: isReply ? '' : title.value,
+          coverNodeId: isReply ? undefined : coverNodeId,
         });
         toast(isReply ? 'Reply posted' : 'Thread posted', 'success');
         title.value = '';
+        coverNodeId = undefined;
+        renderCoverPreview();
         editor.clear();
         await refresh();
       } catch (err) {
@@ -183,9 +227,15 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       const latest = replies.length > 0
         ? replies.reduce((a, b) => (a.created_at > b.created_at ? a : b))
         : null;
-      const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
-        h('span', { class: 'thread-unread-dot', title: unread ? 'New activity' : '' }),
-        deleteButton(thread, true),
+      const thumb = thread.cover_node_id
+        ? h('img', {
+            class: 'board-thread-thumb',
+            src: api.thumbUrl(thread.cover_node_id, getToken(), 256),
+            alt: thread.title,
+            loading: 'lazy',
+          })
+        : null;
+      const content = h('div', { class: 'board-thread-body' },
         h('div', { class: 'board-thread-head' },
           h('h2', { class: 'board-thread-title' }, thread.title),
           h('span', { class: 'p-badge' },
@@ -201,6 +251,10 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
                 `last reply ${when(latest.created_at)} by ${latest.author_email}`)
             : null),
         h('div', { class: 'board-thread-preview' }, renderBody(thread.body)));
+      const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
+        h('span', { class: 'thread-unread-dot', title: unread ? 'New activity' : '' }),
+        deleteButton(thread, true),
+        h('div', { class: 'board-thread-row' }, thumb, content));
       card.addEventListener('click', () => {
         open = thread.id;
         markRead(spaceId, [[thread, replies]]);
@@ -227,6 +281,13 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       h('div', { class: 'browser-head' }, h('div', { class: 'crumbs' }, back)),
       h('article', { class: 'card board-op' },
         deleteButton(thread, true),
+        thread.cover_node_id
+          ? h('img', {
+              class: 'board-op-cover',
+              src: api.thumbUrl(thread.cover_node_id, getToken(), 1024),
+              alt: thread.title,
+            })
+          : null,
         h('div', { class: 'board-thread-meta' },
           h('span', { class: 'thread-avatar' }, initialOf(thread.author_email)),
           h('strong', null, thread.author_email),

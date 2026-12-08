@@ -156,9 +156,11 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       h('span', { class: 'settings-row-name' },
         h('span', null, 'Keep deleted users and their content for'),
         h('span', { class: 'p-muted' }, '0 wipes immediately; otherwise purged after the grace period')),
-      h('span', { class: 'admin-actions' }, userDays, ' day(s)', save));
+      h('span', { class: 'admin-actions' }, userDays, ' day(s)'));
 
-    wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow));
+    const footRow = h('div', { class: 'settings-row settings-foot' }, save);
+
+    wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow, footRow));
     return wrap;
   };
 

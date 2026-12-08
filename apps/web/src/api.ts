@@ -112,6 +112,7 @@ export interface BoardPost {
   author_email: string;
   title: string;
   body: string;
+  cover_node_id: string | null;
   created_at: string;
   can_delete: boolean;
 }
@@ -266,6 +267,7 @@ function boardPost(value: unknown): BoardPost {
     author_email: String(o.author_email ?? ''),
     title: String(o.title ?? ''),
     body: String(o.body ?? ''),
+    cover_node_id: o.cover_node_id == null || o.cover_node_id === '' ? null : String(o.cover_node_id),
     created_at: String(o.created_at ?? ''),
     can_delete: Boolean(o.can_delete),
   };
@@ -353,13 +355,14 @@ export const api = {
   async createPost(
     spaceId: string,
     body: string,
-    opts: { parentId?: string; title?: string } = {},
+    opts: { parentId?: string; title?: string; coverNodeId?: string } = {},
   ): Promise<BoardPost> {
     return boardPost(
       await req('POST', `/api/v1/spaces/${spaceId}/posts`, {
         body,
         title: opts.title ?? '',
         ...(opts.parentId ? { parent_id: opts.parentId } : {}),
+        ...(opts.coverNodeId ? { cover_node_id: opts.coverNodeId } : {}),
       }),
     );
   },
