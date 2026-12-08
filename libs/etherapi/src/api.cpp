@@ -3,13 +3,16 @@
 #include <boost/json.hpp>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <strings.h>
 
 #include <ether/auth/sessions.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/http/rate_limit.hpp>
 
 namespace etherd {
 
@@ -63,14 +66,29 @@ const std::string& dummy_hash() {
 
 } // namespace
 
-void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_params& pw_params) {
+void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_params& pw_params,
+                     const auth_limits& limits) {
+    // Per-email brute-force throttle shared by both auth endpoints.
+    const auto limiter = std::make_shared<http::rate_limiter>();
+    constexpr auto kWindow = std::chrono::seconds{60};
+    auto throttled = [limiter, limits, kWindow](std::string_view what, const std::string& email) {
+        const std::size_t budget = what == "login" ? limits.login_per_min : limits.register_per_min;
+        return !limiter->allow(std::string{what} + ":" + email, budget, kWindow);
+    };
+
     routes.add(http::verb::post, "/api/v1/auth/register",
-               [&pool, pw_params](const request& req, const std::map<std::string, std::string>&)
-                   -> http::net::awaitable<response> {
+               [&pool, pw_params, throttled](
+                   const request& req,
+                   const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
                    std::string email = http::require_string(body, "email");
                    std::string password = http::require_string(body, "password");
                    validate_credentials(email, password);
+                   if (throttled("register", email)) {
+                       co_return http::make_problem(http::status::too_many_requests,
+                                                    "Too many attempts",
+                                                    "registration throttled; retry in a minute");
+                   }
                    const std::string hash = auth::hash_password(password, pw_params);
                    auth::user user;
                    try {
@@ -87,12 +105,16 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
 
     routes.add(
         http::verb::post, "/api/v1/auth/login",
-        [&pool, pw_params](const request& req, const std::map<std::string, std::string>&)
+        [&pool, throttled](const request& req, const std::map<std::string, std::string>&)
             -> http::net::awaitable<response> {
             const auto body = http::require_object(req);
             std::string email = http::require_string(body, "email");
             std::string password = http::require_string(body, "password");
             validate_credentials(email, password);
+            if (throttled("login", email)) {
+                co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
+                                             "login throttled; retry in a minute");
+            }
             const auto record = co_await auth::find_user_by_email(pool, email);
             const std::string& hash = record.has_value() ? record->pass_hash : dummy_hash();
             const bool verified = auth::verify_password(password, hash);

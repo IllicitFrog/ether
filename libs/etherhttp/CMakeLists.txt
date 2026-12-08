@@ -2,6 +2,7 @@ add_library(ether_http STATIC
   src/router.cpp
   src/problem.cpp
   src/metrics.cpp
+  src/rate_limit.cpp
   src/server.cpp
   src/static.cpp
   src/ws_hub.cpp)
