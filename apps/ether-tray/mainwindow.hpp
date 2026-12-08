@@ -7,8 +7,8 @@
 #include <ether/client/api.hpp>
 
 #include "browser_page.hpp"
-#include "gallery_page.hpp"
 #include "groups_page.hpp"
+#include "plugin_page.hpp"
 #include "sync_page.hpp"
 
 class QListWidget;
@@ -47,7 +47,7 @@ class MainWindow : public QMainWindow {
     QMap<QString, QString> spaces_kinds_;
     QStackedWidget* stack_{nullptr};
     BrowserPage* browser_{nullptr};
-    GalleryPage* gallery_{nullptr};
+    PluginPage* plugin_page_{nullptr};
     GroupsPage* groups_page_{nullptr};
     SyncPage* sync_page_{nullptr};
 };

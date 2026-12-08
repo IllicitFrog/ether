@@ -1,13 +1,13 @@
 qt_add_executable(ether_tray
   browser_page.cpp
   browser_page.hpp
-  gallery_page.cpp
   groups_page.cpp
-  gallery_page.hpp
   groups_page.hpp
   main.cpp
   mainwindow.cpp
   mainwindow.hpp
+  plugin_page.cpp
+  plugin_page.hpp
   sync_page.cpp
   sync_page.hpp
   worker.cpp

@@ -137,15 +137,39 @@ bool api_client::token_valid() {
     }
 }
 
+std::vector<remote_plugin> api_client::list_plugins() {
+    const auto res = send("GET", "/api/v1/plugins", {}, "");
+    check(res);
+    std::vector<remote_plugin> out;
+    const auto parsed = json::parse(res.body);
+    for (const auto& value : parsed.as_array()) {
+        const auto& obj = value.as_object();
+        remote_plugin p;
+        p.kind = opt_string(obj, "kind");
+        p.name = opt_string(obj, "name");
+        p.icon = opt_string(obj, "icon");
+        if (const auto& ver = field(obj, "version"); ver.is_int64()) {
+            p.version = static_cast<int>(ver.as_int64());
+        }
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
 std::vector<remote_space> api_client::list_spaces() {
     const auto res = send("GET", "/api/v1/spaces", {}, "");
     check(res);
     std::vector<remote_space> out;
-    for (const auto& value : json::parse(res.body).as_array()) {
+    const auto parsed = json::parse(res.body);
+    for (const auto& value : parsed.as_array()) {
         const auto& obj = value.as_object();
         remote_space space;
         space.id = opt_string(obj, "id");
         space.name = opt_string(obj, "name");
+        const std::string kind = opt_string(obj, "kind");
+        if (!kind.empty()) {
+            space.kind = kind;
+        }
         if (const auto& seq = field(obj, "seq"); seq.is_int64()) {
             space.seq = seq.as_int64();
         }
@@ -154,14 +178,19 @@ std::vector<remote_space> api_client::list_spaces() {
     return out;
 }
 
-remote_space api_client::create_space(std::string_view name) {
-    const json::object body{{"name", std::string{name}}};
+remote_space api_client::create_space(std::string_view name, std::string_view kind) {
+    const json::object body{{"name", std::string{name}}, {"kind", std::string{kind}}};
     const auto res = send_json("/api/v1/spaces", json::serialize(body));
     check(res);
-    const auto obj = json::parse(res.body).as_object();
+    const auto parsed = json::parse(res.body);
+    const auto& obj = parsed.as_object();
     remote_space space;
     space.id = opt_string(obj, "id");
     space.name = opt_string(obj, "name");
+    const std::string k = opt_string(obj, "kind");
+    if (!k.empty()) {
+        space.kind = k;
+    }
     return space;
 }
 
@@ -185,36 +214,39 @@ std::vector<std::byte> api_client::download(std::string_view node_id) {
             reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
-std::vector<remote_photo> api_client::list_photos(std::string_view space_id) {
-    const auto res =
-        send("GET", "/api/v1/spaces/" + std::string{space_id} + "/photos?limit=1000", {}, "");
-    check(res);
-    std::vector<remote_photo> out;
-    for (const auto& value : json::parse(res.body).as_array()) {
-        const auto& obj = value.as_object();
-        remote_photo photo;
-        photo.node_id = opt_string(obj, "node_id");
-        photo.version_id = opt_string(obj, "version_id");
-        photo.name = opt_string(obj, "name");
-        if (const auto& size = field(obj, "size"); size.is_int64()) {
-            photo.size = size.as_int64();
+std::string api_client::plugin_view(std::string_view space_id, std::string_view state_json) {
+    std::string target = "/api/v1/spaces/" + std::string{space_id} + "/view";
+    if (!state_json.empty() && state_json != "{}") {
+        // Minimal percent-encoding for JSON state query parameter.
+        std::string encoded;
+        static const char* kHex = "0123456789ABCDEF";
+        for (const char raw : state_json) {
+            const auto c = static_cast<unsigned char>(raw);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == '~') {
+                encoded.push_back(static_cast<char>(c));
+            } else {
+                encoded.push_back('%');
+                encoded.push_back(kHex[c >> 4]);
+                encoded.push_back(kHex[c & 0xF]);
+            }
         }
-        photo.taken_at = opt_string(obj, "taken_at");
-        const auto& lat = field(obj, "lat");
-        photo.lat = lat.is_double() ? std::optional{lat.as_double()} : std::nullopt;
-        const auto& lon = field(obj, "lon");
-        photo.lon = lon.is_double() ? std::optional{lon.as_double()} : std::nullopt;
-        photo.make = opt_string(obj, "make");
-        photo.model = opt_string(obj, "model");
-        if (const auto& w = field(obj, "width"); w.is_int64()) {
-            photo.width = static_cast<int>(w.as_int64());
-        }
-        if (const auto& h = field(obj, "height"); h.is_int64()) {
-            photo.height = static_cast<int>(h.as_int64());
-        }
-        out.push_back(std::move(photo));
+        target += "?state=" + encoded;
     }
-    return out;
+    const auto res = send("GET", target, {}, "");
+    check(res);
+    return res.body;
+}
+
+std::string api_client::plugin_action(std::string_view space_id, std::string_view action,
+                                      std::string_view payload_json, std::string_view state_json) {
+    const json::object body{{"action", std::string{action}},
+                            {"payload", json::parse(payload_json)},
+                            {"state", json::parse(state_json)}};
+    const auto res =
+        send_json("/api/v1/spaces/" + std::string{space_id} + "/action", json::serialize(body));
+    check(res);
+    return res.body;
 }
 
 bool api_client::chunk_exists(std::string_view hash_hex) {

@@ -102,14 +102,21 @@ Two mechanisms, both enforced server-side on every node operation:
 ## Plugin host
 
 Plugins live in `plugins/<kind>/plugin.scr` — a scrii bundle that assigns a
-`plugin` object (`kind`, `name`) and defines hooks such as
-`fn on_commit(event)`. Etherd loads every bundle into its own guarded
-scrii engine (budgets, no stdlib) at boot and registers native services:
-`image_meta(bytes)` decodes EXIF (dates, GPS, camera, dimensions). The
-bundled **pictures** plugin extracts photo metadata on commit; spaces of
-kind `pictures` then serve `/spaces/{id}/photos` and cached JPEG
-thumbnails via `/nodes/{id}/thumb`, and both the web UI and the Qt client
-render such spaces as photo galleries grouped by capture date.
+`plugin` object (`kind`, `name`, `icon`, `version`) and defines hooks:
+`fn on_commit(ctx, event)` on file uploads, `fn render(ctx)` returning a
+declarative UI tree, and `fn on_action(ctx, action, payload)` handling UI
+events. Etherd loads every bundle into its own guarded scrii engine (budgets,
+no stdlib) and registers native services: `db_put`/`db_query`/`db_delete`
+(space-scoped records in the `plugin_records` table), `image_meta(bytes)`
+(EXIF decode) and `text_diff(old, new)` (line diff). Spaces carry the
+plugin's kind; both clients fetch `/spaces/{id}/view` and render the
+primitive tree (`vstack`, `grid`, `card`, `modal`, `img`, `kv`, `form`,
+`button`, `upload`, …) with the same generic renderer — web
+(`plugin-view.ts`) and Qt (`plugin_page.cpp`) — so a new space type needs
+zero C++ or TypeScript. The bundled **pictures** plugin builds a photo
+gallery with EXIF metadata and lazy cached thumbnails
+(`/nodes/{id}/thumb`); **board** is a message board that stores threads and
+replies entirely in plugin records.
 
 ## Native sync client
 

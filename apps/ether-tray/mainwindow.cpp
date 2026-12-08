@@ -96,12 +96,12 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     side_layout->addWidget(nav);
 
     browser_ = new BrowserPage{worker_, this};
-    gallery_ = new GalleryPage{worker_, this};
+    plugin_page_ = new PluginPage{worker_, this};
     groups_page_ = new GroupsPage{worker_, this};
     sync_page_ = new SyncPage{host_, port_, token_, this};
     stack_ = new QStackedWidget{this};
     stack_->addWidget(browser_);
-    stack_->addWidget(gallery_);
+    stack_->addWidget(plugin_page_);
     stack_->addWidget(groups_page_);
     stack_->addWidget(sync_page_);
 
@@ -116,9 +116,10 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
 
     connect(spaces_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         const QString id = item->data(Qt::UserRole).toString();
-        if (spaces_kinds_.value(id) == "pictures") {
-            stack_->setCurrentWidget(gallery_);
-            gallery_->open_space(id, item->text());
+        const QString kind = spaces_kinds_.value(id, "files");
+        if (kind != "files") {
+            stack_->setCurrentWidget(plugin_page_);
+            plugin_page_->open_space(id, item->text());
         } else {
             open_space(id, item->text());
         }
@@ -152,7 +153,8 @@ void MainWindow::refresh_spaces() {
         try {
             for (const auto& space : worker_->api().list_spaces()) {
                 payload.append(QJsonObject{{"id", QString::fromStdString(space.id)},
-                                           {"name", QString::fromStdString(space.name)}});
+                                           {"name", QString::fromStdString(space.name)},
+                                           {"kind", QString::fromStdString(space.kind)}});
             }
         } catch (const std::exception& err) {
             error = QString::fromLocal8Bit(err.what());
@@ -182,20 +184,47 @@ void MainWindow::create_space() {
         return;
     }
     QMetaObject::invokeMethod(worker_, [this, name]() {
-        QString error;
-        QString space_id;
+        QStringList kinds;
         try {
-            space_id = QString::fromStdString(worker_->api().create_space(name.toStdString()).id);
-        } catch (const std::exception& err) {
-            error = QString::fromLocal8Bit(err.what());
+            for (const auto& p : worker_->api().list_plugins()) {
+                kinds.append(QString::fromStdString(p.kind));
+            }
+        } catch (const std::exception&) {
+            kinds = QStringList{"files"};
         }
-        QMetaObject::invokeMethod(this, [this, error, name, space_id]() {
-            if (!error.isEmpty()) {
-                QMessageBox::warning(this, tr("Ether"), error);
+        if (kinds.isEmpty()) {
+            kinds.append("files");
+        }
+        QMetaObject::invokeMethod(this, [this, name, kinds]() {
+            bool kind_ok = false;
+            const QString kind = QInputDialog::getItem(
+                this, tr("Space kind"), tr("Choose space type"), kinds, 0, false, &kind_ok);
+            if (!kind_ok || kind.isEmpty()) {
                 return;
             }
-            emit spaces_changed();
-            open_space(space_id, name);
+            QMetaObject::invokeMethod(worker_, [this, name, kind]() {
+                QString error;
+                QString space_id;
+                try {
+                    space_id = QString::fromStdString(
+                        worker_->api().create_space(name.toStdString(), kind.toStdString()).id);
+                } catch (const std::exception& err) {
+                    error = QString::fromLocal8Bit(err.what());
+                }
+                QMetaObject::invokeMethod(this, [this, error, name, kind, space_id]() {
+                    if (!error.isEmpty()) {
+                        QMessageBox::warning(this, tr("Ether"), error);
+                        return;
+                    }
+                    emit spaces_changed();
+                    if (kind != "files") {
+                        stack_->setCurrentWidget(plugin_page_);
+                        plugin_page_->open_space(space_id, name);
+                    } else {
+                        open_space(space_id, name);
+                    }
+                });
+            });
         });
     });
 }

@@ -15,6 +15,7 @@ namespace ether::client {
 struct remote_space {
     std::string id;
     std::string name;
+    std::string kind{"files"};
     std::int64_t seq{0};
 };
 
@@ -40,18 +41,11 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
-struct remote_photo {
-    std::string node_id;
-    std::string version_id;
+struct remote_plugin {
+    std::string kind;
     std::string name;
-    std::int64_t size{0};
-    std::string taken_at;
-    std::optional<double> lat;
-    std::optional<double> lon;
-    std::string make;
-    std::string model;
-    int width{0};
-    int height{0};
+    std::string icon;
+    int version{1};
 };
 
 struct remote_group {
@@ -80,14 +74,17 @@ class api_client {
     void logout();
     bool token_valid();
 
+    std::vector<remote_plugin> list_plugins();
     std::vector<remote_space> list_spaces();
-    remote_space create_space(std::string_view name);
+    remote_space create_space(std::string_view name, std::string_view kind = "files");
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);
-    // JPEG thumbnail via the cache endpoint (token-in-query mirrors <img>).
     std::vector<std::byte> thumbnail(std::string_view node_id, int size = 256);
-    std::vector<remote_photo> list_photos(std::string_view space_id);
+    std::string plugin_view(std::string_view space_id, std::string_view state_json = "{}");
+    std::string plugin_action(std::string_view space_id, std::string_view action,
+                              std::string_view payload_json = "{}",
+                              std::string_view state_json = "{}");
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
