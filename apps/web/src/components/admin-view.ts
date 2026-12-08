@@ -103,7 +103,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Instance settings')));
 
-    const regMode = h('select', { class: 'input' },
+    const regMode = h('select', { class: 'select-regmode' },
       h('option', { value: 'public', selected: currentSettings.registration_mode === 'public' },
         'Public — accounts activate immediately'),
       h('option', { value: 'approval', selected: currentSettings.registration_mode === 'approval' },

@@ -9,8 +9,8 @@ import { promptDialog } from './dialog';
 import { toast } from './toast';
 
 export async function sharingView(root: HTMLElement): Promise<void> {
-  const spacesBox = h('div');
-  const groupsBox = h('div');
+  const spacesBox = h('div', { class: 'sharing-section' });
+  const groupsBox = h('div', { class: 'sharing-section' });
 
   async function renderSpaces(): Promise<void> {
     const [spaces, groups, users] = await Promise.all([
@@ -25,7 +25,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
       return;
     }
     for (const space of spaces) {
-      const rows = h('div');
+      const rows = h('div', { class: 'sharing-list' });
       const userSelect = h('select', null,
         h('option', { value: '' }, users.length > 0 ? '— pick a user —' : '— no other users —'),
         ...users.map((u) => h('option', { value: u.email }, u.email)),
@@ -74,7 +74,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         }
       };
 
-      spacesBox.append(h('div', { class: 'card' },
+      spacesBox.append(h('div', { class: 'card sharing-card' },
         h('div', { class: 'modal-head' },
           icon('ether'), h('h2', null, space.name)),
         h('form', {
@@ -110,22 +110,23 @@ export async function sharingView(root: HTMLElement): Promise<void> {
   async function renderGroups(): Promise<void> {
     const [groups, users] = await Promise.all([api.listGroups(), api.listUsers()]);
     clear(groupsBox);
-    groupsBox.append(h('h2', { class: 'page-title' }, 'Groups'));
-    groupsBox.append(h('button', {
-      class: 'btn ghost',
-      onClick: async () => {
-        const name = await promptDialog('New group', 'Group name');
-        if (!name) return;
-        try {
-          await api.createGroup(name);
-          toast(`Group “${name}” created`, 'success');
-          await renderGroups();
-          await renderSpaces();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      },
-    }, icon('plus'), 'New group'));
+    groupsBox.append(h('div', { class: 'sharing-section-head' },
+      h('h2', { class: 'page-title' }, 'Groups'),
+      h('button', {
+        class: 'btn soft',
+        onClick: async () => {
+          const name = await promptDialog('New group', 'Group name');
+          if (!name) return;
+          try {
+            await api.createGroup(name);
+            toast(`Group “${name}” created`, 'success');
+            await renderGroups();
+            await renderSpaces();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        },
+      }, icon('plus'), 'New group')));
 
     if (groups.length === 0) {
       groupsBox.append(h('div', { class: 'empty-state' }, icon('share'),
@@ -134,8 +135,8 @@ export async function sharingView(root: HTMLElement): Promise<void> {
     }
 
     for (const group of groups) {
-      const membersBox = h('div');
-      const card = h('div', { class: 'card' },
+      const membersBox = h('div', { class: 'sharing-list' });
+      const card = h('div', { class: 'card sharing-card' },
         h('div', { class: 'modal-head' },
           icon('share'), h('h2', null, group.name),
           h('span', { class: 'badge soft' }, group.owned ? 'owner' : 'member'),
@@ -221,13 +222,14 @@ export async function sharingView(root: HTMLElement): Promise<void> {
 
   clear(root);
   root.append(
-    h('div', { class: 'page-head' },
-      h('h1', { class: 'page-title' }, 'Sharing & groups'),
-      h('span', { class: 'spacer' }),
-      h('span', { class: 'drop-hint' },
-        'Public links are read-only; share with people or groups for edit access')),
-    spacesBox,
-    groupsBox,
+    h('div', { class: 'sharing-page' },
+      h('div', { class: 'page-head' },
+        h('h1', { class: 'page-title' }, 'Sharing & groups'),
+        h('span', { class: 'spacer' }),
+        h('span', { class: 'drop-hint' },
+          'Public links are read-only; share with people or groups for edit access')),
+      spacesBox,
+      groupsBox),
   );
   await renderSpaces();
   await renderGroups();

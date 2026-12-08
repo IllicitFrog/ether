@@ -232,13 +232,14 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
       }
     });
 
+    // The delete action lives in the header bar, only inside a folder.
     let deleteFolderBtn: HTMLElement | null = null;
     if (path.length > 0) {
       const current = path[path.length - 1];
       deleteFolderBtn = h('button', {
-        class: 'btn soft danger-hover',
+        class: 'btn soft danger-hover browser-delete',
         title: 'Delete folder',
-      }, icon('trash'), 'Delete folder');
+      }, icon('trash'), 'Delete');
       deleteFolderBtn.addEventListener('click', async () => {
         const ok = await confirmDialog(
           'Delete folder',
@@ -260,7 +261,8 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     body.replaceChildren(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
-        h('div', { class: 'browser-actions' }, newFolder, upload, deleteFolderBtn)),
+        h('div', { class: 'browser-actions' }, newFolder, upload),
+        deleteFolderBtn),
       grid);
   }
 

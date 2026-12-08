@@ -5,7 +5,7 @@ import { api, getToken, saveBlob, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { emit, state, type UserInfo } from '../state';
-import { confirmDialog, promptDialog } from './dialog';
+import { confirmDialog, newSpaceDialog } from './dialog';
 import { toast } from './toast';
 
 export interface Nav {
@@ -124,15 +124,10 @@ export function appShell(
   const newSpace = h('button', {
     class: 'btn soft',
     onClick: async () => {
-      const name = await promptDialog('New space', 'Space name');
-      if (!name) return;
-      const kind = (await promptDialog('Space kind', 'files, gallery, board', 'files')) ?? 'files';
-      if (!['files', 'gallery', 'board'].includes(kind)) {
-        toast('Kind must be one of: files, gallery, board', 'error');
-        return;
-      }
+      const picked = await newSpaceDialog();
+      if (!picked) return;
       try {
-        const space = await api.createSpace(name, kind);
+        const space = await api.createSpace(picked.name, picked.kind);
         toast(`Space “${space.name}” created`, 'success');
         go(`#/s/${space.id}`);
         emit('spaces-changed');
@@ -180,16 +175,6 @@ export function appShell(
             class: 'side-link',
             onClick: () => go('#/sharing'),
           }, icon('share'), 'Sharing & groups'),
-          h('button', {
-            class: 'side-link',
-            onClick: () => go('#/settings'),
-          }, icon('lock'), 'Settings'),
-          ...(user && user.role === 'admin'
-            ? [h('button', {
-                class: 'side-link',
-                onClick: () => go('#/admin'),
-              }, icon('lock'), 'Admin')]
-            : []),
         ),
         ...sharedSections,
         h(
@@ -201,17 +186,34 @@ export function appShell(
             h('span', { class: 'avatar' }, user ? user.email.slice(0, 2) : '?'),
             h('span', null, user?.email ?? ''),
           ),
-          h('button', {
-            class: 'side-link',
-            onClick: async () => {
-              try {
-                if (getToken()) await api.logout();
-              } catch {
-                /* session may already be gone */
-              }
-              emit('auth-expired');
-            },
-          }, icon('logout'), 'Sign out'),
+          h('div', { class: 'user-actions' },
+            h('button', {
+              class: 'icon-btn',
+              title: 'Settings',
+              'aria-label': 'Settings',
+              onClick: () => go('#/settings'),
+            }, icon('gear')),
+            ...(user && user.role === 'admin'
+              ? [h('button', {
+                  class: 'icon-btn',
+                  title: 'Admin',
+                  'aria-label': 'Admin',
+                  onClick: () => go('#/admin'),
+                }, icon('shield'))]
+              : []),
+            h('button', {
+              class: 'icon-btn',
+              title: 'Sign out',
+              'aria-label': 'Sign out',
+              onClick: async () => {
+                try {
+                  if (getToken()) await api.logout();
+                } catch {
+                  /* session may already be gone */
+                }
+                emit('auth-expired');
+              },
+            }, icon('logout'))),
         ),
       ),
       main,
