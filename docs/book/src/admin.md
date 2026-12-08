@@ -29,27 +29,24 @@ etherctl users patch <uuid> --quota 107374182400
 Credentials come from `--token T`, `--email E --password P`, or the
 `ETHER_TOKEN` environment variable.
 
-## Plugins
+## Instance settings
 
-- `GET /api/v1/admin/plugins` lists bundles with their enabled state.
-- `PATCH /api/v1/admin/plugins/{kind}` with `{"enabled": false}` disables a
-  plugin: it disappears from the "new space" picker and its views/actions are
-  refused, while existing spaces and their records stay intact.
-- `POST /api/v1/admin/plugins/reload` hot-reloads every bundle from the
-  `plugins/` directory and re-applies persisted enable/disable state — no
-  restart needed.
+- `GET /api/v1/admin/settings` — reads the instance settings (currently
+  `space_grace_days`, the recovery window for deleted spaces).
+- `PATCH /api/v1/admin/settings` — updates them; out-of-range values are
+  rejected.
 
 ```sh
-etherctl plugins list
-etherctl plugins disable board
-etherctl plugins reload
+etherctl settings get
+etherctl settings grace 60
 ```
 
 ## Stats, GC and audit
 
 - `GET /api/v1/admin/stats` — users, spaces, live nodes, chunks, storage
-  bytes, plugin counts.
-- `POST /api/v1/admin/gc` — runs orphan chunk sweep plus retention pruning.
+  bytes.
+- `POST /api/v1/admin/gc` — runs orphan chunk sweep plus retention pruning
+  (expired deleted spaces purge first).
 - `GET /api/v1/admin/audit?limit=N` — newest-first audit log
   (`etherctl audit --limit 50`).
 
@@ -61,7 +58,7 @@ directory. `scripts/restore.sh` restores them onto a fresh instance.
 
 `scripts/restore-drill.sh` proves the pair works: it backs up the live
 database, restores into a throwaway database and compares row counts for
-`users`, `spaces`, `nodes`, `versions`, `chunks` and `plugin_records`.
+`users`, `spaces`, `nodes`, `versions` and `chunks`.
 
 ```sh
 scripts/backup.sh /var/backups/ether ether_dev build/runtime-storage
@@ -75,5 +72,4 @@ etherctl stats
 users:            2
 spaces:           7
 storage:          185.5 KiB
-plugins enabled:  2 / 2
 ```

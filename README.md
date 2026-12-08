@@ -2,10 +2,10 @@
 
 Self-hosted file sync and share service. C++23, Boost.Asio/Beast coroutines,
 PostgreSQL, files stored content-addressed and compressed (zstd), a native Qt 6
-client, a web UI, and a scrii-powered plugin system.
+client, a web UI, and native space kinds (files, pictures, message board).
 
-Status: **M0 — foundation**. Architecture, data model, sync protocol, plugin
-architecture, deployment, security model and the full roadmap live in
+Status: **M0 — foundation**. Architecture, data model, sync protocol,
+deployment, security model and the full roadmap live in
 [docs/design/ether-design.drawio](docs/design/ether-design.drawio).
 
 ## Layout
@@ -14,8 +14,7 @@ architecture, deployment, security model and the full roadmap live in
 apps/etherd/        server daemon (entry point)
 apps/ether-tray/    Qt 6 desktop client + tray folder-sync agent
 apps/web/           web UI (TypeScript SPA, Vite build)
-libs/ethercore/     core library: config, logging, plugin host
-external/scrii/     vendored scrii engine (git submodule, engine-only build)
+libs/ethercore/     core library: TOML config, logging
 external/blake3/    vendored BLAKE3 reference C library (git submodule)
 cmake/              shared CMake helpers
 tests/              Catch2 test suite
@@ -26,32 +25,15 @@ docs/design/        design diagrams (draw.io, 7 pages)
 ## Requirements
 
 - CMake ≥ 3.28, Ninja, a C++23 compiler (GCC 13+, Clang 16+)
-- Boost (asio, beast, url, json), OpenSSL, zstd — system packages
+- Boost (asio, beast, url, json), OpenSSL, zstd, tomlplusplus — system packages
 - spdlog — used from the system when installed, fetched automatically otherwise
 - libpq (Arch: `postgresql-libs`) and libargon2
 - A local PostgreSQL for the DB-backed tests (they SKIP without one)
 
-Vendored submodules: the scrii engine and the BLAKE3 reference C library.
+Vendored submodule: the BLAKE3 reference C library.
 
 ```sh
 git submodule update --init
-```
-
-## The scrii engine
-
-etherd embeds [scrii](https://codefloe.com/okina/scrii) for two things:
-
-- **Configuration** — `ether.scr` is a scrii script that assigns a `config`
-  object. It runs on a *guarded* engine: default-deny capabilities (no stdlib,
-  no filesystem, no network) and a tight budget (1 MiB / 100k steps / 500 ms),
-  so a broken or hostile config fails fast instead of hanging boot.
-- **Plugins** (from M6) — per-plugin guarded engines behind a capability bridge.
-
-The engine is vendored as a submodule and built engine-only
-(`PACKAGE_INTERPRETER=OFF`): no `scrii` REPL binary ships with etherd.
-
-```sh
-git submodule update --init external/scrii
 ```
 
 ## Build
@@ -64,27 +46,62 @@ ctest --preset debug
 
 Presets: `debug` / `release` / `sanitize` (system dependencies) and
 `ci-release` / `ci-sanitize` (vcpkg manifest, requires `VCPKG_ROOT`).
-`ether.scr` is optional — without it etherd uses built-in defaults.
+`ether.toml` is optional — without it etherd uses built-in defaults.
 
 ```sh
-./build/debug/apps/etherd/etherd --config examples/ether.scr --check
+./build/debug/apps/etherd/etherd --config examples/ether.toml --check
+```
+
+## Configuration
+
+`ether.toml` (TOML, parsed with tomlplusplus) configures the listener, TLS,
+database, storage and web root. Absent fields keep their defaults; bad values
+fail fast at boot with the offending key.
+
+```toml
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[db]
+dsn = "host=/run/postgresql dbname=ether"
+
+[tls]
+cert = "cert.pem"
+key = "key.pem"
+
+[web]
+root = "apps/web/dist"
 ```
 
 ## Web UI
 
-The web client (`apps/web`) is a dependency-free TypeScript SPA (Vite build,
-Web Components-style modules, hash routing). Build it and point etherd at the
-output — relative `web.root` paths resolve against the etherd working
-directory:
+The web client (`apps/web`) is a TypeScript SPA (Vite build, hash routing).
+Build it and point etherd at the output — relative `web.root` paths resolve
+against the etherd working directory:
 
 ```sh
 cd apps/web && npm install && npm run build   # -> apps/web/dist
 ```
 
-```sh
-# ether.scr
-web: { root: "apps/web/dist" }
+```toml
+# ether.toml
+[web]
+root = "apps/web/dist"
 ```
+
+## Space kinds
+
+Spaces are typed, and every kind ships native on the server **and** both
+clients (the Qt app mirrors the web — hard rule):
+
+- **files** — the classic browser: chunked upload with dedup, versions, trash,
+  search, sharing.
+- **pictures** — a photo gallery over the same node tree: folders, thumbnail
+  grid, click-to-enlarge lightbox with EXIF details (indexed on upload into
+  `photo_meta`).
+- **board** — a message board with threads and replies; bodies are
+  **markdown** (web: marked + DOMPurify, Qt: QTextDocument markdown).
 
 ## Sharing model
 
@@ -99,25 +116,6 @@ Two mechanisms, both enforced server-side on every node operation:
   bin and search stay owner-only. WebSocket journal events fan out to every
   grant holder of a space.
 
-## Plugin host
-
-Plugins live in `plugins/<kind>/plugin.scr` — a scrii bundle that assigns a
-`plugin` object (`kind`, `name`, `icon`, `version`) and defines hooks:
-`fn on_commit(ctx, event)` on file uploads, `fn render(ctx)` returning a
-declarative UI tree, and `fn on_action(ctx, action, payload)` handling UI
-events. Etherd loads every bundle into its own guarded scrii engine (budgets,
-no stdlib) and registers native services: `db_put`/`db_query`/`db_delete`
-(space-scoped records in the `plugin_records` table), `image_meta(bytes)`
-(EXIF decode) and `text_diff(old, new)` (line diff). Spaces carry the
-plugin's kind; both clients fetch `/spaces/{id}/view` and render the
-primitive tree (`vstack`, `grid`, `card`, `modal`, `img`, `kv`, `form`,
-`button`, `upload`, …) with the same generic renderer — web
-(`plugin-view.ts`) and Qt (`plugin_page.cpp`) — so a new space type needs
-zero C++ or TypeScript. The bundled **pictures** plugin builds a photo
-gallery with EXIF metadata and lazy cached thumbnails
-(`/nodes/{id}/thumb`); **board** is a message board that stores threads and
-replies entirely in plugin records.
-
 ## Native sync client
 
 `libs/etherclient` is a Qt-free core (Boost.Beast HTTP, typed API, folder
@@ -127,13 +125,13 @@ server-side verification and cross-client dedup) and reconciles the remote
 tree into the folder; the server keeps conflicted copies on races.
 
 `apps/ether-tray` (built automatically when Qt 6 is found) is the desktop
-client: spaces sidebar with creation, file browser (chunked upload with
-dedup, download, mkdir, trash), groups management and folder bindings —
-all API work on a worker thread. As a tray agent it binds spaces to local
-folders, syncs on inotify events (debounced) with a periodic fallback,
-and pauses/resumes from the tray menu. Session token and bindings live in
-QSettings (`~/.config/ether/ether-tray.conf`); a secret-service keychain is
-planned. Plaintext HTTP only for now — TLS listeners are not dialed yet.
+client: spaces sidebar with creation, per-kind pages (files browser, photos
+gallery, message board), groups management and folder bindings — all API
+work on a worker thread. As a tray agent it binds spaces to local folders,
+syncs on inotify events (debounced) with a periodic fallback, and
+pauses/resumes from the tray menu. HTTPS by default with a self-signed LAN
+cert toggle. Session token and bindings live in QSettings
+(`~/.config/ether/ether-tray.conf`); a secret-service keychain is planned.
 
 Served with a strict security header set: CSP (`default-src 'self'`, no
 inline script/style), `X-Content-Type-Options`, `frame-ancestors 'none'`,
@@ -174,12 +172,11 @@ are checked by `apps/etherbench`, which boots the full stack in-process:
 
 ## Documentation
 
-The operator and plugin-author book lives in `docs/book` (render with
-`mdbook build docs/book`): quickstart, admin guide, plugin SDK, performance
-and security. The security posture is documented in
-[docs/security/threat-model.md](docs/security/threat-model.md) (STRIDE) and
-[docs/security/asvs-checklist.md](docs/security/asvs-checklist.md) (OWASP
-ASVS L2).
+The operator book lives in `docs/book` (render with `mdbook build docs/book`):
+quickstart, admin guide, performance and security. The security posture is
+documented in [docs/security/threat-model.md](docs/security/threat-model.md)
+(STRIDE) and [docs/security/asvs-checklist.md](docs/security/asvs-checklist.md)
+(OWASP ASVS L2).
 
 ## CI
 

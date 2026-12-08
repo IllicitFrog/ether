@@ -7,30 +7,27 @@
 
 namespace {
 
-constexpr std::string_view kFullDoc = R"scr(
-var config = {
-  server: {
-    host: "0.0.0.0",
-    port: 9000,
-    workers: 4
-  },
-  log: {
-    level: "debug",
-    json: false
-  },
-  storage: {
-    root: "/tmp/ether"
-  },
-  db: {
-    dsn: "host=localhost dbname=ether_test"
-  }
-}
-)scr";
+constexpr std::string_view kFullDoc = R"toml(
+[server]
+host = "0.0.0.0"
+port = 9000
+workers = 4
+
+[log]
+level = "debug"
+json = false
+
+[storage]
+root = "/tmp/ether"
+
+[db]
+dsn = "host=localhost dbname=ether_test"
+)toml";
 
 } // namespace
 
-TEST_CASE("empty script yields defaults") {
-    const auto result = ether::core::parse_config("var config = {}");
+TEST_CASE("empty document yields defaults") {
+    const auto result = ether::core::parse_config("");
     REQUIRE(result.has_value());
     CHECK(result->host == "127.0.0.1");
     CHECK(result->port == 8443);
@@ -53,70 +50,48 @@ TEST_CASE("parses a full document") {
 }
 
 TEST_CASE("partial config keeps defaults for absent fields") {
-    const auto result = ether::core::parse_config("var config = { server: { port: 9000 } }");
+    const auto result = ether::core::parse_config("[server]\nport = 9000\n");
     REQUIRE(result.has_value());
     CHECK(result->port == 9000);
     CHECK(result->host == "127.0.0.1");
     CHECK(result->log_level == "info");
 }
 
-TEST_CASE("rejects a script that never assigns config") {
-    const auto result = ether::core::parse_config("var x = 1");
+TEST_CASE("rejects syntax errors with context") {
+    const auto result = ether::core::parse_config("[server\nport = ]");
     REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().message.find("'config'") != std::string::npos);
-}
-
-TEST_CASE("rejects non-object config") {
-    CHECK_FALSE(ether::core::parse_config("var config = 5").has_value());
-}
-
-TEST_CASE("rejects script errors") {
-    const auto result = ether::core::parse_config("var config = { server: { port: ] } }");
-    REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().message.find("config script failed") != std::string::npos);
+    CHECK(result.error().message.find("config parse failed") != std::string::npos);
 }
 
 TEST_CASE("rejects wrong-typed fields") {
-    CHECK_FALSE(ether::core::parse_config("var config = { server: { host: 7 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { log: { json: \"yes\" } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { server: { port: \"x\" } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nhost = 7\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[log]\njson = \"yes\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nport = \"x\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[storage]\nroot = [\"a\"]\n").has_value());
 }
 
 TEST_CASE("rejects out-of-range values") {
-    CHECK_FALSE(ether::core::parse_config("var config = { server: { port: 0 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { server: { port: 70000 } }").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { server: { workers: 1000 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { server: { workers: -1 } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nport = 0\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nport = 70000\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nworkers = 1000\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nworkers = -1\n").has_value());
 }
 
 TEST_CASE("rejects unknown log level") {
-    const auto result = ether::core::parse_config("var config = { log: { level: \"loud\" } }");
+    const auto result = ether::core::parse_config("[log]\nlevel = \"loud\"\n");
     REQUIRE_FALSE(result.has_value());
     CHECK(result.error().message.find("log.level") != std::string::npos);
 }
 
-TEST_CASE("runaway scripts are bounded by the engine budget") {
-    const auto result = ether::core::parse_config("while (true) { var x = 1 }");
-    REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().message.find("config script failed") != std::string::npos);
-}
-
-TEST_CASE("config scripts have no stdlib access") {
-    const auto result =
-        ether::core::parse_config("var config = { db: { dsn: std.env.get(\"HOME\") } }");
-    REQUIRE_FALSE(result.has_value());
-}
-
 TEST_CASE("missing file is an error") {
-    const auto result = ether::core::load_config("/nonexistent/ether.scr");
+    const auto result = ether::core::load_config("/nonexistent/ether.toml");
     CHECK_FALSE(result.has_value());
 }
 
 TEST_CASE("parses M1 keys") {
     const auto result = ether::core::parse_config(
-        "var config = { server: { health_port: 9001 }, db: { pool_size: 4 }, "
-        "tls: { cert: \"/x.pem\", key: \"/y.pem\" } }");
+        "[server]\nhealth_port = 9001\n[db]\npool_size = 4\n[tls]\ncert = \"/x.pem\"\nkey = "
+        "\"/y.pem\"\n");
     REQUIRE(result.has_value());
     CHECK(result->health_port == 9001);
     CHECK(result->db_pool_size == 4);
@@ -125,30 +100,27 @@ TEST_CASE("parses M1 keys") {
 }
 
 TEST_CASE("health_port accepts 0 to disable") {
-    const auto result = ether::core::parse_config("var config = { server: { health_port: 0 } }");
+    const auto result = ether::core::parse_config("[server]\nhealth_port = 0\n");
     REQUIRE(result.has_value());
     CHECK(result->health_port == 0);
 }
 
 TEST_CASE("rejects out-of-range health_port and pool_size") {
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { server: { health_port: 70000 } }").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { server: { health_port: -1 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { db: { pool_size: 0 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { db: { pool_size: 65 } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nhealth_port = 70000\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\nhealth_port = -1\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[db]\npool_size = 0\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[db]\npool_size = 65\n").has_value());
 }
 
 TEST_CASE("tls cert and key must be set together") {
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { tls: { cert: \"/x.pem\" } }").has_value());
-    CHECK_FALSE(ether::core::parse_config("var config = { tls: { key: \"/y.pem\" } }").has_value());
+    CHECK_FALSE(ether::core::parse_config("[tls]\ncert = \"/x.pem\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[tls]\nkey = \"/y.pem\"\n").has_value());
 }
 
 TEST_CASE("parses storage keys") {
     const auto result = ether::core::parse_config(
-        "var config = { storage: { zstd_level: 9, encryption: false, chunk_min_kib: 128, "
-        "chunk_avg_kib: 256, chunk_max_kib: 1024 } }");
+        "[storage]\nzstd_level = 9\nencryption = false\nchunk_min_kib = 128\n"
+        "chunk_avg_kib = 256\nchunk_max_kib = 1024\n");
     REQUIRE(result.has_value());
     CHECK(result->zstd_level == 9);
     CHECK_FALSE(result->storage_encryption);
@@ -158,17 +130,12 @@ TEST_CASE("parses storage keys") {
 }
 
 TEST_CASE("rejects bad storage settings") {
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { storage: { zstd_level: 0 } }").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { storage: { zstd_level: 20 } }").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("var config = { storage: { chunk_min_kib: 32 } }").has_value());
-    CHECK_FALSE(ether::core::parse_config(
-                    "var config = { storage: { chunk_min_kib: 128, chunk_avg_kib: 100 } }")
+    CHECK_FALSE(ether::core::parse_config("[storage]\nzstd_level = 0\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[storage]\nzstd_level = 20\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[storage]\nchunk_min_kib = 32\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[storage]\nchunk_min_kib = 128\nchunk_avg_kib = 100\n")
                     .has_value());
-    CHECK_FALSE(ether::core::parse_config(
-                    "var config = { storage: { chunk_min_kib: 128, chunk_avg_kib: 256, "
-                    "chunk_max_kib: 99999 } }")
+    CHECK_FALSE(ether::core::parse_config("[storage]\nchunk_min_kib = 128\nchunk_avg_kib = 256\n"
+                                          "chunk_max_kib = 99999\n")
                     .has_value());
 }

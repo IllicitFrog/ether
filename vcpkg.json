@@ -12,6 +12,7 @@
     "libpq",
     "openssl",
     "spdlog",
+    "tomlplusplus",
     "zstd"
   ]
 }

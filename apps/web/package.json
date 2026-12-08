@@ -11,5 +11,9 @@
   "devDependencies": {
     "typescript": "^5.9.3",
     "vite": "^7.2.0"
+  },
+  "dependencies": {
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.1"
   }
 }

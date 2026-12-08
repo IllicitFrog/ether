@@ -1,6 +1,8 @@
 qt_add_executable(ether_tray
   admin_page.cpp
   admin_page.hpp
+  board_page.cpp
+  board_page.hpp
   browser_page.cpp
   browser_page.hpp
   groups_page.cpp
@@ -8,8 +10,8 @@ qt_add_executable(ether_tray
   main.cpp
   mainwindow.cpp
   mainwindow.hpp
-  plugin_page.cpp
-  plugin_page.hpp
+  photos_page.cpp
+  photos_page.hpp
   settings_page.cpp
   settings_page.hpp
   sync_page.cpp

@@ -20,7 +20,7 @@ implementation; "Test" pointers reference the verifying test binary
 | Control | Implementation | Verification |
 | --- | --- | --- |
 | 3.x Token entropy | 256-bit CSPRNG tokens | `sessions round-trip and revoke` |
-| 3.x No URL tokens | bearer headers; the single exception (`?token=` on `/thumb`) is for `<img>` tags on authenticated routes only | `scrii plugins drive spaces…` |
+| 3.x No URL tokens | bearer headers; the single exception (`?token=` on `/thumb`) is for `<img>` tags on authenticated routes only | auth e2e tests |
 
 ## V4 Access Control
 
@@ -71,14 +71,13 @@ implementation; "Test" pointers reference the verifying test binary
 
 | Control | Implementation | Verification |
 | --- | --- | --- |
-| 10.x Plugin sandboxing | guarded scrii engines (no stdlib, budgets), host-scoped db services | `runaway scripts are bounded by the engine budget`, plugin e2e |
-| 10.x Update integrity | plugins are admin-installed bundles on disk; enable/disable + reload gated by admin role | `admin api manages…` |
+| 10.x Update integrity | server and clients ship as one unit; deployments update by rebuilding from source | release process |
 
 ## V12 File Handling
 
 | Control | Implementation | Verification |
 | --- | --- | --- |
-| 12.x Size limits | request body limits, chunk size bounds, plugin query limits | store/router tests |
+| 12.x Size limits | request body limits, chunk size bounds, board post size limits | store/router tests |
 | 12.x Filename safety | validated names, no client filesystem paths trusted | `spaces, dirs and files compose a tree` |
 
 ## V14 Configuration

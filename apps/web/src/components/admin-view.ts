@@ -1,5 +1,5 @@
-// Admin console: users & quotas, plugin enable/disable + hot reload, stats
-// and the audit log. Rendered for users with role === 'admin'.
+// Admin console: users & quotas, instance settings, stats and the audit log.
+// Rendered for users with role === 'admin'.
 
 import { api } from '../api';
 import { clear, h } from '../dom';
@@ -14,15 +14,6 @@ interface AdminUser {
   quota_bytes: number;
   used_bytes: number;
   created_at: string;
-}
-
-interface AdminPlugin {
-  kind: string;
-  name: string;
-  icon: string;
-  version: number;
-  enabled: boolean;
-  path: string;
 }
 
 interface AuditRow {
@@ -40,8 +31,6 @@ interface AdminStats {
   nodes: number;
   chunks: number;
   storage_bytes: number;
-  plugins_loaded: number;
-  plugins_enabled: number;
 }
 
 function bytes(n: number): string {
@@ -82,7 +71,6 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       ['Live nodes', String(stats.nodes)],
       ['Chunks', String(stats.chunks)],
       ['Storage', bytes(stats.storage_bytes)],
-      ['Plugins', `${stats.plugins_enabled}/${stats.plugins_loaded} on`],
     ];
     for (const [label, value] of cards) {
       box.append(
@@ -205,56 +193,6 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   };
 
-  const renderPlugins = async () => {
-    const plugins = await getJson<AdminPlugin[]>('/api/v1/admin/plugins');
-    const wrap = h('div', { class: 'card' });
-    wrap.append(h('div', { class: 'admin-table-head' },
-      h('h2', null, 'Plugins'),
-      h('button', {
-        class: 'btn primary',
-        onClick: async () => {
-          try {
-            const res = await api.adminPost<{ loaded: number; failures: string[] }>(
-              '/api/v1/admin/plugins/reload', {});
-            toast(`Reloaded ${res.loaded} plugin(s)`, 'success');
-            for (const f of res.failures ?? []) toast(f, 'error');
-            render();
-          } catch (err) {
-            toast((err as Error).message, 'error');
-          }
-        },
-      }, icon('refresh'), 'Reload all')));
-
-    const table = h('table', { class: 'admin-table' });
-    table.append(
-      h('tr', null, h('th', null, 'Kind'), h('th', null, 'Name'), h('th', null, 'Version'),
-        h('th', null, 'Status'), h('th', null, '')),
-    );
-    for (const p of plugins) {
-      const toggle = h('button', { class: 'btn soft' }, p.enabled ? 'Disable' : 'Enable');
-      toggle.addEventListener('click', async () => {
-        try {
-          await api.adminPatch(`/api/v1/admin/plugins/${p.kind}`, { enabled: !p.enabled });
-          toast(`${p.name} ${p.enabled ? 'disabled' : 'enabled'}`, 'success');
-          render();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-      table.append(
-        h('tr', null,
-          h('td', null, h('code', null, p.kind)),
-          h('td', null, p.name),
-          h('td', null, `v${p.version}`),
-          h('td', null, h('span', { class: p.enabled ? 'p-badge' : 'p-badge p-badge-danger' },
-            p.enabled ? 'enabled' : 'disabled')),
-          h('td', { class: 'admin-actions' }, toggle)),
-      );
-    }
-    wrap.append(table);
-    return wrap;
-  };
-
   const renderAudit = async () => {
     const rows = await getJson<AuditRow[]>('/api/v1/admin/audit?limit=100');
     const wrap = h('div', { class: 'card' });
@@ -281,7 +219,6 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     body.append(await refreshStats());
     body.append(await renderInstance());
     body.append(await renderUsers());
-    body.append(await renderPlugins());
     body.append(await renderAudit());
   }
 

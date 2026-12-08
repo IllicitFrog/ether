@@ -106,11 +106,13 @@ export interface SpaceInfo {
   created_at: string;
 }
 
-export interface PluginInfo {
-  kind: string;
-  name: string;
-  icon: string;
-  version: number;
+export interface BoardPost {
+  id: string;
+  parent_id: string | null;
+  author_email: string;
+  title: string;
+  body_md: string;
+  created_at: string;
 }
 
 export interface DeletedSpaceRow {
@@ -121,15 +123,14 @@ export interface DeletedSpaceRow {
   days_left: number;
 }
 
-export interface UiNode {
-  type: string;
-  [key: string]: unknown;
-}
-
-export interface PluginViewResponse {
-  view: UiNode;
-  state: Record<string, unknown>;
-  toast?: string;
+interface PhotoMeta {
+  taken_at: string;
+  lat: number | null;
+  lon: number | null;
+  make: string;
+  model: string;
+  width: number;
+  height: number;
 }
 
 export interface ShareInfo {
@@ -252,13 +253,15 @@ const space = (value: unknown): SpaceInfo => {
   };
 };
 
-function pluginInfo(value: unknown): PluginInfo {
+function boardPost(value: unknown): BoardPost {
   const o = asObj(value);
   return {
-    kind: String(o.kind ?? ''),
-    name: String(o.name ?? ''),
-    icon: String(o.icon ?? 'file'),
-    version: Number(o.version ?? 1),
+    id: String(o.id ?? ''),
+    parent_id: o.parent_id == null ? null : String(o.parent_id),
+    author_email: String(o.author_email ?? ''),
+    title: String(o.title ?? ''),
+    body_md: String(o.body_md ?? ''),
+    created_at: String(o.created_at ?? ''),
   };
 }
 
@@ -292,10 +295,7 @@ export const api = {
     await req('POST', '/api/v1/auth/password', { current, next });
   },
 
-  // ---- spaces & plugins -----------------------------------------------------
-  async listPlugins(): Promise<PluginInfo[]> {
-    return asArr(await req('GET', '/api/v1/plugins')).map(pluginInfo);
-  },
+  // ---- spaces ------------------------------------------------------------------
   async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
     return space(await req('POST', '/api/v1/spaces', { name, kind }));
   },
@@ -317,35 +317,36 @@ export const api = {
       };
     });
   },
-  async pluginView(
-    spaceId: string,
-    state: Record<string, unknown> = {},
-  ): Promise<PluginViewResponse> {
-    const q =
-      Object.keys(state).length > 0 ? `?state=${encodeURIComponent(JSON.stringify(state))}` : '';
-    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/view${q}`));
-    return {
-      view: asObj(o.view) as UiNode,
-      state: asObj(o.state),
-    };
-  },
-  async pluginAction(
-    spaceId: string,
-    action: string,
-    payload: Record<string, unknown> = {},
-    state: Record<string, unknown> = {},
-  ): Promise<PluginViewResponse> {
-    const o = asObj(
-      await req('POST', `/api/v1/spaces/${spaceId}/action`, { action, payload, state }),
-    );
-    return {
-      view: asObj(o.view) as UiNode,
-      state: asObj(o.state),
-      toast: o.toast ? String(o.toast) : undefined,
-    };
-  },
   thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256): string {
     return `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;
+  },
+  async photoMeta(nodeId: string): Promise<PhotoMeta> {
+    const o = asObj(await req('GET', `/api/v1/nodes/${nodeId}/photo-meta`));
+    return {
+      taken_at: String(o.taken_at ?? ''),
+      lat: typeof o.lat === 'number' ? o.lat : null,
+      lon: typeof o.lon === 'number' ? o.lon : null,
+      make: String(o.make ?? ''),
+      model: String(o.model ?? ''),
+      width: Number(o.width ?? 0),
+      height: Number(o.height ?? 0),
+    };
+  },
+  async listPosts(spaceId: string): Promise<BoardPost[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/posts`)).map(boardPost);
+  },
+  async createPost(
+    spaceId: string,
+    body: string,
+    opts: { parentId?: string; title?: string } = {},
+  ): Promise<BoardPost> {
+    return boardPost(
+      await req('POST', `/api/v1/spaces/${spaceId}/posts`, {
+        body_md: body,
+        title: opts.title ?? '',
+        ...(opts.parentId ? { parent_id: opts.parentId } : {}),
+      }),
+    );
   },
   async listSpaces(): Promise<SpaceInfo[]> {
     return asArr(await req('GET', '/api/v1/spaces')).map(space);
@@ -372,17 +373,11 @@ export const api = {
     if (parentId) body.parent_id = parentId;
     return node(await req('POST', `/api/v1/spaces/${spaceId}/nodes`, body));
   },
-  async rename(nodeId: string, name: string): Promise<NodeInfo> {
-    return node(await req('PATCH', `/api/v1/nodes/${nodeId}`, { name }));
-  },
   async trash(nodeId: string): Promise<void> {
     await req('DELETE', `/api/v1/nodes/${nodeId}`);
   },
   async restore(nodeId: string): Promise<NodeInfo> {
     return node(await req('POST', `/api/v1/nodes/${nodeId}/restore`));
-  },
-  async versions(nodeId: string): Promise<unknown[]> {
-    return asArr(await req('GET', `/api/v1/nodes/${nodeId}/versions`));
   },
   async pathTo(nodeId: string): Promise<Array<{ id: string; name: string; is_dir: boolean }>> {
     const chain: Array<{ id: string; name: string; is_dir: boolean }> = [];

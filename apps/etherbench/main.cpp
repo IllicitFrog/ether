@@ -33,7 +33,6 @@
 #include <ether/db/migrations.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/http/server.hpp>
-#include <ether/plugin/manager.hpp>
 #include <ether/store/store.hpp>
 #include <ether/sync/routes.hpp>
 
@@ -138,12 +137,10 @@ int main(int argc, char** argv) {
     http::registry metrics;
     http::router routes;
     http::ws_hub hub;
-    ether::plugin::manager plugins{bench_root / "plugins"}; // empty dir: no bundles
-    (void)plugins.load_all();
     etherd::wire_api_routes(
         routes, pool, ether::auth::password_params{},
         etherd::auth_limits{.login_per_min = 1'000'000, .register_per_min = 1'000'000});
-    ether::sync::wire_sync_routes(routes, pool, storage, &plugins);
+    ether::sync::wire_sync_routes(routes, pool, storage);
 
     net::io_context io;
     http::server server{io,           http::server::endpoint{"127.0.0.1", 0},

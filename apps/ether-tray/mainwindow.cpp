@@ -100,14 +100,16 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     side_layout->addWidget(nav);
 
     browser_ = new BrowserPage{worker_, this};
-    plugin_page_ = new PluginPage{worker_, this};
+    photos_page_ = new PhotosPage{worker_, this};
+    board_page_ = new BoardPage{worker_, this};
     admin_page_ = new AdminPage{worker_, this};
     settings_page_ = new SettingsPage{worker_, this};
     groups_page_ = new GroupsPage{worker_, this};
     sync_page_ = new SyncPage{host_, port_, token_, tls, this};
     stack_ = new QStackedWidget{this};
     stack_->addWidget(browser_);
-    stack_->addWidget(plugin_page_);
+    stack_->addWidget(photos_page_);
+    stack_->addWidget(board_page_);
     stack_->addWidget(admin_page_);
     stack_->addWidget(settings_page_);
     stack_->addWidget(groups_page_);
@@ -123,14 +125,8 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
     setCentralWidget(body);
 
     connect(spaces_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
-        const QString id = item->data(Qt::UserRole).toString();
-        const QString kind = spaces_kinds_.value(id, "files");
-        if (kind != "files") {
-            stack_->setCurrentWidget(plugin_page_);
-            plugin_page_->open_space(id, item->text());
-        } else {
-            open_space(id, item->text());
-        }
+        open_kind_space(spaces_kinds_.value(item->data(Qt::UserRole).toString(), "files"),
+                        item->data(Qt::UserRole).toString(), item->text());
     });
     connect(new_space, &QPushButton::clicked, this, &MainWindow::create_space);
     connect(nav, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
@@ -156,8 +152,22 @@ MainWindow::MainWindow(QString host, QString port, QString token, QString email,
 }
 
 void MainWindow::open_space(const QString& space_id, const QString& space_name) {
-    stack_->setCurrentWidget(browser_);
-    browser_->open_space(space_id, space_name);
+    open_kind_space("files", space_id, space_name);
+}
+
+void MainWindow::open_kind_space(const QString& kind, const QString& space_id,
+                                 const QString& space_name) {
+    // Hard rule: the Qt app mirrors the web — every native kind has a page.
+    if (kind == "pictures") {
+        stack_->setCurrentWidget(photos_page_);
+        photos_page_->open_space(space_id, space_name);
+    } else if (kind == "board") {
+        stack_->setCurrentWidget(board_page_);
+        board_page_->open_space(space_id, space_name);
+    } else {
+        stack_->setCurrentWidget(browser_);
+        browser_->open_space(space_id, space_name);
+    }
 }
 
 void MainWindow::refresh_spaces() {
@@ -197,48 +207,29 @@ void MainWindow::create_space() {
     if (!ok || name.trimmed().isEmpty()) {
         return;
     }
-    QMetaObject::invokeMethod(worker_, [this, name]() {
-        QStringList kinds;
+    static const QStringList kKinds{"files", "pictures", "board"};
+    bool kind_ok = false;
+    const QString kind = QInputDialog::getItem(this, tr("Space kind"), tr("Choose space type"),
+                                               kKinds, 0, false, &kind_ok);
+    if (!kind_ok || kind.isEmpty()) {
+        return;
+    }
+    QMetaObject::invokeMethod(worker_, [this, name, kind]() {
+        QString error;
+        QString space_id;
         try {
-            for (const auto& p : worker_->api().list_plugins()) {
-                kinds.append(QString::fromStdString(p.kind));
-            }
-        } catch (const std::exception&) {
-            kinds = QStringList{"files"};
+            space_id = QString::fromStdString(
+                worker_->api().create_space(name.toStdString(), kind.toStdString()).id);
+        } catch (const std::exception& err) {
+            error = QString::fromLocal8Bit(err.what());
         }
-        if (kinds.isEmpty()) {
-            kinds.append("files");
-        }
-        QMetaObject::invokeMethod(this, [this, name, kinds]() {
-            bool kind_ok = false;
-            const QString kind = QInputDialog::getItem(
-                this, tr("Space kind"), tr("Choose space type"), kinds, 0, false, &kind_ok);
-            if (!kind_ok || kind.isEmpty()) {
+        QMetaObject::invokeMethod(this, [this, error, name, kind, space_id]() {
+            if (!error.isEmpty()) {
+                QMessageBox::warning(this, tr("Ether"), error);
                 return;
             }
-            QMetaObject::invokeMethod(worker_, [this, name, kind]() {
-                QString error;
-                QString space_id;
-                try {
-                    space_id = QString::fromStdString(
-                        worker_->api().create_space(name.toStdString(), kind.toStdString()).id);
-                } catch (const std::exception& err) {
-                    error = QString::fromLocal8Bit(err.what());
-                }
-                QMetaObject::invokeMethod(this, [this, error, name, kind, space_id]() {
-                    if (!error.isEmpty()) {
-                        QMessageBox::warning(this, tr("Ether"), error);
-                        return;
-                    }
-                    emit spaces_changed();
-                    if (kind != "files") {
-                        stack_->setCurrentWidget(plugin_page_);
-                        plugin_page_->open_space(space_id, name);
-                    } else {
-                        open_space(space_id, name);
-                    }
-                });
-            });
+            emit spaces_changed();
+            open_kind_space(kind, space_id, name);
         });
     });
 }

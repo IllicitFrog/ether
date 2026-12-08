@@ -1,0 +1,29 @@
+# etherd configuration (TOML). Absent fields use built-in defaults; bad
+# values fail fast at boot with the offending key.
+
+[server]
+host = "127.0.0.1"
+port = 8443
+workers = 0 # 0 = one worker per hardware thread
+
+[log]
+level = "info" # trace, debug, info, warn, error, critical
+json = true
+
+[storage]
+root = "/var/lib/ether"
+
+[db]
+dsn = "host=/run/postgresql dbname=ether"
+
+[web]
+root = "apps/web/dist"
+
+# Optional keys:
+#   server.health_port (0 disables the ops listener)
+#   db.pool_size (1..64)
+#   storage.zstd_level (1..19), storage.encryption
+#   storage.chunk_min_kib / chunk_avg_kib / chunk_max_kib
+#   tls.cert + tls.key (both required) enable the TLS listener.
+# Omit web.root to serve the API without the web UI; the path resolves
+# relative to the etherd working directory.

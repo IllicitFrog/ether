@@ -1,6 +1,6 @@
 // Tiny DOM builder — user data only ever lands in text nodes, never markup.
 
-export type Child = Node | string | null | undefined | false;
+type Child = Node | string | null | undefined | false;
 
 export function h<K extends keyof HTMLElementTagNameMap>(
   tag: K,

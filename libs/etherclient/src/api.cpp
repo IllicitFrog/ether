@@ -137,25 +137,6 @@ bool api_client::token_valid() {
     }
 }
 
-std::vector<remote_plugin> api_client::list_plugins() {
-    const auto res = send("GET", "/api/v1/plugins", {}, "");
-    check(res);
-    std::vector<remote_plugin> out;
-    const auto parsed = json::parse(res.body);
-    for (const auto& value : parsed.as_array()) {
-        const auto& obj = value.as_object();
-        remote_plugin p;
-        p.kind = opt_string(obj, "kind");
-        p.name = opt_string(obj, "name");
-        p.icon = opt_string(obj, "icon");
-        if (const auto& ver = field(obj, "version"); ver.is_int64()) {
-            p.version = static_cast<int>(ver.as_int64());
-        }
-        out.push_back(std::move(p));
-    }
-    return out;
-}
-
 std::vector<remote_space> api_client::list_spaces() {
     const auto res = send("GET", "/api/v1/spaces", {}, "");
     check(res);
@@ -247,39 +228,72 @@ std::vector<std::byte> api_client::download(std::string_view node_id) {
             reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
-std::string api_client::plugin_view(std::string_view space_id, std::string_view state_json) {
-    std::string target = "/api/v1/spaces/" + std::string{space_id} + "/view";
-    if (!state_json.empty() && state_json != "{}") {
-        // Minimal percent-encoding for JSON state query parameter.
-        std::string encoded;
-        static const char* kHex = "0123456789ABCDEF";
-        for (const char raw : state_json) {
-            const auto c = static_cast<unsigned char>(raw);
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                c == '-' || c == '_' || c == '.' || c == '~') {
-                encoded.push_back(static_cast<char>(c));
-            } else {
-                encoded.push_back('%');
-                encoded.push_back(kHex[c >> 4]);
-                encoded.push_back(kHex[c & 0xF]);
-            }
-        }
-        target += "?state=" + encoded;
-    }
-    const auto res = send("GET", target, {}, "");
+std::vector<remote_post> api_client::list_posts(std::string_view space_id) {
+    const auto res = send("GET", "/api/v1/spaces/" + std::string{space_id} + "/posts", {}, "");
     check(res);
-    return res.body;
+    std::vector<remote_post> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto& obj = value.as_object();
+        remote_post post;
+        post.id = opt_string(obj, "id");
+        if (const auto& parent = field(obj, "parent_id"); parent.is_string()) {
+            post.parent_id = std::string{parent.as_string()};
+        }
+        post.author_email = opt_string(obj, "author_email");
+        post.title = opt_string(obj, "title");
+        post.body_md = opt_string(obj, "body_md");
+        post.created_at = opt_string(obj, "created_at");
+        out.push_back(std::move(post));
+    }
+    return out;
 }
 
-std::string api_client::plugin_action(std::string_view space_id, std::string_view action,
-                                      std::string_view payload_json, std::string_view state_json) {
-    const json::object body{{"action", std::string{action}},
-                            {"payload", json::parse(payload_json)},
-                            {"state", json::parse(state_json)}};
+remote_post api_client::create_post(std::string_view space_id, std::string_view body_md,
+                                    const std::optional<std::string>& parent_id,
+                                    std::string_view title) {
+    json::object body{{"body_md", std::string{body_md}}, {"title", std::string{title}}};
+    if (parent_id.has_value()) {
+        body["parent_id"] = std::string{*parent_id};
+    }
     const auto res =
-        send_json("/api/v1/spaces/" + std::string{space_id} + "/action", json::serialize(body));
+        send_json("/api/v1/spaces/" + std::string{space_id} + "/posts", json::serialize(body));
     check(res);
-    return res.body;
+    // Bind by value: as_object() on the parse temporary returns a reference the
+    // temporary does not outlive.
+    const json::object obj = json::parse(res.body).as_object();
+    remote_post post;
+    post.id = opt_string(obj, "id");
+    if (const auto& parent = field(obj, "parent_id"); parent.is_string()) {
+        post.parent_id = std::string{parent.as_string()};
+    }
+    post.author_email = opt_string(obj, "author_email");
+    post.title = opt_string(obj, "title");
+    post.body_md = opt_string(obj, "body_md");
+    post.created_at = opt_string(obj, "created_at");
+    return post;
+}
+
+remote_photo_meta api_client::photo_meta(std::string_view node_id) {
+    const auto res = send("GET", "/api/v1/nodes/" + std::string{node_id} + "/photo-meta", {}, "");
+    check(res);
+    const json::object obj = json::parse(res.body).as_object();
+    remote_photo_meta meta;
+    meta.taken_at = opt_string(obj, "taken_at");
+    meta.make = opt_string(obj, "make");
+    meta.model = opt_string(obj, "model");
+    if (const auto& v = field(obj, "lat"); v.is_number()) {
+        meta.lat = v.as_double();
+    }
+    if (const auto& v = field(obj, "lon"); v.is_number()) {
+        meta.lon = v.as_double();
+    }
+    if (const auto& v = field(obj, "width"); v.is_int64()) {
+        meta.width = static_cast<int>(v.as_int64());
+    }
+    if (const auto& v = field(obj, "height"); v.is_int64()) {
+        meta.height = static_cast<int>(v.as_int64());
+    }
+    return meta;
 }
 
 bool api_client::chunk_exists(std::string_view hash_hex) {

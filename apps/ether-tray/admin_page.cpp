@@ -123,14 +123,12 @@ void AdminPage::load_all() {
     stats_body_ = card(tr("Overview"), container_);
     settings_body_ = card(tr("Instance settings"), container_);
     users_body_ = card(tr("Users"), container_);
-    plugins_body_ = card(tr("Plugins"), container_);
     audit_body_ = card(tr("Audit log"), container_);
     root_layout_->addStretch(1);
 
     admin_get("/api/v1/admin/stats", &AdminPage::show_stats);
     admin_get("/api/v1/admin/settings", &AdminPage::show_settings);
     admin_get("/api/v1/admin/users", &AdminPage::show_users);
-    admin_get("/api/v1/admin/plugins", &AdminPage::show_plugins);
     admin_get("/api/v1/admin/audit?limit=100", &AdminPage::show_audit);
 }
 
@@ -145,9 +143,6 @@ void AdminPage::show_stats(const QByteArray& body) {
         {"Live nodes", QString::number(stats["nodes"].toInt())},
         {"Chunks", QString::number(stats["chunks"].toInt())},
         {"Storage", human_bytes(static_cast<std::int64_t>(stats["storage_bytes"].toDouble()))},
-        {"Plugins", QString{"%1/%2 on"}
-                        .arg(stats["plugins_enabled"].toInt())
-                        .arg(stats["plugins_loaded"].toInt())},
     };
     int col = 0;
     int row = 0;
@@ -309,87 +304,6 @@ void AdminPage::show_users(const QByteArray& body) {
     }
     users_body_->addWidget(table);
 }
-
-void AdminPage::show_plugins(const QByteArray& body) {
-    clear_layout(plugins_body_);
-    const QJsonArray plugins = QJsonDocument::fromJson(body).array();
-
-    auto* head = new QWidget{container_};
-    auto* head_lay = new QHBoxLayout{head};
-    head_lay->setContentsMargins(0, 0, 0, 0);
-    head_lay->setSpacing(8);
-    head_lay->addStretch(1);
-    auto* reload_btn = new QPushButton{tr("Reload all"), head};
-    head_lay->addWidget(reload_btn);
-    plugins_body_->addWidget(head);
-
-    connect(reload_btn, &QPushButton::clicked, this, [this]() {
-        QMetaObject::invokeMethod(worker_, [this]() {
-            QString failure;
-            try {
-                worker_->api().admin_send("POST", "/api/v1/admin/plugins/reload", "{}");
-            } catch (const std::exception& err) {
-                failure = QString::fromLocal8Bit(err.what());
-            }
-            QMetaObject::invokeMethod(this, [this, failure]() {
-                if (!failure.isEmpty()) {
-                    QMessageBox::warning(this, tr("Ether"), failure);
-                }
-                load_all();
-            });
-        });
-    });
-
-    for (const auto& value : plugins) {
-        const QJsonObject p = value.toObject();
-        const QString kind = p["kind"].toString();
-        auto* line = new QFrame{container_};
-        line->setStyleSheet(
-            "QFrame { background: #FFFFFF; border: 1px solid #F0E6DB; border-radius: 8px; }");
-        auto* row = new QHBoxLayout{line};
-        row->setContentsMargins(12, 8, 12, 8);
-        row->setSpacing(12);
-        auto* name = new QLabel{
-            QString{"%1  (v%2)"}.arg(p["name"].toString()).arg(p["version"].toInt()), line};
-        auto* kind_lbl = new QLabel{kind, line};
-        kind_lbl->setStyleSheet("font-family: monospace; color: #7A6B63; border: none;");
-        auto* status = new QLabel{p["enabled"].toBool() ? tr("enabled") : tr("DISABLED"), line};
-        status->setStyleSheet(p["enabled"].toBool() ? "color: #166534; border: none;"
-                                                    : "color: #991b1b; font-weight: 600; "
-                                                      "border: none;");
-        auto* toggle = new QPushButton{p["enabled"].toBool() ? tr("Disable") : tr("Enable"), line};
-        toggle->setMaximumWidth(96);
-        row->addWidget(name);
-        row->addWidget(kind_lbl);
-        row->addStretch(1);
-        row->addWidget(status);
-        row->addWidget(toggle);
-        plugins_body_->addWidget(line);
-
-        connect(
-            toggle, &QPushButton::clicked, this, [this, kind, enabled = p["enabled"].toBool()]() {
-                const QJsonObject patch{{"enabled", !enabled}};
-                QMetaObject::invokeMethod(worker_, [this, kind, patch]() {
-                    QString failure;
-                    try {
-                        worker_->api().admin_send(
-                            "PATCH", "/api/v1/admin/plugins/" + kind.toStdString(),
-                            QString::fromUtf8(QJsonDocument{patch}.toJson(QJsonDocument::Compact))
-                                .toStdString());
-                    } catch (const std::exception& err) {
-                        failure = QString::fromLocal8Bit(err.what());
-                    }
-                    QMetaObject::invokeMethod(this, [this, failure]() {
-                        if (!failure.isEmpty()) {
-                            QMessageBox::warning(this, tr("Ether"), failure);
-                        }
-                        load_all();
-                    });
-                });
-            });
-    }
-}
-
 void AdminPage::show_audit(const QByteArray& body) {
     clear_layout(audit_body_);
     const QJsonArray rows = QJsonDocument::fromJson(body).array();

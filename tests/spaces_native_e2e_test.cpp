@@ -1,0 +1,319 @@
+#include <boost/asio.hpp>
+#include <boost/beast.hpp>
+#include <boost/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <filesystem>
+#include <thread>
+
+#include <ether/api/api.hpp>
+#include <ether/db/migrations.hpp>
+#include <ether/http/server.hpp>
+#include <ether/store/store.hpp>
+#include <ether/sync/routes.hpp>
+
+#include "image_fixture.hpp"
+#include "support.hpp"
+
+namespace db = ether::db;
+
+namespace {
+
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace net = boost::asio;
+namespace json = boost::json;
+
+using body_request = http::request<http::string_body>;
+using body_response = http::response<http::string_body>;
+
+struct native_stack {
+    ether::http::registry metrics;
+    ether::http::router api;
+    ether::http::ws_hub hub;
+    ether::store::store storage;
+    net::io_context io;
+    std::unique_ptr<ether::http::server> server;
+    std::thread runner;
+    std::string port;
+
+    native_stack(db::pool& pool, const std::filesystem::path& store_root)
+        : storage(ether::store::storage_params{.root = store_root,
+                                               .zstd_level = 3,
+                                               .encryption = true,
+                                               .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
+                  pool) {
+        ether::test::run(storage.open());
+        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
+        ether::sync::wire_sync_routes(api, pool, storage);
+        ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+        server = std::make_unique<ether::http::server>(
+            io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
+            &events_ws, 9 * 1024 * 1024);
+        port = std::to_string(server->port());
+        server->start();
+        runner = std::thread{[this] { io.run(); }};
+    }
+
+    ~native_stack() {
+        server->stop();
+        io.stop();
+        if (runner.joinable()) {
+            runner.join();
+        }
+    }
+};
+
+struct temp_dir {
+    std::filesystem::path path;
+    explicit temp_dir(const std::string& tag) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() / (tag + std::to_string(stamp));
+        std::filesystem::create_directories(path);
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+body_response send(const std::string& port, http::verb method, std::string target,
+                   const std::string& token = {}, std::string body = {}) {
+    body_request req{method, std::move(target), 11};
+    if (!token.empty()) {
+        req.set(http::field::authorization, "Bearer " + token);
+    }
+    if (!body.empty()) {
+        req.set(http::field::content_type, "application/json");
+        req.body() = std::move(body);
+        req.prepare_payload();
+    }
+    net::io_context io;
+    beast::tcp_stream stream{io};
+    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
+    http::write(stream, req);
+    beast::flat_buffer buffer;
+    body_response res;
+    http::read(stream, buffer, res);
+    boost::system::error_code ec;
+    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
+    return res;
+}
+
+std::string login_token(const std::string& port, const std::string& email,
+                        const std::string& password) {
+    const auto res = send(port, http::verb::post, "/api/v1/auth/login", "",
+                          json::serialize(json::object{{"email", email}, {"password", password}}));
+    if (res.result_int() != 200) {
+        return {};
+    }
+    return std::string{json::parse(res.body()).as_object().at("token").as_string()};
+}
+
+// Uploads raw bytes through the browser path (plaintext chunk + manifest).
+std::string upload_file(const std::string& port, const std::string& token, const std::string& sid,
+                        const std::string& name, const std::vector<std::byte>& bytes) {
+    body_request chunk_req{http::verb::post, "/api/v1/chunks", 11};
+    chunk_req.set(http::field::authorization, "Bearer " + token);
+    chunk_req.body().assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    chunk_req.prepare_payload();
+    net::io_context io;
+    beast::tcp_stream stream{io};
+    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
+    http::write(stream, chunk_req);
+    beast::flat_buffer buffer;
+    body_response chunk_res;
+    http::read(stream, buffer, chunk_res);
+    boost::system::error_code ec;
+    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
+    REQUIRE(chunk_res.result_int() == 200);
+    const std::string hash =
+        std::string{json::parse(chunk_res.body()).as_object().at("hash").as_string()};
+
+    const auto created = send(
+        port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+        json::serialize(json::object{
+            {"name", name},
+            {"kind", "file"},
+            {"size", static_cast<std::int64_t>(bytes.size())},
+            {"chunks", json::array{json::object{{"hash", hash},
+                                                {"size", static_cast<std::int64_t>(bytes.size())},
+                                                {"offset", 0}}}},
+        }));
+    REQUIRE(created.result_int() == 201);
+    return std::string{
+        json::parse(created.body()).as_object().at("node").as_object().at("id").as_string()};
+}
+
+} // namespace
+
+TEST_CASE("native spaces: board with markdown, pictures with photo metadata") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, "
+                               "board_posts, photo_meta, photo_thumbnails, audit_log, "
+                               "settings CASCADE"));
+    ether::test::run(
+        pool.exec("INSERT INTO settings (key, value) VALUES ('space_grace_days', '30'::jsonb)"));
+    temp_dir store{"ether-native-"};
+    native_stack s{pool, store.path};
+
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(
+                     json::object{{"email", "ana@example.com"}, {"password", "native pass 1"}}))
+                .result_int() == 201);
+    std::string token = login_token(s.port, "ana@example.com", "native pass 1");
+    REQUIRE(!token.empty());
+
+    SECTION("space kinds are a closed native set") {
+        for (const char* kind : {"files", "pictures", "board"}) {
+            CAPTURE(kind);
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                         json::serialize(json::object{{"name", "Ok"}, {"kind", kind}}))
+                        .result_int() == 201);
+        }
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                   json::serialize(json::object{{"name", "Nope"}, {"kind", "recipes"}}))
+                  .result_int() == 400);
+    }
+
+    SECTION("board: threads, markdown replies and delete rules") {
+        const auto created =
+            send(s.port, http::verb::post, "/api/v1/spaces", token,
+                 json::serialize(json::object{{"name", "Talk"}, {"kind", "board"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        // Threads need a title; bodies carry markdown verbatim.
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                   json::serialize(json::object{{"body_md", "no title"}}))
+                  .result_int() == 400);
+        const auto thread =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                 json::serialize(
+                     json::object{{"title", "Release plan"},
+                                  {"body_md", "**bold** plan with `code`\n\n- one\n- two"}}));
+        REQUIRE(thread.result_int() == 201);
+        const auto thread_obj = json::parse(thread.body()).as_object();
+        CHECK(thread_obj.at("body_md").as_string().find("**bold**") != std::string::npos);
+        const std::string tid = std::string{thread_obj.at("id").as_string()};
+
+        // A second user with a viewer grant can read but not post.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "ivy@example.com"}, {"password", "native pass 2"}}))
+                    .result_int() == 201);
+        const std::string ivy = login_token(s.port, "ivy@example.com", "native pass 2");
+        REQUIRE(!ivy.empty());
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", token,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "ivy@example.com"},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
+        CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy).result_int() ==
+              200);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                   json::serialize(json::object{{"title", "x"}, {"body_md", "y"}}))
+                  .result_int() == 403);
+
+        // Promoted to editor: replies attach to threads, not to replies.
+        ether::test::run(pool.exec("UPDATE grants SET role = 'editor' WHERE principal_id = "
+                                   "(SELECT id FROM users WHERE email = 'ivy@example.com')"));
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                     json::serialize(
+                         json::object{{"body_md", "> quoting **you**"}, {"parent_id", tid}}))
+                    .result_int() == 201);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                   json::serialize(json::object{
+                       {"body_md", "bad"}, {"parent_id", "00000000-0000-0000-0000-000000000000"}}))
+                  .result_int() == 400);
+
+        const auto listed =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", token);
+        REQUIRE(listed.result_int() == 200);
+        const auto rows = json::parse(listed.body()).as_array();
+        REQUIRE(rows.size() == 2);
+        int replies = 0;
+        for (const auto& row : rows) {
+            if (row.as_object().at("parent_id").is_string()) {
+                ++replies;
+                CHECK(row.as_object().at("author_email").as_string() == "ivy@example.com");
+            }
+        }
+        CHECK(replies == 1);
+
+        // Authors may delete their own posts; non-authors may not. The space
+        // owner can delete anything (thread deletion cascades to replies).
+        std::string reply_id;
+        for (const auto& row :
+             json::parse(
+                 send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", token).body())
+                 .as_array()) {
+            const auto& obj = row.as_object();
+            if (obj.at("parent_id").is_string()) {
+                reply_id = std::string{obj.at("id").as_string()};
+            }
+        }
+        // ivy did not author the thread and is not the owner/admin.
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + tid, ivy)
+                  .result_int() == 404);
+        // ivy authored the reply: author delete works.
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + reply_id, ivy)
+                  .result_int() == 204);
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + tid, token)
+                  .result_int() == 204);
+        CHECK(json::parse(
+                  send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", token).body())
+                  .as_array()
+                  .empty());
+    }
+
+    SECTION("pictures: commit indexes exif and photo-meta serves it") {
+        const auto created =
+            send(s.port, http::verb::post, "/api/v1/spaces", token,
+                 json::serialize(json::object{{"name", "Snaps"}, {"kind", "pictures"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        // Folders are plain dirs in the node tree.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                     json::serialize(json::object{{"name", "2026"}, {"kind", "dir"}}))
+                    .result_int() == 201);
+
+        const std::vector<std::byte> photo = image_fixture::tiny_jpeg();
+        const std::string nid = upload_file(s.port, token, sid, "gradient.jpg", photo);
+
+        const auto meta =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/photo-meta", token);
+        REQUIRE(meta.result_int() == 200);
+        const auto obj = json::parse(meta.body()).as_object();
+        CHECK(obj.at("width").as_int64() == 64);
+        CHECK(obj.at("height").as_int64() == 64);
+
+        // EXIF-bearing uploads keep their capture data for the info panel.
+        const std::vector<std::byte> exif =
+            image_fixture::exif_jpeg("Testcam", "X-100", "2026:12:08 09:30:00", false, false);
+        const std::string exif_id = upload_file(s.port, token, sid, "meta.jpg", exif);
+        const auto exif_meta =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + exif_id + "/photo-meta", token);
+        REQUIRE(exif_meta.result_int() == 200);
+        const auto exif_obj = json::parse(exif_meta.body()).as_object();
+        CHECK(exif_obj.at("taken_at").as_string() == "2026:12:08 09:30:00");
+        CHECK(exif_obj.at("make").as_string() == "Testcam");
+
+        // Thumbnails are served for gallery grids.
+        const auto thumb =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/thumb?size=256", token);
+        CHECK(thumb.result_int() == 200);
+
+        // A pictures space is still a node tree: files listing works.
+        const auto children =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?parent_id=root", token);
+        REQUIRE(children.result_int() == 200);
+        CHECK(json::parse(children.body()).as_array().size() == 3);
+    }
+}

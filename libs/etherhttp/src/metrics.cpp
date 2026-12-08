@@ -35,11 +35,6 @@ void registry::inc(std::string_view name, const labels& label_set, double value)
     counters_[std::string{name}][label_key(label_set)] += value;
 }
 
-void registry::set_gauge(std::string_view name, double value, const labels& label_set) {
-    const std::lock_guard lock{mu_};
-    gauges_[std::string{name}][label_key(label_set)] = value;
-}
-
 std::string registry::render() const {
     const std::lock_guard lock{mu_};
 
@@ -51,14 +46,6 @@ std::string registry::render() const {
             out += std::format(" {:g}\n", value);
         }
     }
-    for (const auto& [name, per_label] : gauges_) {
-        out += std::format("# TYPE {} gauge\n", name);
-        for (const auto& [key, value] : per_label) {
-            out += key.empty() ? name : std::format("{}{{{}}}", name, key);
-            out += std::format(" {:g}\n", value);
-        }
-    }
-
     const auto uptime = std::chrono::steady_clock::now() - started_;
     out += "# TYPE ether_uptime_seconds gauge\n";
     out +=

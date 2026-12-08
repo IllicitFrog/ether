@@ -9,7 +9,6 @@
 #include <ether/api/api.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/server.hpp>
-#include <ether/plugin/manager.hpp>
 #include <ether/store/store.hpp>
 #include <ether/sync/routes.hpp>
 
@@ -31,24 +30,20 @@ struct admin_stack {
     ether::http::router api;
     ether::http::ws_hub hub;
     ether::store::store storage;
-    ether::plugin::manager plugins;
     net::io_context io;
     std::unique_ptr<ether::http::server> server;
     std::thread runner;
     std::string port;
 
-    admin_stack(db::pool& pool, const std::filesystem::path& store_root,
-                const std::filesystem::path& plugins_root)
+    explicit admin_stack(db::pool& pool, const std::filesystem::path& store_root)
         : storage(ether::store::storage_params{.root = store_root,
                                                .zstd_level = 3,
                                                .encryption = true,
                                                .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool),
-          plugins{plugins_root} {
+                  pool) {
         ether::test::run(storage.open());
-        (void)plugins.load_all();
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
-        ether::sync::wire_sync_routes(api, pool, storage, &plugins);
+        ether::sync::wire_sync_routes(api, pool, storage);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
@@ -105,16 +100,15 @@ body_response send(const std::string& port, http::verb method, std::string targe
 
 } // namespace
 
-TEST_CASE("admin api manages users, plugins, gc and audit log") {
+TEST_CASE("admin api manages users, gc and audit log") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
                                "chunk_refs, shares, grants, groups, group_members, "
-                               "plugin_records, photo_thumbnails, audit_log, plugin_state "
+                               "board_posts, photo_meta, photo_thumbnails, audit_log "
                                "CASCADE"));
     temp_dir store{"ether-admin-"};
-    const std::filesystem::path plugins_root = std::string{ETHER_SOURCE_DIR} + "/plugins";
-    admin_stack s{pool, store.path, plugins_root};
+    admin_stack s{pool, store.path};
 
     // Register a regular user and promote to admin for the test.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
@@ -162,22 +156,15 @@ TEST_CASE("admin api manages users, plugins, gc and audit log") {
                    json::object{{"email", "bob@example.com"}, {"password", "bob pass 123"}}))
               .result_int() == 401);
 
-    // Disable board plugin: disappears from /api/v1/plugins and blocks creation.
-    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/plugins/board", boss_token,
-                 json::serialize(json::object{{"enabled", false}}))
-                .result_int() == 200);
-    const auto pub_plugins = send(s.port, http::verb::get, "/api/v1/plugins", boss_token);
-    CHECK(pub_plugins.body().find("\"board\"") == std::string::npos);
+    // Space kinds are a closed set now: unknown kinds are rejected.
     CHECK(send(s.port, http::verb::post, "/api/v1/spaces", boss_token,
-               json::serialize(json::object{{"name", "Blocked"}, {"kind", "board"}}))
+               json::serialize(json::object{{"name", "Blocked"}, {"kind", "recipes"}}))
               .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces", boss_token,
+               json::serialize(json::object{{"name", "Notes"}, {"kind", "board"}}))
+              .result_int() == 201);
 
-    // Re-enable + hot-reload + GC.
-    REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/plugins/board", boss_token,
-                 json::serialize(json::object{{"enabled", true}}))
-                .result_int() == 200);
-    REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/plugins/reload", boss_token, "{}")
-                .result_int() == 200);
+    // GC.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/gc", boss_token, "{}").result_int() ==
             200);
 
@@ -185,6 +172,5 @@ TEST_CASE("admin api manages users, plugins, gc and audit log") {
     const auto audit = send(s.port, http::verb::get, "/api/v1/admin/audit?limit=50", boss_token);
     REQUIRE(audit.result_int() == 200);
     CHECK(audit.body().find("admin.user.create") != std::string::npos);
-    CHECK(audit.body().find("admin.plugin.disable") != std::string::npos);
     CHECK(audit.body().find("admin.gc") != std::string::npos);
 }

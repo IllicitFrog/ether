@@ -101,14 +101,9 @@ std::string conflict_suffix() {
 net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
                                         std::string_view name, std::string_view kind) {
     validate_name(name);
-    if (kind.empty() || kind.size() > 64) {
-        throw http::http_error{http::status::bad_request, "Unknown space kind"};
-    }
-    for (char c : kind) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok) {
-            throw http::http_error{http::status::bad_request, "Invalid space kind"};
-        }
+    if (!known_space_kind(kind)) {
+        throw http::http_error{http::status::bad_request, "Unknown space kind",
+                               "kind must be one of: files, pictures, board"};
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -1443,6 +1438,147 @@ net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::
         out.push_back(parse_node(row));
     }
     co_return out;
+}
+
+// ---- native space kinds -------------------------------------------------------
+
+bool known_space_kind(std::string_view kind) {
+    return kind == "files" || kind == "pictures" || kind == "board";
+}
+
+namespace {
+
+board_post parse_post(const db::row& row) {
+    board_post post;
+    post.id = *row.cells[0];
+    post.parent_id =
+        row.cells[1].has_value() ? std::optional<std::string>{*row.cells[1]} : std::nullopt;
+    post.author_email = *row.cells[2];
+    post.title = *row.cells[3];
+    post.body_md = *row.cells[4];
+    post.created_at = *row.cells[5];
+    return post;
+}
+
+constexpr auto kPostSelect =
+    "SELECT id::text, parent_id::text, author_email, title, body_md, created_at::text "
+    "FROM board_posts ";
+
+} // namespace
+
+net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
+                                                   std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(std::string{kPostSelect} +
+                                        "WHERE space_id = $1::uuid ORDER BY created_at LIMIT 500",
+                                    {std::string{sid}});
+    std::vector<board_post> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(parse_post(row));
+    }
+    co_return out;
+}
+
+net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, std::string_view title,
+                                       std::string_view body_md,
+                                       const std::optional<std::string>& parent_id) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    if (body_md.empty() || body_md.size() > 32 * 1024) {
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "body must be 1..32768 characters"};
+    }
+    std::string title_text{title};
+    if (title_text.size() > 200) {
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "title must be at most 200 characters"};
+    }
+    if (parent_id.has_value()) {
+        auto parent = co_await pool.query(
+            "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
+            "AND parent_id IS NULL",
+            {*parent_id, std::string{sid}});
+        if (parent.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid post",
+                                   "replies must reference a thread in this space"};
+        }
+    } else if (title_text.empty()) {
+        throw http::http_error{http::status::bad_request, "Invalid post", "title is required"};
+    }
+    auto rows = co_await pool.query(
+        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body_md) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4, $5) "
+        "RETURNING id::text, parent_id::text, author_email, title, body_md, created_at::text",
+        {std::string{sid}, parent_id, actor.email, title_text, std::string{body_md}});
+    co_return parse_post(rows.rows[0]);
+}
+
+net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view pid) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    // Author, space owner or admin; a thread deletion cascades to its replies.
+    auto rows = co_await pool.query(
+        "DELETE FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
+        "AND ($3 OR author_email = $4 OR $5) RETURNING 1",
+        {std::string{pid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
+         actor.email, actor.role == "admin" ? "true" : "false"});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Post not found"};
+    }
+    co_return;
+}
+
+net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
+                                                                 std::string_view nid) {
+    auto rows = co_await pool.query(
+        "SELECT taken_at, lat::text, lon::text, make, model, width::text, height::text "
+        "FROM photo_meta WHERE node_id = $1::uuid",
+        {std::string{nid}});
+    if (rows.rows.empty()) {
+        co_return std::nullopt;
+    }
+    const auto& c = rows.rows[0].cells;
+    stored_photo_meta meta;
+    meta.taken_at = c[0].value_or("");
+    if (c[1].has_value()) {
+        meta.lat = std::stod(*c[1]);
+    }
+    if (c[2].has_value()) {
+        meta.lon = std::stod(*c[2]);
+    }
+    meta.make = c[3].value_or("");
+    meta.model = c[4].value_or("");
+    meta.width = std::stoi(c[5].value_or("0"));
+    meta.height = std::stoi(c[6].value_or("0"));
+    co_return meta;
+}
+
+net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std::string_view sid,
+                                       const image::photo_meta meta) {
+    // Nullable numerics go through one guarded conversion: dereferencing a
+    // disengaged optional inside a ternary trips gcc's hardening asserts.
+    const auto opt_num = [](const std::optional<double>& v) -> std::optional<std::string> {
+        if (!v.has_value()) {
+            return std::nullopt;
+        }
+        return std::to_string(*v);
+    };
+    co_await pool.query(
+        "INSERT INTO photo_meta (node_id, space_id, taken_at, lat, lon, make, model, width, "
+        "height) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9) "
+        "ON CONFLICT (node_id) DO UPDATE SET taken_at = EXCLUDED.taken_at, lat = EXCLUDED.lat, "
+        "lon = EXCLUDED.lon, make = EXCLUDED.make, model = EXCLUDED.model, "
+        "width = EXCLUDED.width, height = EXCLUDED.height, updated_at = now()",
+        {std::string{nid}, std::string{sid}, meta.taken_at, opt_num(meta.lat), opt_num(meta.lon),
+         meta.make, meta.model, std::to_string(meta.width), std::to_string(meta.height)});
+    co_return;
 }
 
 } // namespace ether::sync

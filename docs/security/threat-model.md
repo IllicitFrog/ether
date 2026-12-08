@@ -1,9 +1,9 @@
 # Ether STRIDE Threat Model
 
 Scope: a single-node self-hosted `etherd` (HTTP API + web UI + WebSocket
-events), its PostgreSQL database, the on-disk object store, the scrii plugin
+events), its PostgreSQL database, the on-disk object store, the native space
 runtime, the Qt desktop client, and public share links. Trust boundaries are
-(1) internet → etherd, (2) etherd → postgres/storage (localhost), (3) scrii
+(1) internet → etherd, (2) etherd → postgres/storage (localhost)
 engine → host services, (4) etherd → share-link visitors.
 
 Legend: ✅ mitigated in code (with tests where practical), 🟡 partially
@@ -27,9 +27,8 @@ mitigated / accepted risk, ❌ open.
 | Chunk corruption/tampering at rest | BLAKE3 hash addressing: content is verified on every read; tampered objects fail authentication (`store_test`) | ✅ |
 | Manifest lies (declared hash ≠ bytes) | Server verifies hash on verified-chunk upload; plain path records but never trusts client hashes for dedup keys | ✅ |
 | Path traversal in node names | Name validation + tree-scoped node operations (space membership enforced on every route) | ✅ |
-| Plugin script escaping its sandbox | Guarded scrii engines: budgeted heap/steps/wall-clock, no stdlib; host services are the only bridge | ✅ |
 | Plugin record injection across spaces | `db_put`/`db_query`/`db_delete` are compiled with the request's `space_id`; records cannot leave the space | ✅ |
-| UI-tree injection from plugins | Plugins return declarative trees rendered by fixed primitive renderers (no `innerHTML`, no script eval) | ✅ |
+| Stored XSS in board posts | Bodies are markdown rendered through DOMPurify on the web (CSP blocks inline script) and QTextDocument on Qt | ✅ |
 | Audit log tampering | Append-only inserts; no update/delete path exists in code | ✅ |
 | CSRF on the web UI | No cookies: auth is a bearer token in `sessionStorage`, never auto-attached by the browser | ✅ |
 | Clickjacking | `X-Frame-Options: DENY` on all static responses | ✅ |
@@ -59,9 +58,8 @@ mitigated / accepted risk, ❌ open.
 | --- | --- | --- |
 | Oversized bodies | Per-request body limit (64 MiB default) | ✅ |
 | Slowloris | Idle timeouts on all streams | ✅ |
-| Runaway plugin scripts | Sandbox budgets (heap/steps/wall-clock) per engine | ✅ |
 | Plugin deadlocks blocking requests | Per-engine mutex; host db calls run on a private io_context with an overall wall-clock budget | ✅ |
-| Unbounded plugin queries | `db_query` limit clamped to 1000 | ✅ |
+| Board flooding | Post bodies capped at 32 KiB; listing capped at 500 posts | ✅ |
 | Auth endpoint flooding | Rate limiting per email; global flood still possible | 🟡 (single-node accepted; reverse proxy recommended in deployment docs) |
 | Disk exhaustion | Per-user quotas tracked; chunk GC with refcounts | ✅ |
 
@@ -73,7 +71,7 @@ mitigated / accepted risk, ❌ open.
 | Grantee escalating to owner | Roles are viewer/editor/owner; grants and role changes are owner-only | ✅ |
 | Self-disable / self-demote lockouts | Admins cannot disable themselves; demotion of the last admin is a documented operational risk | 🟡 |
 | Public links used for writes | Public links are hard-coded read-only (`create_share` rejects `perms != "read"`) | ✅ |
-| scrii `db_*` services touching other spaces | Space scoping is enforced by the host, not the script | ✅ |
+| Board/photo queries touching other spaces | Space scoping enforced in SQL (`WHERE space_id`) on every route | ✅ |
 | Envelope format confusion | AEAD nonce/AD binding; versioned envelope format | ✅ |
 
 ## Open items (tracked for post-1.0)

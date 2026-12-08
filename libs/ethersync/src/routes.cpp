@@ -1,8 +1,5 @@
 #include "ether/sync/routes.hpp"
 
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/use_future.hpp>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -140,172 +137,56 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
 
 namespace {
 
-constexpr std::int64_t kMaxPluginBytes = 32 * 1024 * 1024;
+constexpr std::int64_t kMaxImageBytes = 32 * 1024 * 1024;
 
-std::string role_name(access_role role) {
-    switch (role) {
-    case access_role::owner:
-        return "owner";
-    case access_role::editor:
-        return "editor";
-    case access_role::viewer:
-        return "viewer";
-    default:
-        return "none";
-    }
-}
-
-// Runs a db::pool coroutine synchronously on an isolated io_context so plugin
-// host callbacks never block the server's io_context.
-template <typename T> T sync_db(http::net::awaitable<T> coro) {
-    boost::asio::io_context local;
-    auto fut = boost::asio::co_spawn(local, std::move(coro), boost::asio::use_future);
-    local.run();
-    return fut.get();
-}
-
-plugin::host_callbacks make_plugin_host(db::pool& pool, const std::string& space_id,
-                                        const std::string& user_id) {
-    plugin::host_callbacks host;
-    host.db_put = [&pool, space_id, user_id](const std::string& record_type,
-                                             const json::value& data,
-                                             const std::optional<std::string>& id,
-                                             const std::optional<std::string>& node_id,
-                                             const std::string& sort_key) -> std::string {
-        const std::string payload = json::serialize(data);
-        if (id.has_value()) {
-            auto rows = sync_db(pool.query(
-                "UPDATE plugin_records SET data = $1::jsonb, sort_key = $2, updated_at = now() "
-                "WHERE id = $3::uuid AND space_id = $4::uuid RETURNING id::text",
-                {payload, sort_key, *id, space_id}));
-            if (!rows.rows.empty()) {
-                return *rows.rows[0].cells[0];
-            }
-        }
-        if (node_id.has_value()) {
-            auto rows = sync_db(pool.query(
-                "INSERT INTO plugin_records (space_id, node_id, record_type, sort_key, data, "
-                "created_by) VALUES ($1::uuid, $2::uuid, $3, $4, $5::jsonb, $6::uuid) "
-                "ON CONFLICT (space_id, node_id, record_type) WHERE node_id IS NOT NULL "
-                "DO UPDATE SET sort_key = EXCLUDED.sort_key, data = EXCLUDED.data, "
-                "updated_at = now() RETURNING id::text",
-                {space_id, *node_id, record_type, sort_key, payload, user_id}));
-            return rows.rows.empty() ? std::string{} : *rows.rows[0].cells[0];
-        }
-        auto rows = sync_db(pool.query(
-            "INSERT INTO plugin_records (space_id, record_type, sort_key, data, created_by) "
-            "VALUES ($1::uuid, $2, $3, $4::jsonb, $5::uuid) RETURNING id::text",
-            {space_id, record_type, sort_key, payload, user_id}));
-        return rows.rows.empty() ? std::string{} : *rows.rows[0].cells[0];
-    };
-    host.db_query = [&pool, space_id](const std::string& record_type,
-                                      const std::optional<std::string>& node_id, int limit,
-                                      int offset) -> json::array {
-        db::result rows;
-        if (node_id.has_value()) {
-            rows = sync_db(pool.query(
-                "SELECT id::text, node_id::text, record_type, sort_key, data::text, "
-                "created_at::text FROM plugin_records "
-                "WHERE space_id = $1::uuid AND record_type = $2 AND node_id = $3::uuid "
-                "ORDER BY sort_key DESC, created_at DESC LIMIT $4 OFFSET $5",
-                {space_id, record_type, *node_id, std::to_string(limit), std::to_string(offset)}));
-        } else {
-            rows = sync_db(
-                pool.query("SELECT id::text, node_id::text, record_type, sort_key, data::text, "
-                           "created_at::text FROM plugin_records "
-                           "WHERE space_id = $1::uuid AND record_type = $2 "
-                           "ORDER BY sort_key DESC, created_at DESC LIMIT $3 OFFSET $4",
-                           {space_id, record_type, std::to_string(limit), std::to_string(offset)}));
-        }
-        json::array out;
-        for (const auto& r : rows.rows) {
-            json::object item{
-                {"id", *r.cells[0]},
-                {"node_id", r.cells[1].has_value() ? json::value{*r.cells[1]} : json::value{}},
-                {"record_type", *r.cells[2]},
-                {"sort_key", r.cells[3].value_or("")},
-                {"data", json::parse(r.cells[4].value_or("{}"))},
-                {"created_at", r.cells[5].value_or("")},
-            };
-            out.push_back(std::move(item));
-        }
-        return out;
-    };
-    host.db_delete = [&pool, space_id](const std::string& id) -> bool {
-        auto res = sync_db(
-            pool.query("DELETE FROM plugin_records WHERE id = $1::uuid AND space_id = $2::uuid",
-                       {id, space_id}));
-        return res.affected > 0;
-    };
-    return host;
-}
-
-// Dispatches on_commit to the space's plugin (if any). Failures degrade to a
-// logged warning so uploads never fail because of a plugin script.
-http::net::awaitable<void> run_plugin_on_commit(db::pool& pool, store::store& storage,
-                                                plugin::manager* plugins, const auth::user& actor,
-                                                const std::string& space_id,
-                                                const node_info& node) {
-    if (plugins == nullptr || node.is_dir || node.size > kMaxPluginBytes ||
-        !node.current_version_id.has_value()) {
-        co_return;
-    }
-    auto row = co_await pool.query("SELECT name, kind FROM spaces WHERE id = $1::uuid", {space_id});
-    if (row.rows.empty()) {
-        co_return;
-    }
-    const std::string space_name = *row.rows[0].cells[0];
-    const std::string kind = *row.rows[0].cells[1];
-    if (kind == "files" || !plugins->knows_kind(kind)) {
+// Extracts EXIF for files committed into pictures spaces. Uploads never fail
+// because of indexing problems — a bad image just gets no metadata row.
+http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storage,
+                                            const auth::user& actor, const std::string& space_id,
+                                            const node_info& node) {
+    if (node.is_dir || node.size > kMaxImageBytes || !node.current_version_id.has_value() ||
+        !image::image_extension(node.name)) {
         co_return;
     }
     try {
         const auto content = co_await node_content(pool, storage, actor, node.id);
-        plugin::call_context ctx{
-            .space_id = space_id,
-            .space_name = space_name,
-            .user_id = actor.id,
-            .user_email = actor.email,
-            .role = "editor",
-            .state = {},
-        };
-        plugin::commit_event ev{
-            .node_id = node.id,
-            .version_id = *node.current_version_id,
-            .name = node.name,
-            .size = node.size,
-            .bytes = content,
-        };
-        const auto host = make_plugin_host(pool, space_id, actor.id);
-        plugins->on_commit(kind, ctx, ev, host);
+        const auto meta = image::extract_meta(content);
+        if (meta.has_value()) {
+            co_await upsert_photo_meta(pool, node.id, space_id, *meta);
+        }
     } catch (const std::exception& err) {
-        spdlog::warn("plugin {} on_commit failed for {}: {}", kind, node.name, err.what());
+        spdlog::warn("photo indexing failed for {}: {}", node.name, err.what());
     }
     co_return;
 }
 
+json::value post_json(const board_post& post) {
+    json::object out{{"id", post.id},
+                     {"author_email", post.author_email},
+                     {"title", post.title},
+                     {"body_md", post.body_md},
+                     {"created_at", post.created_at}};
+    out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};
+    return out;
+}
+
 } // namespace
 
-void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
-                      plugin::manager* plugins) {
-    routes.add(
-        http::verb::post, "/api/v1/spaces",
-        [&pool, plugins](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const auto body = http::require_object(req);
-            const auto name = http::require_string(body, "name");
-            std::string kind = "files";
-            if (const auto* value = body.if_contains("kind");
-                value != nullptr && value->is_string()) {
-                kind = std::string{value->get_string()};
-            }
-            if (plugins != nullptr && !plugins->knows_kind(kind)) {
-                co_return http::make_problem(http::status::bad_request, "Unknown space kind",
-                                             "no installed plugin provides kind '" + kind + "'");
-            }
-            co_return http::make_json(http::status::created,
-                                      space_json(co_await create_space(pool, actor, name, kind)));
-        });
+void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage) {
+    routes.add(http::verb::post, "/api/v1/spaces",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto name = http::require_string(body, "name");
+                   std::string kind = "files";
+                   if (const auto* value = body.if_contains("kind");
+                       value != nullptr && value->is_string()) {
+                       kind = std::string{value->get_string()};
+                   }
+                   co_return http::make_json(
+                       http::status::created,
+                       space_json(co_await create_space(pool, actor, name, kind)));
+               });
 
     routes.add(http::verb::get, "/api/v1/spaces",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -359,8 +240,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/nodes",
-        [&pool, &storage, plugins](const request& req,
-                                   const params& p) -> http::net::awaitable<response> {
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             const auto name = http::require_string(body, "name");
@@ -386,7 +266,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             commit_req.chunks = parse_manifest(body, size);
             commit_req.size = size;
             const auto result = co_await commit(pool, storage, actor, p.at("sid"), commit_req);
-            co_await run_plugin_on_commit(pool, storage, plugins, actor, p.at("sid"), result.node);
+            co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
                                                    {"version_id", result.version_id},
@@ -468,29 +348,27 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                                    pool, actor, p.at("nid"))));
                });
 
-    routes.add(http::verb::post, "/api/v1/nodes/{nid}/versions",
-               [&pool, &storage, plugins](const request& req,
-                                          const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   std::uint64_t size = 0;
-                   commit_request commit_req;
-                   commit_req.node_id = p.at("nid");
-                   commit_req.chunks = parse_manifest(body, size);
-                   commit_req.size = size;
-                   if (const auto* base = body.if_contains("base_version");
-                       base != nullptr && base->is_string()) {
-                       commit_req.base_version = std::string{base->get_string()};
-                   }
-                   const auto result = co_await commit(pool, storage, actor, "", commit_req);
-                   co_await run_plugin_on_commit(pool, storage, plugins, actor,
-                                                 result.node.space_id, result.node);
-                   co_return http::make_json(
-                       http::status::created,
-                       json::object{{"node", node_json(result.node)},
-                                    {"version_id", result.version_id},
-                                    {"conflict_copied", result.conflict_copied}});
-               });
+    routes.add(
+        http::verb::post, "/api/v1/nodes/{nid}/versions",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::uint64_t size = 0;
+            commit_request commit_req;
+            commit_req.node_id = p.at("nid");
+            commit_req.chunks = parse_manifest(body, size);
+            commit_req.size = size;
+            if (const auto* base = body.if_contains("base_version");
+                base != nullptr && base->is_string()) {
+                commit_req.base_version = std::string{base->get_string()};
+            }
+            const auto result = co_await commit(pool, storage, actor, "", commit_req);
+            co_await index_photo_meta(pool, storage, actor, result.node.space_id, result.node);
+            co_return http::make_json(http::status::created,
+                                      json::object{{"node", node_json(result.node)},
+                                                   {"version_id", result.version_id},
+                                                   {"conflict_copied", result.conflict_copied}});
+        });
 
     routes.add(http::verb::get, "/api/v1/nodes/{nid}/versions",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -816,127 +694,78 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return res;
                });
 
+    // ---- native spaces: message board & photo metadata -------------------------
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/posts",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& post : co_await list_posts(pool, actor, p.at("sid"))) {
+                       out.push_back(post_json(post));
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/posts",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::string title;
+                   if (const auto* value = body.if_contains("title");
+                       value != nullptr && value->is_string()) {
+                       title = std::string{value->get_string()};
+                   }
+                   std::optional<std::string> parent;
+                   if (const auto* value = body.if_contains("parent_id");
+                       value != nullptr && value->is_string()) {
+                       parent = std::string{value->get_string()};
+                   }
+                   co_return http::make_json(http::status::created,
+                                             post_json(co_await create_post(
+                                                 pool, actor, p.at("sid"), title,
+                                                 http::require_string(body, "body_md"), parent)));
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/posts/{pid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_post(pool, actor, p.at("sid"), p.at("pid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
     routes.add(
-        http::verb::get, "/api/v1/plugins",
-        [&pool, plugins](const request& req, const params&) -> http::net::awaitable<response> {
-            (void)co_await auth::require_user(pool, req);
-            json::array out;
-            out.push_back(json::object{
-                {"kind", "files"}, {"name", "Files"}, {"icon", "folder"}, {"version", 1}});
-            if (plugins != nullptr) {
-                for (const auto& p : plugins->plugins()) {
-                    if (!p.enabled) {
-                        continue;
-                    }
-                    out.push_back(json::object{{"kind", p.kind},
-                                               {"name", p.name},
-                                               {"icon", p.icon},
-                                               {"version", p.version}});
+        http::verb::get, "/api/v1/nodes/{nid}/photo-meta",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto node = co_await get_node(pool, actor, p.at("nid")); // access check
+            auto meta = co_await read_photo_meta(pool, node.id);
+            if (!meta.has_value() && !node.is_dir) {
+                // Photos uploaded before commit-time indexing existed (or whose
+                // extraction failed) are backfilled on first view.
+                const auto content = co_await node_content(pool, storage, actor, node.id);
+                const auto extracted = image::extract_meta(content);
+                if (extracted.has_value()) {
+                    co_await upsert_photo_meta(pool, node.id, node.space_id, *extracted);
+                    meta = std::optional<stored_photo_meta>{{.taken_at = extracted->taken_at,
+                                                             .lat = extracted->lat,
+                                                             .lon = extracted->lon,
+                                                             .make = extracted->make,
+                                                             .model = extracted->model,
+                                                             .width = extracted->width,
+                                                             .height = extracted->height}};
                 }
             }
+            if (!meta.has_value()) {
+                co_return http::make_problem(http::status::not_found, "No photo metadata");
+            }
+            json::object out{{"taken_at", meta->taken_at}, {"make", meta->make},
+                             {"model", meta->model},       {"width", meta->width},
+                             {"height", meta->height},     {"node_id", node.id}};
+            out["lat"] = meta->lat.has_value() ? json::value{*meta->lat} : json::value{};
+            out["lon"] = meta->lon.has_value() ? json::value{*meta->lon} : json::value{};
             co_return http::make_json(http::status::ok, out);
-        });
-
-    routes.add(
-        http::verb::get, "/api/v1/spaces/{sid}/view",
-        [&pool, plugins](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const std::string sid = p.at("sid");
-            const access_role role = co_await role_on_space(pool, actor, sid);
-            if (role < access_role::viewer) {
-                auto exists =
-                    co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {sid});
-                if (exists.rows.empty()) {
-                    co_return http::make_problem(http::status::not_found, "Space not found");
-                }
-                co_return http::make_problem(http::status::forbidden, "Forbidden",
-                                             "not your space");
-            }
-            auto srow =
-                co_await pool.query("SELECT name, kind FROM spaces WHERE id = $1::uuid", {sid});
-            if (srow.rows.empty()) {
-                co_return http::make_problem(http::status::not_found, "Space not found");
-            }
-            const std::string space_name = *srow.rows[0].cells[0];
-            const std::string kind = *srow.rows[0].cells[1];
-            if (plugins == nullptr || kind == "files" || !plugins->knows_kind(kind)) {
-                co_return http::make_problem(http::status::not_found, "No plugin view",
-                                             "space kind '" + kind + "' has no plugin view");
-            }
-            json::object state;
-            if (const auto raw_state = query_param(req, "state"); raw_state.has_value()) {
-                try {
-                    const auto parsed = json::parse(*raw_state);
-                    if (parsed.is_object()) {
-                        state = parsed.as_object();
-                    }
-                } catch (const std::exception&) {
-                }
-            }
-            plugin::call_context ctx{
-                .space_id = sid,
-                .space_name = space_name,
-                .user_id = actor.id,
-                .user_email = actor.email,
-                .role = role_name(role),
-                .state = state,
-            };
-            const auto host = make_plugin_host(pool, sid, actor.id);
-            const auto view = plugins->render(kind, ctx, host);
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"view", view}, {"state", state}});
-        });
-
-    routes.add(
-        http::verb::post, "/api/v1/spaces/{sid}/action",
-        [&pool, plugins](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const std::string sid = p.at("sid");
-            const access_role role = co_await role_on_space(pool, actor, sid);
-            if (role < access_role::viewer) {
-                auto exists =
-                    co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid", {sid});
-                if (exists.rows.empty()) {
-                    co_return http::make_problem(http::status::not_found, "Space not found");
-                }
-                co_return http::make_problem(http::status::forbidden, "Forbidden",
-                                             "not your space");
-            }
-            auto srow =
-                co_await pool.query("SELECT name, kind FROM spaces WHERE id = $1::uuid", {sid});
-            if (srow.rows.empty()) {
-                co_return http::make_problem(http::status::not_found, "Space not found");
-            }
-            const std::string space_name = *srow.rows[0].cells[0];
-            const std::string kind = *srow.rows[0].cells[1];
-            if (plugins == nullptr || kind == "files" || !plugins->knows_kind(kind)) {
-                co_return http::make_problem(http::status::not_found, "No plugin view");
-            }
-            const auto body = http::require_object(req);
-            const auto action = http::require_string(body, "action");
-            json::object payload;
-            if (const auto* pl = body.if_contains("payload"); pl != nullptr && pl->is_object()) {
-                payload = pl->as_object();
-            }
-            json::object state;
-            if (const auto* st = body.if_contains("state"); st != nullptr && st->is_object()) {
-                state = st->as_object();
-            }
-            plugin::call_context ctx{
-                .space_id = sid,
-                .space_name = space_name,
-                .user_id = actor.id,
-                .user_email = actor.email,
-                .role = role_name(role),
-                .state = state,
-            };
-            const auto host = make_plugin_host(pool, sid, actor.id);
-            const auto res = plugins->on_action(kind, ctx, action, payload, host);
-            ctx.state = res.state;
-            const auto view = plugins->render(kind, ctx, host);
-            co_return http::make_json(
-                http::status::ok,
-                json::object{{"view", view}, {"state", res.state}, {"toast", res.toast}});
         });
 
     routes.add(
@@ -1015,8 +844,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     };
 
     routes.add(http::verb::get, "/api/v1/admin/stats",
-               [&pool, plugins, require_admin](const request& req,
-                                               const params&) -> http::net::awaitable<response> {
+               [&pool, require_admin](const request& req,
+                                      const params&) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    auto row = co_await pool.query(
                        "SELECT (SELECT count(*) FROM users)::text, "
@@ -1024,25 +853,13 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                        "(SELECT count(*) FROM nodes WHERE deleted_at IS NULL)::text, "
                        "(SELECT count(*) FROM chunks)::text, "
                        "(SELECT COALESCE(sum(stored_size), 0) FROM chunks)::text");
-                   int loaded = 0;
-                   int enabled = 0;
-                   if (plugins != nullptr) {
-                       for (const auto& p : plugins->plugins()) {
-                           ++loaded;
-                           if (p.enabled) {
-                               ++enabled;
-                           }
-                       }
-                   }
                    const auto& c = row.rows[0].cells;
                    co_return http::make_json(http::status::ok,
                                              json::object{{"users", std::stoll(*c[0])},
                                                           {"spaces", std::stoll(*c[1])},
                                                           {"nodes", std::stoll(*c[2])},
                                                           {"chunks", std::stoll(*c[3])},
-                                                          {"storage_bytes", std::stoll(*c[4])},
-                                                          {"plugins_loaded", loaded},
-                                                          {"plugins_enabled", enabled}});
+                                                          {"storage_bytes", std::stoll(*c[4])}});
                });
 
     routes.add(http::verb::get, "/api/v1/admin/users",
@@ -1166,74 +983,6 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                    {"used_bytes", std::stoll(*r[5])},
                                                    {"created_at", *r[6]}});
         });
-
-    routes.add(http::verb::get, "/api/v1/admin/plugins",
-               [plugins, require_admin](const request& req,
-                                        const params&) -> http::net::awaitable<response> {
-                   (void)co_await require_admin(req);
-                   json::array out;
-                   if (plugins != nullptr) {
-                       for (const auto& p : plugins->plugins()) {
-                           out.push_back(json::object{{"kind", p.kind},
-                                                      {"name", p.name},
-                                                      {"icon", p.icon},
-                                                      {"version", p.version},
-                                                      {"enabled", p.enabled},
-                                                      {"path", p.path}});
-                       }
-                   }
-                   co_return http::make_json(http::status::ok, out);
-               });
-
-    routes.add(
-        http::verb::patch, "/api/v1/admin/plugins/{kind}",
-        [&pool, plugins, require_admin,
-         record_audit](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await require_admin(req);
-            const std::string kind = p.at("kind");
-            if (plugins == nullptr || !plugins->has_plugin(kind)) {
-                co_return http::make_problem(http::status::not_found, "Plugin not found");
-            }
-            const auto body = http::require_object(req);
-            const auto* en = body.if_contains("enabled");
-            if (en == nullptr || !en->is_bool()) {
-                co_return http::make_problem(http::status::bad_request,
-                                             "Missing 'enabled' boolean");
-            }
-            const bool enabled = en->as_bool();
-            plugins->set_enabled(kind, enabled);
-            co_await pool.query(
-                "INSERT INTO plugin_state (kind, enabled) VALUES ($1, $2) "
-                "ON CONFLICT (kind) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
-                {kind, enabled ? "true" : "false"});
-            co_await record_audit(actor, enabled ? "admin.plugin.enable" : "admin.plugin.disable",
-                                  kind);
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"kind", kind}, {"enabled", enabled}});
-        });
-
-    routes.add(http::verb::post, "/api/v1/admin/plugins/reload",
-               [&pool, plugins, require_admin,
-                record_audit](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await require_admin(req);
-                   json::array failures;
-                   int loaded = 0;
-                   if (plugins != nullptr) {
-                       for (const auto& f : plugins->load_all()) {
-                           failures.push_back(json::string{f});
-                       }
-                       auto states =
-                           co_await pool.query("SELECT kind, enabled::int::text FROM plugin_state");
-                       for (const auto& r : states.rows) {
-                           plugins->set_enabled(*r.cells[0], *r.cells[1] == "1");
-                       }
-                       loaded = static_cast<int>(plugins->plugins().size());
-                   }
-                   co_await record_audit(actor, "admin.plugin.reload", "plugins",
-                                         json::object{{"loaded", loaded}});
-                   co_return http::make_json(
-                       http::status::ok, json::object{{"loaded", loaded}, {"failures", failures}});
-               });
 
     routes.add(http::verb::post, "/api/v1/admin/gc",
                [&pool, &storage, require_admin,

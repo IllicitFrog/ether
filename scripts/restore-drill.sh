@@ -31,7 +31,7 @@ echo "==> [drill] restoring into $DRILL_DB"
 sh "$SCRIPT_DIR/restore.sh" "$BACKUP_DIR" "$DRILL_DB" "$WORK/storage" "$WORK/varlib"
 
 echo "==> [drill] verifying row counts"
-for table in users spaces nodes versions chunks plugin_records; do
+for table in users spaces nodes versions chunks board_posts photo_meta; do
     SRC=$(psql --quiet --tuples-only --no-align -d "$SOURCE_DB" -c "SELECT count(*) FROM $table")
     DST=$(psql --quiet --tuples-only --no-align -d "$DRILL_DB" -c "SELECT count(*) FROM $table")
     if [ "$SRC" != "$DST" ]; then

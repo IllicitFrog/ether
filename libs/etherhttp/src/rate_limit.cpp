@@ -33,9 +33,4 @@ void rate_limiter::reset() {
     buckets_.clear();
 }
 
-std::size_t rate_limiter::tracked_keys() {
-    std::lock_guard lock{mu_};
-    return buckets_.size();
-}
-
 } // namespace ether::http

@@ -10,6 +10,7 @@
 
 #include <ether/auth/sessions.hpp>
 #include <ether/db/pool.hpp>
+#include <ether/image/image.hpp>
 #include <ether/store/store.hpp>
 
 namespace ether::sync {
@@ -182,12 +183,54 @@ net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::stor
 net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
                                                     std::string_view sid, std::string_view query);
 
-// ---- generic thumbnail cache & plugin records ---------------------------------
+// ---- generic thumbnail cache --------------------------------------------------
 
 net::awaitable<std::optional<std::vector<std::byte>>>
 cached_thumbnail(db::pool& pool, std::string_view version_id, int size);
 net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id, int size,
                                      std::span<const std::byte> jpeg);
+
+// ---- native space kinds -------------------------------------------------------
+
+// Native kinds shipped by etherd: "files" (plain browser), "pictures" (EXIF
+// indexing + gallery clients), "board" (markdown message board).
+bool known_space_kind(std::string_view kind);
+
+// Message board: threads are posts with no parent; replies reference one.
+struct board_post {
+    std::string id;
+    std::optional<std::string> parent_id;
+    std::string author_email;
+    std::string title;
+    std::string body_md;
+    std::string created_at;
+};
+
+net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
+                                                   std::string_view sid);
+net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, std::string_view title,
+                                       std::string_view body_md,
+                                       const std::optional<std::string>& parent_id);
+// Author, space owner or admin may delete; replies cascade with their thread.
+net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view pid);
+
+// Photo metadata extracted on commit in pictures spaces.
+struct stored_photo_meta {
+    std::string taken_at;
+    std::optional<double> lat;
+    std::optional<double> lon;
+    std::string make;
+    std::string model;
+    int width{0};
+    int height{0};
+};
+
+net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
+                                                                 std::string_view nid);
+net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std::string_view sid,
+                                       const image::photo_meta meta);
 
 // ---- collaboration: grants, groups, shared-with-me ---------------------------
 

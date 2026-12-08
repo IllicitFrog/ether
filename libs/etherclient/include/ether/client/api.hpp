@@ -41,11 +41,23 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
-struct remote_plugin {
-    std::string kind;
-    std::string name;
-    std::string icon;
-    int version{1};
+struct remote_post {
+    std::string id;
+    std::optional<std::string> parent_id; // nullopt = thread root
+    std::string author_email;
+    std::string title;
+    std::string body_md;
+    std::string created_at;
+};
+
+struct remote_photo_meta {
+    std::string taken_at;
+    std::optional<double> lat;
+    std::optional<double> lon;
+    std::string make;
+    std::string model;
+    int width{0};
+    int height{0};
 };
 
 struct remote_group {
@@ -76,7 +88,6 @@ class api_client {
     void logout();
     bool token_valid();
 
-    std::vector<remote_plugin> list_plugins();
     std::vector<remote_space> list_spaces();
     remote_space create_space(std::string_view name, std::string_view kind = "files");
     // Owner soft delete; the space stays recoverable for the grace window.
@@ -95,10 +106,13 @@ class api_client {
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);
     std::vector<std::byte> thumbnail(std::string_view node_id, int size = 256);
-    std::string plugin_view(std::string_view space_id, std::string_view state_json = "{}");
-    std::string plugin_action(std::string_view space_id, std::string_view action,
-                              std::string_view payload_json = "{}",
-                              std::string_view state_json = "{}");
+
+    // Native spaces: message board (markdown bodies) and photo metadata.
+    std::vector<remote_post> list_posts(std::string_view space_id);
+    remote_post create_post(std::string_view space_id, std::string_view body_md,
+                            const std::optional<std::string>& parent_id = std::nullopt,
+                            std::string_view title = "");
+    remote_photo_meta photo_meta(std::string_view node_id);
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.

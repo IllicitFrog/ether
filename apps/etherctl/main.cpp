@@ -4,14 +4,10 @@
 //
 // Commands:
 //   health                          GET /healthz summary
-//   stats                           users/spaces/nodes/chunks/storage/plugins
+//   stats                           users/spaces/nodes/chunks/storage
 //   users [list]                    list users (role, disabled, quota, usage)
 //   users create EMAIL PASSWORD [--role admin|user] [--quota BYTES]
 //   users patch ID [--role R] [--disable|--enable] [--quota BYTES]
-//   plugins [list]                  list plugin bundles + enabled state
-//   plugins enable KIND             enable a plugin
-//   plugins disable KIND            disable a plugin (existing data kept)
-//   plugins reload                  hot-reload bundles from the plugins dir
 //   gc                              run chunk GC + retention prune
 //   settings [get | grace N]        read/set the deleted-space grace days
 //   audit [--limit N]               tail the audit log (newest first)
@@ -41,8 +37,8 @@ struct settings {
 
 void usage() {
     std::cerr << "usage: etherctl [--host H] [--port P] [--token T | --email E --password P] "
-                 "health | stats | users [list|create|patch] | plugins [list|enable|disable|reload]"
-                 " | gc | settings [get | grace N] | audit [--limit N]\n";
+                 "health | stats | users [list|create|patch] | settings [get | grace N]"
+                 " | gc | audit [--limit N]\n";
 }
 
 std::string pretty(const std::string& raw) {
@@ -102,9 +98,7 @@ int cmd_stats(api_client& api) {
               << "spaces:           " << stats.at("spaces") << "\n"
               << "nodes (live):     " << stats.at("nodes") << "\n"
               << "chunks:           " << stats.at("chunks") << "\n"
-              << "storage:          " << human_bytes(stats.at("storage_bytes").as_int64()) << "\n"
-              << "plugins enabled:  " << stats.at("plugins_enabled") << " / "
-              << stats.at("plugins_loaded") << "\n";
+              << "storage:          " << human_bytes(stats.at("storage_bytes").as_int64()) << "\n";
     return 0;
 }
 
@@ -119,18 +113,6 @@ int cmd_users_list(api_client& api) {
         }
         std::cout << "  quota " << human_bytes(u.at("quota_bytes").as_int64()) << "  used "
                   << human_bytes(u.at("used_bytes").as_int64()) << "\n";
-    }
-    return 0;
-}
-
-int cmd_plugins_list(api_client& api) {
-    const json::array plugins = json::parse(api.admin_get("/api/v1/admin/plugins")).as_array();
-    for (const auto& value : plugins) {
-        const auto& p = value.as_object();
-        std::cout << p.at("kind").as_string() << "  v" << p.at("version").as_int64() << "  "
-                  << p.at("name").as_string() << "  "
-                  << (p.at("enabled").as_bool() ? "[enabled]" : "[DISABLED]") << "  "
-                  << p.at("path").as_string() << "\n";
     }
     return 0;
 }
@@ -230,20 +212,6 @@ int run(int argc, char** argv) {
         std::cout << pretty(api.admin_send("PATCH", "/api/v1/admin/users/" + args[2],
                                            json::serialize(body)))
                   << "\n";
-        return 0;
-    }
-    if (cmd == "plugins" && (args.size() == 1 || args[1] == "list")) {
-        return cmd_plugins_list(api);
-    }
-    if (cmd == "plugins" && args.size() == 3 && (args[1] == "enable" || args[1] == "disable")) {
-        const json::object body{{"enabled", args[1] == "enable"}};
-        std::cout << pretty(api.admin_send("PATCH", "/api/v1/admin/plugins/" + args[2],
-                                           json::serialize(body)))
-                  << "\n";
-        return 0;
-    }
-    if (cmd == "plugins" && args.size() == 2 && args[1] == "reload") {
-        std::cout << pretty(api.admin_send("POST", "/api/v1/admin/plugins/reload", "{}")) << "\n";
         return 0;
     }
     if (cmd == "gc") {

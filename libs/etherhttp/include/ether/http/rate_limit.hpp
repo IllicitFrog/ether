@@ -21,8 +21,6 @@ class rate_limiter {
     // Drops all counters (used by tests and admin tooling).
     void reset();
 
-    std::size_t tracked_keys();
-
   private:
     struct bucket {
         std::uint64_t window_id{0};

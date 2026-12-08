@@ -19,7 +19,7 @@ export interface UserInfo {
   role: string;
 }
 
-export interface SharedEntryLite {
+interface SharedEntryLite {
   space_id: string;
   node_id: string | null;
   role: 'viewer' | 'editor';

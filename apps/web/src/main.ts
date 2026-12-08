@@ -16,8 +16,9 @@ import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
 import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
+import { boardView } from './components/board-view';
 import { browserView } from './components/browser-view';
-import { pluginView } from './components/plugin-view';
+import { photosView } from './components/photos-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
 import { shareView } from './components/share-view';
@@ -142,12 +143,15 @@ async function render(): Promise<void> {
 
   watchSpace(nav.spaceId);
   const main = appShell(appRoot, nav, spaces, state.user, shared);
+  const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind ?? 'files';
   if (nav.view === 'trash') {
     await trashView(main, nav.spaceId);
   } else if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
-  } else if (route.node == null && spaces.find((sp) => sp.id === nav.spaceId)?.kind !== 'files') {
-    await pluginView(main, spaces.find((sp) => sp.id === nav.spaceId)!);
+  } else if (route.node == null && spaceKind === 'pictures') {
+    await photosView(main, nav.spaceId);
+  } else if (route.node == null && spaceKind === 'board') {
+    await boardView(main, nav.spaceId);
   } else {
     await browserView(main, nav.spaceId, route.node ?? null);
   }

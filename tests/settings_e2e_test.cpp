@@ -9,7 +9,6 @@
 #include <ether/api/api.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/server.hpp>
-#include <ether/plugin/manager.hpp>
 #include <ether/store/store.hpp>
 #include <ether/sync/routes.hpp>
 
@@ -32,7 +31,6 @@ struct settings_stack {
     ether::http::router api;
     ether::http::ws_hub hub;
     ether::store::store storage;
-    ether::plugin::manager plugins;
     net::io_context io;
     std::unique_ptr<ether::http::server> server;
     std::thread runner;
@@ -43,12 +41,10 @@ struct settings_stack {
                                                .zstd_level = 3,
                                                .encryption = true,
                                                .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool),
-          plugins{store_root / "plugins"} { // empty dir: no bundles
+                  pool) {
         ether::test::run(storage.open());
-        (void)plugins.load_all();
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
-        ether::sync::wire_sync_routes(api, pool, storage, &plugins);
+        ether::sync::wire_sync_routes(api, pool, storage);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
@@ -120,7 +116,7 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
                                "chunk_refs, shares, grants, groups, group_members, "
-                               "plugin_records, photo_thumbnails, audit_log, plugin_state, "
+                               "board_posts, photo_meta, photo_thumbnails, audit_log, "
                                "settings CASCADE"));
     ether::test::run(
         pool.exec("INSERT INTO settings (key, value) VALUES ('space_grace_days', '30'::jsonb)"));

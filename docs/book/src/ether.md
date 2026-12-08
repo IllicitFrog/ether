@@ -2,11 +2,11 @@
 
 Ether is a self-hosted file sync and share service: a single C++23 server
 (`etherd`) with PostgreSQL and an encrypted content-addressed object store, a
-web UI, a Qt 6 desktop client with folder sync, and a scrii-based plugin
+web UI, a Qt 6 desktop client with folder sync, and native space kinds
 system that turns spaces into purpose-built apps (photo galleries, message
 boards, …) without writing C++.
 
-This book is the operator and plugin-author documentation. Build and render
+This book is the operator documentation. Build and render
 it locally with [mdBook]:
 
 ```sh

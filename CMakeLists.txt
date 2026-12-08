@@ -24,6 +24,7 @@ include(ether-compiler-warnings)
 find_package(Boost CONFIG REQUIRED COMPONENTS url json system)
 find_package(OpenSSL REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(tomlplusplus CONFIG REQUIRED)
 
 find_package(spdlog CONFIG QUIET)
 if(NOT spdlog_FOUND)
@@ -36,19 +37,7 @@ if(NOT spdlog_FOUND)
   FetchContent_MakeAvailable(spdlog)
 endif()
 
-# ---- scrii (bundled, engine-only: no interpreter, no tests, no benchmarks) --
-
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/scrii/CMakeLists.txt)
-  message(
-    FATAL_ERROR
-      "scrii engine missing — run: git submodule update --init external/scrii")
-endif()
-
-set(PACKAGE_INTERPRETER OFF)
-set(PACKAGE_TESTS OFF)
-set(PACKAGE_BENCHMARKS OFF)
-add_subdirectory(external/scrii scrii-build EXCLUDE_FROM_ALL)
-message(STATUS "scrii engine vendored (target: Scrii)")
+# ---- Vendored (submodules) ---------------------------------------------------
 
 add_subdirectory(external/blake3/c blake3-build EXCLUDE_FROM_ALL)
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/stb/stb_image.h)
@@ -65,7 +54,6 @@ add_subdirectory(libs/etherdb)
 add_subdirectory(libs/etherauth)
 add_subdirectory(libs/etherapi)
 add_subdirectory(libs/etherimage)
-add_subdirectory(libs/etherplugin)
 add_subdirectory(libs/ethercontent)
 add_subdirectory(libs/etherclient)
 add_subdirectory(libs/etherstore)

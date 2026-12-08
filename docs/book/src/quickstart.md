@@ -17,16 +17,25 @@ ctest --preset debug
 
 ## Run
 
-1. Create a database and a config script `ether.scr`:
+1. Create a database and a config file `ether.toml`:
 
-   ```javascript
-   var config = {
-     db: "host=/run/postgresql dbname=ether_dev",
-     listen: { host: "127.0.0.1", port: 8080 },
-     storage_root: "build/runtime-storage",
-     web_root: "apps/web/dist",
-     tls: { cert: "cert.pem", key: "key.pem" },
-   }
+   ```toml
+   [server]
+   host = "127.0.0.1"
+   port = 8080
+
+   [db]
+   dsn = "host=/run/postgresql dbname=ether_dev"
+
+   [storage]
+   root = "build/runtime-storage"
+
+   [web]
+   root = "apps/web/dist"
+
+   [tls]
+   cert = "cert.pem"
+   key = "key.pem"
    ```
 
    With `tls` set, the main listener serves **HTTPS/WSS only** (the plain
@@ -43,7 +52,7 @@ ctest --preset debug
    certificates (`--plain` on etherctl opts out for dev servers); browsers
    will ask you to trust the self-signed certificate once.
 
-2. Start the server: `./build/debug/apps/etherd/etherd --config ether.scr`
+2. Start the server: `./build/debug/apps/etherd/etherd --config ether.toml`
 3. Open the web UI, register the first account, and create a space.
 
 The first registered user is a regular user; promote an administrator with
@@ -54,8 +63,8 @@ accounts later from the admin console.
 
 If Qt 6 was found, `build/debug/apps/ether-tray/ether_tray` is the tray +
 window client: browse spaces, bind folders for continuous sync, and use
-plugin spaces (galleries, boards). Logins and bindings are stored in
-`~/.config/ether/ether-tray.conf`.
+every space kind (files, pictures galleries, message boards). Logins and
+bindings are stored in `~/.config/ether/ether-tray.conf`.
 
 ## CLI
 

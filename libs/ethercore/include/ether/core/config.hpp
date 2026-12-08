@@ -8,8 +8,8 @@
 
 namespace ether::core {
 
-// Runtime configuration, loaded from a scrii script (`ether.scr`) that assigns a top-level
-// `config` object on a guarded engine — no stdlib/fs/net, tight budgets, bad configs fail fast.
+// Runtime configuration, loaded from a TOML file (`ether.toml`).
+// Absent fields keep their defaults; bad configs fail fast.
 struct config {
     // [server]
     std::string host{"127.0.0.1"};
@@ -47,9 +47,9 @@ struct config_error {
     std::string message;
 };
 
-// Parse a configuration script. Absent fields keep their defaults;
-// script errors, wrong-typed fields and out-of-range values are errors.
-[[nodiscard]] std::expected<config, config_error> parse_config(std::string_view scrii_source);
+// Parse TOML configuration text. Absent fields keep their defaults;
+// syntax errors, wrong-typed fields and out-of-range values are errors.
+[[nodiscard]] std::expected<config, config_error> parse_config(std::string_view toml_source);
 
 // Read and parse a configuration file.
 [[nodiscard]] std::expected<config, config_error> load_config(const std::filesystem::path& path);
