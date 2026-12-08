@@ -31,6 +31,8 @@ using ether::client::api_client;
 struct settings {
     std::string host = "127.0.0.1";
     std::string port = "8080";
+    bool tls = true;     // https everywhere; --plain opts out for dev servers
+    bool verify = false; // accept self-signed LAN certificates by default
     std::string token;
     std::string email;
     std::string password;
@@ -57,7 +59,7 @@ std::string pretty(const std::string& raw) {
 
 bool auth(settings& s) {
     try {
-        api_client api{s.host, s.port};
+        api_client api{s.host, s.port, s.tls, s.verify};
         if (!s.token.empty()) {
             api.set_token(s.token);
         } else if (!s.email.empty() && !s.password.empty()) {
@@ -167,6 +169,10 @@ int run(int argc, char** argv) {
             s.email = argv[++i];
         } else if (arg == "--password" && i + 1 < argc) {
             s.password = argv[++i];
+        } else if (arg == "--plain") {
+            s.tls = false;
+        } else if (arg == "--verify") {
+            s.verify = true;
         } else {
             args.push_back(arg);
         }
@@ -175,7 +181,7 @@ int run(int argc, char** argv) {
         usage();
         return 2;
     }
-    api_client api{s.host, s.port};
+    api_client api{s.host, s.port, s.tls, s.verify};
 
     if (args[0] == "health") {
         std::cout << "ok (server at " << s.host << ":" << s.port << ")\n";
