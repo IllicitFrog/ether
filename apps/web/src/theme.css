@@ -1716,6 +1716,11 @@ button {
   min-width: 150px;
 }
 
+/* Settings rows want the wider footprint the old native select had. */
+.settings-row .dropdown-trigger {
+  min-width: 320px;
+}
+
 .dropdown-menu {
   display: none;
   position: absolute;

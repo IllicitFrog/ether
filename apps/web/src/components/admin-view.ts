@@ -5,6 +5,7 @@ import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
+import { dropdown } from './dropdown';
 import { toast } from './toast';
 
 interface AdminUser {
@@ -130,12 +131,18 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Instance settings')));
 
-    const regMode = h('select', { class: 'select-regmode' },
-      h('option', { value: 'public', selected: currentSettings.registration_mode === 'public' },
-        'Public — accounts activate immediately'),
-      h('option', { value: 'approval', selected: currentSettings.registration_mode === 'approval' },
-        'Approval required — admin must approve new accounts'),
-    ) as HTMLSelectElement;
+    let regModeValue = currentSettings.registration_mode;
+    const regMode = dropdown({
+      value: regModeValue,
+      items: [
+        { value: 'public', label: 'Public — accounts activate immediately' },
+        { value: 'approval', label: 'Approval required — admin must approve new accounts' },
+      ],
+      onChange: (value) => {
+        regModeValue = value as AdminSettings['registration_mode'];
+      },
+      title: 'Account registration mode',
+    });
 
     const spaceDays = h('input', {
       class: 'input admin-quota',
@@ -165,7 +172,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     save.addEventListener('click', async () => {
       try {
         currentSettings = await api.adminPatch<AdminSettings>('/api/v1/admin/settings', {
-          registration_mode: regMode.value,
+          registration_mode: regModeValue,
           space_grace_days: Number(spaceDays.value),
           user_grace_days: Number(userDays.value),
           trash_grace_days: Number(trashDays.value),
