@@ -2566,27 +2566,60 @@ button {
   font-size: 14px;
 }
 
+/* Nutrition: one dropdown-style row per nutrient, value (or 0) on the right. */
 .recipe-nutrition {
-  border-collapse: collapse;
-  font-size: 13.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   max-width: 380px;
 }
 
-.recipe-nutrition th,
-.recipe-nutrition td {
-  border-bottom: 1px solid var(--c-line);
-  padding: 6px 4px;
-  text-align: left;
+.nutri-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--c-line);
+  border-radius: 8px;
+  font-size: 13px;
+  background: #fffdfb;
 }
 
-.recipe-nutrition th {
+.nutri-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--c-ink-soft);
-  font-weight: 500;
+  text-transform: capitalize;
 }
 
-.recipe-nutrition tr:last-child th,
-.recipe-nutrition tr:last-child td {
-  border-bottom: none;
+.nutri-label .icon svg {
+  width: 13px;
+  height: 13px;
+  opacity: 0.55;
+}
+
+.nutri-value {
+  font-weight: 600;
+}
+
+.nutri-editor {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.nutri-edit-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.nutri-edit-row .input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 9px;
 }
 
 .recipe-notes {
@@ -2679,7 +2712,6 @@ button {
 
 .recipe-editor {
   padding: 18px;
-  max-width: 860px;
 }
 
 .recipe-img-actions {
@@ -2785,7 +2817,31 @@ button {
 
 .item-row .input {
   flex: 1;
-  padding: 8px 10px;
+  padding: 11px 12px;
+  font-size: 14px;
+}
+
+.item-row .icon-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.recipe-link-row {
+  display: flex;
+  gap: 8px;
+}
+
+.recipe-link-row .input {
+  flex: 1;
+}
+
+.nutri-edit-label {
+  flex: none;
+  min-width: 110px;
+  font-size: 13px;
+  color: var(--c-ink-soft);
+  text-transform: capitalize;
+  align-self: center;
 }
 
 .item-move,

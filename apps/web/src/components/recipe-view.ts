@@ -18,21 +18,23 @@ function recipeMeta(r: Recipe): string {
     .join(' · ');
 }
 
-function lines(value: string): string[] {
-  return value.split('\n').map((l) => l.trim()).filter(Boolean);
-}
+// The nutrient set every recipe shows, in display order; unknown values
+// display as 0. Scraped rows outside the set are kept and appended.
+const NUTRIENTS = [
+  'calories', 'protein', 'fat', 'saturated fat', 'carbs', 'fiber',
+  'sugar', 'sodium', 'cholesterol',
+] as const;
 
-// "calories: 350 kcal" per line.
-function nutritionFromText(value: string): NutritionRow[] {
-  return lines(value).map((line) => {
-    const at = line.indexOf(':');
-    if (at < 0) return { label: line, value: '' };
-    return { label: line.slice(0, at).trim(), value: line.slice(at + 1).trim() };
-  }).filter((row) => row.label.length > 0);
-}
-
-function nutritionToText(rows: NutritionRow[]): string {
-  return rows.map((row) => `${row.label}: ${row.value}`).join('\n');
+function nutritionDisplay(rows: NutritionRow[]): { label: string; value: string }[] {
+  const known = new Map<string, string>(rows.map((row) => [row.label, row.value]));
+  const out: { label: string; value: string }[] =
+    NUTRIENTS.map((label) => ({ label, value: known.get(label) ?? '0' }));
+  for (const row of rows) {
+    if (!(NUTRIENTS as readonly string[]).includes(row.label)) {
+      out.push({ label: row.label, value: row.value || '0' });
+    }
+  }
+  return out;
 }
 
 // Toggle-chip picker for the books a recipe is filed into (many allowed).
@@ -442,13 +444,11 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
             ? h('div', { class: 'recipe-tags' },
               ...r.tags.map((t) => h('span', { class: 'p-badge' }, t)))
             : null,
-          r.nutrition.length > 0
-            ? h('table', { class: 'recipe-nutrition' },
-              h('tbody', null,
-                ...r.nutrition.map((row) => h('tr', null,
-                  h('th', null, row.label),
-                  h('td', null, row.value)))))
-            : null,
+          h('div', { class: 'recipe-nutrition' },
+            ...nutritionDisplay(r.nutrition).map((row) =>
+              h('div', { class: 'nutri-row' },
+                h('span', { class: 'nutri-label' }, icon('chevronDown'), row.label),
+                h('span', { class: 'nutri-value' }, row.value)))),
           r.description ? h('p', { class: 'p-muted recipe-notes' }, r.description) : null),
         h('div', { class: 'recipe-layout-ingredients' },
           r.source_url
@@ -557,6 +557,44 @@ function itemsEditor(label: string, initial: string[], placeholder: string): { b
   };
 }
 
+// Nutrition editor: a dropdown row per nutrient (the fixed set plus any
+// scraped extras) with its value input; unset values sit at 0 and are not
+// saved.
+function nutriEditor(initial: NutritionRow[]): { box: HTMLElement; values: () => NutritionRow[] } {
+  const stored = new Map(initial.map((row) => [row.label, row.value]));
+  const labels = [
+    ...NUTRIENTS,
+    ...initial.map((row) => row.label)
+      .filter((label) => !(NUTRIENTS as readonly string[]).includes(label)),
+  ];
+  const rows: { label: string; input: HTMLInputElement }[] = [];
+  const grid = h('div', { class: 'nutri-editor' });
+  for (const label of labels) {
+    const input = h('input', {
+      class: 'input', type: 'text', value: stored.get(label) ?? '0',
+      'aria-label': `${label} value`,
+    }) as HTMLInputElement;
+    rows.push({ label, input });
+    grid.append(h('div', { class: 'nutri-edit-row' },
+      h('span', { class: 'nutri-edit-label' }, label), input));
+  }
+  return {
+    box: h('div', { class: 'field' },
+      h('label', null, 'Nutrition'), grid),
+    values: () => {
+      const out: NutritionRow[] = [];
+      for (const { label, input } of rows) {
+        const value = input.value.trim();
+        if (!value || value === '0') continue;
+        if (!out.some((row) => row.label === label)) {
+          out.push({ label, value });
+        }
+      }
+      return out;
+    },
+  };
+}
+
 // Full-page recipe editor, shared by create (#/s/:space/r/new) and edit
 // (#/s/:space/r/:recipe/edit). Pictures are added from the device or with a
 // link; the first one is the thumbnail.
@@ -604,10 +642,8 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
     const sourceUrl = h('input', {
       type: 'url', placeholder: 'https://… (where it came from)', value: r?.source_url ?? '',
     }) as HTMLInputElement;
-    const nutrition = h('textarea', {
-      rows: '4', placeholder: 'calories: 350 kcal\nprotein: 12 g',
-    }) as HTMLTextAreaElement;
-    nutrition.value = r ? nutritionToText(r.nutrition) : '';
+    // Nutrition: one dropdown row per nutrient, values defaulting to 0.
+    const nutrition = nutriEditor(r?.nutrition ?? []);
 
     // Picture manager: thumbnails with remove + make-thumbnail; pictures are
     // appended from the device or with a link.
@@ -648,6 +684,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
     const link = h('input', {
       type: 'url', placeholder: '…or paste an image link (https://…)',
     }) as HTMLInputElement;
+    const addLink = h('button', { class: 'btn soft', type: 'button' }, icon('plus'), 'Add link');
     uploadBtn.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', async () => {
       const files = [...(fileInput.files ?? [])];
@@ -671,18 +708,22 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         fileInput.value = '';
       }
     });
-    link.addEventListener('input', () => {
+    const addFromLink = () => {
       const value = link.value.trim();
-      if (value && imageUrls.length < 8) {
-        imageUrls.push(value);
-        link.value = '';
-        syncThumbs();
+      if (!value) return;
+      if (imageUrls.length >= 8) {
+        toast('At most 8 pictures per recipe', 'error');
+        return;
       }
-    });
+      imageUrls.push(value);
+      link.value = '';
+      syncThumbs();
+    };
+    addLink.addEventListener('click', addFromLink);
     link.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') {
-        ev.preventDefault(); // don't submit the whole form from the picture link
-        link.blur();
+        ev.preventDefault(); // add the link, don't submit the whole form
+        addFromLink();
       }
     });
 
@@ -710,7 +751,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
           prep_minutes: prep.value ? Number(prep.value) : null,
           cook_minutes: cook.value ? Number(cook.value) : null,
           image_urls: imageUrls,
-          nutrition: nutritionFromText(nutrition.value),
+          nutrition: nutrition.values(),
           source_url: sourceUrl.value.trim(),
         };
         save.setAttribute('disabled', 'true');
@@ -737,14 +778,12 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
       h('div', { class: 'field' }, h('label', null, 'Pictures — first one is the thumbnail'),
         thumbs,
         h('div', { class: 'recipe-img-actions' }, uploadBtn, fileInput),
-        link),
+        h('div', { class: 'recipe-link-row' }, link, addLink)),
       h('div', { class: 'grid-2 item-cols' },
         ingredients.box,
         steps.box),
-      h('div', { class: 'grid-2' },
-        h('div', { class: 'field' },
-          h('label', null, 'Nutrition (label: value per line)'), nutrition),
-        h('div', { class: 'field' }, h('label', null, 'Source URL'), sourceUrl)),
+      nutrition.box,
+      h('div', { class: 'field' }, h('label', null, 'Source URL'), sourceUrl),
       h('div', { class: 'field' }, h('label', null, 'Notes'), description),
       errorBox);
 
