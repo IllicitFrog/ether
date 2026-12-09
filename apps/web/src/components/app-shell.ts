@@ -196,6 +196,12 @@ export function appShell(
             }, icon('chat')),
             h('button', {
               class: 'icon-btn',
+              title: 'Password vault',
+              'aria-label': 'Password vault',
+              onClick: () => go('#/vault'),
+            }, icon('key')),
+            h('button', {
+              class: 'icon-btn',
               title: 'Settings',
               'aria-label': 'Settings',
               onClick: () => go('#/settings'),

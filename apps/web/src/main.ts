@@ -21,6 +21,7 @@ import { browserView } from './components/browser-view';
 import { calendarView } from './components/calendar-view';
 import { messagesView } from './components/messages-view';
 import { photosView } from './components/photos-view';
+import { vaultView } from './components/vault-view';
 import { recipeView } from './components/recipe-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
@@ -37,7 +38,7 @@ interface Route {
   space?: string;
   node?: string;
   view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing' | 'admin'
-  | 'settings' | 'messages';
+  | 'settings' | 'messages' | 'vault';
   token?: string;
   query?: string;
 }
@@ -61,6 +62,9 @@ function parseHash(): Route {
   }
   if (segments[0] === 'messages') {
     return { view: 'messages' };
+  }
+  if (segments[0] === 'vault') {
+    return { view: 'vault' };
   }
   if (segments[0] === 's' && segments[1]) {
     if (segments[2] === 'trash') return { view: 'trash', space: segments[1] };
@@ -136,6 +140,13 @@ async function render(): Promise<void> {
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
     await messagesView(main);
+    return;
+  }
+  if (route.view === 'vault') {
+    disconnect();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    await vaultView(main);
     return;
   }
   if (!nav.spaceId) {

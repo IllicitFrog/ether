@@ -606,6 +606,102 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(saw_space_note);
     }
 
+    SECTION("password vault: zero-knowledge storage and master rules") {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(json::object{{"email", "vault@example.com"},
+                                                  {"password", "vault pass 1"}}))
+                    .result_int() == 201);
+        const std::string vid = login_token(s.port, "vault@example.com", "vault pass 1");
+        REQUIRE(!vid.empty());
+
+        CHECK(send(s.port, http::verb::get, "/api/v1/vault", vid).result_int() == 404);
+
+        // The master password must differ from the login password.
+        CHECK(send(s.port, http::verb::post, "/api/v1/vault", vid,
+                   json::serialize(json::object{{"name", "My vault"},
+                                                {"salt", "aabbccdd"},
+                                                {"iterations", 600000},
+                                                {"check_blob", "iv:ct"},
+                                                {"master", "vault pass 1"}}))
+                  .result_int() == 400);
+        // A different one creates the vault; only ciphertext is stored.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", vid,
+                     json::serialize(json::object{{"name", "My vault"},
+                                                  {"salt", "aabbccdd"},
+                                                  {"iterations", 600000},
+                                                  {"check_blob", "iv:ct"},
+                                                  {"master", "a different secret 92"}}))
+                    .result_int() == 201);
+        CHECK(send(s.port, http::verb::post, "/api/v1/vault", vid,
+                   json::serialize(json::object{{"name", "Second"},
+                                                {"salt", "eeff"},
+                                                {"iterations", 600000},
+                                                {"check_blob", "x"},
+                                                {"master", "another one 55"}}))
+                  .result_int() == 409);
+
+        const auto meta = send(s.port, http::verb::get, "/api/v1/vault", vid);
+        REQUIRE(meta.result_int() == 200);
+        const auto meta_obj = json::parse(meta.body()).as_object();
+        CHECK(meta_obj.at("salt").as_string() == "aabbccdd");
+        CHECK(meta_obj.at("iterations").as_int64() == 600000);
+
+        // Items round-trip as opaque blobs; strangers see nothing.
+        const auto item = send(s.port, http::verb::post, "/api/v1/vault/items", vid,
+                               json::serialize(json::object{{"blob", "YmxvYjE="}, {"iv", "aXZ2"}}));
+        REQUIRE(item.result_int() == 201);
+        const std::string item_id =
+            std::string{json::parse(item.body()).as_object().at("id").as_string()};
+        const auto items = send(s.port, http::verb::get, "/api/v1/vault/items", vid);
+        REQUIRE(items.result_int() == 200);
+        CHECK(json::parse(items.body()).as_array().size() == 1);
+        CHECK(send(s.port, http::verb::get, "/api/v1/vault/items", token).result_int() == 200);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", token).body())
+                  .as_array()
+                  .empty());
+
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, vid,
+                     json::serialize(json::object{{"blob", "YmxvYjI="}, {"iv", "aXZ2"}}))
+                    .result_int() == 200);
+        CHECK(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, token,
+                   json::serialize(json::object{{"blob", "eA=="}, {"iv", "aXZ2"}}))
+                  .result_int() == 404);
+
+        // Rekey swaps the KDF params and item blobs atomically; login-equality
+        // still applies to the new master.
+        CHECK(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                   json::serialize(json::object{{"salt", "1122"},
+                                                {"iterations", 600000},
+                                                {"check_blob", "new"},
+                                                {"master", "vault pass 1"},
+                                                {"items", json::array{}}}))
+                  .result_int() == 400);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                     json::serialize(json::object{
+                         {"salt", "1122"},
+                         {"iterations", 600000},
+                         {"check_blob", "new"},
+                         {"master", "rotated secret 77"},
+                         {"items", json::array{json::object{
+                                       {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}}}))
+                    .result_int() == 200);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
+                  .as_object()
+                  .at("salt")
+                  .as_string() == "1122");
+        const auto rekeyed =
+            json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
+                .as_array();
+        REQUIRE(rekeyed.size() == 1);
+        CHECK(rekeyed.at(0).as_object().at("blob").as_string() == "YmxvYjM=");
+
+        REQUIRE(
+            send(s.port, http::verb::delete_, "/api/v1/vault/items/" + item_id, vid).result_int() ==
+            204);
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/vault", vid).result_int() == 204);
+        CHECK(send(s.port, http::verb::get, "/api/v1/vault", vid).result_int() == 404);
+    }
+
     SECTION("gallery: commit indexes exif and photo-meta serves it") {
         const auto created =
             send(s.port, http::verb::post, "/api/v1/spaces", token,

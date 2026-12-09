@@ -1288,6 +1288,226 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     // ---- blocks -----------------------------------------------------------------
 
+    // ---- password vault (zero-knowledge: blobs only) ----------------------------
+
+    // The master password is seen exactly once, here, to enforce the
+    // "not the same as your login password" rule; it is never stored. A
+    // captureless lambda (function pointer): capturing lambda coroutines
+    // outlive the lambda object they capture through.
+    auto (*master_differs)(db::pool&, const auth::user&, const std::string&)
+        ->http::net::awaitable<bool> =
+        +[](db::pool& db, const auth::user& actor,
+            const std::string& master) -> http::net::awaitable<bool> {
+        auto rows =
+            co_await db.query("SELECT pass_hash FROM users WHERE id = $1::uuid", {actor.id});
+        co_return rows.rows.empty() || !auth::verify_password(master, *rows.rows[0].cells[0]);
+    };
+
+    routes.add(http::verb::get, "/api/v1/vault",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows = co_await pool.query(
+                       "SELECT id::text, name, kdf, salt, iterations, check_blob, "
+                       "created_at::text, updated_at::text FROM vaults WHERE user_id = $1::uuid",
+                       {actor.id});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "No vault");
+                   }
+                   const auto& c = rows.rows[0].cells;
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"id", *c[0]},
+                                                          {"name", *c[1]},
+                                                          {"kdf", *c[2]},
+                                                          {"salt", *c[3]},
+                                                          {"iterations", std::stoll(*c[4])},
+                                                          {"check_blob", *c[5]},
+                                                          {"created_at", *c[6]},
+                                                          {"updated_at", *c[7]}});
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/vault",
+        [&pool, master_differs](const request& req,
+                                const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            auto existing =
+                co_await pool.query("SELECT 1 FROM vaults WHERE user_id = $1::uuid", {actor.id});
+            if (!existing.rows.empty()) {
+                co_return http::make_problem(http::status::conflict, "Vault exists",
+                                             "each account has one vault");
+            }
+            const auto master = http::require_string(body, "master");
+            if (!(co_await master_differs(pool, actor, master))) {
+                co_return http::make_problem(
+                    http::status::bad_request, "Weak choice",
+                    "the vault password must be different from your login password");
+            }
+            auto inserted = co_await pool.query(
+                "INSERT INTO vaults (user_id, name, kdf, salt, iterations, check_blob) "
+                "VALUES ($1::uuid, $2, $3, $4, $5, $6) "
+                "RETURNING id::text, created_at::text",
+                {actor.id,
+                 body.if_contains("name") != nullptr && body.at("name").is_string()
+                     ? std::string{body.at("name").as_string()}
+                     : std::string{"Vault"},
+                 body.if_contains("kdf") != nullptr && body.at("kdf").is_string()
+                     ? std::string{body.at("kdf").as_string()}
+                     : std::string{"pbkdf2-sha256"},
+                 http::require_string(body, "salt"),
+                 std::to_string(static_cast<long long>(
+                     body.if_contains("iterations") != nullptr && body.at("iterations").is_int64()
+                         ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
+                                                    10000000)
+                         : 600000)),
+                 http::require_string(body, "check_blob")});
+            const auto& c = inserted.rows[0].cells;
+            co_return http::make_json(http::status::created,
+                                      json::object{{"id", *c[0]}, {"created_at", *c[1]}});
+        });
+
+    routes.add(http::verb::get, "/api/v1/vault/items",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows =
+                       co_await pool.query("SELECT i.id::text, i.blob, i.iv, i.updated_at::text "
+                                           "FROM vault_items i JOIN vaults v ON v.id = i.vault_id "
+                                           "WHERE v.user_id = $1::uuid ORDER BY i.updated_at DESC",
+                                           {actor.id});
+                   json::array out;
+                   for (const auto& row : rows.rows) {
+                       out.push_back(json::object{{"id", *row.cells[0]},
+                                                  {"blob", *row.cells[1]},
+                                                  {"iv", *row.cells[2]},
+                                                  {"updated_at", *row.cells[3]}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/vault/items",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   auto vault = co_await pool.query(
+                       "SELECT id::text FROM vaults WHERE user_id = $1::uuid", {actor.id});
+                   if (vault.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "No vault");
+                   }
+                   auto inserted = co_await pool.query(
+                       "INSERT INTO vault_items (vault_id, blob, iv) VALUES ($1::uuid, $2, $3) "
+                       "RETURNING id::text, updated_at::text",
+                       {*vault.rows[0].cells[0], http::require_string(body, "blob"),
+                        http::require_string(body, "iv")});
+                   const auto& c = inserted.rows[0].cells;
+                   co_return http::make_json(http::status::created,
+                                             json::object{{"id", *c[0]}, {"updated_at", *c[1]}});
+               });
+
+    routes.add(http::verb::put, "/api/v1/vault/items/{iid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   auto rows = co_await pool.query(
+                       "UPDATE vault_items i SET blob = $3, iv = $4, updated_at = now() "
+                       "FROM vaults v WHERE i.vault_id = v.id AND v.user_id = $1::uuid "
+                       "AND i.id = $2::uuid RETURNING i.id::text, i.updated_at::text",
+                       {actor.id, p.at("iid"), http::require_string(body, "blob"),
+                        http::require_string(body, "iv")});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "Item not found");
+                   }
+                   const auto& c = rows.rows[0].cells;
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"id", *c[0]}, {"updated_at", *c[1]}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/vault/items/{iid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows = co_await pool.query(
+                       "DELETE FROM vault_items i USING vaults v "
+                       "WHERE i.vault_id = v.id AND v.user_id = $1::uuid AND i.id = $2::uuid "
+                       "RETURNING 1",
+                       {actor.id, p.at("iid")});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "Item not found");
+                   }
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    // Master-password change: swap KDF params and every item blob in one shot.
+    routes.add(http::verb::post, "/api/v1/vault/rekey",
+               [&pool, master_differs](const request& req,
+                                       const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto master = http::require_string(body, "master");
+                   if (!(co_await master_differs(pool, actor, master))) {
+                       co_return http::make_problem(
+                           http::status::bad_request, "Weak choice",
+                           "the vault password must be different from your login password");
+                   }
+                   const auto* items = body.if_contains("items");
+                   if (items == nullptr || !items->is_array() || items->as_array().size() > 10000) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "items must be an array of re-encrypted "
+                                                    "blobs (max 10000)");
+                   }
+                   co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+                       auto vault = co_await tx.query(
+                           "UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
+                           "check_blob = $5, updated_at = now() WHERE user_id = $1::uuid "
+                           "RETURNING id::text",
+                           {actor.id,
+                            body.if_contains("kdf") != nullptr && body.at("kdf").is_string()
+                                ? std::string{body.at("kdf").as_string()}
+                                : std::string{"pbkdf2-sha256"},
+                            http::require_string(body, "salt"),
+                            std::to_string(static_cast<long long>(
+                                body.if_contains("iterations") != nullptr &&
+                                        body.at("iterations").is_int64()
+                                    ? std::clamp<std::int64_t>(body.at("iterations").as_int64(),
+                                                               100000, 10000000)
+                                    : 600000)),
+                            http::require_string(body, "check_blob")});
+                       if (vault.rows.empty()) {
+                           throw http::http_error{http::status::not_found, "No vault"};
+                       }
+                       const std::string vault_id = *vault.rows[0].cells[0];
+                       for (const auto& item : items->as_array()) {
+                           if (!item.is_object()) {
+                               throw http::http_error{http::status::bad_request, "Invalid item"};
+                           }
+                           const auto& obj = item.as_object();
+                           const std::vector<std::optional<std::string>> item_params{
+                               std::string{obj.at("id").as_string()}, vault_id,
+                               std::string{obj.at("blob").as_string()},
+                               std::string{obj.at("iv").as_string()}};
+                           co_await tx.query(
+                               "UPDATE vault_items SET blob = $3, iv = $4, updated_at = now() "
+                               "WHERE id = $1::uuid AND vault_id = $2::uuid",
+                               item_params);
+                       }
+                       co_return;
+                   });
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/vault",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows = co_await pool.query(
+                       "DELETE FROM vaults WHERE user_id = $1::uuid RETURNING 1", {actor.id});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "No vault");
+                   }
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
     routes.add(http::verb::get, "/api/v1/blocks",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
