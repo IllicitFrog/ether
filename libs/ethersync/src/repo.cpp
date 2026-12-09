@@ -88,6 +88,7 @@ node_info parse_node(const db::row& row) {
     info.current_version_id = row.cells[5];
     info.size = std::stoll(*row.cells[6]);
     info.trashed = *row.cells[7] == "1";
+    info.created_at = row.cells.size() > 8 ? row.cells[8].value_or("") : "";
     return info;
 }
 
@@ -96,7 +97,7 @@ node_info parse_node(const db::row& row) {
 constexpr const char* kNodeSelect =
     "SELECT n.id::text, n.space_id::text, n.parent_id::text, n.name, n.is_dir::int, "
     "n.current_version_id::text, COALESCE((SELECT size FROM versions WHERE id = "
-    "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int "
+    "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, n.created_at::text "
     "FROM nodes n ";
 
 net::awaitable<node_info> fetch_node(db::pool& pool, std::string_view nid) {
@@ -670,7 +671,7 @@ net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::
     auto rows = co_await pool.query(
         "SELECT n.id::text, n.space_id::text, n.parent_id::text, n.name, n.is_dir::int, "
         "n.current_version_id::text, COALESCE((SELECT size FROM versions WHERE id = "
-        "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, "
+        "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, n.created_at::text, "
         "CASE WHEN $1::int = 0 THEN -1 ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
         "(n.deleted_at + make_interval(days => $1::int) - now())) / 86400))::int END, "
         "s.name FROM nodes n JOIN spaces s ON s.id = n.space_id "
@@ -681,8 +682,8 @@ net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::
     for (const auto& row : rows.rows) {
         trash_entry entry;
         entry.node = parse_node(row);
-        entry.days_left = std::stoll(row.cells[8].value_or("-1"));
-        entry.space_name = row.cells[9].value_or("");
+        entry.days_left = std::stoll(row.cells[9].value_or("-1"));
+        entry.space_name = row.cells[10].value_or("");
         out.push_back(std::move(entry));
     }
     co_return out;

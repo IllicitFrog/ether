@@ -64,9 +64,13 @@ json::value space_json(const space_info& space) {
 }
 
 json::value node_json(const node_info& node) {
-    json::object out{{"id", node.id},     {"space_id", node.space_id},
-                     {"name", node.name}, {"is_dir", node.is_dir},
-                     {"size", node.size}, {"trashed", node.trashed}};
+    json::object out{{"id", node.id},
+                     {"space_id", node.space_id},
+                     {"name", node.name},
+                     {"is_dir", node.is_dir},
+                     {"size", node.size},
+                     {"trashed", node.trashed},
+                     {"created_at", node.created_at}};
     out["parent_id"] = node.parent_id.has_value() ? json::value{*node.parent_id} : json::value{};
     out["current_version_id"] =
         node.current_version_id.has_value() ? json::value{*node.current_version_id} : json::value{};

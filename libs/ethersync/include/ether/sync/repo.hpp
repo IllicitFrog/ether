@@ -36,6 +36,7 @@ struct node_info {
     std::optional<std::string> current_version_id;
     std::int64_t size{0};
     bool trashed{false};
+    std::string created_at; // upload/creation timestamp for sort UIs
 };
 
 struct manifest_chunk {

@@ -95,6 +95,7 @@ export interface NodeInfo {
   trashed: boolean;
   parent_id: string | null;
   current_version_id: string | null;
+  created_at: string | null;
   // EXIF joined onto listings requested with include=media (photos only).
   media?: NodeMedia | null;
   // Trash listings only: days until auto-purge (absent when retention is off).
@@ -296,6 +297,7 @@ function node(value: unknown): NodeInfo {
     parent_id: o.parent_id == null ? null : String(o.parent_id),
     current_version_id:
       o.current_version_id == null ? null : String(o.current_version_id),
+    created_at: o.created_at == null ? null : String(o.created_at),
     media: nodeMedia(o.media),
     trash_days_left: typeof o.trash_days_left === 'number' ? o.trash_days_left : null,
     space_name: o.space_name == null ? null : String(o.space_name),

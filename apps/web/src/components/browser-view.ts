@@ -30,6 +30,10 @@ interface UploadJob {
   label: HTMLElement;
 }
 
+type FileSort = 'name' | 'date-desc' | 'date-asc' | 'size-desc' | 'size-asc';
+
+const fileDateKey = (n: NodeInfo): number => Date.parse(n.created_at ?? '') || 0;
+
 const uploadHost = (() => {
   let host: HTMLElement | null = null;
   return () => {
@@ -68,6 +72,21 @@ export async function browserView(
 ): Promise<void> {
   state.spaceId = spaceId;
   state.dirId = dirId;
+  let sortMode: FileSort = 'name';
+  const sortFiles = (a: NodeInfo, b: NodeInfo): number => {
+    switch (sortMode) {
+      case 'date-desc':
+        return fileDateKey(b) - fileDateKey(a) || a.name.localeCompare(b.name);
+      case 'date-asc':
+        return fileDateKey(a) - fileDateKey(b) || a.name.localeCompare(b.name);
+      case 'size-desc':
+        return b.size - a.size || a.name.localeCompare(b.name);
+      case 'size-asc':
+        return a.size - b.size || a.name.localeCompare(b.name);
+      default:
+        return a.name.localeCompare(b.name);
+    }
+  };
 
   // Breadcrumb chain: walk parents so deep links and search jumps work.
   let chain: Array<{ id: string; name: string }> = [];
@@ -149,9 +168,10 @@ export async function browserView(
     }, icon('upload'), 'Upload') : null,
   );
   toolbar.append(toolbarButtons);
+  const pageHead = h('div', { class: 'page-head' }, toolbar);
   if (writable && dirId) {
     // Delete lives at the far right of the header, only inside a folder.
-    toolbar.append(h('button', {
+    pageHead.append(h('span', { class: 'spacer' }), h('button', {
       class: 'btn soft danger-hover browser-delete',
       title: 'Delete folder',
       onClick: async () => {
@@ -224,8 +244,7 @@ export async function browserView(
   async function refresh(): Promise<void> {
     try {
       const children = await api.listChildren(spaceId, dirId, false);
-      const files = children.filter((n) => !n.is_dir)
-        .sort((a, b) => a.name.localeCompare(b.name));
+      const files = children.filter((n) => !n.is_dir).sort(sortFiles);
       clear(body);
       if (files.length === 0) {
         body.append(h('tr', null, h('td', { colspan: '3' },
@@ -267,9 +286,23 @@ export async function browserView(
     }
   }
 
+  // Sort dropdown on its own right-aligned row, mirroring the gallery.
+  const sortSelect = h('select', { class: 'sort-select', title: 'Sort files' },
+    h('option', { value: 'name' }, 'Name'),
+    h('option', { value: 'date-desc' }, 'Newest first'),
+    h('option', { value: 'date-asc' }, 'Oldest first'),
+    h('option', { value: 'size-desc' }, 'Largest first'),
+    h('option', { value: 'size-asc' }, 'Smallest first'),
+  ) as HTMLSelectElement;
+  sortSelect.addEventListener('change', () => {
+    sortMode = sortSelect.value as FileSort;
+    void refresh();
+  });
+
   let dragDepth = 0;
   const shell = h('div', null,
-    h('div', { class: 'page-head' }, toolbar),
+    pageHead,
+    h('div', { class: 'sort-row' }, sortSelect),
     fileInput,
     h('div', { class: 'browser-split' }, tree.el, h('div', { class: 'browser-main' }, card)),
     dropOverlay,

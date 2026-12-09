@@ -746,6 +746,9 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?parent_id=root", token);
         REQUIRE(children.result_int() == 200);
         CHECK(json::parse(children.body()).as_array().size() == 3);
+        // Listings carry the creation timestamp for sort UIs.
+        CHECK(json::parse(children.body()).as_array().at(0).as_object().if_contains("created_at") !=
+              nullptr);
 
         // include=media batches EXIF onto the listing for sort/group UIs.
         const auto with_media =
