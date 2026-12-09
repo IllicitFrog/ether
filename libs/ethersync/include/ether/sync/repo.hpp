@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -410,6 +411,9 @@ struct stored_photo_meta {
 
 net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
                                                                  std::string_view nid);
+// EXIF for a whole listing in one query, keyed by node id (sort/group UI).
+net::awaitable<std::map<std::string, stored_photo_meta>>
+read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<node_info>& nodes);
 net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std::string_view sid,
                                        const image::photo_meta meta);
 

@@ -3,7 +3,7 @@
 
 import { api, getToken, saveBlob, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
-import { icon } from '../icons';
+import { icon, spaceKindIcon } from '../icons';
 import { emit, state, type UserInfo } from '../state';
 import { confirmDialog, newSpaceDialog } from './dialog';
 import { toast } from './toast';
@@ -29,7 +29,7 @@ export async function downloadNode(nodeId: string, name: string): Promise<void> 
 export function appShell(
   root: HTMLElement,
   nav: Nav,
-  spaces: Array<{ id: string; name: string }>,
+  spaces: Array<{ id: string; name: string; kind: string }>,
   user: UserInfo | null,
   shared: SharedEntry[],
 ): HTMLElement {
@@ -42,7 +42,7 @@ export function appShell(
           class: `space-item${space.id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
           onClick: () => go(`#/s/${space.id}`),
         },
-        icon('ether'),
+        icon(spaceKindIcon(space.kind)),
         h('span', null, space.name),
       ),
     );
@@ -95,7 +95,7 @@ export function appShell(
         onClick: () =>
           go(entry.node_id ? `#/s/${entry.space_id}/n/${entry.node_id}` : `#/s/${entry.space_id}`),
       },
-      icon(entry.node_id ? 'folder' : 'ether'),
+      icon(entry.node_id ? 'folder' : spaceKindIcon(entry.space_kind)),
       h('span', { class: 'shared-name' }, label),
       leave,
     );

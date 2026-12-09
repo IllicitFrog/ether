@@ -19,6 +19,7 @@ function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   return false;
 }
 import { downloadNode, go } from './app-shell';
+import { makeFolderTree } from './folder-tree';
 import { promptDialog } from './dialog';
 import { shareDialog } from './share-dialog';
 import { toast } from './toast';
@@ -124,14 +125,19 @@ export async function browserView(
   );
   const card = h('div', { class: 'card' }, table);
 
+  // Folder sidebar: folders live in their own tree area; the table lists files.
+  const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`));
+
   const toolbarButtons = h('div', { class: 'row-between' },
     writable ? h('button', {
-      class: 'btn ghost',
+      class: 'btn soft',
       onClick: async () => {
         const name = await promptDialog('New folder', 'Folder name');
         if (!name) return;
         try {
           await api.mkdir(spaceId, dirId, name);
+          await tree.refresh();
         } catch (err) {
           toast((err as Error).message, 'error');
         }
@@ -148,21 +154,19 @@ export async function browserView(
     const nameCell = h(
       'td',
       null,
-      h('span', { class: 'node-name' }, icon(node.is_dir ? 'folder' : 'file'), h('span', null, node.name)),
+      h('span', { class: 'node-name' }, icon('file'), h('span', null, node.name)),
     );
     const actions = h(
       'td',
       { class: 'cell-actions' },
-      node.is_dir
-        ? h('span')
-        : h('button', {
-            class: 'icon-btn',
-            title: 'Download',
-            onClick: (event: Event) => {
-              event.stopPropagation();
-              void downloadNode(node.id, node.name);
-            },
-          }, icon('download')),
+      h('button', {
+        class: 'icon-btn',
+        title: 'Download',
+        onClick: (event: Event) => {
+          event.stopPropagation();
+          void downloadNode(node.id, node.name);
+        },
+      }, icon('download')),
       owned
         ? h('button', {
             class: 'icon-btn',
@@ -182,6 +186,7 @@ export async function browserView(
               try {
                 await api.trash(node.id);
                 toast(`“${node.name}” moved to trash`);
+                void tree.refresh();
               } catch (err) {
                 toast((err as Error).message, 'error');
               }
@@ -189,27 +194,25 @@ export async function browserView(
           }, icon('trash'))
         : null,
     );
-    const row = h('tr', { class: 'row' }, nameCell, h('td', { class: 'cell-size' },
-      node.is_dir ? '—' : fmtBytes(node.size)), actions);
-    row.addEventListener('click', () => {
-      if (node.is_dir) go(`#/s/${spaceId}/n/${node.id}`);
-    });
+    const row = h('tr', { class: 'row' }, nameCell,
+      h('td', { class: 'cell-size' }, fmtBytes(node.size)), actions);
     return row;
   }
 
   async function refresh(): Promise<void> {
     try {
       const children = await api.listChildren(spaceId, dirId, false);
+      const files = children.filter((n) => !n.is_dir)
+        .sort((a, b) => a.name.localeCompare(b.name));
       clear(body);
-      if (children.length === 0) {
+      if (files.length === 0) {
         body.append(h('tr', null, h('td', { colspan: '3' },
-          h('div', { class: 'empty-state' }, icon('folder'),
-            h('strong', null, 'Nothing here yet'),
+          h('div', { class: 'empty-state' }, icon('file'),
+            h('strong', null, 'No files here yet'),
             h('span', { class: 'drop-hint' },
-              writable ? 'Drop files anywhere or use Upload' : 'This folder is empty')))));
+              writable ? 'Drop files anywhere or use Upload' : 'This folder has no files')))));
       } else {
-        children.sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
-        for (const node of children) body.append(rowFor(node));
+        for (const node of files) body.append(rowFor(node));
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
@@ -246,7 +249,7 @@ export async function browserView(
   const shell = h('div', null,
     h('div', { class: 'page-head' }, toolbar),
     fileInput,
-    card,
+    h('div', { class: 'browser-split' }, tree.el, h('div', { class: 'browser-main' }, card)),
     dropOverlay,
   );
   shell.addEventListener('dragenter', (event) => {
@@ -272,9 +275,13 @@ export async function browserView(
   });
   clear(root);
   root.append(shell);
+  void tree.reveal(dirId);
   await refresh();
   const off = on('refresh', () => {
-    if (state.spaceId === spaceId) void refresh();
+    if (state.spaceId === spaceId) {
+      void refresh();
+      void tree.refresh();
+    }
   });
   const offNav = on('nav-away', () => {
     off();

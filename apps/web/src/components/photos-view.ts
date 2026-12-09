@@ -6,6 +6,7 @@
 import { api, getToken, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { makeFolderTree } from './folder-tree';
 import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
@@ -15,6 +16,84 @@ const isPhoto = (n: NodeInfo) => !n.is_dir && IMAGE_EXT.test(n.name);
 const isVideo = (n:NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
 const isMedia = (n: NodeInfo) => isPhoto(n) || isVideo(n);
 
+type SortMode = 'name' | 'date-desc' | 'date-asc' | 'device' | 'location';
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+  'August', 'September', 'October', 'November', 'December'];
+
+// EXIF DateTimeOriginal reads "YYYY:MM:DD HH:MM:SS" — make it sortable.
+const sortableTaken = (node: NodeInfo): string | null => {
+  const m = (node.media?.taken_at ?? '').match(/^(\d{4}):(\d{2}):(\d{2})(.*)$/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}${m[4]}` : null;
+};
+
+const monthLabel = (taken: string): string =>
+  `${MONTHS[Number(taken.slice(5, 7)) - 1] ?? ''} ${taken.slice(0, 4)}`;
+
+const coordLabel = (lat: number, lon: number): string =>
+  `${Math.abs(lat).toFixed(2)}° ${lat >= 0 ? 'N' : 'S'}, ` +
+  `${Math.abs(lon).toFixed(2)}° ${lon >= 0 ? 'E' : 'W'}`;
+
+interface MediaGroup {
+  label: string;
+  rank: string; // '~' sorts unknown groups below every real one
+  items: NodeInfo[];
+}
+
+// Groups photos by the selected sort mode; each group renders a section header.
+function groupMedia(media: NodeInfo[], mode: SortMode): MediaGroup[] {
+  const byName = (a: NodeInfo, b: NodeInfo) => a.name.localeCompare(b.name);
+  if (mode === 'name') {
+    return [{ label: '', rank: '', items: [...media].sort(byName) }];
+  }
+  const groups = new Map<string, MediaGroup>();
+  const bucket = (key: string, label: string, rank: string): MediaGroup => {
+    const found = groups.get(key);
+    if (found) return found;
+    const fresh: MediaGroup = { label, rank, items: [] };
+    groups.set(key, fresh);
+    return fresh;
+  };
+  for (const node of media) {
+    if (mode === 'device') {
+      const label = [node.media?.make, node.media?.model]
+        .filter((part) => part != null && part.trim().length > 0).join(' ');
+      bucket(label || '?', label || 'Unknown device', label ? label.toLowerCase() : '~')
+        .items.push(node);
+    } else if (mode === 'location') {
+      const meta = node.media;
+      if (meta?.lat != null && meta?.lon != null) {
+        const key = `${meta.lat.toFixed(2)},${meta.lon.toFixed(2)}`;
+        bucket(key, coordLabel(meta.lat, meta.lon), key).items.push(node);
+      } else {
+        bucket('?', 'No location', '~').items.push(node);
+      }
+    } else {
+      const taken = sortableTaken(node);
+      if (taken) {
+        const key = taken.slice(0, 7); // YYYY-MM
+        bucket(key, monthLabel(taken), key).items.push(node);
+      } else {
+        bucket('?', 'Unknown date', '~').items.push(node);
+      }
+    }
+  }
+  const known = [...groups.values()].filter((g) => g.rank !== '~')
+    .sort((a, b) => a.rank.localeCompare(b.rank));
+  const unknown = [...groups.values()].filter((g) => g.rank === '~');
+  if (mode === 'date-desc') known.reverse();
+  for (const group of [...known, ...unknown]) {
+    if (mode === 'date-desc' || mode === 'date-asc') {
+      const byTaken = (a: NodeInfo, b: NodeInfo) =>
+        (sortableTaken(a) ?? '').localeCompare(sortableTaken(b) ?? '');
+      group.items.sort(mode === 'date-desc' ? (a, b) => byTaken(b, a) : byTaken);
+    } else {
+      group.items.sort(byName);
+    }
+  }
+  return [...known, ...unknown];
+}
+
 interface Crumb {
   id: string | null; // null = space root
   name: string;
@@ -23,39 +102,44 @@ interface Crumb {
 export async function photosView(main: HTMLElement, spaceId: string): Promise<void> {
   const body = h('div', { class: 'photos' });
   let path: Crumb[] = [];
+  let sortMode: SortMode = 'name';
 
   const contentUrl = (nodeId: string): string =>
     `/api/v1/nodes/${nodeId}/content?token=${encodeURIComponent(getToken())}`;
 
+  // Folder sidebar: folders live in their own tree area; the grid shows media.
+  const tree = makeFolderTree(spaceId, 'All media', 'photo', null, (id) => {
+    void (async () => {
+      if (!id) {
+        path = [];
+      } else {
+        try {
+          path = (await api.pathTo(id)).map((n) => ({ id: n.id, name: n.name }));
+        } catch {
+          return;
+        }
+      }
+      await refresh();
+    })();
+  });
+
   const renderFolder = async (parent: string | null) => {
-    const nodes = await api.listChildren(spaceId, parent);
-    const folders = nodes.filter((n) => n.is_dir);
+    const nodes = await api.listChildren(spaceId, parent, false, true);
     const media = nodes.filter(isMedia);
 
     const grid = h('div', { class: 'photo-grid' });
-    for (const folder of folders) {
-      grid.append(folderTile(folder));
+    for (const group of groupMedia(media, sortMode)) {
+      if (group.label) grid.append(h('div', { class: 'grid-group-head' }, group.label));
+      for (const node of group.items) {
+        grid.append(isVideo(node) ? videoTile(node, group.items) : thumbTile(node, group.items));
+      }
     }
-    for (const node of media) {
-      grid.append(isVideo(node) ? videoTile(node, media) : thumbTile(node, media));
-    }
-    if (folders.length === 0 && media.length === 0) {
+    if (media.length === 0) {
       grid.append(h('div', { class: 'empty-state' }, icon('photo'),
         h('strong', null, 'Nothing here yet'),
         h('span', { class: 'drop-hint' }, 'Add photos or videos with the button above.')));
     }
     return grid;
-  };
-
-  const folderTile = (folder: NodeInfo) => {
-    const tile = h('button', { class: 'photo-folder', title: folder.name },
-      icon('folder'),
-      h('span', null, folder.name));
-    tile.addEventListener('click', () => {
-      path.push({ id: folder.id, name: folder.name });
-      void refresh();
-    });
-    return tile;
   };
 
   const thumbTile = (photo: NodeInfo, siblings: NodeInfo[]) => {
@@ -185,6 +269,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
         class: 'crumb',
         onClick: () => {
           path = [];
+          tree.setSelected(null);
           void refresh();
         },
       }, 'All media'));
@@ -194,6 +279,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
         class: 'crumb',
         onClick: () => {
           path = path.slice(0, i + 1);
+          tree.setSelected(step.id);
           void refresh();
         },
       }, step.name));
@@ -220,12 +306,26 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
       });
     });
 
+    const sortSelect = h('select', { class: 'sort-select', title: 'Sort photos' },
+      h('option', { value: 'name' }, 'Name'),
+      h('option', { value: 'date-desc' }, 'Newest first'),
+      h('option', { value: 'date-asc' }, 'Oldest first'),
+      h('option', { value: 'device' }, 'Device'),
+      h('option', { value: 'location' }, 'Location'),
+    ) as HTMLSelectElement;
+    sortSelect.value = sortMode;
+    sortSelect.addEventListener('change', () => {
+      sortMode = sortSelect.value as SortMode;
+      void refresh();
+    });
+
     const newFolder = h('button', { class: 'btn soft' }, icon('folder'), 'New folder');
     newFolder.addEventListener('click', async () => {
       const name = await promptDialog('New folder', 'Folder name');
       if (!name) return;
       try {
         await api.mkdir(spaceId, path.length > 0 ? path[path.length - 1].id : null, name);
+        await tree.refresh();
         await refresh();
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -252,6 +352,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
           toast(`Folder “${current.name}” deleted`, 'success');
           path.pop();
           await refresh();
+          void tree.reveal(path.length > 0 ? path[path.length - 1].id : null);
         } catch (err) {
           toast((err as Error).message, 'error');
         }
@@ -263,10 +364,14 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
         h('div', { class: 'crumbs' }, crumbs),
         h('div', { class: 'browser-actions' }, newFolder, upload),
         deleteFolderBtn),
-      grid);
+      h('div', { class: 'sort-row' }, sortSelect),
+      h('div', { class: 'browser-split' },
+        tree.el,
+        h('div', { class: 'browser-main' }, grid)));
   }
 
   await refresh();
   clear(main);
   main.append(body);
+  void tree.reveal(null);
 }

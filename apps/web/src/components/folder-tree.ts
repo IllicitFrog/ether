@@ -1,0 +1,142 @@
+// Shared folder sidebar for the files and gallery views: folders live in
+// their own area as an expanding tree next to the content grid. Children are
+// lazy-loaded per folder; expansion state survives route re-renders (which
+// rebuild the whole view) through a per-space module cache.
+
+import { api, ApiError, type NodeInfo } from '../api';
+import { h } from '../dom';
+import { icon, type IconName } from '../icons';
+
+export interface FolderTree {
+  el: HTMLElement;
+  refresh(): Promise<void>;
+  reveal(id: string | null): Promise<void>;
+  setSelected(id: string | null): void;
+}
+
+const expandedBySpace = new Map<string, Set<string>>();
+
+export function makeFolderTree(
+  spaceId: string,
+  rootLabel: string,
+  rootIcon: IconName,
+  selectedId: string | null,
+  onSelect: (id: string | null) => void,
+): FolderTree {
+  const expanded = expandedBySpace.get(spaceId) ?? new Set<string>();
+  expandedBySpace.set(spaceId, expanded);
+  // Parent id ('' = space root) -> child folders, loaded on demand.
+  const dirs = new Map<string, NodeInfo[]>();
+  let selected = selectedId;
+
+  const el = h('aside', { class: 'folder-tree' });
+
+  const loadChildren = async (parent: string): Promise<void> => {
+    try {
+      const children = await api.listChildren(spaceId, parent === '' ? null : parent);
+      dirs.set(parent, children.filter((n) => n.is_dir)
+        .sort((a, b) => a.name.localeCompare(b.name)));
+      render(); // late arrivals from row-click lazy loads must replace the "…"
+    } catch (err) {
+      // A trashed folder 404s: forget the level so it disappears from the tree.
+      if (err instanceof ApiError && err.status === 404) {
+        dirs.delete(parent);
+        expanded.delete(parent);
+        render();
+      }
+    }
+  };
+
+  // A folder counts as childless only once its level has actually loaded;
+  // an unloaded cache miss must still offer the expand toggle.
+  const isLeaf = (id: string): boolean =>
+    dirs.has(id) && (dirs.get(id)?.length ?? 1) === 0;
+
+  const caret = (id: string) =>
+    h('button', {
+      class: `tree-caret${expanded.has(id) ? ' open' : ''}${isLeaf(id) ? ' leaf' : ''}`,
+      title: expanded.has(id) ? 'Collapse' : 'Expand',
+      onClick: async (event: Event) => {
+        event.stopPropagation();
+        if (expanded.has(id)) expanded.delete(id);
+        else {
+          expanded.add(id);
+          if (!dirs.has(id)) await loadChildren(id);
+        }
+        render();
+      },
+    }, icon('chevron'));
+
+  const folderRow = (folder: NodeInfo, depth: number) =>
+    h('button', {
+      class: `tree-row${selected === folder.id ? ' active' : ''}`,
+      style: `--depth:${depth}`,
+      title: folder.name,
+      onClick: () => {
+        selected = folder.id;
+        if (!expanded.has(folder.id)) {
+          expanded.add(folder.id);
+          if (!dirs.has(folder.id)) void loadChildren(folder.id);
+        }
+        onSelect(folder.id);
+        render();
+      },
+    }, caret(folder.id), icon('folder'), h('span', { class: 'tree-name' }, folder.name));
+
+  const rowsFor = (parent: string, depth: number): HTMLElement[] => {
+    const out: HTMLElement[] = [];
+    for (const folder of dirs.get(parent) ?? []) {
+      out.push(folderRow(folder, depth));
+      if (!expanded.has(folder.id)) continue;
+      // Not yet loaded: placeholder keeps the tree from jumping on arrival.
+      out.push(...(dirs.has(folder.id) ? rowsFor(folder.id, depth + 1)
+        : [h('div', { class: 'tree-loading', style: `--depth:${depth + 1}` }, '…')]));
+    }
+    return out;
+  };
+
+  const render = () => {
+    el.replaceChildren(
+      h('div', { class: 'tree-head' }, 'Folders'),
+      h('button', {
+        class: `tree-row${selected === null ? ' active' : ''}`,
+        style: '--depth:0',
+        onClick: () => {
+          selected = null;
+          onSelect(null);
+          render();
+        },
+      }, h('span', { class: 'tree-caret leaf' }), icon(rootIcon),
+        h('span', { class: 'tree-name' }, rootLabel)),
+      ...rowsFor('', 1),
+    );
+  };
+
+  const refresh = async (): Promise<void> => {
+    await Promise.all([
+      loadChildren(''),
+      ...[...expanded].map((id) => loadChildren(id)),
+    ]);
+    render();
+  };
+
+  // Select a folder (or the root) and expand its ancestors so it is visible.
+  const reveal = async (id: string | null): Promise<void> => {
+    selected = id;
+    if (id) {
+      try {
+        for (const node of await api.pathTo(id)) expanded.add(node.id);
+      } catch { /* deleted mid-navigation; still select what we can */ }
+    }
+    await refresh();
+  };
+
+  // Move the highlight without touching expansion (crumb navigation).
+  const setSelected = (id: string | null): void => {
+    selected = id;
+    render();
+  };
+
+  render();
+  return { el, refresh, reveal, setSelected };
+}

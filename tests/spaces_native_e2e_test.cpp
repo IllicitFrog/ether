@@ -747,6 +747,32 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(children.result_int() == 200);
         CHECK(json::parse(children.body()).as_array().size() == 3);
 
+        // include=media batches EXIF onto the listing for sort/group UIs.
+        const auto with_media =
+            send(s.port, http::verb::get,
+                 "/api/v1/spaces/" + sid + "/nodes?parent_id=root&include=media", token);
+        REQUIRE(with_media.result_int() == 200);
+        const auto listed = json::parse(with_media.body()).as_array();
+        REQUIRE(listed.size() == 3);
+        for (const auto& item : listed) {
+            const auto& entry = item.as_object();
+            if (entry.at("name").as_string() == "gradient.jpg") {
+                const auto& media = entry.at("media").as_object();
+                CHECK(media.at("width").as_int64() == 64);
+                CHECK(media.at("height").as_int64() == 64);
+                CHECK(media.at("taken_at").is_string());
+                CHECK((media.at("lat").is_double() || media.at("lat").is_null()));
+            } else if (entry.at("name").as_string() == "meta.jpg") {
+                const auto& media = entry.at("media").as_object();
+                CHECK(media.at("taken_at").as_string() == "2026:12:08 09:30:00");
+                CHECK(media.at("make").as_string() == "Testcam");
+                CHECK(media.at("model").as_string() == "X-100");
+            } else {
+                // Folders never carry photo metadata.
+                CHECK_FALSE(entry.if_contains("media") != nullptr);
+            }
+        }
+
         // Regression: request bodies past Beast's 1 MiB default request limit
         // must be accepted (the server configures a larger body_limit).
         std::vector<std::byte> big(1536 * 1024);

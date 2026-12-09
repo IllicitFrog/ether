@@ -2021,6 +2021,44 @@ net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
     co_return meta;
 }
 
+net::awaitable<std::map<std::string, stored_photo_meta>>
+read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<node_info>& nodes) {
+    std::map<std::string, stored_photo_meta> out;
+    if (nodes.empty()) {
+        co_return out;
+    }
+    std::string ids = "{";
+    for (const auto& node : nodes) {
+        if (ids.size() > 1) {
+            ids += ',';
+        }
+        ids += node.id;
+    }
+    ids += '}';
+    const std::vector<std::optional<std::string>> params{std::string{sid}, ids};
+    auto rows = co_await pool.query(
+        "SELECT node_id::text, taken_at, lat::text, lon::text, make, model, width::text, "
+        "height::text FROM photo_meta WHERE space_id = $1::uuid AND node_id = ANY($2::uuid[])",
+        params);
+    for (const auto& row : rows.rows) {
+        const auto& c = row.cells;
+        stored_photo_meta meta;
+        meta.taken_at = c[1].value_or("");
+        if (c[2].has_value()) {
+            meta.lat = std::stod(*c[2]);
+        }
+        if (c[3].has_value()) {
+            meta.lon = std::stod(*c[3]);
+        }
+        meta.make = c[4].value_or("");
+        meta.model = c[5].value_or("");
+        meta.width = std::stoi(c[6].value_or("0"));
+        meta.height = std::stoi(c[7].value_or("0"));
+        out.emplace(c[0].value_or(""), std::move(meta));
+    }
+    co_return out;
+}
+
 net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std::string_view sid,
                                        const image::photo_meta meta) {
     // Nullable numerics go through one guarded conversion: dereferencing a

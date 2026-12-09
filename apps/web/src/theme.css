@@ -1122,54 +1122,6 @@ button {
   display: block;
 }
 
-.photo-folder {
-  aspect-ratio: 1;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  border: 1px dashed #e0cfc0;
-  border-radius: 12px;
-  background: #fffbf7;
-  color: inherit;
-  cursor: pointer;
-  font-size: 13px;
-}
-
-.tile-del {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid rgba(43, 31, 26, 0.12);
-  border-radius: 999px;
-  background: #fffbf7;
-  color: #7a6b63;
-  cursor: pointer;
-  opacity: 0.85;
-}
-
-.tile-del:hover {
-  background: #fde3e3;
-  border-color: #e7a9a9;
-  color: #991b1b;
-  opacity: 1;
-}
-
-.photo-folder span {
-  max-width: 90%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .photo-crumbs {
   display: flex;
   align-items: center;
@@ -1717,6 +1669,181 @@ button {
 
 .browser-delete {
   margin-left: auto;
+}
+
+/* ---- folder tree sidebar (files + gallery) ---- */
+
+.sort-select {
+  border: 1px solid var(--c-line);
+  border-radius: 9px;
+  padding: 8px 30px 8px 11px;
+  font: inherit;
+  font-size: 13.5px;
+  background: #fffdfb url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23b9a898' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 9px center / 13px 13px;
+  color: var(--c-ink);
+  outline: none;
+  appearance: none;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.sort-select:hover {
+  border-color: #d9c6b5;
+}
+
+.sort-select:focus {
+  border-color: var(--c-orange);
+  box-shadow: 0 0 0 3px rgb(255 131 64 / 0.18);
+}
+
+.grid-group-head {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--c-ink-soft);
+  padding: 6px 2px;
+  margin-top: 10px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.grid-group-head:first-child {
+  margin-top: 0;
+}
+
+.photos .browser-head {
+  margin-bottom: 8px;
+}
+
+/* Sort dropdown: own row under the action buttons, right-aligned. */
+.sort-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 14px;
+}
+
+.browser-split {
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+}
+
+.browser-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.folder-tree {
+  width: 248px;
+  flex-shrink: 0;
+  padding: 10px 8px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  position: sticky;
+  top: 40px;
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+}
+
+.tree-head {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--c-ink-soft);
+  padding: 4px 10px 8px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 8px;
+  padding-left: calc(10px + var(--depth, 0) * 16px);
+  border: 0;
+  background: none;
+  border-radius: 8px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+}
+
+.tree-row:hover {
+  background: var(--c-peach);
+}
+
+.tree-row.active {
+  background: var(--c-peach);
+  font-weight: 600;
+}
+
+.tree-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+}
+
+.tree-caret:hover {
+  color: var(--c-ink);
+}
+
+.tree-caret svg {
+  transition: transform 0.15s ease;
+}
+
+.tree-caret.open svg {
+  transform: rotate(90deg);
+}
+
+/* Folders proven childless (or the root spacer): no toggle to click. */
+.tree-caret.leaf {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.tree-row svg {
+  flex-shrink: 0;
+}
+
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-loading {
+  padding: 4px 8px;
+  padding-left: calc(10px + var(--depth, 1) * 16px + 25px);
+  color: var(--c-ink-soft);
+  font-size: 13px;
+}
+
+@media (max-width: 920px) {
+  .browser-split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .folder-tree {
+    width: auto;
+    max-height: 32vh;
+    position: static;
+  }
 }
 
 .sharing-page {

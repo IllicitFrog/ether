@@ -95,6 +95,18 @@ export interface NodeInfo {
   trashed: boolean;
   parent_id: string | null;
   current_version_id: string | null;
+  // EXIF joined onto listings requested with include=media (photos only).
+  media?: NodeMedia | null;
+}
+
+export interface NodeMedia {
+  taken_at: string;
+  lat: number | null;
+  lon: number | null;
+  make: string;
+  model: string;
+  width: number;
+  height: number;
 }
 
 export interface SpaceInfo {
@@ -254,6 +266,20 @@ export interface ShareInfo {
   link_token?: string;
 }
 
+function nodeMedia(value: unknown): NodeMedia | null {
+  if (value == null) return null;
+  const o = asObj(value);
+  return {
+    taken_at: String(o.taken_at ?? ''),
+    lat: typeof o.lat === 'number' ? o.lat : null,
+    lon: typeof o.lon === 'number' ? o.lon : null,
+    make: String(o.make ?? ''),
+    model: String(o.model ?? ''),
+    width: Number(o.width ?? 0),
+    height: Number(o.height ?? 0),
+  };
+}
+
 function node(value: unknown): NodeInfo {
   const o = asObj(value);
   return {
@@ -266,6 +292,7 @@ function node(value: unknown): NodeInfo {
     parent_id: o.parent_id == null ? null : String(o.parent_id),
     current_version_id:
       o.current_version_id == null ? null : String(o.current_version_id),
+    media: nodeMedia(o.media),
   };
 }
 
@@ -287,6 +314,7 @@ export interface SharedEntry {
   group_name: string | null;
   space_id: string;
   space_name: string;
+  space_kind: string;
   node_id: string | null;
   node_name: string;
   is_dir: boolean;
@@ -321,6 +349,7 @@ function sharedEntry(value: unknown): SharedEntry {
     group_name: o.group_name == null || o.group_name === '' ? null : String(o.group_name),
     space_id: String(o.space_id ?? ''),
     space_name: String(o.space_name ?? ''),
+    space_kind: String(o.space_kind ?? 'files'),
     node_id: o.node_id == null || o.node_id === '' ? null : String(o.node_id),
     node_name: String(o.node_name ?? ''),
     is_dir: o.is_dir === true,
@@ -800,10 +829,12 @@ export const api = {
     spaceId: string,
     parentId: string | null,
     trashed = false,
+    includeMedia = false,
   ): Promise<NodeInfo[]> {
     const params = new URLSearchParams();
     params.set('parent_id', parentId ?? 'root');
     if (trashed) params.set('trashed', '1');
+    if (includeMedia) params.set('include', 'media');
     return nodeList(
       await req('GET', `/api/v1/spaces/${spaceId}/nodes?${params.toString()}`),
     );

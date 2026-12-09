@@ -20,6 +20,8 @@ const ICONS = {
   check: `<svg viewBox="0 0 24 24" ${stroke}><path d="M20 6 9 17l-5-5"/></svg>`,
   photo: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 15-4.6-4.6a2 2 0 0 0-2.8 0L5 19"/></svg>`,
   board: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10"/><path d="M7 13h6"/></svg>`,
+  calendar: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/></svg>`,
+  recipe: `<svg viewBox="0 0 24 24" ${stroke}><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>`,
   video: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>`,
   bold: `<svg viewBox="0 0 24 24" ${stroke}><path d="M7 4h6a3.5 3.5 0 0 1 0 7H7z"/><path d="M7 11h7a3.5 3.5 0 0 1 0 7H7z"/></svg>`,
   italic: `<svg viewBox="0 0 24 24" ${stroke}><line x1="19" y1="4" x2="10" y2="4"/><line x1="14" y1="20" x2="5" y2="20"/><line x1="15" y1="4" x2="9" y2="20"/></svg>`,
@@ -45,4 +47,15 @@ export function icon(name: IconName, cls = 'icon'): HTMLElement {
   span.className = cls;
   span.innerHTML = ICONS[name];
   return span;
+}
+
+// Every space kind gets its own sidebar icon.
+export function spaceKindIcon(kind: string): IconName {
+  switch (kind) {
+    case 'gallery': return 'photo';
+    case 'board': return 'board';
+    case 'calendar': return 'calendar';
+    case 'recipe': return 'recipe';
+    default: return 'folder';
+  }
 }

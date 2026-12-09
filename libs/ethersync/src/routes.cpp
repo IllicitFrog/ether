@@ -316,10 +316,31 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                        }
                    }
                    const bool trashed = query_param(req, "trashed").value_or("0") == "1";
+                   // include=media joins EXIF onto every listed photo so the
+                   // gallery can sort/group without per-node metadata calls.
+                   const bool include_media = query_param(req, "include").value_or("") == "media";
+                   const auto nodes =
+                       co_await list_children(pool, actor, p.at("sid"), parent, trashed);
+                   std::map<std::string, stored_photo_meta> media;
+                   if (include_media) {
+                       media = co_await read_photo_meta_batch(pool, p.at("sid"), nodes);
+                   }
                    json::array children;
-                   for (const auto& node :
-                        co_await list_children(pool, actor, p.at("sid"), parent, trashed)) {
-                       children.push_back(node_json(node));
+                   for (const auto& node : nodes) {
+                       json::value item = node_json(node);
+                       if (const auto meta = media.find(node.id); meta != media.end()) {
+                           json::object m{{"taken_at", meta->second.taken_at},
+                                          {"make", meta->second.make},
+                                          {"model", meta->second.model},
+                                          {"width", meta->second.width},
+                                          {"height", meta->second.height}};
+                           m["lat"] = meta->second.lat.has_value() ? json::value{*meta->second.lat}
+                                                                   : json::value{};
+                           m["lon"] = meta->second.lon.has_value() ? json::value{*meta->second.lon}
+                                                                   : json::value{};
+                           item.as_object()["media"] = std::move(m);
+                       }
+                       children.push_back(std::move(item));
                    }
                    co_return http::make_json(http::status::ok, children);
                });
