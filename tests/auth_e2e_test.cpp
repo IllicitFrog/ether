@@ -150,12 +150,13 @@ struct server_stack {
     std::unique_ptr<ether::http::server> ops_server;
     std::thread runner;
 
-    explicit server_stack(db::pool& pool) {
+    explicit server_stack(db::pool& pool, etherd::auth_limits limits = {.login_per_min = 3,
+                                                                        .register_per_min = 3}) {
         tls.use_certificate(net::const_buffer{kCert.data(), kCert.size()}, ssl::context::pem);
         tls.use_private_key(net::const_buffer{kKey.data(), kKey.size()}, ssl::context::pem);
 
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
-                                {.login_per_min = 3, .register_per_min = 3});
+                                limits);
         etherd::wire_ops_routes(ops, pool, metrics);
 
         api_server = std::make_unique<ether::http::server>(
@@ -189,7 +190,7 @@ struct server_stack {
 TEST_CASE("auth end-to-end over TLS") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+    ether::test::run(pool.exec("TRUNCATE users, sessions, login_throttles CASCADE"));
 
     server_stack stack{pool};
     const std::string api_host = "127.0.0.1";
@@ -333,6 +334,63 @@ TEST_CASE("auth end-to-end over TLS") {
                     api_host, stack.api_port(),
                     make_request(http::verb::post, "/api/v1/auth/login", json::serialize(other)))
                     .result_int() == 200);
+    }
+
+    SECTION("three failed logins lock the account for a cooldown") {
+        // Generous in-memory budget so the DB-backed lockout is what answers.
+        server_stack generous{pool, {.login_per_min = 100, .register_per_min = 100}};
+        const std::string port = generous.api_port();
+        const json::object credentials{{"email", "lockme@example.com"},
+                                       {"password", "correct horse battery"}};
+        REQUIRE(tls_request(api_host, port,
+                            make_request(http::verb::post, "/api/v1/auth/register",
+                                         json::serialize(credentials)))
+                    .result_int() == 201);
+        const auto attempt = [&](const std::string& password) {
+            return tls_request(
+                api_host, port,
+                make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"email", "lockme@example.com"},
+                                                          {"password", password}})));
+        };
+
+        // Two failures are tolerated; a success clears the counter.
+        expect_problem(attempt("wrong pass one"), 401);
+        expect_problem(attempt("wrong pass two"), 401);
+        REQUIRE(attempt("correct horse battery").result_int() == 200);
+        // Three consecutive failures lock …
+        expect_problem(attempt("wrong pass three"), 401);
+        expect_problem(attempt("wrong pass four"), 401);
+        expect_problem(attempt("wrong pass five"), 401);
+        // … even for the correct password, during the cooldown.
+        expect_problem(attempt("correct horse battery"), 429);
+
+        // Locks are per email.
+        const json::object other{{"email", "unlocked@example.com"}, {"password", "other pass 12"}};
+        REQUIRE(tls_request(
+                    api_host, port,
+                    make_request(http::verb::post, "/api/v1/auth/register", json::serialize(other)))
+                    .result_int() == 201);
+        REQUIRE(tls_request(
+                    api_host, port,
+                    make_request(http::verb::post, "/api/v1/auth/login", json::serialize(other)))
+                    .result_int() == 200);
+
+        // After the cooldown the account logs in again (expiry simulated).
+        ether::test::run(
+            pool.exec("UPDATE login_throttles SET locked_until = now() - interval '1 second' "
+                      "WHERE email = 'lockme@example.com'"));
+        REQUIRE(attempt("correct horse battery").result_int() == 200);
+
+        // The lock lives in the DB: a fresh process still enforces it.
+        expect_problem(attempt("wrong pass six"), 401);
+        expect_problem(attempt("wrong pass seven"), 401);
+        expect_problem(attempt("wrong pass eight"), 401);
+        server_stack restarted{pool, {.login_per_min = 100, .register_per_min = 100}};
+        expect_problem(tls_request(api_host, restarted.api_port(),
+                                   make_request(http::verb::post, "/api/v1/auth/login",
+                                                json::serialize(credentials))),
+                       429);
     }
 
     SECTION("the API listener serves no ops endpoints") {

@@ -125,10 +125,31 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "login throttled; retry in a minute");
             }
+            // Lockout: 3 consecutive failures lock the email for 3 minutes.
+            // The counter resets when the lock is set, so after it expires a
+            // fresh run of 3 failures is needed to relock.
+            auto lock = co_await pool.query(
+                "SELECT (locked_until > now())::int::text FROM login_throttles WHERE email = $1",
+                {email});
+            if (!lock.rows.empty() && lock.rows[0].cells[0].has_value() &&
+                *lock.rows[0].cells[0] == "1") {
+                co_return http::make_problem(http::status::too_many_requests, "Account locked",
+                                             "too many failed logins; retry in a few minutes");
+            }
             const auto record = co_await auth::find_user_by_email(pool, email);
             const std::string& hash = record.has_value() ? record->pass_hash : dummy_hash();
             const bool verified = auth::verify_password(password, hash);
             if (!record.has_value() || !verified) {
+                co_await pool.query(
+                    "INSERT INTO login_throttles (email, failed) VALUES ($1, 1) "
+                    "ON CONFLICT (email) DO UPDATE SET "
+                    "failed = CASE WHEN login_throttles.failed + 1 >= 3 THEN 0 "
+                    "             ELSE login_throttles.failed + 1 END, "
+                    "locked_until = CASE WHEN login_throttles.failed + 1 >= 3 "
+                    "                        THEN now() + interval '3 minutes' "
+                    "                        ELSE login_throttles.locked_until END, "
+                    "updated_at = now()",
+                    {email});
                 co_return http::make_problem(http::status::unauthorized, "Invalid credentials");
             }
             if (!record->approved) {
@@ -136,6 +157,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                     http::status::forbidden, "Account pending approval",
                     "Your account is waiting for an administrator to approve it.");
             }
+            co_await pool.query("DELETE FROM login_throttles WHERE email = $1", {email});
             const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
             co_return http::make_json(
                 http::status::ok, json::object{{"token", token}, {"user", user_json(record->u)}});
