@@ -533,6 +533,9 @@ export const api = {
   async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
     return space(await req('POST', '/api/v1/spaces', { name, kind }));
   },
+  async reorderSpaces(ids: string[]): Promise<SpaceInfo[]> {
+    return asArr(await req('PUT', '/api/v1/spaces/order', { ids })).map(space);
+  },
   async deleteSpace(id: string, purge = false): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${id}${purge ? '?purge=1' : ''}`);
   },

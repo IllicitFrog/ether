@@ -84,6 +84,9 @@ struct journal_entry {
 net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
                                         std::string_view name, std::string_view kind = "files");
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor);
+// Rewrites the caller's space order wholesale; ids must list every live space.
+net::awaitable<void> reorder_spaces(db::pool& pool, const auth::user& actor,
+                                    const std::vector<std::string>& ids);
 net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
                                         std::string_view sid, std::string_view name);
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor, std::string_view sid);

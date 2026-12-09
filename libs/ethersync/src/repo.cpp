@@ -130,7 +130,9 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         auto rows = co_await tx.query(
-            "INSERT INTO spaces (owner_id, name, kind) VALUES ($1::uuid, $2, $3) "
+            "INSERT INTO spaces (owner_id, name, kind, position) "
+            "VALUES ($1::uuid, $2, $3, "
+            "(SELECT COALESCE(MAX(position) + 1, 0) FROM spaces WHERE owner_id = $1::uuid)) "
             "RETURNING id::text, name, retention_versions::text, '0'::text, created_at::text, kind",
             {actor.id, std::string{name}, std::string{kind}});
         created = parse_space(rows.rows[0]);
@@ -144,13 +146,47 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
         "SELECT s.id::text, s.name, s.retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
         "s.created_at::text, s.kind FROM spaces s "
-        "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL ORDER BY s.created_at",
+        "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
+        "ORDER BY s.position, s.created_at",
         {actor.id});
     std::vector<space_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(parse_space(row));
     }
     co_return out;
+}
+
+net::awaitable<void> reorder_spaces(db::pool& pool, const auth::user& actor,
+                                    const std::vector<std::string>& ids) {
+    // The list must name every live space of the caller exactly once: the new
+    // order is written wholesale, so a partial list would orphan the rest.
+    auto owned = co_await pool.query(
+        "SELECT count(*) FROM spaces WHERE owner_id = $1::uuid AND deleted_at IS NULL", {actor.id});
+    const std::int64_t live = std::stoll(*owned.rows[0].cells[0]);
+    if (static_cast<std::int64_t>(ids.size()) != live || live == 0) {
+        throw http::http_error{http::status::bad_request, "Invalid space order",
+                               "the list must contain every one of your spaces exactly once"};
+    }
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        std::set<std::string> seen;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (!seen.insert(ids[i]).second) {
+                throw http::http_error{http::status::bad_request, "Invalid space order",
+                                       "duplicate space in the list"};
+            }
+            auto res = co_await tx.query(
+                "UPDATE spaces SET position = $1 WHERE id = $2::uuid AND owner_id = $3::uuid "
+                "AND deleted_at IS NULL",
+                params_of(std::to_string(i), ids[i], actor.id));
+            if (res.affected != 1) {
+                throw http::http_error{
+                    http::status::bad_request, "Invalid space order",
+                    "the list must contain every one of your spaces exactly once"};
+            }
+        }
+        co_return;
+    });
+    co_return;
 }
 
 // ---- soft-deleted spaces & instance settings ----------------------------------

@@ -240,6 +240,33 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return http::make_json(http::status::ok, out);
                });
 
+    // Wholesale space reorder: body is {"ids": [...]} naming every live space.
+    routes.add(http::verb::put, "/api/v1/spaces/order",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto* ids = body.if_contains("ids");
+                   if (ids == nullptr || !ids->is_array()) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "expected ids: [space ids in order]");
+                   }
+                   std::vector<std::string> order;
+                   for (const auto& id : ids->as_array()) {
+                       if (!id.is_string()) {
+                           co_return http::make_problem(http::status::bad_request,
+                                                        "Invalid request",
+                                                        "expected ids: [space ids in order]");
+                       }
+                       order.push_back(std::string{id.as_string()});
+                   }
+                   co_await reorder_spaces(pool, actor, order);
+                   json::array out;
+                   for (const auto& space : co_await list_spaces(pool, actor)) {
+                       out.push_back(space_json(space));
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
     routes.add(
         http::verb::delete_, "/api/v1/spaces/{sid}",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {

@@ -403,4 +403,54 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
         CHECK(after.body().find("uni-b") == std::string::npos);
         CHECK(after.body().find("uni-a") != std::string::npos);
     }
+
+    SECTION("space reordering persists and validates") {
+        auto space_ids = [&] {
+            const auto res = send(s.port, http::verb::get, "/api/v1/spaces", token);
+            REQUIRE(res.result_int() == 200);
+            std::vector<std::string> ids;
+            for (const auto& sp : json::parse(res.body()).as_array()) {
+                ids.push_back(std::string{sp.as_object().at("id").as_string()});
+            }
+            return ids;
+        };
+        const auto put = [&](const std::vector<std::string>& ids) {
+            json::array arr;
+            for (const auto& id : ids) {
+                arr.push_back(json::string{id});
+            }
+            return send(s.port, http::verb::put, "/api/v1/spaces/order", token,
+                        json::serialize(json::object{{"ids", arr}}));
+        };
+
+        // Each section starts from the truncated fixture: make some spaces.
+        for (const char* name : {"One", "Two", "Three"}) {
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                         json::serialize(json::object{{"name", name}}))
+                        .result_int() == 201);
+        }
+
+        // Reverse the whole list; the listing follows the new order.
+        const std::vector<std::string> before = space_ids();
+        REQUIRE(before.size() == 3);
+        const std::vector<std::string> reversed(before.rbegin(), before.rend());
+        REQUIRE(put(reversed).result_int() == 200);
+        CHECK(space_ids() == reversed);
+
+        // A newly created space appends at the end.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                     json::serialize(json::object{{"name", "Zzz tail"}}))
+                    .result_int() == 201);
+        const std::vector<std::string> after = space_ids();
+        REQUIRE(after.size() == reversed.size() + 1);
+        CHECK(std::find(before.begin(), before.end(), after.back()) == before.end());
+
+        // Validation: duplicates and partial lists are rejected, order unchanged.
+        std::vector<std::string> dup = reversed;
+        dup.push_back(dup.front());
+        CHECK(put(dup).result_int() == 400);
+        std::vector<std::string> partial = reversed;
+        CHECK(put(partial).result_int() == 400);
+        CHECK(space_ids() == after);
+    }
 }

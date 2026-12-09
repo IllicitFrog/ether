@@ -60,7 +60,34 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     if (spaces.length === 0) {
       bodyBox.append(h('p', { class: 'p-muted' }, 'No spaces yet.'));
     }
-    for (const s of spaces) {
+    // Reordering swaps two positions and PUTs the full order; the sidebar
+    // follows via spaces-changed.
+    const move = async (index: number, delta: -1 | 1): Promise<void> => {
+      const target = index + delta;
+      if (target < 0 || target >= spaces.length) return;
+      const ids = spaces.map((sp) => sp.id);
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      try {
+        await api.reorderSpaces(ids);
+        emit('spaces-changed');
+        await render();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    };
+    spaces.forEach((s, index) => {
+      const up = h('button', {
+        class: 'icon-btn',
+        title: 'Move up',
+        disabled: index === 0 ? 'disabled' : undefined,
+        onClick: () => void move(index, -1),
+      }, icon('chevronUp'));
+      const down = h('button', {
+        class: 'icon-btn',
+        title: 'Move down',
+        disabled: index === spaces.length - 1 ? 'disabled' : undefined,
+        onClick: () => void move(index, 1),
+      }, icon('chevronDown'));
       const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
       del.addEventListener('click', async () => {
         if (!confirm(`Delete space “${s.name}”? You can restore it during the grace period.`)) return;
@@ -76,9 +103,9 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
       const row = h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon(spaceKindIcon(s.kind)), h('span', null, s.name),
           h('code', { class: 'p-muted' }, s.kind)),
-        del);
+        h('div', { class: 'settings-row-actions' }, up, down, del));
       bodyBox.append(row);
-    }
+    });
     card.append(bodyBox);
     return card;
   };
