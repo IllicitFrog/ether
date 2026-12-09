@@ -3,8 +3,9 @@
 
 import { api, type BlockEntry, type SpaceInfo } from '../api';
 import { clear, h } from '../dom';
-import { icon } from '../icons';
+import { icon, spaceKindIcon } from '../icons';
 import { emit } from '../state';
+import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
 export async function settingsView(main: HTMLElement, me: { id: string; email: string; role: string }): Promise<void> {
@@ -60,12 +61,8 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
       bodyBox.append(h('p', { class: 'p-muted' }, 'No spaces yet.'));
     }
     for (const s of spaces) {
-      const row = h('div', { class: 'settings-row' },
-        h('span', { class: 'settings-row-name' }, icon('ether'), h('span', null, s.name),
-          h('code', { class: 'p-muted' }, s.kind)),
-        h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete'));
-      const btn = row.querySelector('button')!;
-      btn.addEventListener('click', async () => {
+      const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
+      del.addEventListener('click', async () => {
         if (!confirm(`Delete space “${s.name}”? You can restore it during the grace period.`)) return;
         try {
           await api.deleteSpace(s.id);
@@ -76,6 +73,10 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
           toast((err as Error).message, 'error');
         }
       });
+      const row = h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' }, icon(spaceKindIcon(s.kind)), h('span', null, s.name),
+          h('code', { class: 'p-muted' }, s.kind)),
+        del);
       bodyBox.append(row);
     }
     card.append(bodyBox);
@@ -90,11 +91,8 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
       bodyBox.append(h('p', { class: 'p-muted' }, 'Nothing deleted within the grace period.'));
     }
     for (const r of rows) {
-      const row = h('div', { class: 'settings-row settings-row-deleted' },
-        h('span', { class: 'settings-row-name' }, icon('restore'), h('span', null, r.name),
-          h('span', { class: 'p-badge' }, `${r.days_left} day${r.days_left === 1 ? '' : 's'} left`)),
-        h('button', { class: 'btn soft' }, icon('restore'), 'Restore'));
-      row.querySelector('button')!.addEventListener('click', async () => {
+      const restore = h('button', { class: 'btn soft' }, icon('restore'), 'Restore');
+      restore.addEventListener('click', async () => {
         try {
           await api.restoreSpace(r.id);
           toast(`Space “${r.name}” restored`, 'success');
@@ -104,6 +102,25 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
           toast((err as Error).message, 'error');
         }
       });
+      const purge = h('button', { class: 'btn danger' }, icon('trash'), 'Force delete');
+      purge.addEventListener('click', async () => {
+        const ok = await confirmDialog('Force delete',
+          `Delete “${r.name}” right now? The grace period is skipped and this cannot be undone.`,
+          'Force delete');
+        if (!ok) return;
+        try {
+          await api.deleteSpace(r.id, true);
+          toast(`Space “${r.name}” permanently deleted`, 'success');
+          emit('spaces-changed');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      const row = h('div', { class: 'settings-row settings-row-deleted' },
+        h('span', { class: 'settings-row-name' }, icon('restore'), h('span', null, r.name),
+          h('span', { class: 'p-badge' }, `${r.days_left} day${r.days_left === 1 ? '' : 's'} left`)),
+        h('div', { class: 'settings-row-actions' }, restore, purge));
       bodyBox.append(row);
     }
     card.append(bodyBox);

@@ -236,14 +236,20 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return http::make_json(http::status::ok, out);
                });
 
-    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   co_await soft_delete_space(pool, actor, p.at("sid"));
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
-               });
+    routes.add(
+        http::verb::delete_, "/api/v1/spaces/{sid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            // purge=1 skips the grace window and deletes for good.
+            if (query_param(req, "purge").value_or("0") == "1") {
+                co_await hard_delete_space(pool, storage, actor, p.at("sid"));
+            } else {
+                co_await soft_delete_space(pool, actor, p.at("sid"));
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
 
     routes.add(http::verb::post, "/api/v1/spaces/{sid}/restore",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -1866,15 +1872,27 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             if (uid == actor.id) {
                 co_return http::make_problem(http::status::bad_request, "Cannot delete yourself");
             }
-            auto cur =
-                co_await pool.query("SELECT email::text FROM users WHERE id = $1::uuid", {uid});
+            auto cur = co_await pool.query(
+                "SELECT email::text, (deleted_at IS NOT NULL)::int::text, approved::int::text "
+                "FROM users WHERE id = $1::uuid",
+                {uid});
             if (cur.rows.empty()) {
                 co_return http::make_problem(http::status::not_found, "User not found");
             }
             const std::string target_email = *cur.rows[0].cells[0];
             const int grace = (co_await read_settings(pool)).user_grace_days;
+            // purge=1 force-deletes, but only a user already inside the grace
+            // window — or a pending registration being declined outright (a
+            // zero grace setting still wipes plain deletes).
+            const bool force = query_param(req, "purge").value_or("0") == "1";
+            const bool pending = *cur.rows[0].cells[2] == "0";
+            if (force && grace != 0 && *cur.rows[0].cells[1] == "0" && !pending) {
+                co_return http::make_problem(http::status::conflict, "User is not deleted yet",
+                                             "delete the user first, then force delete");
+            }
+            const bool immediate = grace == 0 || force;
             co_await pool.query("DELETE FROM sessions WHERE user_id = $1::uuid", {uid});
-            if (grace == 0) {
+            if (immediate) {
                 co_await pool.query("DELETE FROM users WHERE id = $1::uuid", {uid});
                 co_await storage.gc();
             } else {
@@ -1882,8 +1900,9 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                     "deleted_at IS NULL",
                                     {uid});
             }
-            co_await record_audit(actor, "admin.user.delete", target_email,
-                                  json::object{{"grace_days", grace}});
+            co_await record_audit(
+                actor, "admin.user.delete", target_email,
+                json::object{{"grace_days", immediate ? 0 : grace}, {"immediate", immediate}});
             response res{http::status::no_content, 11};
             res.prepare_payload();
             co_return res;

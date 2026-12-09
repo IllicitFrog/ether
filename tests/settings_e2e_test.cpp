@@ -201,6 +201,29 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
         CHECK(send(s.port, http::verb::get, "/api/v1/deleted-spaces", token).body() == "[]");
     }
 
+    SECTION("purge=1 force-deletes only spaces inside the grace window") {
+        const auto created = send(s.port, http::verb::post, "/api/v1/spaces", token,
+                                  json::serialize(json::object{{"name", "Nowgone"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        // Force delete on a live space is refused: delete first.
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "?purge=1", token)
+                  .result_int() == 409);
+
+        // Soft delete, then force delete from the recovery list.
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid, token).result_int() ==
+                204);
+        CHECK(send(s.port, http::verb::get, "/api/v1/deleted-spaces", token).body() != "[]");
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "?purge=1", token)
+                    .result_int() == 204);
+        CHECK(send(s.port, http::verb::get, "/api/v1/spaces", token).body() == "[]");
+        CHECK(send(s.port, http::verb::get, "/api/v1/deleted-spaces", token).body() == "[]");
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/restore", token)
+                  .result_int() == 404);
+    }
+
     SECTION("admin grace setting drives purge") {
         const auto created = send(s.port, http::verb::post, "/api/v1/spaces", token,
                                   json::serialize(json::object{{"name", "Goner"}}));

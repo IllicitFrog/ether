@@ -228,6 +228,32 @@ net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
     co_return;
 }
 
+net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
+                                       const auth::user& actor, std::string_view sid) {
+    // Force delete only applies to spaces already inside the grace window:
+    // same ownership check as soft delete (role_on_space is none once
+    // deleted, so the owner_id match is the only workable one).
+    auto rows =
+        co_await pool.query("DELETE FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid "
+                            "AND deleted_at IS NOT NULL RETURNING 1",
+                            {std::string{sid}, actor.id});
+    if (rows.rows.empty()) {
+        auto still = co_await pool.query("SELECT (deleted_at IS NOT NULL)::int::text FROM spaces "
+                                         "WHERE id = $1::uuid AND owner_id = $2::uuid",
+                                         {std::string{sid}, actor.id});
+        if (still.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        if (*still.rows[0].cells[0] == "0") {
+            throw http::http_error{http::status::conflict, "Space is not deleted yet",
+                                   "delete it first, then force delete"};
+        }
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
+    co_await storage.gc();
+    co_return;
+}
+
 net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std::string_view sid) {
     const int grace = (co_await read_settings(pool)).space_grace_days;
     auto rows = co_await pool.query(

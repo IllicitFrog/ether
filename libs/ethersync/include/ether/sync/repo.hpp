@@ -112,6 +112,10 @@ net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mo
 // Owner-only soft delete: hides the space until restored or purged.
 net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
                                        std::string_view sid);
+// Owner-only force delete: permanently drops an already soft-deleted space
+// and its content, skipping the rest of the grace window.
+net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
+                                       const auth::user& actor, std::string_view sid);
 // Owner-only restore while inside the grace window.
 net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std::string_view sid);
 // The caller's deleted spaces still inside the grace window.

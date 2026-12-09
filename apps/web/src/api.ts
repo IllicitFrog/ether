@@ -525,8 +525,8 @@ export const api = {
   async createSpace(name: string, kind = 'files'): Promise<SpaceInfo> {
     return space(await req('POST', '/api/v1/spaces', { name, kind }));
   },
-  async deleteSpace(id: string): Promise<void> {
-    await req('DELETE', `/api/v1/spaces/${id}`);
+  async deleteSpace(id: string, purge = false): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${id}${purge ? '?purge=1' : ''}`);
   },
   async restoreSpace(id: string): Promise<void> {
     await req('POST', `/api/v1/spaces/${id}/restore`);

@@ -189,6 +189,20 @@ TEST_CASE("admin api manages users, gc and audit log") {
     const std::string new_token =
         std::string{json::parse(new_login.body()).as_object().at("token").as_string()};
 
+    // Declining a pending registration removes the account outright.
+    const auto declined = send(
+        s.port, http::verb::post, "/api/v1/auth/register", "",
+        json::serialize(json::object{{"email", "nope@example.com"}, {"password", "no pass 123"}}));
+    REQUIRE(declined.result_int() == 201);
+    const std::string nope_id =
+        std::string{json::parse(declined.body()).as_object().at("id").as_string()};
+    REQUIRE(
+        send(s.port, http::verb::delete_, "/api/v1/admin/users/" + nope_id + "?purge=1", boss_token)
+            .result_int() == 204);
+    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token)
+              .body()
+              .find("nope@example.com") == std::string::npos);
+
     // User directory lists active approved non-deleted users excluding self.
     const auto dir = send(s.port, http::verb::get, "/api/v1/users", boss_token);
     REQUIRE(dir.result_int() == 200);
@@ -217,6 +231,29 @@ TEST_CASE("admin api manages users, gc and audit log") {
                  json::serialize(
                      json::object{{"registration_mode", "public"}, {"user_grace_days", 30}}))
                 .result_int() == 200);
+
+    // purge=1 force-deletes a user already inside the grace window; a live
+    // user must be deleted first.
+    const auto rushed = send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                             json::serialize(json::object{{"email", "rushed@example.com"},
+                                                          {"password", "rush pass 123"}}));
+    REQUIRE(rushed.result_int() == 201);
+    const std::string rushed_id =
+        std::string{json::parse(rushed.body()).as_object().at("id").as_string()};
+    CHECK(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + rushed_id + "?purge=1",
+               boss_token)
+              .result_int() == 409);
+    REQUIRE(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + rushed_id, boss_token)
+                .result_int() == 204);
+    REQUIRE(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + rushed_id + "?purge=1",
+                 boss_token)
+                .result_int() == 204);
+    CHECK(send(s.port, http::verb::post, "/api/v1/admin/users/" + rushed_id + "/restore",
+               boss_token, "{}")
+              .result_int() == 404);
+    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token)
+              .body()
+              .find("rushed@example.com") == std::string::npos);
 
     // GC.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/gc", boss_token, "{}").result_int() ==

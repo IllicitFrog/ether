@@ -1088,6 +1088,13 @@ button {
   font-size: 14px;
 }
 
+.settings-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .settings-row-deleted {
   opacity: 0.85;
 }
