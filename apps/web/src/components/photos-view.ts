@@ -8,6 +8,7 @@ import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { makeFolderTree } from './folder-tree';
 import { confirmDialog, promptDialog } from './dialog';
+import { dropdown } from './dropdown';
 import { toast } from './toast';
 
 const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|webp)$/i;
@@ -306,17 +307,20 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
       });
     });
 
-    const sortSelect = h('select', { class: 'sort-select', title: 'Sort photos' },
-      h('option', { value: 'name' }, 'Name'),
-      h('option', { value: 'date-desc' }, 'Newest first'),
-      h('option', { value: 'date-asc' }, 'Oldest first'),
-      h('option', { value: 'device' }, 'Device'),
-      h('option', { value: 'location' }, 'Location'),
-    ) as HTMLSelectElement;
-    sortSelect.value = sortMode;
-    sortSelect.addEventListener('change', () => {
-      sortMode = sortSelect.value as SortMode;
-      void refresh();
+    const sortSelect = dropdown({
+      value: sortMode,
+      title: 'Sort photos',
+      items: [
+        { value: 'name', label: 'Name' },
+        { value: 'date-desc', label: 'Newest first' },
+        { value: 'date-asc', label: 'Oldest first' },
+        { value: 'device', label: 'Device' },
+        { value: 'location', label: 'Location' },
+      ],
+      onChange: (value) => {
+        sortMode = value as SortMode;
+        void refresh();
+      },
     });
 
     const newFolder = h('button', { class: 'btn soft' }, icon('folder'), 'New folder');

@@ -21,6 +21,7 @@ function canWriteIn(spaceId: string, chainIds: string[]): boolean {
 import { downloadNode, go } from './app-shell';
 import { makeFolderTree } from './folder-tree';
 import { confirmDialog, promptDialog } from './dialog';
+import { dropdown } from './dropdown';
 import { shareDialog } from './share-dialog';
 import { toast } from './toast';
 
@@ -287,16 +288,20 @@ export async function browserView(
   }
 
   // Sort dropdown on its own right-aligned row, mirroring the gallery.
-  const sortSelect = h('select', { class: 'sort-select', title: 'Sort files' },
-    h('option', { value: 'name' }, 'Name'),
-    h('option', { value: 'date-desc' }, 'Newest first'),
-    h('option', { value: 'date-asc' }, 'Oldest first'),
-    h('option', { value: 'size-desc' }, 'Largest first'),
-    h('option', { value: 'size-asc' }, 'Smallest first'),
-  ) as HTMLSelectElement;
-  sortSelect.addEventListener('change', () => {
-    sortMode = sortSelect.value as FileSort;
-    void refresh();
+  const sortSelect = dropdown({
+    value: sortMode,
+    title: 'Sort files',
+    items: [
+      { value: 'name', label: 'Name' },
+      { value: 'date-desc', label: 'Newest first' },
+      { value: 'date-asc', label: 'Oldest first' },
+      { value: 'size-desc', label: 'Largest first' },
+      { value: 'size-asc', label: 'Smallest first' },
+    ],
+    onChange: (value) => {
+      sortMode = value as FileSort;
+      void refresh();
+    },
   });
 
   let dragDepth = 0;

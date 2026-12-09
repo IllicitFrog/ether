@@ -1706,6 +1706,73 @@ button {
   box-shadow: 0 0 0 3px rgb(255 131 64 / 0.18);
 }
 
+/* Themed dropdown menu (replaces the native select popup). */
+.dropdown {
+  position: relative;
+}
+
+.dropdown-trigger {
+  text-align: left;
+  min-width: 150px;
+}
+
+.dropdown-menu {
+  display: none;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 5px);
+  z-index: 40;
+  min-width: 100%;
+  padding: 5px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: #fffdfb;
+  box-shadow: 0 10px 28px rgb(45 28 21 / 0.16);
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dropdown-menu.open {
+  display: flex;
+}
+
+.dropdown-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--c-ink);
+  text-align: left;
+  padding: 7px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.dropdown-item:hover {
+  background: color-mix(in srgb, var(--c-primary) 8%, transparent);
+}
+
+.dropdown-item.on {
+  background: color-mix(in srgb, var(--c-primary) 14%, transparent);
+  color: var(--c-primary-dark);
+  font-weight: 600;
+}
+
+.dropdown-item .icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.dropdown-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
 .grid-group-head {
   grid-column: 1 / -1;
   font-size: 11px;
