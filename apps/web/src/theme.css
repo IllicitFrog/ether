@@ -2817,8 +2817,24 @@ button {
 
 .item-row .input {
   flex: 1;
-  padding: 11px 12px;
+  padding: 10px 12px;
   font-size: 14px;
+}
+
+/* Items grow downward with their text instead of scrolling sideways. */
+.item-input {
+  resize: none;
+  overflow: hidden;
+  min-height: 40px;
+  line-height: 1.45;
+}
+
+.item-row {
+  align-items: flex-start;
+}
+
+.item-row .icon-btn {
+  margin-top: 5px;
 }
 
 .item-row .icon-btn svg {

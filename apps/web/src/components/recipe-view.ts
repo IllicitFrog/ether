@@ -447,7 +447,7 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
           h('div', { class: 'recipe-nutrition' },
             ...nutritionDisplay(r.nutrition).map((row) =>
               h('div', { class: 'nutri-row' },
-                h('span', { class: 'nutri-label' }, icon('chevronDown'), row.label),
+                h('span', { class: 'nutri-label' }, row.label),
                 h('span', { class: 'nutri-value' }, row.value)))),
           r.description ? h('p', { class: 'p-muted recipe-notes' }, r.description) : null),
         h('div', { class: 'recipe-layout-ingredients' },
@@ -483,15 +483,21 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
 function itemsEditor(label: string, initial: string[], placeholder: string): { box: HTMLElement; values: () => string[] } {
   let items: string[] = [...initial];
   const list = h('div', { class: 'item-list' });
-  const sync = (focus?: HTMLInputElement) => {
+  const sync = (focus?: HTMLTextAreaElement) => {
     list.replaceChildren(...items.map((value, i) => {
-      const input = h('input', {
-        class: 'input', type: 'text', value,
+      const input = h('textarea', {
+        class: 'input item-input', rows: '1',
         placeholder: `${placeholder} ${i + 1}`,
         'aria-label': `${label} ${i + 1}`,
-      }) as HTMLInputElement;
+      }) as HTMLTextAreaElement;
+      input.value = value;
+      const grow = () => {
+        input.style.height = 'auto';
+        input.style.height = `${input.scrollHeight}px`;
+      };
       input.addEventListener('input', () => {
         items[i] = input.value; // the array is the source of truth on save
+        grow();
       });
       input.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') {
@@ -534,10 +540,12 @@ function itemsEditor(label: string, initial: string[], placeholder: string): { b
           sync();
         },
       }, icon('close'));
-      return h('div', { class: 'item-row' }, input, up, down, remove);
+      const row = h('div', { class: 'item-row' }, input, up, down, remove);
+      requestAnimationFrame(grow); // size after the row is in the DOM
+      return row;
     }));
     if (focus != null) {
-      const rows = [...list.querySelectorAll<HTMLInputElement>('.item-row input')];
+      const rows = [...list.querySelectorAll<HTMLTextAreaElement>('.item-row textarea')];
       rows[Math.min(items.length, rows.length - 1)]?.focus();
     }
   };
@@ -546,7 +554,7 @@ function itemsEditor(label: string, initial: string[], placeholder: string): { b
   add.addEventListener('click', () => {
     items.push('');
     sync();
-    const rows = [...list.querySelectorAll<HTMLInputElement>('.item-row input')];
+    const rows = [...list.querySelectorAll<HTMLTextAreaElement>('.item-row textarea')];
     rows[rows.length - 1]?.focus();
   });
   sync();
