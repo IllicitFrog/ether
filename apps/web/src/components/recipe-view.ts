@@ -1,9 +1,11 @@
 // Recipe book view for recipe spaces: cards with tags, book collections,
-// search, a create dialog, and scraping recipes straight from popular sites.
+// search, scraping recipes straight from popular sites, a per-recipe page at
+// #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
-import { api, type Recipe, type RecipeBook } from '../api';
+import { api, mediaSrc, type NutritionRow, type Recipe, type RecipeBook } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { go } from './app-shell';
 import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
@@ -20,102 +22,50 @@ function lines(value: string): string[] {
   return value.split('\n').map((l) => l.trim()).filter(Boolean);
 }
 
-interface RecipeFormInput {
-  title: string;
-  book_id?: string;
-  description: string;
-  ingredients: string[];
-  steps: string[];
-  tags: string[];
-  servings: string;
-  prep: string;
-  cook: string;
+// "calories: 350 kcal" per line.
+function nutritionFromText(value: string): NutritionRow[] {
+  return lines(value).map((line) => {
+    const at = line.indexOf(':');
+    if (at < 0) return { label: line, value: '' };
+    return { label: line.slice(0, at).trim(), value: line.slice(at + 1).trim() };
+  }).filter((row) => row.label.length > 0);
 }
 
-function newRecipeDialog(books: RecipeBook[]): Promise<RecipeFormInput | null> {
-  return new Promise((resolve) => {
-    const title = h('input', { type: 'text', placeholder: 'Pancakes' }) as HTMLInputElement;
-    const book = h('select', null,
-      h('option', { value: '' }, books.length > 0 ? '— no book —' : '— no books yet —'),
-      ...books.map((b) => h('option', { value: b.id }, b.name)),
-    ) as HTMLSelectElement;
-    const tags = h('input', {
-      type: 'text', placeholder: 'breakfast, quick',
-    }) as HTMLInputElement;
-    const servings = h('input', { type: 'text', placeholder: '4 servings' }) as HTMLInputElement;
-    const prep = h('input', { type: 'number', min: '0', placeholder: '10' }) as HTMLInputElement;
-    const cook = h('input', { type: 'number', min: '0', placeholder: '20' }) as HTMLInputElement;
-    const description = h('textarea', { rows: '2', placeholder: 'A short note…' }) as HTMLTextAreaElement;
-    const ingredients = h('textarea', {
-      rows: '6', placeholder: 'One ingredient per line',
-    }) as HTMLTextAreaElement;
-    const steps = h('textarea', {
-      rows: '6', placeholder: 'One step per line',
-    }) as HTMLTextAreaElement;
-    const errorBox = h('div', { class: 'form-error' });
-    const done = (value: RecipeFormInput | null) => {
-      backdrop.remove();
-      resolve(value);
-    };
-    const backdrop = h('div', { class: 'modal-backdrop' });
-    const form = h('form', {
-      onSubmit: (event: Event) => {
-        event.preventDefault();
-        if (!title.value.trim()) {
-          errorBox.textContent = 'Please enter a title.';
-          return;
-        }
-        done({
-          title: title.value.trim(),
-          book_id: book.value || undefined,
-          description: description.value.trim(),
-          ingredients: lines(ingredients.value),
-          steps: lines(steps.value),
-          tags: tags.value.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
-          servings: servings.value.trim(),
-          prep: prep.value,
-          cook: cook.value,
-        });
+function nutritionToText(rows: NutritionRow[]): string {
+  return rows.map((row) => `${row.label}: ${row.value}`).join('\n');
+}
+
+// Toggle-chip picker for the books a recipe is filed into (many allowed).
+function booksPicker(books: RecipeBook[], picked: Set<string>): HTMLElement {
+  const box = h('div', { class: 'books-picker' });
+  if (books.length === 0) {
+    box.append(h('span', { class: 'p-muted' }, 'No books yet — create one with “New book”.'));
+    return box;
+  }
+  for (const b of books) {
+    const chip = h('button', {
+      type: 'button',
+      class: `chip${picked.has(b.id) ? ' active' : ''}`,
+      onClick: () => {
+        if (picked.has(b.id)) picked.delete(b.id);
+        else picked.add(b.id);
+        chip.classList.toggle('active', picked.has(b.id));
       },
-    },
-      h('div', { class: 'field' }, h('label', null, 'Title'), title),
-      h('div', { class: 'grid-2' },
-        h('div', { class: 'field' }, h('label', null, 'Book'), book),
-        h('div', { class: 'field' }, h('label', null, 'Tags (comma-separated)'), tags)),
-      h('div', { class: 'grid-3' },
-        h('div', { class: 'field' }, h('label', null, 'Servings'), servings),
-        h('div', { class: 'field' }, h('label', null, 'Prep (min)'), prep),
-        h('div', { class: 'field' }, h('label', null, 'Cook (min)'), cook)),
-      h('div', { class: 'field' }, h('label', null, 'Description'), description),
-      h('div', { class: 'grid-2' },
-        h('div', { class: 'field' }, h('label', null, 'Ingredients'), ingredients),
-        h('div', { class: 'field' }, h('label', null, 'Steps'), steps)),
-      errorBox,
-      h('div', { class: 'row-between' },
-        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
-        h('button', { class: 'btn primary', type: 'submit' }, 'Add recipe')));
-    backdrop.append(h('div', { class: 'modal recipe-modal' },
-      h('div', { class: 'modal-head' }, h('h2', null, 'New recipe')), form));
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) done(null);
-    });
-    document.body.append(backdrop);
-    title.focus();
-  });
+    }, b.name);
+    box.append(chip);
+  }
+  return box;
 }
 
-function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_id?: string } | null> {
+function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_ids: string[] } | null> {
   return new Promise((resolve) => {
     const url = h('input', {
       type: 'url', placeholder: 'https://www.allrecipes.com/recipe/…',
     }) as HTMLInputElement;
-    const book = h('select', null,
-      h('option', { value: '' }, '— no book —'),
-      ...books.map((b) => h('option', { value: b.id }, b.name)),
-    ) as HTMLSelectElement;
+    const picked = new Set<string>();
     const errorBox = h('div', { class: 'form-error' });
     const submit = h('button', { class: 'btn primary', type: 'submit' }, 'Scrape');
-    const done = (value: { url: string; book_id?: string } | null) => {
+    const done = (value: { url: string; book_ids: string[] } | null) => {
       backdrop.remove();
       resolve(value);
     };
@@ -129,11 +79,11 @@ function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_id?: str
         }
         submit.setAttribute('disabled', 'true');
         submit.textContent = 'Fetching…';
-        done({ url: url.value.trim(), book_id: book.value || undefined });
+        done({ url: url.value.trim(), book_ids: [...picked] });
       },
     },
       h('div', { class: 'field' }, h('label', null, 'Recipe URL'), url),
-      h('div', { class: 'field' }, h('label', null, 'Save into book'), book),
+      h('div', { class: 'field' }, h('label', null, 'Save into books'), booksPicker(books, picked)),
       errorBox,
       h('div', { class: 'row-between' },
         h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
@@ -146,50 +96,6 @@ function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_id?: str
     document.body.append(backdrop);
     url.focus();
   });
-}
-
-function recipeDetail(r: Recipe, onDelete: () => void): void {
-  const backdrop = h('div', { class: 'modal-backdrop' });
-  const done = () => backdrop.remove();
-  const meta = recipeMeta(r);
-  backdrop.append(h('div', { class: 'modal recipe-detail' },
-    h('div', { class: 'modal-head' },
-      h('h2', null, r.title),
-      h('span', { class: 'p-muted recipe-detail-meta' },
-        [meta, `by ${r.author_email}`].filter(Boolean).join(' · ')),
-      r.can_delete ? h('button', {
-        class: 'icon-btn danger',
-        title: 'Delete recipe',
-        onClick: async () => {
-          done();
-          onDelete();
-        },
-      }, icon('trash')) : null),
-    r.image_url ? h('img', { class: 'recipe-detail-img', src: r.image_url, alt: r.title }) : null,
-    r.description ? h('p', { class: 'p-muted' }, r.description) : null,
-    r.tags.length > 0
-      ? h('div', { class: 'recipe-tags' },
-        ...r.tags.map((t) => h('span', { class: 'p-badge' }, t)))
-      : null,
-    h('div', { class: 'recipe-detail-cols' },
-      h('div', { class: 'recipe-detail-col' },
-        h('h3', null, 'Ingredients'),
-        h('ul', { class: 'recipe-ing' },
-          ...r.ingredients.map((i) => h('li', null, i)))),
-      h('div', { class: 'recipe-detail-col' },
-        h('h3', null, 'Steps'),
-        h('ol', { class: 'recipe-steps' },
-          ...r.steps.map((s) => h('li', null, s))))),
-    r.source_url
-      ? h('a', { class: 'recipe-source', href: r.source_url, target: '_blank', rel: 'noopener noreferrer' },
-        'View original recipe ↗')
-      : null,
-    h('div', { class: 'row-between' },
-      h('button', { class: 'btn ghost', type: 'button', onClick: done }, 'Close'))));
-  backdrop.addEventListener('click', (event) => {
-    if (event.target === backdrop) done();
-  });
-  document.body.append(backdrop);
 }
 
 export async function recipeView(main: HTMLElement, spaceId: string): Promise<void> {
@@ -207,18 +113,6 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
       searchTimer = window.setTimeout(() => void refresh(true), 300);
     },
   }) as HTMLInputElement;
-
-  const removeRecipe = async (r: Recipe) => {
-    const ok = await confirmDialog('Delete recipe', `“${r.title}” will be deleted.`, 'Delete');
-    if (!ok) return;
-    try {
-      await api.deleteRecipe(spaceId, r.id);
-      toast('Recipe deleted', 'success');
-      await refresh();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  };
 
   const bookChips = () => {
     const chips = h('div', { class: 'recipe-filter-row' });
@@ -246,8 +140,8 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
       }, icon('close'));
       del.addEventListener('click', async (ev) => {
         ev.stopPropagation();
-        const ok = await promptDialog('Delete book',
-          `Recipes in “${book.name}” become unfiled, nothing is deleted`);
+        const ok = await confirmDialog('Delete book',
+          `Recipes in “${book.name}” stay put — they just leave this book.`, 'Delete');
         if (!ok) return;
         try {
           await api.deleteRecipeBook(spaceId, book.id);
@@ -283,15 +177,17 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
     return chips;
   };
 
+  // The first picture doubles as the card thumbnail.
   const card = (r: Recipe) => {
     const meta = recipeMeta(r);
+    const thumb = r.image_urls[0];
     return h('article', {
       class: 'card recipe-card',
-      onClick: () => recipeDetail(r, () => void removeRecipe(r)),
+      onClick: () => { location.hash = `#/s/${spaceId}/r/${r.id}`; },
     },
-      r.image_url
+      thumb
         ? h('div', { class: 'recipe-card-img' },
-          h('img', { src: r.image_url, alt: r.title, loading: 'lazy' }))
+          h('img', { src: mediaSrc(thumb), alt: r.title, loading: 'lazy' }))
         : h('div', { class: 'recipe-card-img empty' }, icon('photo')),
       h('div', { class: 'recipe-card-body' },
         h('h3', { class: 'recipe-card-title' }, r.title),
@@ -321,7 +217,7 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
       if (!picked) return;
       toast('Fetching recipe…');
       try {
-        const r = await api.scrapeRecipe(spaceId, picked.url, { book_id: picked.book_id });
+        const r = await api.scrapeRecipe(spaceId, picked.url, { book_ids: picked.book_ids });
         toast(`Scraped “${r.title}”`, 'success');
         await refresh();
       } catch (err) {
@@ -329,27 +225,7 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
       }
     });
     const create = h('button', { class: 'btn primary' }, icon('plus'), 'New recipe');
-    create.addEventListener('click', async () => {
-      const picked = await newRecipeDialog(books);
-      if (!picked) return;
-      try {
-        await api.createRecipe(spaceId, {
-          title: picked.title,
-          book_id: picked.book_id,
-          description: picked.description,
-          ingredients: picked.ingredients,
-          steps: picked.steps,
-          tags: picked.tags,
-          servings: picked.servings,
-          prep_minutes: picked.prep ? Number(picked.prep) : null,
-          cook_minutes: picked.cook ? Number(picked.cook) : null,
-        });
-        toast('Recipe added', 'success');
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    });
+    create.addEventListener('click', () => go(`#/s/${spaceId}/r/new`));
 
     const tagsRow = tagChips();
     body.replaceChildren(
@@ -384,6 +260,356 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
   }
 
   await refresh();
+  clear(main);
+  main.append(body);
+}
+
+// Square slideshow with arrows and dots; single image hides the controls.
+function slideshow(urls: string[], alt: string): HTMLElement {
+  const box = h('div', { class: 'recipe-slideshow' });
+  if (urls.length === 0) {
+    box.classList.add('empty');
+    box.append(icon('photo'));
+    return box;
+  }
+  let index = 0;
+  const stage = h('div', { class: 'recipe-slide' });
+  const dots = h('div', { class: 'recipe-slide-dots' });
+  const show = () => {
+    stage.replaceChildren(h('img', { src: mediaSrc(urls[index]), alt }));
+    dots.replaceChildren(...urls.map((_, i) => h('button', {
+      class: `recipe-slide-dot${i === index ? ' on' : ''}`,
+      'aria-label': `Picture ${i + 1}`,
+      onClick: () => { index = i; show(); },
+    })));
+    prev.style.display = urls.length > 1 ? '' : 'none';
+    next.style.display = urls.length > 1 ? '' : 'none';
+  };
+  const prev = h('button', {
+    class: 'recipe-slide-nav prev', 'aria-label': 'Previous picture',
+    onClick: () => { index = (index - 1 + urls.length) % urls.length; show(); },
+  }, icon('chevronLeft'));
+  const next = h('button', {
+    class: 'recipe-slide-nav next', 'aria-label': 'Next picture',
+    onClick: () => { index = (index + 1) % urls.length; show(); },
+  }, icon('chevron'));
+  box.append(stage, prev, next, dots);
+  show();
+  return box;
+}
+
+// Single recipe page: #/s/:space/r/:recipe — full-width layout with the
+// square picture top-left, times/tags/books/nutrition beside it, ingredients
+// underneath and steps in the right column.
+export async function recipePageView(main: HTMLElement, spaceId: string, recipeId: string): Promise<void> {
+  const body = h('div', { class: 'recipes recipe-page' });
+
+  async function render(): Promise<void> {
+    const [r, books] = await Promise.all([
+      api.getRecipe(spaceId, recipeId),
+      api.listRecipeBooks(spaceId),
+    ]);
+    const bookNames = books
+      .filter((b) => r.book_ids.includes(b.id))
+      .map((b) => b.name);
+
+    const editBtn = h('button', { class: 'btn soft' }, icon('restore'), 'Edit');
+    editBtn.addEventListener('click', () => go(`#/s/${spaceId}/r/${recipeId}/edit`));
+    const deleteBtn = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
+    deleteBtn.addEventListener('click', async () => {
+      const ok = await confirmDialog('Delete recipe', `“${r.title}” will be deleted.`, 'Delete');
+      if (!ok) return;
+      try {
+        await api.deleteRecipe(spaceId, recipeId);
+        toast('Recipe deleted', 'success');
+        go(`#/s/${spaceId}`);
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+
+    const back = h('button', { class: 'btn ghost' }, icon('chevronLeft'), 'Recipes');
+    back.addEventListener('click', () => go(`#/s/${spaceId}`));
+
+    const stat = (label: string, value: string | null | undefined): HTMLElement | null =>
+      value ? h('div', { class: 'recipe-stat' },
+        h('span', { class: 'recipe-stat-label' }, label),
+        h('span', { class: 'recipe-stat-value' }, value)) : null;
+
+    body.replaceChildren(
+      h('div', { class: 'page-head' },
+        back,
+        h('h1', { class: 'page-title' }, r.title),
+        h('span', { class: 'spacer' }),
+        ...(r.can_edit ? [editBtn] : []),
+        ...(r.can_delete ? [deleteBtn] : [])),
+      h('div', { class: 'card recipe-layout' },
+        h('div', { class: 'recipe-layout-pics' },
+          slideshow(r.image_urls, r.title)),
+        h('div', { class: 'recipe-layout-info' },
+          h('div', { class: 'recipe-facts' },
+            stat('Prep', mins(r.prep_minutes)),
+            stat('Cook', mins(r.cook_minutes)),
+            stat('Servings', r.servings || null),
+            stat('By', r.author_email)),
+          bookNames.length > 0
+            ? h('div', { class: 'recipe-tags' },
+              ...bookNames.map((name) => h('span', { class: 'p-badge book' }, name)))
+            : null,
+          r.tags.length > 0
+            ? h('div', { class: 'recipe-tags' },
+              ...r.tags.map((t) => h('span', { class: 'p-badge' }, t)))
+            : null,
+          r.nutrition.length > 0
+            ? h('table', { class: 'recipe-nutrition' },
+              h('tbody', null,
+                ...r.nutrition.map((row) => h('tr', null,
+                  h('th', null, row.label),
+                  h('td', null, row.value)))))
+            : null,
+          r.description ? h('p', { class: 'p-muted recipe-notes' }, r.description) : null),
+        h('div', { class: 'recipe-layout-ingredients' },
+          r.source_url
+            ? h('a', { class: 'recipe-source', href: r.source_url, target: '_blank', rel: 'noopener noreferrer' },
+              'View original recipe ↗')
+            : null,
+          h('h3', null, 'Ingredients'),
+          h('ul', { class: 'recipe-ing' },
+            ...r.ingredients.map((i) => h('li', null, i)))),
+        h('div', { class: 'recipe-layout-steps' },
+          h('h3', null, 'Steps'),
+          h('ol', { class: 'recipe-steps' },
+            ...r.steps.map((s) => h('li', null, s))))));
+  }
+
+  try {
+    await render();
+  } catch (err) {
+    clear(main);
+    main.append(h('div', { class: 'empty-state' }, icon('photo'),
+      h('strong', null, 'Recipe not found'),
+      h('span', { class: 'drop-hint' }, (err as Error).message)));
+    return;
+  }
+  clear(main);
+  main.append(body);
+}
+
+// Full-page recipe editor, shared by create (#/s/:space/r/new) and edit
+// (#/s/:space/r/:recipe/edit). Pictures are added from the device or with a
+// link; the first one is the thumbnail.
+export async function recipeEditView(main: HTMLElement, spaceId: string, recipeId: string | null): Promise<void> {
+  const body = h('div', { class: 'recipes recipe-editor-page' });
+  let imageUrls: string[] = [];
+  let titleValue = '';
+
+  async function render(): Promise<void> {
+    const books = await api.listRecipeBooks(spaceId);
+    const r = recipeId != null ? await api.getRecipe(spaceId, recipeId) : null;
+    titleValue = r?.title ?? titleValue;
+    imageUrls = r ? [...r.image_urls] : imageUrls;
+    const picked = new Set(r?.book_ids ?? []);
+
+    const title = h('input', {
+      type: 'text', placeholder: 'Pancakes', value: titleValue,
+    }) as HTMLInputElement;
+    const tags = h('input', {
+      type: 'text', placeholder: 'breakfast, quick', value: r?.tags.join(', ') ?? '',
+    }) as HTMLInputElement;
+    const servings = h('input', {
+      type: 'text', placeholder: '4 servings', value: r?.servings ?? '',
+    }) as HTMLInputElement;
+    const prep = h('input', {
+      type: 'number', min: '0', placeholder: '10',
+      value: r?.prep_minutes != null ? String(r.prep_minutes) : '',
+    }) as HTMLInputElement;
+    const cook = h('input', {
+      type: 'number', min: '0', placeholder: '20',
+      value: r?.cook_minutes != null ? String(r.cook_minutes) : '',
+    }) as HTMLInputElement;
+    const description = h('textarea', {
+      rows: '2', placeholder: 'Personal notes (not scraped)…',
+    }) as HTMLTextAreaElement;
+    description.value = r?.description ?? '';
+    const ingredients = h('textarea', {
+      rows: '8', placeholder: 'One ingredient per line',
+    }) as HTMLTextAreaElement;
+    ingredients.value = r?.ingredients.join('\n') ?? '';
+    const steps = h('textarea', {
+      rows: '8', placeholder: 'One step per line',
+    }) as HTMLTextAreaElement;
+    steps.value = r?.steps.join('\n') ?? '';
+    const sourceUrl = h('input', {
+      type: 'url', placeholder: 'https://… (where it came from)', value: r?.source_url ?? '',
+    }) as HTMLInputElement;
+    const nutrition = h('textarea', {
+      rows: '4', placeholder: 'calories: 350 kcal\nprotein: 12 g',
+    }) as HTMLTextAreaElement;
+    nutrition.value = r ? nutritionToText(r.nutrition) : '';
+
+    // Picture manager: thumbnails with remove + make-thumbnail; pictures are
+    // appended from the device or with a link.
+    const thumbs = h('div', { class: 'recipe-pics' });
+    const syncThumbs = () => {
+      thumbs.replaceChildren(...imageUrls.map((url, i) => {
+        const remove = h('button', {
+          class: 'recipe-pic-del', 'aria-label': 'Remove picture', title: 'Remove picture',
+          onClick: () => {
+            imageUrls.splice(i, 1);
+            syncThumbs();
+          },
+        }, icon('close'));
+        const front = h('button', {
+          class: 'recipe-pic-front', 'aria-label': 'Make thumbnail',
+          title: 'Make this the thumbnail (first picture)',
+          onClick: () => {
+            const [moved] = imageUrls.splice(i, 1);
+            imageUrls.unshift(moved);
+            syncThumbs();
+          },
+        }, icon('chevronLeft'));
+        const cell = h('div', { class: 'recipe-pic' },
+          h('img', { src: mediaSrc(url), alt: `Picture ${i + 1}` }),
+          i === 0 ? h('span', { class: 'recipe-pic-badge' }, 'Thumbnail') : null,
+          front, remove);
+        if (i === 0) front.style.display = 'none';
+        return cell;
+      }));
+    };
+    syncThumbs();
+
+    const fileInput = h('input', {
+      type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif,image/avif',
+      class: 'hidden',
+    }) as HTMLInputElement;
+    const uploadBtn = h('button', { class: 'btn soft', type: 'button' }, icon('upload'), 'Add pictures');
+    const link = h('input', {
+      type: 'url', placeholder: '…or paste an image link (https://…)',
+    }) as HTMLInputElement;
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const files = [...(fileInput.files ?? [])];
+      if (files.length === 0) return;
+      uploadBtn.setAttribute('disabled', 'true');
+      try {
+        for (const file of files) {
+          if (imageUrls.length >= 8) {
+            toast('At most 8 pictures per recipe', 'error');
+            break;
+          }
+          imageUrls.push(await api.uploadRecipeImage(spaceId, file));
+        }
+        link.value = '';
+        syncThumbs();
+        toast('Pictures added', 'success');
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      } finally {
+        uploadBtn.removeAttribute('disabled');
+        fileInput.value = '';
+      }
+    });
+    link.addEventListener('input', () => {
+      const value = link.value.trim();
+      if (value && imageUrls.length < 8) {
+        imageUrls.push(value);
+        link.value = '';
+        syncThumbs();
+      }
+    });
+    link.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault(); // don't submit the whole form from the picture link
+        link.blur();
+      }
+    });
+
+    const errorBox = h('div', { class: 'form-error' });
+    // Lives in the page head, outside the <form>: the form attribute ties it
+    // back so it still submits.
+    const save = h('button', { class: 'btn primary', type: 'submit', form: 'recipe-form' },
+      recipeId == null ? 'Add recipe' : 'Save changes');
+    const form = h('form', {
+      id: 'recipe-form',
+      onSubmit: async (event: Event) => {
+        event.preventDefault();
+        if (!title.value.trim()) {
+          errorBox.textContent = 'Please enter a title.';
+          return;
+        }
+        const payload = {
+          title: title.value.trim(),
+          book_ids: [...picked],
+          description: description.value.trim(),
+          ingredients: lines(ingredients.value),
+          steps: lines(steps.value),
+          tags: tags.value.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
+          servings: servings.value.trim(),
+          prep_minutes: prep.value ? Number(prep.value) : null,
+          cook_minutes: cook.value ? Number(cook.value) : null,
+          image_urls: imageUrls,
+          nutrition: nutritionFromText(nutrition.value),
+          source_url: sourceUrl.value.trim(),
+        };
+        save.setAttribute('disabled', 'true');
+        try {
+          const saved = recipeId == null
+            ? await api.createRecipe(spaceId, payload)
+            : await api.updateRecipe(spaceId, recipeId, payload);
+          toast(recipeId == null ? 'Recipe added' : 'Recipe saved', 'success');
+          go(`#/s/${spaceId}/r/${saved.id}`);
+        } catch (err) {
+          errorBox.textContent = (err as Error).message;
+          save.removeAttribute('disabled');
+        }
+      },
+    },
+      h('div', { class: 'field' }, h('label', null, 'Title'), title),
+      h('div', { class: 'field' }, h('label', null, 'Books'), booksPicker(books, picked)),
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', null, 'Tags (comma-separated)'), tags),
+        h('div', { class: 'field' }, h('label', null, 'Servings'), servings)),
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', null, 'Prep (min)'), prep),
+        h('div', { class: 'field' }, h('label', null, 'Cook (min)'), cook)),
+      h('div', { class: 'field' }, h('label', null, 'Pictures — first one is the thumbnail'),
+        thumbs,
+        h('div', { class: 'recipe-img-actions' }, uploadBtn, fileInput),
+        link),
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', null, 'Ingredients'), ingredients),
+        h('div', { class: 'field' }, h('label', null, 'Steps'), steps)),
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' },
+          h('label', null, 'Nutrition (label: value per line)'), nutrition),
+        h('div', { class: 'field' }, h('label', null, 'Source URL'), sourceUrl)),
+      h('div', { class: 'field' }, h('label', null, 'Notes'), description),
+      errorBox);
+
+    const back = h('button', { class: 'btn ghost' }, icon('chevronLeft'),
+      recipeId == null ? 'Recipes' : (titleValue || 'Recipe'));
+    back.addEventListener('click', () =>
+      go(recipeId == null ? `#/s/${spaceId}` : `#/s/${spaceId}/r/${recipeId}`));
+
+    body.replaceChildren(
+      h('div', { class: 'page-head' },
+        back,
+        h('h1', { class: 'page-title' }, recipeId == null ? 'New recipe' : `Edit “${titleValue}”`),
+        h('span', { class: 'spacer' }),
+        save),
+      h('div', { class: 'card recipe-editor' }, form));
+    title.focus();
+  }
+
+  try {
+    await render();
+  } catch (err) {
+    clear(main);
+    main.append(h('div', { class: 'empty-state' }, icon('photo'),
+      h('strong', null, 'Recipe not found'),
+      h('span', { class: 'drop-hint' }, (err as Error).message)));
+    return;
+  }
   clear(main);
   main.append(body);
 }

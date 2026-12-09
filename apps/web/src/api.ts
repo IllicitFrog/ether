@@ -49,14 +49,14 @@ async function req(
   method: string,
   path: string,
   body?: unknown,
-  opts: { raw?: Uint8Array<ArrayBuffer>; headers?: Record<string, string> } = {},
+  opts: { raw?: BodyInit; headers?: Record<string, string> } = {},
 ): Promise<unknown> {
   const headers: Record<string, string> = { ...opts.headers };
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   let payload: BodyInit | undefined;
   if (opts.raw) {
-    headers['Content-Type'] = 'application/octet-stream';
+    headers['Content-Type'] ??= 'application/octet-stream';
     payload = opts.raw;
   } else if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -151,9 +151,14 @@ export interface CalendarPoll {
   options: CalendarPollOption[];
 }
 
+export interface NutritionRow {
+  label: string;
+  value: string;
+}
+
 export interface Recipe {
   id: string;
-  book_id: string | null;
+  book_ids: string[];
   title: string;
   description: string;
   ingredients: string[];
@@ -163,16 +168,26 @@ export interface Recipe {
   prep_minutes: number | null;
   cook_minutes: number | null;
   source_url: string;
-  image_url: string;
+  // Slideshow pictures; the first one is the thumbnail everywhere.
+  image_urls: string[];
+  nutrition: NutritionRow[];
   author_email: string;
   created_at: string;
   can_delete: boolean;
+  can_edit: boolean;
 }
 
 export interface RecipeBook {
   id: string;
   name: string;
   recipes: number;
+}
+
+// Internal /api/ image paths need the session token as a query parameter
+// (<img> tags cannot send headers); external links pass through untouched.
+export function mediaSrc(url: string): string {
+  if (!url) return '';
+  return url.startsWith('/api/') ? `${url}?token=${encodeURIComponent(getToken())}` : url;
 }
 
 export interface ConversationMember {
@@ -424,7 +439,7 @@ function recipe(value: unknown): Recipe {
   const o = asObj(value);
   return {
     id: String(o.id ?? ''),
-    book_id: o.book_id == null || o.book_id === '' ? null : String(o.book_id),
+    book_ids: asArr(o.book_ids).map((v) => String(v ?? '')),
     title: String(o.title ?? ''),
     description: String(o.description ?? ''),
     ingredients: asArr(o.ingredients).map((v) => String(v ?? '')),
@@ -434,17 +449,22 @@ function recipe(value: unknown): Recipe {
     prep_minutes: typeof o.prep_minutes === 'number' ? o.prep_minutes : null,
     cook_minutes: typeof o.cook_minutes === 'number' ? o.cook_minutes : null,
     source_url: String(o.source_url ?? ''),
-    image_url: String(o.image_url ?? ''),
+    image_urls: asArr(o.image_urls).map((v) => String(v ?? '')),
+    nutrition: asArr(o.nutrition).map((v) => {
+      const row = asObj(v);
+      return { label: String(row.label ?? ''), value: String(row.value ?? '') };
+    }),
     author_email: String(o.author_email ?? ''),
     created_at: String(o.created_at ?? ''),
     can_delete: Boolean(o.can_delete),
+    can_edit: Boolean(o.can_edit),
   };
 }
 
 function recipePayload(input: Partial<Recipe> & { title: string }): Record<string, unknown> {
   return {
     title: input.title,
-    ...(input.book_id ? { book_id: input.book_id } : {}),
+    ...(input.book_ids ? { book_ids: input.book_ids } : {}),
     ...(input.description ? { description: input.description } : {}),
     ...(input.ingredients && input.ingredients.length > 0 ? { ingredients: input.ingredients } : {}),
     ...(input.steps && input.steps.length > 0 ? { steps: input.steps } : {}),
@@ -453,6 +473,9 @@ function recipePayload(input: Partial<Recipe> & { title: string }): Record<strin
     ...(input.servings ? { servings: input.servings } : {}),
     ...(input.prep_minutes != null ? { prep_minutes: input.prep_minutes } : {}),
     ...(input.cook_minutes != null ? { cook_minutes: input.cook_minutes } : {}),
+    ...(input.source_url !== undefined ? { source_url: input.source_url } : {}),
+    ...(input.image_urls !== undefined ? { image_urls: input.image_urls } : {}),
+    ...(input.nutrition !== undefined ? { nutrition: input.nutrition } : {}),
   };
 }
 
@@ -642,17 +665,34 @@ export const api = {
   ): Promise<Recipe> {
     return recipe(await req('POST', `/api/v1/spaces/${spaceId}/recipes`, recipePayload(input)));
   },
+  async getRecipe(spaceId: string, recipeId: string): Promise<Recipe> {
+    return recipe(await req('GET', `/api/v1/spaces/${spaceId}/recipes/${recipeId}`));
+  },
+  async updateRecipe(
+    spaceId: string,
+    recipeId: string,
+    input: Partial<Recipe> & { title: string },
+  ): Promise<Recipe> {
+    return recipe(await req('PUT', `/api/v1/spaces/${spaceId}/recipes/${recipeId}`,
+      recipePayload(input)));
+  },
   async deleteRecipe(spaceId: string, recipeId: string): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${spaceId}/recipes/${recipeId}`);
+  },
+  // Uploads picture bytes and returns the internal URL to store on the recipe.
+  async uploadRecipeImage(spaceId: string, file: File): Promise<string> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-images`, undefined,
+      { raw: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } }));
+    return String(o.url ?? '');
   },
   async scrapeRecipe(
     spaceId: string,
     url: string,
-    opts: { book_id?: string } = {},
+    opts: { book_ids?: string[] } = {},
   ): Promise<Recipe> {
     return recipe(await req('POST', `/api/v1/spaces/${spaceId}/recipes/scrape`, {
       url,
-      ...(opts.book_id ? { book_id: opts.book_id } : {}),
+      ...(opts.book_ids && opts.book_ids.length > 0 ? { book_ids: opts.book_ids } : {}),
     }));
   },
   async listRecipeBooks(spaceId: string): Promise<RecipeBook[]> {

@@ -100,6 +100,29 @@ body_response send(const std::string& port, http::verb method, std::string targe
     return res;
 }
 
+// Like send(), but with an explicit content type (binary uploads).
+body_response send_raw(const std::string& port, http::verb method, std::string target,
+                       const std::string& token, std::string body,
+                       const std::string& content_type) {
+    body_request req{method, std::move(target), 11};
+    if (!token.empty()) {
+        req.set(http::field::authorization, "Bearer " + token);
+    }
+    req.set(http::field::content_type, content_type);
+    req.body() = std::move(body);
+    req.prepare_payload();
+    net::io_context io;
+    beast::tcp_stream stream{io};
+    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
+    http::write(stream, req);
+    beast::flat_buffer buffer;
+    body_response res;
+    http::read(stream, buffer, res);
+    boost::system::error_code ec;
+    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
+    return res;
+}
+
 std::string login_token(const std::string& port, const std::string& email,
                         const std::string& password) {
     const auto res = send(port, http::verb::post, "/api/v1/auth/login", "",
@@ -426,28 +449,38 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         const std::string sid =
             std::string{json::parse(created.body()).as_object().at("id").as_string()};
 
-        // Books organize recipes; deleting one unfiles, not deletes.
+        // Books organize recipes; a recipe can live in several at once.
         const auto book = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-books",
                                token, json::serialize(json::object{{"name", "Desserts"}}));
         REQUIRE(book.result_int() == 201);
         const std::string book_id =
             std::string{json::parse(book.body()).as_object().at("id").as_string()};
+        const auto book2 = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-books",
+                                token, json::serialize(json::object{{"name", "Weekends"}}));
+        REQUIRE(book2.result_int() == 201);
+        const std::string book2_id =
+            std::string{json::parse(book2.body()).as_object().at("id").as_string()};
 
-        const auto add = [&](const char* title, const char* tag, const char* in_book) {
+        const auto add = [&](const char* title, const char* tag,
+                             const std::vector<std::string>& in_books) {
             json::object payload{{"title", title},
                                  {"ingredients", json::array{"flour", "milk"}},
                                  {"steps", json::array{"mix", "fry"}},
                                  {"tags", json::array{tag}},
                                  {"servings", "4"}};
-            if (std::string_view{in_book} != "") {
-                payload["book_id"] = book_id;
+            if (!in_books.empty()) {
+                json::array ids;
+                for (const auto& id : in_books) {
+                    ids.push_back(json::value{id});
+                }
+                payload["book_ids"] = std::move(ids);
             }
             return send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
                         json::serialize(payload));
         };
-        REQUIRE(add("Pancakes", "breakfast", "").result_int() == 201);
-        REQUIRE(add("Waffles", "breakfast", "yes").result_int() == 201);
-        REQUIRE(add(" Chili ", "dinner", "").result_int() == 201); // title trimmed? stored verbatim
+        REQUIRE(add("Pancakes", "breakfast", {}).result_int() == 201);
+        REQUIRE(add("Waffles", "breakfast", {book_id}).result_int() == 201);
+        REQUIRE(add(" Chili ", "dinner", {}).result_int() == 201); // title trimmed? stored verbatim
         CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
                    json::serialize(json::object{{"title", "No ingredients"},
                                                 {"ingredients", json::array{"x"}}}))
@@ -459,18 +492,82 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"title", "Bad tag"},
                                                 {"tags", json::array{"Sweet Potatoes!"}}}))
                   .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                   json::serialize(json::object{
+                       {"title", "Foreign book"},
+                       {"book_ids", json::array{"00000000-0000-4000-8000-000000000000"}}}))
+                  .result_int() == 400);
 
-        // Search and tag/book filters compose.
+        // Single-recipe fetch reflects the multi-book membership.
+        const std::string waffles_id =
+            std::string{json::parse(send(s.port, http::verb::get,
+                                         "/api/v1/spaces/" + sid + "/recipes?q=waffle", token)
+                                        .body())
+                            .as_array()
+                            .at(0)
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        const auto edited =
+            send(s.port, http::verb::put, "/api/v1/spaces/" + sid + "/recipes/" + waffles_id, token,
+                 json::serialize(json::object{
+                     {"title", "Belgian waffles"},
+                     {"ingredients", json::array{"flour", "eggs"}},
+                     {"steps", json::array{"mix", "bake"}},
+                     {"tags", json::array{"brunch"}},
+                     {"book_ids", json::array{book_id, book2_id}},
+                     {"servings", "2"},
+                     {"prep_minutes", 5},
+                     {"image_urls", json::array{"https://cdn.example.com/a.jpg",
+                                                "https://cdn.example.com/b.jpg"}},
+                     {"nutrition",
+                      json::array{json::object{{"label", "calories"}, {"value", "290 kcal"}},
+                                  json::object{{"label", "protein"}, {"value", "7 g"}}}}}));
+        REQUIRE(edited.result_int() == 200);
+        const auto single = send(s.port, http::verb::get,
+                                 "/api/v1/spaces/" + sid + "/recipes/" + waffles_id, token);
+        REQUIRE(single.result_int() == 200);
+        {
+            const auto obj = json::parse(single.body()).as_object();
+            CHECK(obj.at("title").as_string() == "Belgian waffles");
+            CHECK(obj.at("can_edit").as_bool() == true);
+            REQUIRE(obj.at("book_ids").as_array().size() == 2);
+            CHECK(obj.at("book_ids").as_array().at(0).as_string() == book_id);
+            CHECK(obj.at("book_ids").as_array().at(1).as_string() == book2_id);
+            CHECK(obj.at("prep_minutes").as_int64() == 5);
+            REQUIRE(obj.at("image_urls").as_array().size() == 2);
+            CHECK(obj.at("image_urls").as_array().at(0).as_string() ==
+                  "https://cdn.example.com/a.jpg");
+            const auto& nutrition = obj.at("nutrition").as_array();
+            REQUIRE(nutrition.size() == 2);
+            CHECK(nutrition.at(0).as_object().at("label").as_string() == "calories");
+            CHECK(nutrition.at(1).as_object().at("value").as_string() == "7 g");
+        }
+        CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?q=waffle", token)
+                  .result_int() == 200); // old title no longer matches
+        CHECK(json::parse(send(s.port, http::verb::get,
+                               "/api/v1/spaces/" + sid + "/recipes?q=belgian", token)
+                              .body())
+                  .as_array()
+                  .size() == 1);
+        CHECK(send(s.port, http::verb::put, "/api/v1/spaces/" + sid + "/recipes/" + waffles_id,
+                   token, json::serialize(json::object{{"title", ""}}))
+                  .result_int() == 400);
+
+        // Search and tag/book filters compose; a recipe in two books shows in both.
         const auto by_q =
-            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?q=waffle", token);
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?q=pancake", token);
         REQUIRE(by_q.result_int() == 200);
         CHECK(json::parse(by_q.body()).as_array().size() == 1);
         const auto by_tag = send(s.port, http::verb::get,
                                  "/api/v1/spaces/" + sid + "/recipes?tag=breakfast", token);
-        CHECK(json::parse(by_tag.body()).as_array().size() == 2);
+        CHECK(json::parse(by_tag.body()).as_array().size() == 1);
         const auto by_book = send(s.port, http::verb::get,
                                   "/api/v1/spaces/" + sid + "/recipes?book=" + book_id, token);
         CHECK(json::parse(by_book.body()).as_array().size() == 1);
+        const auto by_book2 = send(s.port, http::verb::get,
+                                   "/api/v1/spaces/" + sid + "/recipes?book=" + book2_id, token);
+        CHECK(json::parse(by_book2.body()).as_array().size() == 1);
         const auto unfiled =
             send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?book=none", token);
         CHECK(json::parse(unfiled.body()).as_array().size() == 3);
@@ -480,13 +577,85 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"url", "file:///etc/passwd"}}))
                   .result_int() == 422);
 
-        // Deleting the book unfiles its recipes.
+        // Deleting one book keeps the recipe filed in the other.
         CHECK(send(s.port, http::verb::delete_,
                    "/api/v1/spaces/" + sid + "/recipe-books/" + book_id, token)
                   .result_int() == 204);
-        const auto after_book =
-            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?book=none", token);
-        CHECK(json::parse(after_book.body()).as_array().size() == 4);
+        const auto after_book = send(s.port, http::verb::get,
+                                     "/api/v1/spaces/" + sid + "/recipes/" + waffles_id, token);
+        REQUIRE(after_book.result_int() == 200);
+        {
+            const auto books = json::parse(after_book.body()).as_object().at("book_ids");
+            REQUIRE(books.as_array().size() == 1);
+            CHECK(books.as_array().at(0).as_string() == book2_id);
+        }
+        const auto book_counts = json::parse(
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipe-books", token).body());
+        for (const auto& entry : book_counts.as_array()) {
+            if (entry.as_object().at("id").as_string() == book2_id) {
+                CHECK(entry.as_object().at("recipes").as_int64() == 1);
+            }
+        }
+
+        // Uploaded pictures round-trip, and are dropped on replace/delete.
+        const std::string png = std::string("\x89", 1) + "PNG\r\n\x1a\nfake-bytes";
+        const auto up =
+            send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                     png, "image/png");
+        REQUIRE(up.result_int() == 201);
+        const auto up_obj = json::parse(up.body()).as_object();
+        const std::string img_url = std::string{up_obj.at("url").as_string()};
+        CHECK(img_url.starts_with("/api/v1/spaces/" + sid + "/recipe-images/"));
+        CHECK(send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                       png, "image/bmp")
+                  .result_int() == 400);
+        CHECK(send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                       "", "image/png")
+                  .result_int() == 400);
+        // The url carries no token: the browser appends one for <img> tags.
+        const auto served = send(s.port, http::verb::get, img_url + "?token=" + token);
+        REQUIRE(served.result_int() == 200);
+        CHECK(served.body() == png);
+        CHECK(std::string{served.at(http::field::content_type)} == "image/png");
+        CHECK(send(s.port, http::verb::get, img_url).result_int() == 401);
+
+        // Recipes accept internal urls as their slideshow; first is the thumbnail.
+        const auto pictured = send(
+            s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+            json::serialize(json::object{{"title", "Pie"}, {"image_urls", json::array{img_url}}}));
+        REQUIRE(pictured.result_int() == 201);
+        CHECK(json::parse(pictured.body()).as_object().at("image_urls").as_array().size() == 1);
+        const std::string pie_id =
+            std::string{json::parse(pictured.body()).as_object().at("id").as_string()};
+        CHECK(
+            send(s.port, http::verb::put, "/api/v1/spaces/" + sid + "/recipes/" + pie_id, token,
+                 json::serialize(json::object{
+                     {"title", "Pie"}, {"image_urls", json::array{"https://example.com/pie.jpg"}}}))
+                .result_int() == 200);
+        // The replaced upload is gone.
+        CHECK(send(s.port, http::verb::get, img_url + "?token=" + token).result_int() == 404);
+        // Deleting the recipe drops every picture it still references.
+        const auto up2 =
+            send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                     png + "2", "image/png");
+        REQUIRE(up2.result_int() == 201);
+        const std::string img2_url =
+            std::string{json::parse(up2.body()).as_object().at("url").as_string()};
+        const auto up3 =
+            send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                     png + "3", "image/png");
+        REQUIRE(up3.result_int() == 201);
+        const std::string img3_url =
+            std::string{json::parse(up3.body()).as_object().at("url").as_string()};
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/spaces/" + sid + "/recipes/" + pie_id, token,
+                     json::serialize(json::object{{"title", "Pie"},
+                                                  {"image_urls", json::array{img2_url, img3_url}}}))
+                    .result_int() == 200);
+        REQUIRE(
+            send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/recipes/" + pie_id, token)
+                .result_int() == 204);
+        CHECK(send(s.port, http::verb::get, img2_url + "?token=" + token).result_int() == 404);
+        CHECK(send(s.port, http::verb::get, img3_url + "?token=" + token).result_int() == 404);
 
         // Author can delete their recipe.
         const std::string first_id = std::string{

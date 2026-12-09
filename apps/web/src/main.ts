@@ -4,6 +4,7 @@
 //   #/login                          auth view
 //   #/s/:space                       file browser (space root)
 //   #/s/:space/n/:node               file browser (directory)
+//   #/s/:space/r/:recipe             recipe page (recipe spaces)
 //   #/s/:space/trash                 trash
 //   #/s/:space/search?q=...          search
 //   #/share/:token[ /n/:node ]       public share
@@ -22,7 +23,7 @@ import { calendarView } from './components/calendar-view';
 import { messagesView } from './components/messages-view';
 import { photosView } from './components/photos-view';
 import { vaultView } from './components/vault-view';
-import { recipeView } from './components/recipe-view';
+import { recipeEditView, recipePageView, recipeView } from './components/recipe-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
 import { shareView } from './components/share-view';
@@ -37,6 +38,9 @@ const appRoot = document.getElementById('app')!;
 interface Route {
   space?: string;
   node?: string;
+  recipe?: string;
+  recipeNew?: boolean;
+  recipeEdit?: boolean;
   view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing' | 'admin'
   | 'settings' | 'messages' | 'vault';
   token?: string;
@@ -80,6 +84,17 @@ function parseHash(): Route {
     }
     if (segments[2] === 'n' && segments[3]) {
       return { view: 'files', space: segments[1], node: segments[3] };
+    }
+    if (segments[2] === 'r') {
+      if (segments[3] === 'new') {
+        return { view: 'files', space: segments[1], recipeNew: true };
+      }
+      if (segments[3] && segments[4] === 'edit') {
+        return { view: 'files', space: segments[1], recipe: segments[3], recipeEdit: true };
+      }
+      if (segments[3]) {
+        return { view: 'files', space: segments[1], recipe: segments[3] };
+      }
     }
     return { view: 'files', space: segments[1] };
   }
@@ -189,6 +204,12 @@ async function render(): Promise<void> {
   const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind ?? 'files';
   if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
+  } else if (route.recipeNew && spaceKind === 'recipe') {
+    await recipeEditView(main, nav.spaceId, null);
+  } else if (route.recipeEdit && route.recipe != null && spaceKind === 'recipe') {
+    await recipeEditView(main, nav.spaceId, route.recipe);
+  } else if (route.recipe != null && spaceKind === 'recipe') {
+    await recipePageView(main, nav.spaceId, route.recipe);
   } else if (route.node == null && spaceKind === 'gallery') {
     await photosView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'board') {

@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ether/auth/sessions.hpp>
@@ -305,7 +306,7 @@ net::awaitable<void> set_poll_closed(db::pool& pool, const auth::user& actor, st
 
 struct recipe {
     std::string id;
-    std::optional<std::string> book_id;
+    std::vector<std::string> book_ids; // books this recipe is filed in
     std::string title;
     std::string description;
     std::vector<std::string> ingredients;
@@ -315,14 +316,16 @@ struct recipe {
     std::optional<int> prep_minutes;
     std::optional<int> cook_minutes;
     std::string source_url;
-    std::string image_url;
+    std::vector<std::string> image_urls; // first is the thumbnail
+    std::vector<std::pair<std::string, std::string>> nutrition;
     std::string author_email;
     std::string created_at;
     bool can_delete{false};
+    bool can_edit{false};
 };
 
 struct recipe_input {
-    std::optional<std::string> book_id;
+    std::vector<std::string> book_ids;
     std::string title;
     std::string description;
     std::vector<std::string> ingredients;
@@ -332,7 +335,8 @@ struct recipe_input {
     std::optional<int> prep_minutes;
     std::optional<int> cook_minutes;
     std::string source_url;
-    std::string image_url;
+    std::vector<std::string> image_urls;
+    std::vector<std::pair<std::string, std::string>> nutrition;
 };
 
 struct recipe_book {
@@ -341,20 +345,45 @@ struct recipe_book {
     std::int64_t recipes{0};
 };
 
+// An uploaded recipe picture; bytes are held by the chunk store.
+struct recipe_image {
+    std::string id;
+    std::string mime;
+    std::int64_t size{0};
+};
+
+struct recipe_image_data {
+    std::string mime;
+    std::vector<std::byte> bytes;
+};
+
 // `book` is "all", "none" (unfiled) or a book id; empty `q`/`tag` skip filters.
 net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::user& actor,
                                                  std::string_view sid, std::string_view q,
                                                  std::string_view tag, std::string_view book);
 net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
                                      const recipe_input& input);
-net::awaitable<void> delete_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
-                                   std::string_view rid);
+net::awaitable<recipe> get_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                  std::string_view rid);
+// Full replace; rewrites book membership wholesale.
+net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, const auth::user& actor,
+                                     std::string_view sid, std::string_view rid,
+                                     const recipe_input& input);
+net::awaitable<void> delete_recipe(db::pool& pool, store::store& storage, const auth::user& actor,
+                                   std::string_view sid, std::string_view rid);
 net::awaitable<std::vector<recipe_book>> list_recipe_books(db::pool& pool, const auth::user& actor,
                                                            std::string_view sid);
 net::awaitable<recipe_book> create_recipe_book(db::pool& pool, const auth::user& actor,
                                                std::string_view sid, std::string_view name);
 net::awaitable<void> delete_recipe_book(db::pool& pool, const auth::user& actor,
                                         std::string_view sid, std::string_view bid);
+net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& storage,
+                                                 const auth::user& actor, std::string_view sid,
+                                                 std::string_view mime,
+                                                 std::span<const std::byte> bytes);
+net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::store& storage,
+                                                       const auth::user& actor,
+                                                       std::string_view sid, std::string_view iid);
 
 // ---- private messages, blocks, notifications ------------------------------------
 

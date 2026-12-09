@@ -1051,20 +1051,30 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
         return out;
     };
 
-    auto recipe_json = [json_list](const recipe& r) {
+    const auto nutrition_json = [](const std::vector<std::pair<std::string, std::string>>& rows) {
+        json::array out;
+        for (const auto& [label, value] : rows) {
+            out.push_back(json::object{{"label", label}, {"value", value}});
+        }
+        return out;
+    };
+
+    auto recipe_json = [json_list, nutrition_json](const recipe& r) {
         json::object out{{"id", r.id},
                          {"title", r.title},
                          {"description", r.description},
                          {"ingredients", json_list(r.ingredients)},
                          {"steps", json_list(r.steps)},
                          {"tags", json_list(r.tags)},
+                         {"book_ids", json_list(r.book_ids)},
                          {"servings", r.servings},
                          {"source_url", r.source_url},
-                         {"image_url", r.image_url},
+                         {"image_urls", json_list(r.image_urls)},
+                         {"nutrition", nutrition_json(r.nutrition)},
                          {"author_email", r.author_email},
                          {"created_at", r.created_at},
-                         {"can_delete", r.can_delete}};
-        out["book_id"] = r.book_id.has_value() ? json::value{*r.book_id} : json::value{};
+                         {"can_delete", r.can_delete},
+                         {"can_edit", r.can_edit}};
         out["prep_minutes"] =
             r.prep_minutes.has_value() ? json::value{*r.prep_minutes} : json::value{};
         out["cook_minutes"] =
@@ -1087,10 +1097,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     const auto recipe_input_from = [&string_list_from](const json::object& body) -> recipe_input {
         recipe_input input;
-        if (const auto* value = body.if_contains("book_id");
-            value != nullptr && value->is_string() && !value->get_string().empty()) {
-            input.book_id = std::string{value->get_string()};
-        }
+        string_list_from(body, "book_ids", input.book_ids);
         if (const auto* value = body.if_contains("description");
             value != nullptr && value->is_string()) {
             input.description = std::string{value->get_string()};
@@ -1116,9 +1123,22 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             value != nullptr && value->is_string()) {
             input.source_url = std::string{value->get_string()};
         }
-        if (const auto* value = body.if_contains("image_url");
-            value != nullptr && value->is_string()) {
-            input.image_url = std::string{value->get_string()};
+        string_list_from(body, "image_urls", input.image_urls);
+        const auto* nutrition = body.if_contains("nutrition");
+        if (nutrition != nullptr && nutrition->is_array()) {
+            for (const auto& item : nutrition->as_array()) {
+                if (!item.is_object()) {
+                    continue;
+                }
+                const auto& obj = item.as_object();
+                const auto* label = obj.if_contains("label");
+                const auto* value = obj.if_contains("value");
+                if (label != nullptr && value != nullptr && label->is_string() &&
+                    value->is_string()) {
+                    input.nutrition.emplace_back(std::string{label->get_string()},
+                                                 std::string{value->get_string()});
+                }
+            }
         }
         return input;
     };
@@ -1157,19 +1177,88 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                        recipe_json(co_await create_recipe(pool, actor, p.at("sid"), input)));
                });
 
-    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/recipes/{rid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/recipes/{rid}",
+               [&pool, recipe_json](const request& req,
+                                    const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   co_await delete_recipe(pool, actor, p.at("sid"), p.at("rid"));
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
+                   co_return http::make_json(
+                       http::status::ok,
+                       recipe_json(co_await get_recipe(pool, actor, p.at("sid"), p.at("rid"))));
+               });
+
+    routes.add(http::verb::put, "/api/v1/spaces/{sid}/recipes/{rid}",
+               [&pool, &storage, recipe_json, recipe_input_from](
+                   const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   recipe_input input = recipe_input_from(body);
+                   input.title = http::require_string(body, "title");
+                   co_return http::make_json(
+                       http::status::ok,
+                       recipe_json(co_await update_recipe(pool, storage, actor, p.at("sid"),
+                                                          p.at("rid"), input)));
                });
 
     routes.add(
+        http::verb::delete_, "/api/v1/spaces/{sid}/recipes/{rid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            co_await delete_recipe(pool, storage, actor, p.at("sid"), p.at("rid"));
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/recipe-images",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            std::string mime{req[http::field::content_type]};
+            if (const auto semicolon = mime.find(';'); semicolon != std::string::npos) {
+                mime.resize(semicolon);
+            }
+            const auto image = co_await upload_recipe_image(
+                pool, storage, actor, p.at("sid"), mime,
+                store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
+            co_return http::make_json(
+                http::status::created,
+                json::object{{"id", image.id},
+                             {"mime", image.mime},
+                             {"size", image.size},
+                             {"url", "/api/v1/spaces/" + std::string{p.at("sid")} +
+                                         "/recipe-images/" + image.id}});
+        });
+
+    routes.add(
+        http::verb::get, "/api/v1/spaces/{sid}/recipe-images/{iid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            // <img> tags cannot send headers; accept ?token= like node content.
+            std::optional<std::string> bearer;
+            const auto auth_header = req[http::field::authorization];
+            if (!auth_header.empty()) {
+                bearer = std::string{auth_header}.substr(7);
+            } else if (const auto query_token = query_param(req, "token");
+                       query_token.has_value()) {
+                bearer = query_token;
+            }
+            const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
+            if (!actor.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            const auto content =
+                co_await recipe_image_content(pool, storage, *actor, p.at("sid"), p.at("iid"));
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, content.mime);
+            res.body().assign(reinterpret_cast<const char*>(content.bytes.data()),
+                              content.bytes.size());
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/recipes/scrape",
-        [&pool, recipe_json, recipe_input_from](const request& req,
-                                                const params& p) -> http::net::awaitable<response> {
+        [&pool, &storage, recipe_json,
+         recipe_input_from](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             const auto url = http::require_string(body, "url");
@@ -1180,7 +1269,6 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             }
             recipe_input input = recipe_input_from(body);
             input.title = scraped.title;
-            input.description = scraped.description;
             input.ingredients = scraped.ingredients;
             input.steps = scraped.steps;
             input.servings = scraped.servings;
@@ -1191,7 +1279,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                 input.cook_minutes = scraped.cook_minutes;
             }
             input.source_url = std::string{url};
-            input.image_url = scraped.image_url;
+            input.image_urls = scraped.image_urls;
+            input.nutrition = scraped.nutrition;
             for (auto& tag : scraped.tags) {
                 // Keywords arrive free-form: split on commas, normalize.
                 std::string lower_tag;
@@ -1215,6 +1304,36 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             if (input.tags.size() > 20) {
                 input.tags.resize(20);
             }
+            // Recipe-site CDNs routinely block browser hotlinks: pull the
+            // first few pictures into the space so they always render. Any
+            // that fail to download stay as external links.
+            constexpr std::size_t kDownload = 3;
+            std::vector<std::string> stored;
+            for (std::size_t i = 0; i < input.image_urls.size(); i++) {
+                const std::string& url = input.image_urls[i];
+                if (i >= kDownload) {
+                    stored.push_back(url);
+                    continue;
+                }
+                const auto fetched = co_await fetch_recipe_image(url);
+                bool saved = false;
+                if (fetched.has_value() && fetched->mime.starts_with("image/")) {
+                    try {
+                        const auto image = co_await upload_recipe_image(
+                            pool, storage, actor, p.at("sid"), fetched->mime,
+                            store::as_bytes(std::string_view{fetched->bytes}));
+                        stored.push_back("/api/v1/spaces/" + std::string{p.at("sid")} +
+                                         "/recipe-images/" + image.id);
+                        saved = true;
+                    } catch (const http::http_error&) {
+                        saved = false; // too big or unsupported: keep the link
+                    }
+                }
+                if (!saved) {
+                    stored.push_back(url);
+                }
+            }
+            input.image_urls = std::move(stored);
             co_return http::make_json(http::status::created, recipe_json(co_await create_recipe(
                                                                  pool, actor, p.at("sid"), input)));
         });

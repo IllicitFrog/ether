@@ -1,8 +1,10 @@
 #pragma once
 
 #include <boost/asio/awaitable.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ether::sync {
@@ -13,18 +15,31 @@ namespace net = boost::asio;
 // which the popular recipe sites embed).
 struct scraped_recipe {
     std::string title;
-    std::string description;
     std::vector<std::string> ingredients;
     std::vector<std::string> steps;
     std::vector<std::string> tags;
     std::string servings;
-    std::string image_url;
+    std::vector<std::string> image_urls;                        // hero first; capped at 8
+    std::vector<std::pair<std::string, std::string>> nutrition; // label -> value
     int prep_minutes{0};
     int cook_minutes{0};
     bool found{false};
     std::string error; // human-readable reason when found == false
 };
 
+// Parses Recipe JSON-LD out of an HTML document. Pure, so tests can feed it
+// fixtures; scrape_recipe is the networked wrapper.
+scraped_recipe parse_recipe_json_ld(std::string_view html);
+
 net::awaitable<scraped_recipe> scrape_recipe(std::string_view url);
+
+// A downloaded picture (binary-safe bytes plus its content type). Recipe-site
+// CDNs routinely block browser hotlinks, so the server pulls pictures itself.
+struct fetched_image {
+    std::string mime;
+    std::string bytes;
+};
+
+net::awaitable<std::optional<fetched_image>> fetch_recipe_image(std::string_view url);
 
 } // namespace ether::sync

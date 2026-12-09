@@ -97,9 +97,14 @@ const json::value& field(const json::object& obj, const char* key) {
     return value == nullptr ? null : *value;
 }
 
+struct fetched_page {
+    std::string mime;
+    std::string body; // binary-safe: also carries image bytes
+};
+
 // GET with redirects; returns nullopt with `why` set on failure.
-net::awaitable<std::optional<std::string>> http_get(const std::string& url, int hops,
-                                                    std::string& why) {
+net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int hops,
+                                                     std::string& why) {
     const auto parts = parse_url(url);
     if (!parts.has_value()) {
         why = "URL must start with http:// or https://";
@@ -173,7 +178,117 @@ net::awaitable<std::optional<std::string>> http_get(const std::string& url, int 
         why = "the site answered HTTP " + std::to_string(status);
         co_return std::nullopt;
     }
-    co_return std::optional<std::string>{res.body()};
+    fetched_page out;
+    out.mime = std::string{res[http::field::content_type]};
+    if (const auto semicolon = out.mime.find(';'); semicolon != std::string::npos) {
+        out.mime.resize(semicolon);
+    }
+    out.body = std::move(res.body());
+    co_return std::optional<fetched_page>{std::move(out)};
+}
+
+// Sites HTML-encode their JSON-LD text ("Chef John&#39;s", "&nbsp;", "&#8211;").
+// Decode numeric and the common named entities; unknown ones stay verbatim.
+std::string decode_entities(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    const auto append_utf8 = [&out](unsigned long cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    };
+    for (std::size_t i = 0; i < text.size(); i++) {
+        if (text[i] != '&') {
+            out.push_back(text[i]);
+            continue;
+        }
+        const std::size_t semi = text.find(';', i);
+        if (semi == std::string_view::npos || semi - i > 10 || semi == i + 1) {
+            out.push_back(text[i]);
+            continue;
+        }
+        const std::string_view ent = text.substr(i + 1, semi - i - 1);
+        bool decoded = false;
+        if (ent[0] == '#') {
+            const std::string_view num = ent.substr(1);
+            const bool hex = !num.empty() && (num[0] == 'x' || num[0] == 'X');
+            const std::string_view digits = hex ? num.substr(1) : num;
+            unsigned long cp = 0;
+            bool ok = !digits.empty();
+            for (const char c : digits) {
+                int digit;
+                if (c >= '0' && c <= '9') {
+                    digit = c - '0';
+                } else if (hex && c >= 'a' && c <= 'f') {
+                    digit = c - 'a' + 10;
+                } else if (hex && c >= 'A' && c <= 'F') {
+                    digit = c - 'A' + 10;
+                } else {
+                    ok = false;
+                    break;
+                }
+                cp = cp * (hex ? 16 : 10) + static_cast<unsigned long>(digit);
+                if (cp > 0x10FFFF) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                append_utf8(cp);
+                decoded = true;
+            }
+        } else if (ent == "amp") {
+            out.push_back('&');
+            decoded = true;
+        } else if (ent == "quot") {
+            out.push_back('"');
+            decoded = true;
+        } else if (ent == "apos") {
+            out.push_back('\'');
+            decoded = true;
+        } else if (ent == "lt") {
+            out.push_back('<');
+            decoded = true;
+        } else if (ent == "gt") {
+            out.push_back('>');
+            decoded = true;
+        } else if (ent == "nbsp") {
+            out.push_back(' ');
+            decoded = true;
+        }
+        if (decoded) {
+            i = semi;
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+std::string clean_text(std::string_view text) {
+    std::string out = decode_entities(text);
+    const auto not_space = [](char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; };
+    const std::size_t start = std::ranges::find_if(out, not_space) - out.begin();
+    const std::size_t end = std::find_if(out.rbegin(), out.rend(), not_space).base() - out.begin();
+    return start < end ? out.substr(start, end - start) : std::string{};
+}
+
+void clean_all(std::vector<std::string>& items) {
+    for (auto& item : items) {
+        item = clean_text(item);
+    }
 }
 
 std::vector<std::string> strings_from(const json::value& value) {
@@ -182,17 +297,88 @@ std::vector<std::string> strings_from(const json::value& value) {
         out.push_back(std::string{value.as_string()});
     } else if (value.is_array()) {
         for (const auto& item : value.as_array()) {
-            if (item.is_string()) {
-                out.push_back(std::string{item.as_string()});
-            } else if (item.is_object()) {
-                for (const char* key : {"text", "name"}) {
-                    const auto& text = field(item.as_object(), key);
-                    if (text.is_string()) {
-                        out.push_back(std::string{text.as_string()});
-                        break;
-                    }
+            for (const auto& text : strings_from(item)) {
+                out.push_back(text);
+            }
+        }
+    } else if (value.is_object()) {
+        // Single-object spellings: HowToStep {text}, keywords {text}, ...
+        for (const char* key : {"text", "name"}) {
+            const auto& text = field(value.as_object(), key);
+            if (text.is_string()) {
+                out.push_back(std::string{text.as_string()});
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Image values arrive as URLs or as ImageObject {url|contentUrl}; collect
+// every http(s) URL, de-duplicated, hero first.
+std::vector<std::string> image_urls_from(const json::value& value) {
+    std::vector<std::string> out;
+    const auto push = [&](const json::value& item) {
+        if (!item.is_string()) {
+            return;
+        }
+        const std::string url{item.as_string()};
+        if (url.substr(0, 4) != "http" || url.size() > 2000) {
+            return;
+        }
+        if (std::find(out.begin(), out.end(), url) == out.end()) {
+            out.push_back(url);
+        }
+    };
+    const auto walk = [&](const json::value& item, auto& self) -> void {
+        if (item.is_string()) {
+            push(item);
+        } else if (item.is_array()) {
+            for (const auto& entry : item.as_array()) {
+                self(entry, self);
+            }
+        } else if (item.is_object()) {
+            const auto& obj = item.as_object();
+            for (const char* key : {"url", "contentUrl"}) {
+                const auto& url = field(obj, key);
+                if (url.is_string()) {
+                    push(url);
+                    break;
                 }
             }
+        }
+    };
+    walk(value, walk);
+    if (out.size() > 8) {
+        out.resize(8);
+    }
+    return out;
+}
+
+// NutritionInformation uses camelCase keys; present them in a stable order.
+std::vector<std::pair<std::string, std::string>> nutrition_from(const json::object& recipe) {
+    const auto& value = field(recipe, "nutrition");
+    if (!value.is_object()) {
+        return {};
+    }
+    static constexpr std::pair<const char*, const char*> kFields[] = {
+        {"calories", "calories"},
+        {"proteinContent", "protein"},
+        {"fatContent", "fat"},
+        {"saturatedFatContent", "saturated fat"},
+        {"carbohydrateContent", "carbs"},
+        {"fiberContent", "fiber"},
+        {"sugarContent", "sugar"},
+        {"sodiumContent", "sodium"},
+        {"cholesterolContent", "cholesterol"},
+        {"servingSize", "serving size"},
+    };
+    std::vector<std::pair<std::string, std::string>> out;
+    const auto& obj = value.as_object();
+    for (const auto& [key, label] : kFields) {
+        const auto& entry = field(obj, key);
+        if (entry.is_string() && !entry.as_string().empty()) {
+            out.emplace_back(label, std::string{entry.as_string()});
         }
     }
     return out;
@@ -250,6 +436,44 @@ const json::object* find_recipe_object(const json::value& value) {
     return nullptr;
 }
 
+// Last-resort picture sources for sites whose JSON-LD has no image:
+// <meta property="og:image" content="..."> tags.
+std::vector<std::string> meta_images(const std::string& html) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (out.size() < 4) {
+        const std::size_t tag = ifind(html, "<meta", at);
+        if (tag == std::string::npos) {
+            break;
+        }
+        const std::size_t end = html.find('>', tag);
+        if (end == std::string::npos) {
+            break;
+        }
+        at = end + 1;
+        const std::string_view element{html.data() + tag, end - tag};
+        if (ifind(element, "og:image") == std::string_view::npos &&
+            ifind(element, "twitter:image") == std::string_view::npos) {
+            continue;
+        }
+        const std::size_t content = ifind(element, "content=\"");
+        if (content == std::string_view::npos) {
+            continue;
+        }
+        const std::size_t url_start = content + 9;
+        const std::size_t url_end = element.find('"', url_start);
+        if (url_end == std::string_view::npos) {
+            continue;
+        }
+        const std::string url{element.substr(url_start, url_end - url_start)};
+        if (url.substr(0, 4) == "http" && url.size() <= 2000 &&
+            std::find(out.begin(), out.end(), url) == out.end()) {
+            out.push_back(url);
+        }
+    }
+    return out;
+}
+
 scraped_recipe from_json_ld(const std::string& html) {
     scraped_recipe out;
     std::size_t at = 0;
@@ -281,20 +505,36 @@ scraped_recipe from_json_ld(const std::string& html) {
         if (recipe == nullptr) {
             continue;
         }
-        out.title = first_string(field(*recipe, "name"));
-        out.description = first_string(field(*recipe, "description"));
+        out.title = clean_text(first_string(field(*recipe, "name")));
+        // The page description is marketing prose ("the story"), not recipe
+        // data: ingredients and steps are what we keep.
         out.ingredients = strings_from(field(*recipe, "recipeIngredient"));
         out.steps = strings_from(field(*recipe, "recipeInstructions"));
-        out.servings = first_string(field(*recipe, "recipeYield"));
-        out.image_url = first_string(field(*recipe, "image"));
+        out.servings = clean_text(first_string(field(*recipe, "recipeYield")));
+        out.image_urls = image_urls_from(field(*recipe, "image"));
+        if (out.image_urls.empty()) {
+            out.image_urls = image_urls_from(field(*recipe, "thumbnailUrl"));
+        }
+        if (out.image_urls.empty()) {
+            out.image_urls = meta_images(html);
+        }
+        out.nutrition = nutrition_from(*recipe);
         out.prep_minutes = iso8601_minutes(first_string(field(*recipe, "prepTime")));
         out.cook_minutes = iso8601_minutes(first_string(field(*recipe, "cookTime")));
         for (const auto& keyword : strings_from(field(*recipe, "keywords"))) {
-            out.tags.push_back(keyword);
+            out.tags.push_back(clean_text(keyword));
         }
         for (const auto& category : strings_from(field(*recipe, "recipeCategory"))) {
-            out.tags.push_back(category);
+            out.tags.push_back(clean_text(category));
         }
+        clean_all(out.ingredients);
+        clean_all(out.steps);
+        for (auto& [label, value] : out.nutrition) {
+            value = clean_text(value);
+        }
+        out.tags.erase(std::remove_if(out.tags.begin(), out.tags.end(),
+                                      [](const std::string& tag) { return tag.empty(); }),
+                       out.tags.end());
         if (!out.title.empty() && !out.ingredients.empty()) {
             out.found = true;
             return out;
@@ -306,6 +546,10 @@ scraped_recipe from_json_ld(const std::string& html) {
 
 } // namespace
 
+scraped_recipe parse_recipe_json_ld(std::string_view html) {
+    return from_json_ld(std::string{html});
+}
+
 net::awaitable<scraped_recipe> scrape_recipe(std::string_view url) {
     scraped_recipe out;
     if (url.empty() || url.size() > 2000) {
@@ -313,12 +557,24 @@ net::awaitable<scraped_recipe> scrape_recipe(std::string_view url) {
         co_return out;
     }
     std::string why = "could not reach the site";
-    const auto body = co_await http_get(std::string{url}, 0, why);
-    if (!body.has_value()) {
+    const auto page = co_await http_get(std::string{url}, 0, why);
+    if (!page.has_value()) {
         out.error = why;
         co_return out;
     }
-    co_return from_json_ld(*body);
+    co_return from_json_ld(page->body);
+}
+
+net::awaitable<std::optional<fetched_image>> fetch_recipe_image(std::string_view url) {
+    if (url.empty() || url.size() > 2000) {
+        co_return std::nullopt;
+    }
+    std::string why;
+    const auto fetched = co_await http_get(std::string{url}, 0, why);
+    if (!fetched.has_value()) {
+        co_return std::nullopt;
+    }
+    co_return fetched_image{.mime = std::move(fetched->mime), .bytes = std::move(fetched->body)};
 }
 
 } // namespace ether::sync
