@@ -29,7 +29,11 @@ export function randomSaltHex(): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function deriveKey(master: string, saltHex: string): Promise<CryptoKey> {
+// `extractable` is needed only to wrap the raw key under a recovery code;
+// day-to-day keys stay non-exportable.
+export async function deriveKey(
+  master: string, saltHex: string, extractable = false,
+): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey(
     'raw', new TextEncoder().encode(master), 'PBKDF2', false, ['deriveKey']);
   const salt = new Uint8Array(saltHex.match(/.{2}/g)!.map((h) => parseInt(h, 16)));
@@ -37,21 +41,35 @@ export async function deriveKey(master: string, saltHex: string): Promise<Crypto
     { name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' },
     material,
     { name: 'AES-GCM', length: 256 },
-    false,
+    extractable,
     ['encrypt', 'decrypt']);
 }
 
-export async function seal(key: CryptoKey, plaintext: string): Promise<Sealed> {
+export async function sealBytes(
+  key: CryptoKey, plaintext: Uint8Array<ArrayBuffer>,
+): Promise<Sealed> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv }, key, new TextEncoder().encode(plaintext));
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
   return { blob: toBase64(new Uint8Array(ciphertext)), iv: toBase64(iv) };
 }
 
-export async function open(key: CryptoKey, sealed: Sealed): Promise<string> {
+export async function openBytes(key: CryptoKey, sealed: Sealed): Promise<Uint8Array<ArrayBuffer>> {
   const plaintext = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: fromBase64(sealed.iv) }, key, fromBase64(sealed.blob));
-  return new TextDecoder().decode(plaintext);
+  return new Uint8Array(plaintext);
+}
+
+export async function importKeyBytes(bytes: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM', length: 256 },
+    false, ['encrypt', 'decrypt']);
+}
+
+export async function seal(key: CryptoKey, plaintext: string): Promise<Sealed> {
+  return sealBytes(key, new TextEncoder().encode(plaintext));
+}
+
+export async function open(key: CryptoKey, sealed: Sealed): Promise<string> {
+  return new TextDecoder().decode(await openBytes(key, sealed));
 }
 
 // The check blob lets the client verify a derived key without the server
@@ -77,4 +95,38 @@ export function generatePassword(length = 20): string {
   let out = '';
   for (const byte of bytes) out += ALPHABET[byte % ALPHABET.length];
   return out;
+}
+
+// One-time recovery code: unambiguous uppercase+digits only (~99 bits for 20
+// chars), displayed in groups of four. Typing normalizes away separators and
+// case, so grouping differences do not matter.
+const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+
+export function generateRecoveryCode(): string {
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  let raw = '';
+  for (const byte of bytes) raw += CODE_ALPHABET[byte % CODE_ALPHABET.length];
+  return (raw.match(/.{4}/g) ?? []).join('-');
+}
+
+export function normalizeRecoveryCode(text: string): string {
+  return text.replace(/[\s-]/g, '').toUpperCase();
+}
+
+// Wrapping the raw vault key under a key derived from the recovery code is
+// what makes lost-master-password recovery possible without the server ever
+// holding anything it could decrypt with.
+export async function wrapVaultKey(
+  vaultKey: CryptoKey, code: string, saltHex: string,
+): Promise<Sealed> {
+  const wrap = await deriveKey(normalizeRecoveryCode(code), saltHex);
+  return sealBytes(wrap, new Uint8Array(await crypto.subtle.exportKey('raw', vaultKey)));
+}
+
+export async function unwrapVaultKey(
+  sealed: Sealed, code: string, saltHex: string,
+): Promise<CryptoKey> {
+  const wrap = await deriveKey(normalizeRecoveryCode(code), saltHex);
+  return importKeyBytes(await openBytes(wrap, sealed));
 }

@@ -2,13 +2,14 @@
 // browser (see vault-crypto.ts); the key lives in tab memory and is dropped
 // on lock, on 5 minutes of inactivity, or when the view is left.
 
-import { api } from '../api';
+import { api, VaultMeta } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
 import {
-  checkKey, deriveKey, generatePassword, makeCheckBlob, open, randomSaltHex, seal,
+  checkKey, deriveKey, generatePassword, generateRecoveryCode, makeCheckBlob, open,
+  randomSaltHex, seal, unwrapVaultKey, wrapVaultKey,
 } from '../vault-crypto';
 
 interface VaultEntry {
@@ -105,6 +106,85 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
   });
 }
 
+// Shown exactly once whenever a recovery code is issued (create, recovery,
+// password change). Deliberately has no backdrop-dismiss: the code is the only
+// copy the user will ever see.
+function recoveryDialog(code: string): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      backdrop.remove();
+      resolve();
+    };
+    const copy = h('button', { class: 'btn soft', type: 'button' }, icon('copy'), 'Copy');
+    copy.addEventListener('click', () => {
+      void navigator.clipboard.writeText(code).then(
+        () => toast('Recovery code copied', 'success'),
+        () => toast('Could not access the clipboard', 'error'),
+      );
+    });
+    const backdrop = h('div', { class: 'modal-backdrop' },
+      h('div', { class: 'modal' },
+        h('div', { class: 'modal-head' }, h('h2', null, 'Vault recovery code')),
+        h('p', { class: 'p-muted' },
+          'This one-time code can unlock your vault and set a new vault password if you ever ',
+          'forget yours. It is not stored anywhere and cannot be shown again — write it down ',
+          'or print it now.'),
+        h('div', { class: 'recovery-code' }, code),
+        h('p', { class: 'p-muted vault-hint' },
+          'Using it re-encrypts the vault and issues a fresh code, so this one stops working.'),
+        h('div', { class: 'row-between' }, copy,
+          h('button', { class: 'btn primary', type: 'button', onClick: done },
+            'Done — I saved it'))));
+    document.body.append(backdrop);
+  });
+}
+
+// Asks for a new vault password in a proper modal (window.prompt dialogs are
+// unthemeable and silently auto-dismissed in embedded browsers).
+function newPasswordDialog(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const pw = h('input', { type: 'password' }) as HTMLInputElement;
+    const confirm = h('input', { type: 'password' }) as HTMLInputElement;
+    const errorBox = h('div', { class: 'form-error' });
+    const done = (value: string | null): void => {
+      backdrop.remove();
+      resolve(value);
+    };
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const form = h('form', {
+      onSubmit: (event: Event) => {
+        event.preventDefault();
+        if (pw.value.length < 8) {
+          errorBox.textContent = 'Use at least 8 characters.';
+          return;
+        }
+        if (pw.value !== confirm.value) {
+          errorBox.textContent = 'Passwords do not match.';
+          return;
+        }
+        done(pw.value);
+      },
+    },
+      h('div', { class: 'field' }, h('label', null, 'New vault password'), pw),
+      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), confirm),
+      h('p', { class: 'p-muted vault-hint' },
+        'Cannot be your login password. All entries are re-encrypted and a fresh recovery ',
+        'code is issued — have pen and paper ready.'),
+      errorBox,
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
+        h('button', { class: 'btn primary', type: 'submit' }, 'Change password')));
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, 'Change vault password')),
+      form));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done(null);
+    });
+    document.body.append(backdrop);
+    pw.focus();
+  });
+}
+
 export async function vaultView(main: HTMLElement): Promise<void> {
   const body = h('div', { class: 'vault' });
   let key: CryptoKey | null = null;
@@ -151,8 +231,12 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         void (async () => {
           try {
             const salt = randomSaltHex();
-            const derived = await deriveKey(master.value, salt);
+            // Extractable only so the recovery code can wrap the raw key.
+            const derived = await deriveKey(master.value, salt, true);
             const check = await makeCheckBlob(derived);
+            const code = generateRecoveryCode();
+            const recoverySalt = randomSaltHex();
+            const wrapped = await wrapVaultKey(derived, code, recoverySalt);
             // The master password is sent once so the server can enforce
             // "not the same as your login password"; it is never stored.
             await api.createVault({
@@ -160,9 +244,13 @@ export async function vaultView(main: HTMLElement): Promise<void> {
               iterations: 600000,
               check_blob: JSON.stringify(check),
               master: master.value,
+              recovery_salt: recoverySalt,
+              recovery_blob: JSON.stringify(wrapped),
             });
-            toast('Vault created', 'success');
+            key = derived;
+            await loadItems();
             render();
+            await recoveryDialog(code);
           } catch (err) {
             errorBox.textContent = (err as Error).message;
             create.removeAttribute('disabled');
@@ -186,7 +274,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         h('div', { class: 'card vault-card' }, form)));
   };
 
-  const renderLocked = () => {
+  const renderLocked = (meta: VaultMeta) => {
     const master = h('input', { type: 'password', placeholder: 'Vault password' }) as HTMLInputElement;
     const errorBox = h('div', { class: 'form-error' });
     const unlock = h('button', { class: 'btn primary', type: 'submit' }, 'Unlock');
@@ -197,11 +285,6 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         unlock.textContent = 'Unlocking…';
         void (async () => {
           try {
-            const meta = await api.getVault();
-            if (meta == null) {
-              render();
-              return;
-            }
             const derived = await deriveKey(master.value, meta.salt);
             if (!(await checkKey(derived, JSON.parse(meta.check_blob) as { blob: string; iv: string }))) {
               errorBox.textContent = 'Wrong vault password.';
@@ -225,12 +308,120 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       errorBox,
       h('div', { class: 'row-between' },
         h('span', null), unlock));
+    const useCode = h('button', {
+      class: 'btn ghost vault-recovery-link', type: 'button',
+    }, 'Lost the vault password? Use the recovery code');
+    useCode.addEventListener('click', () => renderRecovery(meta));
     body.replaceChildren(
       h('div', { class: 'vault-gate' },
         h('h1', { class: 'page-title' }, icon('key'), ' Password vault'),
         h('p', { class: 'p-muted' }, 'Locked — entries are encrypted until you unlock.'),
-        h('div', { class: 'card vault-card' }, form)));
+        h('div', { class: 'card vault-card' }, form,
+          meta.recovery_blob === '' ? null : useCode)));
     master.focus();
+  };
+
+  // Unlock with the one-time recovery code: unwrap the stored vault key, then
+  // immediately set a new master password and rotate to a fresh code, so the
+  // exposed one is spent.
+  const renderRecovery = (meta: VaultMeta) => {
+    if (meta.recovery_blob === '') {
+      renderLocked(meta);
+      return;
+    }
+    const code = h('input', {
+      type: 'text', placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX',
+      autocomplete: 'off', spellcheck: 'false',
+    }) as HTMLInputElement;
+    const master = h('input', { type: 'password' }) as HTMLInputElement;
+    const confirm = h('input', { type: 'password' }) as HTMLInputElement;
+    const errorBox = h('div', { class: 'form-error' });
+    const reset = h('button', { class: 'btn primary', type: 'submit' }, 'Recover vault');
+    const fail = (message: string): void => {
+      errorBox.textContent = message;
+      reset.removeAttribute('disabled');
+      reset.textContent = 'Recover vault';
+    };
+    const form = h('form', {
+      onSubmit: (event: Event) => {
+        event.preventDefault();
+        if (master.value.length < 8) {
+          fail('Use at least 8 characters.');
+          return;
+        }
+        if (master.value !== confirm.value) {
+          fail('Passwords do not match.');
+          return;
+        }
+        reset.setAttribute('disabled', 'true');
+        reset.textContent = 'Recovering…';
+        void (async () => {
+          let recovered: CryptoKey;
+          try {
+            recovered = await unwrapVaultKey(
+              JSON.parse(meta.recovery_blob) as { blob: string; iv: string },
+              code.value, meta.recovery_salt);
+          } catch {
+            fail('Wrong recovery code.');
+            return;
+          }
+          try {
+            const rows = await api.listVaultItems();
+            const loaded: DecryptedItem[] = [];
+            for (const row of rows) {
+              const entry =
+                JSON.parse(await open(recovered, { blob: row.blob, iv: row.iv })) as VaultEntry;
+              loaded.push({ id: row.id, entry, updated_at: row.updated_at });
+            }
+            const salt = randomSaltHex();
+            const newKey = await deriveKey(master.value, salt, true);
+            const check = await makeCheckBlob(newKey);
+            const newCode = generateRecoveryCode();
+            const recoverySalt = randomSaltHex();
+            const wrapped = await wrapVaultKey(newKey, newCode, recoverySalt);
+            const resealed = [];
+            for (const item of loaded) {
+              const sealed = await seal(newKey, JSON.stringify(item.entry));
+              resealed.push({ id: item.id, blob: sealed.blob, iv: sealed.iv });
+            }
+            await api.rekeyVault({
+              salt,
+              iterations: 600000,
+              check_blob: JSON.stringify(check),
+              master: master.value,
+              recovery_salt: recoverySalt,
+              recovery_blob: JSON.stringify(wrapped),
+              items: resealed,
+            });
+            key = newKey;
+            items = loaded;
+            render();
+            armAutoLock();
+            await recoveryDialog(newCode);
+          } catch (err) {
+            fail((err as Error).message || 'Recovery failed.');
+          }
+        })();
+      },
+    },
+      h('div', { class: 'field' }, h('label', null, 'Recovery code'), code),
+      h('div', { class: 'field' }, h('label', null, 'New vault password'), master),
+      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), confirm),
+      h('p', { class: 'p-muted vault-hint' },
+        'The code works once: the vault is re-encrypted with the new password and a fresh ',
+        'recovery code is issued.'),
+      errorBox,
+      h('div', { class: 'row-between' },
+        h('button', {
+          class: 'btn ghost', type: 'button', onClick: () => renderLocked(meta),
+        }, 'Back'),
+        reset));
+    body.replaceChildren(
+      h('div', { class: 'vault-gate' },
+        h('h1', { class: 'page-title' }, icon('key'), ' Password vault'),
+        h('p', { class: 'p-muted' }, 'Recover access with your one-time recovery code.'),
+        h('div', { class: 'card vault-card' }, form)));
+    code.focus();
   };
 
   const loadItems = async (): Promise<void> => {
@@ -340,19 +531,16 @@ export async function vaultView(main: HTMLElement): Promise<void> {
     const changeMaster = h('button', { class: 'btn ghost' }, 'Change vault password');
     changeMaster.addEventListener('click', () => {
       void (async () => {
-        const next = await confirmDialog('Change vault password',
-          'All entries are re-encrypted in your browser with the new password. Continue?',
-          'Continue');
-        if (!next || key == null) return;
-        const master = window.prompt('New vault password (8+ characters, not your login password)');
-        if (master == null || master.length < 8) {
-          toast('Password too short', 'error');
-          return;
-        }
+        if (key == null) return;
+        const master = await newPasswordDialog();
+        if (master == null) return;
         toast('Re-encrypting vault…');
         const salt = randomSaltHex();
-        const newKey = await deriveKey(master, salt);
+        const newKey = await deriveKey(master, salt, true);
         const check = await makeCheckBlob(newKey);
+        const code = generateRecoveryCode();
+        const recoverySalt = randomSaltHex();
+        const wrapped = await wrapVaultKey(newKey, code, recoverySalt);
         const resealed = [];
         for (const item of items) {
           const sealed = await seal(newKey, JSON.stringify(item.entry));
@@ -361,9 +549,11 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         await api.rekeyVault({
           salt, iterations: 600000,
           check_blob: JSON.stringify(check), master, items: resealed,
+          recovery_salt: recoverySalt, recovery_blob: JSON.stringify(wrapped),
         });
         key = newKey;
         toast('Vault password changed', 'success');
+        await recoveryDialog(code);
       })();
     });
 
@@ -391,7 +581,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         return;
       }
       if (key == null) {
-        renderLocked();
+        renderLocked(meta);
         return;
       }
       renderUnlocked();

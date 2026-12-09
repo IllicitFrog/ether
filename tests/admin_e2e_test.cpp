@@ -255,6 +255,59 @@ TEST_CASE("admin api manages users, gc and audit log") {
               .body()
               .find("rushed@example.com") == std::string::npos);
 
+    // Vault reset: the admin escape hatch for a user who lost both the master
+    // password and the recovery code — the vault and its items are deleted so
+    // the account is not stuck with a dead vault.
+    const auto locked = send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                             json::serialize(json::object{{"email", "locked@example.com"},
+                                                          {"password", "locked pass 123"}}));
+    REQUIRE(locked.result_int() == 201);
+    const std::string locked_id =
+        std::string{json::parse(locked.body()).as_object().at("id").as_string()};
+    const auto locked_login = send(s.port, http::verb::post, "/api/v1/auth/login", "",
+                                   json::serialize(json::object{{"email", "locked@example.com"},
+                                                                {"password", "locked pass 123"}}));
+    const std::string locked_token =
+        std::string{json::parse(locked_login.body()).as_object().at("token").as_string()};
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", locked_token,
+                 json::serialize(json::object{{"salt", "abcdef01"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "iv:ct"},
+                                              {"master", "lost master secret 42"},
+                                              {"recovery_salt", "11223344"},
+                                              {"recovery_blob", "code-wrapped"}}))
+                .result_int() == 201);
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/items", locked_token,
+                 json::serialize(json::object{{"blob", "YmxvYg=="}, {"iv", "aXY="}}))
+                .result_int() == 201);
+
+    // Non-admins may not reset vaults; the users list flags vault owners.
+    CHECK(send(s.port, http::verb::delete_, "/api/v1/admin/users/" + locked_id + "/vault",
+               locked_token)
+              .result_int() == 403);
+    const auto with_vault = send(s.port, http::verb::get, "/api/v1/admin/users", boss_token);
+    REQUIRE(with_vault.result_int() == 200);
+    CHECK(with_vault.body().find("\"has_vault\":true") != std::string::npos);
+    REQUIRE(
+        send(s.port, http::verb::delete_, "/api/v1/admin/users/" + locked_id + "/vault", boss_token)
+            .result_int() == 204);
+    CHECK(send(s.port, http::verb::get, "/api/v1/vault", locked_token).result_int() == 404);
+    CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", locked_token).body())
+              .as_array()
+              .empty());
+    CHECK(
+        send(s.port, http::verb::delete_, "/api/v1/admin/users/" + locked_id + "/vault", boss_token)
+            .result_int() == 404);
+    // After a reset the user starts clean and can create a fresh vault.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", locked_token,
+                 json::serialize(json::object{{"salt", "abcdef02"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "iv:ct2"},
+                                              {"master", "fresh master secret 43"}}))
+                .result_int() == 201);
+    const auto after_reset = send(s.port, http::verb::get, "/api/v1/admin/users", boss_token);
+    CHECK(after_reset.body().find("\"has_vault\":true") != std::string::npos);
+
     // GC.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/admin/gc", boss_token, "{}").result_int() ==
             200);
@@ -264,4 +317,5 @@ TEST_CASE("admin api manages users, gc and audit log") {
     REQUIRE(audit.result_int() == 200);
     CHECK(audit.body().find("admin.user.create") != std::string::npos);
     CHECK(audit.body().find("admin.gc") != std::string::npos);
+    CHECK(audit.body().find("admin.user.vault_reset") != std::string::npos);
 }

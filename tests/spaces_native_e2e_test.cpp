@@ -875,14 +875,19 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                                                 {"check_blob", "iv:ct"},
                                                 {"master", "vault pass 1"}}))
                   .result_int() == 400);
-        // A different one creates the vault; only ciphertext is stored.
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", vid,
-                     json::serialize(json::object{{"name", "My vault"},
-                                                  {"salt", "aabbccdd"},
-                                                  {"iterations", 600000},
-                                                  {"check_blob", "iv:ct"},
-                                                  {"master", "a different secret 92"}}))
-                    .result_int() == 201);
+        // A different one creates the vault; only ciphertext is stored. The
+        // recovery wrap (code-derived key sealing the raw vault key) is just
+        // more opaque ciphertext as far as the server is concerned.
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/vault", vid,
+                 json::serialize(json::object{{"name", "My vault"},
+                                              {"salt", "aabbccdd"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "iv:ct"},
+                                              {"master", "a different secret 92"},
+                                              {"recovery_salt", "99887766"},
+                                              {"recovery_blob", R"({"blob":"cjE=","iv":"cnI="})"}}))
+                .result_int() == 201);
         CHECK(send(s.port, http::verb::post, "/api/v1/vault", vid,
                    json::serialize(json::object{{"name", "Second"},
                                                 {"salt", "eeff"},
@@ -896,6 +901,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         const auto meta_obj = json::parse(meta.body()).as_object();
         CHECK(meta_obj.at("salt").as_string() == "aabbccdd");
         CHECK(meta_obj.at("iterations").as_int64() == 600000);
+        CHECK(meta_obj.at("recovery_salt").as_string() == "99887766");
+        CHECK(meta_obj.at("recovery_blob").as_string() == R"({"blob":"cjE=","iv":"cnI="})");
 
         // Items round-trip as opaque blobs; strangers see nothing.
         const auto item = send(s.port, http::verb::post, "/api/v1/vault/items", vid,
@@ -933,6 +940,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                          {"iterations", 600000},
                          {"check_blob", "new"},
                          {"master", "rotated secret 77"},
+                         {"recovery_salt", "44556677"},
+                         {"recovery_blob", R"({"blob":"cjI=","iv":"cnI="})"},
                          {"items", json::array{json::object{
                                        {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}}}))
                     .result_int() == 200);
@@ -940,6 +949,28 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .as_object()
                   .at("salt")
                   .as_string() == "1122");
+        // The rekey rotated the recovery wrap to the fresh pair (a stale wrap
+        // would point at a dead key).
+        {
+            const auto rotated =
+                json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body()).as_object();
+            CHECK(rotated.at("recovery_salt").as_string() == "44556677");
+            CHECK(rotated.at("recovery_blob").as_string() == R"({"blob":"cjI=","iv":"cnI="})");
+        }
+        // A rekey without recovery fields clears them rather than leaving a
+        // wrap that no longer matches any live key.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                     json::serialize(json::object{{"salt", "7788"},
+                                                  {"iterations", 600000},
+                                                  {"check_blob", "n2"},
+                                                  {"master", "rotated secret 78"},
+                                                  {"items", json::array{}}}))
+                    .result_int() == 200);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
+                  .as_object()
+                  .at("recovery_salt")
+                  .as_string()
+                  .empty());
         const auto rekeyed =
             json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
                 .as_array();

@@ -3409,6 +3409,25 @@ button {
   line-height: 1.5;
 }
 
+/* One-time recovery code: big, copyable, impossible to misread. */
+.recovery-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 19px;
+  letter-spacing: 2px;
+  text-align: center;
+  padding: 14px 12px;
+  border: 1px solid var(--c-line);
+  border-radius: 10px;
+  background: #f5ece4;
+  user-select: all;
+  word-break: break-all;
+}
+
+.vault-recovery-link {
+  align-self: center;
+  font-size: 12.5px;
+}
+
 .vault-head {
   display: flex;
   align-items: center;

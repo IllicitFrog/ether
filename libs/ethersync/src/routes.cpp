@@ -1555,6 +1555,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await auth::require_user(pool, req);
                    auto rows = co_await pool.query(
                        "SELECT id::text, name, kdf, salt, iterations, check_blob, "
+                       "recovery_salt, recovery_blob, "
                        "created_at::text, updated_at::text FROM vaults WHERE user_id = $1::uuid",
                        {actor.id});
                    if (rows.rows.empty()) {
@@ -1568,8 +1569,10 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                           {"salt", *c[3]},
                                                           {"iterations", std::stoll(*c[4])},
                                                           {"check_blob", *c[5]},
-                                                          {"created_at", *c[6]},
-                                                          {"updated_at", *c[7]}});
+                                                          {"recovery_salt", *c[6]},
+                                                          {"recovery_blob", *c[7]},
+                                                          {"created_at", *c[8]},
+                                                          {"updated_at", *c[9]}});
                });
 
     routes.add(
@@ -1591,8 +1594,9 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                     "the vault password must be different from your login password");
             }
             auto inserted = co_await pool.query(
-                "INSERT INTO vaults (user_id, name, kdf, salt, iterations, check_blob) "
-                "VALUES ($1::uuid, $2, $3, $4, $5, $6) "
+                "INSERT INTO vaults (user_id, name, kdf, salt, iterations, check_blob, "
+                "recovery_salt, recovery_blob) "
+                "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8) "
                 "RETURNING id::text, created_at::text",
                 {actor.id,
                  body.if_contains("name") != nullptr && body.at("name").is_string()
@@ -1607,7 +1611,15 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                          ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
                                                     10000000)
                          : 600000)),
-                 http::require_string(body, "check_blob")});
+                 http::require_string(body, "check_blob"),
+                 body.if_contains("recovery_salt") != nullptr &&
+                         body.at("recovery_salt").is_string()
+                     ? std::string{body.at("recovery_salt").as_string()}
+                     : std::string{},
+                 body.if_contains("recovery_blob") != nullptr &&
+                         body.at("recovery_blob").is_string()
+                     ? std::string{body.at("recovery_blob").as_string()}
+                     : std::string{}});
             const auto& c = inserted.rows[0].cells;
             co_return http::make_json(http::status::created,
                                       json::object{{"id", *c[0]}, {"created_at", *c[1]}});
@@ -1703,9 +1715,12 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                     "blobs (max 10000)");
                    }
                    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+                       // A rekey rotates the key, so the old recovery wrap would
+                       // point at a dead key; absent fields clear it.
                        auto vault = co_await tx.query(
                            "UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
-                           "check_blob = $5, updated_at = now() WHERE user_id = $1::uuid "
+                           "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
+                           "updated_at = now() WHERE user_id = $1::uuid "
                            "RETURNING id::text",
                            {actor.id,
                             body.if_contains("kdf") != nullptr && body.at("kdf").is_string()
@@ -1718,7 +1733,15 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                     ? std::clamp<std::int64_t>(body.at("iterations").as_int64(),
                                                                100000, 10000000)
                                     : 600000)),
-                            http::require_string(body, "check_blob")});
+                            http::require_string(body, "check_blob"),
+                            body.if_contains("recovery_salt") != nullptr &&
+                                    body.at("recovery_salt").is_string()
+                                ? std::string{body.at("recovery_salt").as_string()}
+                                : std::string{},
+                            body.if_contains("recovery_blob") != nullptr &&
+                                    body.at("recovery_blob").is_string()
+                                ? std::string{body.at("recovery_blob").as_string()}
+                                : std::string{}});
                        if (vault.rows.empty()) {
                            throw http::http_error{http::status::not_found, "No vault"};
                        }
@@ -1950,6 +1973,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                 "SELECT u.id::text, u.email::text, u.role::text, u.disabled::int::text, "
                 "u.quota_bytes::text, u.used_bytes::text, u.created_at::text, "
                 "u.approved::int::text, u.deleted_at::text, "
+                "EXISTS (SELECT 1 FROM vaults v WHERE v.user_id = u.id)::int::text, "
                 "CASE WHEN u.deleted_at IS NULL THEN NULL ELSE "
                 "GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
                 "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END "
@@ -1967,8 +1991,9 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                   {"approved", *r.cells[7] == "1"}};
                 item["deleted_at"] =
                     r.cells[8].has_value() ? json::value{*r.cells[8]} : json::value{};
+                item["has_vault"] = *r.cells[9] == "1";
                 item["days_left"] =
-                    r.cells[9].has_value() ? json::value{std::stoi(*r.cells[9])} : json::value{};
+                    r.cells[10].has_value() ? json::value{std::stoi(*r.cells[10])} : json::value{};
                 out.push_back(std::move(item));
             }
             co_return http::make_json(http::status::ok, out);
@@ -2145,6 +2170,28 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                   json::object{});
             co_return http::make_json(http::status::ok, json::object{{"ok", true}});
         });
+
+    // Vault reset: the escape hatch for a user who lost both the master
+    // password and the recovery code. Entries are unrecoverable by design, so
+    // the whole vault (and its items) is deleted; the user starts a new one.
+    routes.add(http::verb::delete_, "/api/v1/admin/users/{uid}/vault",
+               [&pool, require_admin, record_audit](
+                   const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await require_admin(req);
+                   const std::string uid = p.at("uid");
+                   auto rows = co_await pool.query(
+                       "DELETE FROM vaults WHERE user_id = $1::uuid "
+                       "RETURNING (SELECT email::text FROM users WHERE id = $1::uuid)",
+                       {uid});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "No vault");
+                   }
+                   co_await record_audit(actor, "admin.user.vault_reset", *rows.rows[0].cells[0],
+                                         json::object{});
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
 
     routes.add(http::verb::post, "/api/v1/admin/gc",
                [&pool, &storage, require_admin,

@@ -231,6 +231,8 @@ export interface VaultMeta {
   salt: string;
   iterations: number;
   check_blob: string;
+  recovery_salt: string;
+  recovery_blob: string;
   created_at: string;
   updated_at: string;
 }
@@ -841,6 +843,8 @@ export const api = {
         salt: String(o.salt ?? ''),
         iterations: Number(o.iterations ?? 600000),
         check_blob: String(o.check_blob ?? ''),
+        recovery_salt: String(o.recovery_salt ?? ''),
+        recovery_blob: String(o.recovery_blob ?? ''),
         created_at: String(o.created_at ?? ''),
         updated_at: String(o.updated_at ?? ''),
       };
@@ -851,10 +855,12 @@ export const api = {
   },
   async createVault(input: {
     salt: string; iterations: number; check_blob: string; master: string;
+    recovery_salt: string; recovery_blob: string;
   }): Promise<void> {
     await req('POST', '/api/v1/vault', {
       salt: input.salt, iterations: input.iterations,
       check_blob: input.check_blob, master: input.master,
+      recovery_salt: input.recovery_salt, recovery_blob: input.recovery_blob,
     });
   },
   async listVaultItems(): Promise<VaultItemRow[]> {
@@ -882,11 +888,13 @@ export const api = {
   },
   async rekeyVault(input: {
     salt: string; iterations: number; check_blob: string; master: string;
+    recovery_salt: string; recovery_blob: string;
     items: Array<{ id: string; blob: string; iv: string }>;
   }): Promise<void> {
     await req('POST', '/api/v1/vault/rekey', {
       salt: input.salt, iterations: input.iterations, check_blob: input.check_blob,
       master: input.master, items: input.items,
+      recovery_salt: input.recovery_salt, recovery_blob: input.recovery_blob,
     });
   },
   async deleteVault(): Promise<void> {

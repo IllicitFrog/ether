@@ -18,6 +18,7 @@ interface AdminUser {
   quota_bytes: number;
   used_bytes: number;
   created_at: string;
+  has_vault: boolean;
 }
 
 interface AdminSettings {
@@ -287,7 +288,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const table = h('table', { class: 'admin-table' });
     table.append(
       h('tr', null, h('th', null, 'Email'), h('th', null, 'Role'), h('th', null, 'Quota'),
-        h('th', null, 'Used'), h('th', null, '')),
+        h('th', null, 'Used'), h('th', null, 'Vault'), h('th', null, '')),
     );
     for (const u of active) {
       const quotaInput = h('input', {
@@ -338,6 +339,35 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           toast((err as Error).message, 'error');
         }
       });
+      // Vault column: an indicator for vault owners, with a reset for the
+      // lost-password-AND-code case — entries are unrecoverable by design.
+      const vaultCell = h('td', null);
+      if (u.has_vault) {
+        const resetVault = h('button', {
+          class: 'btn soft danger-hover',
+          title: 'Reset vault — delete all vault entries',
+          'aria-label': `Reset vault for ${u.email}`,
+        }, icon('key'), ' Reset');
+        resetVault.addEventListener('click', async () => {
+          const ok = await confirmDialog('Reset vault',
+            `Delete “${u.email}”'s password vault and all its entries? ` +
+            'This is the last resort when they lost both the vault password and the recovery ' +
+            'code — the entries cannot be decrypted by anyone. They can set up a new vault ' +
+            'afterwards.',
+            'Delete vault');
+          if (!ok) return;
+          try {
+            await api.adminDelete(`/api/v1/admin/users/${u.id}/vault`);
+            toast(`Vault deleted for ${u.email}`, 'success');
+            render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        vaultCell.append(h('span', { class: 'p-badge' }, 'Vault'), ' ', resetVault);
+      } else {
+        vaultCell.append(h('span', { class: 'p-muted' }, '—'));
+      }
       const actions: Array<HTMLElement | null> = [promote, toggle];
       if (u.id !== me.id) {
         const del = h('button', {
@@ -366,6 +396,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         h('td', null, h('span', { class: 'p-badge' }, u.role)),
         h('td', null, quotaInput, ' GiB'),
         h('td', null, bytes(u.used_bytes)),
+        vaultCell,
         h('td', { class: 'admin-actions' }, ...actions));
       table.append(row);
     }
