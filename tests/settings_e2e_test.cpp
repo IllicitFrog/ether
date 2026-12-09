@@ -259,4 +259,148 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
         ether::test::run(
             pool.exec("UPDATE settings SET value = '30'::jsonb WHERE key = 'space_grace_days'"));
     }
+
+    SECTION("trash retention purges expired nodes") {
+        const auto created = send(s.port, http::verb::post, "/api/v1/spaces", token,
+                                  json::serialize(json::object{{"name", "Bin"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+        const auto folder =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                 json::serialize(json::object{{"name", "junk"}, {"kind", "dir"}}));
+        REQUIRE(folder.result_int() == 201);
+        std::string nid = std::string{json::parse(folder.body()).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/nodes/" + nid, token).result_int() ==
+                204);
+
+        // Promote to admin; defaults expose the trash retention setting.
+        ether::test::run(
+            pool.exec("UPDATE users SET role = 'admin' WHERE email = 'sam@example.com'"));
+        const auto settings = send(s.port, http::verb::get, "/api/v1/admin/settings", token);
+        REQUIRE(settings.result_int() == 200);
+        CHECK(json::parse(settings.body()).as_object().at("trash_grace_days").as_int64() == 30);
+        CHECK(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                   json::serialize(json::object{{"trash_grace_days", 9999}}))
+                  .result_int() == 400);
+
+        // purge=1 refuses live nodes but deletes trashed ones outright.
+        const auto live = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                               json::serialize(json::object{{"name", "live"}, {"kind", "dir"}}));
+        const std::string live_id =
+            std::string{json::parse(live.body()).as_object().at("id").as_string()};
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/nodes/" + live_id + "?purge=1", token)
+                  .result_int() == 409);
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/nodes/" + nid + "?purge=1", token)
+                  .result_int() == 204);
+        CHECK(send(s.port, http::verb::get, "/api/v1/nodes/" + nid, token).result_int() == 404);
+
+        // Trash listings carry a days-left countdown while retention is on.
+        // (Re-trash a node for the countdown assertions below.)
+        const auto again = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                                json::serialize(json::object{{"name", "junk2"}, {"kind", "dir"}}));
+        nid = std::string{json::parse(again.body()).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/nodes/" + nid, token).result_int() ==
+                204);
+        const auto listed =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?trashed=1", token);
+        REQUIRE(listed.result_int() == 200);
+        CHECK(json::parse(listed.body())
+                  .as_array()
+                  .at(0)
+                  .as_object()
+                  .at("trash_days_left")
+                  .as_int64() == 30);
+
+        // Backdate the trash entry and run GC with a two-day window: purged.
+        ether::test::run(pool.query(
+            "UPDATE nodes SET deleted_at = now() - interval '5 days' WHERE id = $1::uuid", {nid}));
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                     json::serialize(json::object{{"trash_grace_days", 2}}))
+                    .result_int() == 200);
+        const auto gc = send(s.port, http::verb::post, "/api/v1/admin/gc", token, "{}");
+        REQUIRE(gc.result_int() == 200);
+        CHECK(json::parse(gc.body()).as_object().at("trash_purged").as_int64() == 1);
+        CHECK(send(s.port, http::verb::get, "/api/v1/nodes/" + nid, token).result_int() == 404);
+
+        // 0 keeps trash forever: a backdated entry survives GC.
+        const auto kept = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                               json::serialize(json::object{{"name", "keeper"}, {"kind", "dir"}}));
+        const std::string kid =
+            std::string{json::parse(kept.body()).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/nodes/" + kid, token).result_int() ==
+                204);
+        ether::test::run(pool.query(
+            "UPDATE nodes SET deleted_at = now() - interval '90 days' WHERE id = $1::uuid", {kid}));
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                     json::serialize(json::object{{"trash_grace_days", 0}}))
+                    .result_int() == 200);
+        const auto gc2 = send(s.port, http::verb::post, "/api/v1/admin/gc", token, "{}");
+        REQUIRE(gc2.result_int() == 200);
+        CHECK(json::parse(gc2.body()).as_object().at("trash_purged").as_int64() == 0);
+        const auto kept_list =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?trashed=1", token);
+        CHECK(json::parse(kept_list.body()).as_array().size() == 1);
+        CHECK(json::parse(kept_list.body())
+                  .as_array()
+                  .at(0)
+                  .as_object()
+                  .if_contains("trash_days_left") == nullptr);
+
+        // Restore the default for the next section run.
+        ether::test::run(
+            pool.exec("UPDATE settings SET value = '30'::jsonb WHERE key = 'trash_grace_days'"));
+    }
+
+    SECTION("universal trash spans spaces and labels the source") {
+        auto make_space = [&](const std::string& name) {
+            const auto res = send(s.port, http::verb::post, "/api/v1/spaces", token,
+                                  json::serialize(json::object{{"name", name}}));
+            REQUIRE(res.result_int() == 201);
+            return std::string{json::parse(res.body()).as_object().at("id").as_string()};
+        };
+        auto trash_node_in = [&](const std::string& sid, const std::string& name) {
+            const auto res =
+                send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                     json::serialize(json::object{{"name", name}, {"kind", "dir"}}));
+            REQUIRE(res.result_int() == 201);
+            const std::string nid =
+                std::string{json::parse(res.body()).as_object().at("id").as_string()};
+            REQUIRE(send(s.port, http::verb::delete_, "/api/v1/nodes/" + nid, token).result_int() ==
+                    204);
+            return nid;
+        };
+        const std::string sid_a = make_space("Alpha space");
+        const std::string sid_b = make_space("Beta space");
+        trash_node_in(sid_a, "uni-a");
+        trash_node_in(sid_b, "uni-b");
+
+        const auto trash = send(s.port, http::verb::get, "/api/v1/trash", token);
+        REQUIRE(trash.result_int() == 200);
+        const auto items = json::parse(trash.body()).as_array();
+        const auto find = [&](const char* name) -> const json::object* {
+            for (const auto& item : items) {
+                if (item.as_object().at("name").as_string() == name) {
+                    return &item.as_object();
+                }
+            }
+            return nullptr;
+        };
+        const json::object* a = find("uni-a");
+        const json::object* b = find("uni-b");
+        REQUIRE(a != nullptr);
+        REQUIRE(b != nullptr);
+        CHECK(a->at("space_name").as_string() == "Alpha space");
+        CHECK(b->at("space_name").as_string() == "Beta space");
+        CHECK(a->at("trash_days_left").as_int64() == 30);
+        CHECK(a->at("is_dir").as_bool() == true);
+
+        // Soft-deleting a space hides its trash from the universal listing.
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid_b, token).result_int() ==
+                204);
+        const auto after = send(s.port, http::verb::get, "/api/v1/trash", token);
+        REQUIRE(after.result_int() == 200);
+        CHECK(after.body().find("uni-b") == std::string::npos);
+        CHECK(after.body().find("uni-a") != std::string::npos);
+    }
 }

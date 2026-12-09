@@ -23,6 +23,7 @@ interface AdminUser {
 interface AdminSettings {
   space_grace_days: number;
   user_grace_days: number;
+  trash_grace_days: number;
   registration_mode: 'public' | 'approval';
 }
 
@@ -119,6 +120,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   let currentSettings: AdminSettings = {
     space_grace_days: 30,
     user_grace_days: 30,
+    trash_grace_days: 30,
     registration_mode: 'public',
   };
 
@@ -150,6 +152,14 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       value: String(currentSettings.user_grace_days),
     }) as HTMLInputElement;
 
+    const trashDays = h('input', {
+      class: 'input admin-quota',
+      type: 'number',
+      min: '0',
+      max: '3650',
+      value: String(currentSettings.trash_grace_days),
+    }) as HTMLInputElement;
+
     const save = h('button', { class: 'btn primary' }, 'Save settings');
     save.addEventListener('click', async () => {
       try {
@@ -157,6 +167,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           registration_mode: regMode.value,
           space_grace_days: Number(spaceDays.value),
           user_grace_days: Number(userDays.value),
+          trash_grace_days: Number(trashDays.value),
         });
         toast('Instance settings saved', 'success');
       } catch (err) {
@@ -182,9 +193,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         h('span', { class: 'p-muted' }, '0 wipes immediately; otherwise purged after the grace period')),
       h('span', { class: 'admin-actions' }, userDays, ' day(s)'));
 
+    const trashRow = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Auto-empty the trash after'),
+        h('span', { class: 'p-muted' },
+          '0 keeps items until deleted manually; otherwise purged hourly and on GC')),
+      h('span', { class: 'admin-actions' }, trashDays, ' day(s)'));
+
     const footRow = h('div', { class: 'settings-row settings-foot' }, save);
 
-    wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow, footRow));
+    wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow, trashRow,
+      footRow));
     return wrap;
   };
 

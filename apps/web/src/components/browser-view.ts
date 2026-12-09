@@ -20,7 +20,7 @@ function canWriteIn(spaceId: string, chainIds: string[]): boolean {
 }
 import { downloadNode, go } from './app-shell';
 import { makeFolderTree } from './folder-tree';
-import { promptDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { shareDialog } from './share-dialog';
 import { toast } from './toast';
 
@@ -149,6 +149,28 @@ export async function browserView(
     }, icon('upload'), 'Upload') : null,
   );
   toolbar.append(toolbarButtons);
+  if (writable && dirId) {
+    // Delete lives at the far right of the header, only inside a folder.
+    toolbar.append(h('button', {
+      class: 'btn soft danger-hover browser-delete',
+      title: 'Delete folder',
+      onClick: async () => {
+        const current = chain[chain.length - 1];
+        const ok = await confirmDialog('Delete folder',
+          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
+          'Delete folder');
+        if (!ok) return;
+        try {
+          await api.trash(dirId);
+          toast(`Folder “${current.name}” deleted`, 'success');
+          tree.refresh();
+          go(`#/s/${spaceId}${chain.length > 1 ? `/n/${chain[chain.length - 2].id}` : ''}`);
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      },
+    }, icon('trash'), 'Delete'));
+  }
 
   function rowFor(node: NodeInfo): HTMLTableRowElement {
     const nameCell = h(

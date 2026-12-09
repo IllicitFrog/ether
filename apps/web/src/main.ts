@@ -43,6 +43,10 @@ interface Route {
   query?: string;
 }
 
+// Last space the user actually visited: keeps the sidebar Trash link pointing
+// somewhere valid on standalone pages (sharing, settings, ...).
+let lastSpaceId = '';
+
 function parseHash(): Route {
   const raw = location.hash.replace(/^#\/?/, '');
   const [pathPart, queryPart] = raw.split('?');
@@ -50,6 +54,9 @@ function parseHash(): Route {
   const query = new URLSearchParams(queryPart ?? '');
   if (segments[0] === 'share') {
     return { view: 'share', token: segments[1] ?? '', node: segments[3] };
+  }
+  if (segments[0] === 'trash') {
+    return { view: 'trash' };
   }
   if (segments[0] === 'sharing') {
     return { view: 'sharing' };
@@ -67,7 +74,7 @@ function parseHash(): Route {
     return { view: 'vault' };
   }
   if (segments[0] === 's' && segments[1]) {
-    if (segments[2] === 'trash') return { view: 'trash', space: segments[1] };
+    if (segments[2] === 'trash') return { view: 'trash' }; // legacy per-space URL
     if (segments[2] === 'search') {
       return { view: 'search', space: segments[1], query: query.get('q') ?? '' };
     }
@@ -110,42 +117,54 @@ async function render(): Promise<void> {
     node_id: entry.node_id,
     role: entry.role,
   }));
+  // Space ids are uuids; anything else (e.g. a stale "#/s/trash" URL from the
+  // zero-spaces bug) would be sent to the API and 500. Fall back to the first
+  // space instead.
+  const routedSpace =
+    route.space && /^[0-9a-f-]{36}$/i.test(route.space) ? route.space : undefined;
   const nav: Nav = {
-    spaceId: route.space ?? spaces[0]?.id ?? '',
-    view: route.view === 'trash' || route.view === 'search' ? route.view : 'files',
+    spaceId: routedSpace ?? spaces[0]?.id ?? '',
+    view: route.view === 'search' ? route.view : 'files',
   };
+  if (nav.spaceId) lastSpaceId = nav.spaceId;
+  if (route.view === 'trash') {
+    disconnect();
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'trash' }, spaces, state.user, shared);
+    await trashView(main);
+    return;
+  }
   if (route.view === 'sharing') {
     disconnect();
     state.spaceId = '';
-    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'sharing' }, spaces, state.user, shared);
     await sharingView(main);
     return;
   }
   if (route.view === 'admin') {
     disconnect();
     state.spaceId = '';
-    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await adminView(main, state.user);
     return;
   }
   if (route.view === 'settings') {
     disconnect();
     state.spaceId = '';
-    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await settingsView(main, state.user!);
     return;
   }
   if (route.view === 'messages') {
     disconnect();
     state.spaceId = '';
-    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await messagesView(main);
     return;
   }
   if (route.view === 'vault') {
     disconnect();
     state.spaceId = '';
-    const main = appShell(appRoot, { spaceId: '', view: 'sharing' }, spaces, state.user, shared);
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await vaultView(main);
     return;
   }
@@ -168,9 +187,7 @@ async function render(): Promise<void> {
   watchSpace(nav.spaceId);
   const main = appShell(appRoot, nav, spaces, state.user, shared);
   const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind ?? 'files';
-  if (nav.view === 'trash') {
-    await trashView(main, nav.spaceId);
-  } else if (nav.view === 'search') {
+  if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
   } else if (route.node == null && spaceKind === 'gallery') {
     await photosView(main, nav.spaceId);

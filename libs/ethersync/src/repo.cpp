@@ -158,7 +158,8 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
     instance_settings out;
     auto rows = co_await pool.query(
         "SELECT key, value #>> '{}' FROM settings "
-        "WHERE key IN ('space_grace_days', 'user_grace_days', 'registration_mode')");
+        "WHERE key IN ('space_grace_days', 'user_grace_days', 'trash_grace_days', "
+        "'registration_mode')");
     for (const auto& row : rows.rows) {
         if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
             continue;
@@ -175,12 +176,18 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
                 out.user_grace_days = std::stoi(val);
             } catch (const std::exception&) {
             }
+        } else if (key == "trash_grace_days") {
+            try {
+                out.trash_grace_days = std::stoi(val);
+            } catch (const std::exception&) {
+            }
         } else if (key == "registration_mode" && (val == "public" || val == "approval")) {
             out.registration_mode = val;
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
     out.user_grace_days = std::clamp(out.user_grace_days, 0, 3650);
+    out.trash_grace_days = std::clamp(out.trash_grace_days, 0, 3650);
     co_return out;
 }
 
@@ -195,6 +202,14 @@ net::awaitable<void> write_space_grace_days(db::pool& pool, int days) {
 net::awaitable<void> write_user_grace_days(db::pool& pool, int days) {
     days = std::clamp(days, 0, 3650);
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('user_grace_days', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_trash_grace_days(db::pool& pool, int days) {
+    days = std::clamp(days, 0, 3650);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('trash_grace_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
     co_return;
@@ -328,6 +343,18 @@ net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool) {
 net::awaitable<std::int64_t> purge_expired_users(db::pool& pool) {
     const int grace = (co_await read_settings(pool)).user_grace_days;
     auto res = co_await pool.query("DELETE FROM users WHERE deleted_at IS NOT NULL "
+                                   "AND deleted_at <= now() - ($1::int * interval '1 day')",
+                                   {std::to_string(grace)});
+    co_return static_cast<std::int64_t>(res.affected);
+}
+
+net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool) {
+    const int grace = (co_await read_settings(pool)).trash_grace_days;
+    if (grace == 0) {
+        co_return 0; // trash keeps everything until deleted manually
+    }
+    // Descendants of a trashed folder are unmarked but cascade with it.
+    auto res = co_await pool.query("DELETE FROM nodes WHERE deleted_at IS NOT NULL "
                                    "AND deleted_at <= now() - ($1::int * interval '1 day')",
                                    {std::to_string(grace)});
     co_return static_cast<std::int64_t>(res.affected);
@@ -608,6 +635,57 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
     });
     node.trashed = false;
     co_return node;
+}
+
+net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
+                                      const auth::user& actor, std::string_view nid) {
+    node_info node = co_await fetch_node(pool, nid);
+    if (!node.trashed) {
+        throw http::http_error{http::status::conflict, "Node is not trashed",
+                               "trash the item first, then delete it forever"};
+    }
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
+    }
+    // Billing was already settled when the node was trashed; descendants and
+    // dependent rows (versions, journal, shares, photo meta) cascade.
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        auto res = co_await tx.query(
+            "DELETE FROM nodes WHERE id = $1::uuid AND deleted_at IS NOT NULL", {node.id});
+        if (res.affected != 1) {
+            throw http::http_error{http::status::conflict, "Node is not trashed"};
+        }
+        co_await journal_append(tx, node.space_id, node.id, "purged", node.name, node.parent_id,
+                                node.current_version_id, node.is_dir, node.size, actor.id);
+        co_return;
+    });
+    co_await storage.gc();
+    co_return;
+}
+
+net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::user& actor) {
+    const int grace = (co_await read_settings(pool)).trash_grace_days;
+    // Every trashed node in every live space the caller owns, with the owning
+    // space's name for display and a retention countdown (-1 when disabled).
+    auto rows = co_await pool.query(
+        "SELECT n.id::text, n.space_id::text, n.parent_id::text, n.name, n.is_dir::int, "
+        "n.current_version_id::text, COALESCE((SELECT size FROM versions WHERE id = "
+        "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, "
+        "CASE WHEN $1::int = 0 THEN -1 ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
+        "(n.deleted_at + make_interval(days => $1::int) - now())) / 86400))::int END, "
+        "s.name FROM nodes n JOIN spaces s ON s.id = n.space_id "
+        "WHERE s.owner_id = $2::uuid AND s.deleted_at IS NULL AND n.deleted_at IS NOT NULL "
+        "ORDER BY s.name, n.name",
+        params_of(std::to_string(grace), actor.id));
+    std::vector<trash_entry> out;
+    for (const auto& row : rows.rows) {
+        trash_entry entry;
+        entry.node = parse_node(row);
+        entry.days_left = std::stoll(row.cells[8].value_or("-1"));
+        entry.space_name = row.cells[9].value_or("");
+        out.push_back(std::move(entry));
+    }
+    co_return out;
 }
 
 net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, const auth::user& actor,

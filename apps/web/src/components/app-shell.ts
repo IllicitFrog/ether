@@ -10,7 +10,7 @@ import { toast } from './toast';
 
 export interface Nav {
   spaceId: string;
-  view: 'files' | 'trash' | 'search' | 'sharing';
+  view: 'files' | 'trash' | 'search' | 'sharing' | 'page';
 }
 
 export function go(hash: string): void {
@@ -164,19 +164,28 @@ export function appShell(
         h('div', { class: 'side-label' }, 'Spaces'),
         spaceList,
         newSpace,
-        h(
+        ...sharedSections,
+        // Trash is per-space; with no space there is nothing to trash (an
+        // empty spaceId would collapse to "#/s/trash" and 500 server-side).
+        ...(nav.spaceId ? [h(
           'div',
           { class: 'side-links' },
           h('button', {
             class: `side-link${nav.view === 'trash' ? ' active' : ''}`,
-            onClick: () => go(`#/s/${nav.spaceId}/trash`),
+            onClick: () => go('#/trash'),
           }, icon('trash'), 'Trash'),
+          h('button', {
+            class: `side-link${nav.view === 'sharing' ? ' active' : ''}`,
+            onClick: () => go('#/sharing'),
+          }, icon('share'), 'Sharing'),
+        )] : [h(
+          'div',
+          { class: 'side-links' },
           h('button', {
             class: 'side-link',
             onClick: () => go('#/sharing'),
-          }, icon('share'), 'Sharing & groups'),
-        ),
-        ...sharedSections,
+          }, icon('share'), 'Sharing'),
+        )]),
         h(
           'div',
           { class: 'side-foot' },

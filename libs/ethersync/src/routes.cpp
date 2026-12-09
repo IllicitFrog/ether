@@ -331,6 +331,21 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    if (include_media) {
                        media = co_await read_photo_meta_batch(pool, p.at("sid"), nodes);
                    }
+                   // Trash listings carry a days-left countdown for the UI.
+                   std::map<std::string, int> trash_left;
+                   if (trashed) {
+                       const int grace = (co_await read_settings(pool)).trash_grace_days;
+                       if (grace > 0) {
+                           auto rows = co_await pool.query(
+                               "SELECT id::text, GREATEST(0, CEIL(EXTRACT(EPOCH FROM (deleted_at "
+                               "+ make_interval(days => $1::int) - now())) / 86400))::int::text "
+                               "FROM nodes WHERE space_id = $2::uuid AND deleted_at IS NOT NULL",
+                               {std::to_string(grace), p.at("sid")});
+                           for (const auto& row : rows.rows) {
+                               trash_left[*row.cells[0]] = std::stoi(*row.cells[1]);
+                           }
+                       }
+                   }
                    json::array children;
                    for (const auto& node : nodes) {
                        json::value item = node_json(node);
@@ -346,9 +361,28 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                                    : json::value{};
                            item.as_object()["media"] = std::move(m);
                        }
+                       if (const auto left = trash_left.find(node.id); left != trash_left.end()) {
+                           item.as_object()["trash_days_left"] = left->second;
+                       }
                        children.push_back(std::move(item));
                    }
                    co_return http::make_json(http::status::ok, children);
+               });
+
+    // Universal trash: every trashed node across the caller's spaces.
+    routes.add(http::verb::get, "/api/v1/trash",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array items;
+                   for (const auto& entry : co_await list_trash(pool, actor)) {
+                       json::value item = node_json(entry.node);
+                       item.as_object()["space_name"] = entry.space_name;
+                       if (entry.days_left >= 0) {
+                           item.as_object()["trash_days_left"] = entry.days_left;
+                       }
+                       items.push_back(std::move(item));
+                   }
+                   co_return http::make_json(http::status::ok, items);
                });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/changes",
@@ -392,14 +426,21 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             co_return http::make_json(http::status::ok, node_json(node));
         });
 
-    routes.add(http::verb::delete_, "/api/v1/nodes/{nid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   co_await trash_node(pool, actor, p.at("nid"));
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
-               });
+    routes.add(
+        http::verb::delete_, "/api/v1/nodes/{nid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            // purge=1 deletes a trashed item for good, skipping the
+            // trash retention window.
+            if (query_param(req, "purge").value_or("0") == "1") {
+                co_await hard_delete_node(pool, storage, actor, p.at("nid"));
+            } else {
+                co_await trash_node(pool, actor, p.at("nid"));
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
 
     routes.add(http::verb::post, "/api/v1/nodes/{nid}/restore",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -1932,19 +1973,23 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await require_admin(req);
                    const std::int64_t purged_spaces = co_await purge_expired_spaces(pool);
                    const std::int64_t purged_users = co_await purge_expired_users(pool);
+                   const std::int64_t purged_trash = co_await purge_expired_trash(pool);
                    co_await storage.gc();
                    co_await record_audit(actor, "admin.gc", "storage",
                                          json::object{{"spaces_purged", purged_spaces},
-                                                      {"users_purged", purged_users}});
+                                                      {"users_purged", purged_users},
+                                                      {"trash_purged", purged_trash}});
                    co_return http::make_json(http::status::ok,
                                              json::object{{"ok", true},
                                                           {"spaces_purged", purged_spaces},
-                                                          {"users_purged", purged_users}});
+                                                          {"users_purged", purged_users},
+                                                          {"trash_purged", purged_trash}});
                });
 
     auto settings_json = [](const instance_settings& s) {
         return json::object{{"space_grace_days", s.space_grace_days},
                             {"user_grace_days", s.user_grace_days},
+                            {"trash_grace_days", s.trash_grace_days},
                             {"registration_mode", s.registration_mode}};
     };
 
@@ -1981,6 +2026,16 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                 co_await write_user_grace_days(pool, static_cast<int>(udays->as_int64()));
                 co_await record_audit(actor, "admin.settings.update", "user_grace_days",
                                       json::object{{"value", udays->as_int64()}});
+                changed = true;
+            }
+            if (const auto* tdays = body.if_contains("trash_grace_days"); tdays != nullptr) {
+                if (!tdays->is_int64() || tdays->as_int64() < 0 || tdays->as_int64() > 3650) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "trash_grace_days must be 0..3650");
+                }
+                co_await write_trash_grace_days(pool, static_cast<int>(tdays->as_int64()));
+                co_await record_audit(actor, "admin.settings.update", "trash_grace_days",
+                                      json::object{{"value", tdays->as_int64()}});
                 changed = true;
             }
             if (const auto* mode = body.if_contains("registration_mode"); mode != nullptr) {

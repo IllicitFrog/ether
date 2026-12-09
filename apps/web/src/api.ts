@@ -97,6 +97,10 @@ export interface NodeInfo {
   current_version_id: string | null;
   // EXIF joined onto listings requested with include=media (photos only).
   media?: NodeMedia | null;
+  // Trash listings only: days until auto-purge (absent when retention is off).
+  trash_days_left?: number | null;
+  // Universal trash listing only: which space the item came from.
+  space_name?: string | null;
 }
 
 export interface NodeMedia {
@@ -293,6 +297,8 @@ function node(value: unknown): NodeInfo {
     current_version_id:
       o.current_version_id == null ? null : String(o.current_version_id),
     media: nodeMedia(o.media),
+    trash_days_left: typeof o.trash_days_left === 'number' ? o.trash_days_left : null,
+    space_name: o.space_name == null ? null : String(o.space_name),
   };
 }
 
@@ -849,6 +855,12 @@ export const api = {
   },
   async trash(nodeId: string): Promise<void> {
     await req('DELETE', `/api/v1/nodes/${nodeId}`);
+  },
+  async purgeTrashed(nodeId: string): Promise<void> {
+    await req('DELETE', `/api/v1/nodes/${nodeId}?purge=1`);
+  },
+  async listTrash(): Promise<NodeInfo[]> {
+    return asArr(await req('GET', '/api/v1/trash')).map(node);
   },
   async restore(nodeId: string): Promise<NodeInfo> {
     return node(await req('POST', `/api/v1/nodes/${nodeId}/restore`));

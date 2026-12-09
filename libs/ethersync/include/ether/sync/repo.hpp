@@ -101,12 +101,14 @@ struct deleted_space {
 struct instance_settings {
     int space_grace_days{30};
     int user_grace_days{30};
+    int trash_grace_days{30};                // 0 = keep trashed nodes until deleted manually
     std::string registration_mode{"public"}; // "public" | "approval"
 };
 
 net::awaitable<instance_settings> read_settings(db::pool& pool);
 net::awaitable<void> write_space_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_user_grace_days(db::pool& pool, int days);
+net::awaitable<void> write_trash_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode);
 
 // Owner-only soft delete: hides the space until restored or purged.
@@ -125,6 +127,8 @@ net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
 // Callers should run chunk GC afterwards (chunk_refs cascade with spaces).
 net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool);
 net::awaitable<std::int64_t> purge_expired_users(db::pool& pool);
+// Hard-deletes trashed nodes past trash_grace_days (0 keeps them forever).
+net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool);
 
 net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::string_view sid,
                                 const std::optional<std::string>& parent_id, std::string_view name);
@@ -140,6 +144,17 @@ net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std
 net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor, std::string_view nid);
 net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
                                        std::string_view nid);
+// Permanently drops an already-trashed node and its subtree right now.
+net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
+                                      const auth::user& actor, std::string_view nid);
+
+// Universal trash: trashed nodes across all of the caller's spaces.
+struct trash_entry {
+    node_info node;
+    std::string space_name;
+    std::int64_t days_left{-1}; // -1 = trash retention disabled
+};
+net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::user& actor);
 
 net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, const auth::user& actor,
                                      std::string_view sid, const commit_request& request);
