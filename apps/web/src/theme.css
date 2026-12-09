@@ -3511,6 +3511,45 @@ button {
 
 .vault-secret-actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+
+/* Reveal eye sits inside the password field; text never runs under it. */
+.vault-pw-wrap {
+  position: relative;
+}
+
+.vault-pw-wrap input {
+  width: 100%;
+  padding-right: 42px;
+}
+
+.vault-pw-eye {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+/* Symbols checkbox in the password generator row. */
+.vault-gen-symbols {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.vault-gen-check {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--c-orange);
+  cursor: pointer;
 }

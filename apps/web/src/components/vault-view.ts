@@ -6,6 +6,7 @@ import { api, VaultMeta } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
+import { dropdown } from './dropdown';
 import { toast } from './toast';
 import {
   checkKey, deriveKey, generatePassword, generateRecoveryCode, makeCheckBlob, open,
@@ -28,6 +29,10 @@ interface DecryptedItem {
 
 const AUTO_LOCK_MS = 5 * 60 * 1000;
 
+// Generator preferences stick across entry dialogs within the tab.
+const GEN_LENGTHS = [12, 16, 20, 24, 32, 40];
+const genPrefs = { length: 20, symbols: true };
+
 function copySecret(text: string, what: string): void {
   void navigator.clipboard.writeText(text).then(
     () => toast(`${what} copied — clipboard clears on next copy`, 'success'),
@@ -49,19 +54,43 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
     const secret = h('input', {
       type: 'password', placeholder: '••••••••••', value: existing?.secret ?? '',
     }) as HTMLInputElement;
+    // Reveal toggle lives inside the field; generated passwords stay masked
+    // until it is used.
+    const eye = h('button', {
+      class: 'icon-btn vault-pw-eye', type: 'button',
+      title: 'Show password', 'aria-label': 'Show password',
+    }, icon('eye'));
+    eye.addEventListener('click', () => {
+      const showing = secret.type === 'text';
+      secret.type = showing ? 'password' : 'text';
+      eye.replaceChildren(icon(showing ? 'eye' : 'eyeOff'));
+      eye.title = showing ? 'Show password' : 'Hide password';
+      eye.setAttribute('aria-label', eye.title);
+    });
+    const secretWrap = h('div', { class: 'vault-pw-wrap' }, secret, eye);
     const notes = h('textarea', {
       rows: '2', placeholder: 'Notes (encrypted)', value: existing?.notes ?? '',
     }) as HTMLTextAreaElement;
     const errorBox = h('div', { class: 'form-error' });
+    const lengthPick = dropdown({
+      value: String(genPrefs.length),
+      items: GEN_LENGTHS.map((n) => ({ value: String(n), label: `${n} characters` })),
+      onChange: (value) => {
+        genPrefs.length = Number(value);
+      },
+      title: 'Generated password length',
+    });
+    const symbolsCheck = h('input', {
+      type: 'checkbox', class: 'vault-gen-check',
+      title: 'Include symbols (!@#$…) in generated passwords',
+    }) as HTMLInputElement;
+    symbolsCheck.checked = genPrefs.symbols;
+    symbolsCheck.addEventListener('change', () => {
+      genPrefs.symbols = symbolsCheck.checked;
+    });
     const gen = h('button', { class: 'btn ghost', type: 'button' }, 'Generate');
     gen.addEventListener('click', () => {
-      secret.value = generatePassword();
-      secret.type = 'text';
-    });
-    const reveal = h('button', { class: 'btn ghost', type: 'button' }, 'Show');
-    reveal.addEventListener('click', () => {
-      secret.type = secret.type === 'password' ? 'text' : 'password';
-      reveal.textContent = secret.type === 'password' ? 'Show' : 'Hide';
+      secret.value = generatePassword(genPrefs.length, genPrefs.symbols);
     });
     const done = (value: VaultEntry | null) => {
       backdrop.remove();
@@ -87,8 +116,9 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
       h('div', { class: 'field' }, h('label', null, 'Title'), title),
       h('div', { class: 'field' }, h('label', null, 'Website'), url),
       h('div', { class: 'field' }, h('label', null, 'Username'), username),
-      h('div', { class: 'field' }, h('label', null, 'Password'), secret,
-        h('div', { class: 'vault-secret-actions' }, gen, reveal)),
+      h('div', { class: 'field' }, h('label', null, 'Password'), secretWrap,
+        h('div', { class: 'vault-secret-actions' }, lengthPick,
+          h('label', { class: 'vault-gen-symbols' }, symbolsCheck, 'Symbols'), gen)),
       h('div', { class: 'field' }, h('label', null, 'Notes'), notes),
       errorBox,
       h('div', { class: 'row-between' },

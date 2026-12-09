@@ -86,14 +86,18 @@ export async function checkKey(key: CryptoKey, checkBlob: Sealed): Promise<boole
   }
 }
 
-// Random password generator for new entries.
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+';
+// Random password generator for new entries (unambiguous alphabet: no 0O1lI).
+const UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const LOWER = 'abcdefghijkmnopqrstuvwxyz';
+const DIGITS = '23456789';
+const SYMBOLS = '!@#$%^&*()-_=+';
 
-export function generatePassword(length = 20): string {
+export function generatePassword(length = 20, symbols = true): string {
+  const alphabet = symbols ? UPPER + LOWER + DIGITS + SYMBOLS : UPPER + LOWER + DIGITS;
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   let out = '';
-  for (const byte of bytes) out += ALPHABET[byte % ALPHABET.length];
+  for (const byte of bytes) out += alphabet[byte % alphabet.length];
   return out;
 }
 
