@@ -12,6 +12,7 @@ import {
   checkKey, deriveKey, generatePassword, generateRecoveryCode, makeCheckBlob, open,
   randomSaltHex, seal, unwrapVaultKey, wrapVaultKey,
 } from '../vault-crypto';
+import type { Sealed } from '../vault-crypto';
 
 interface VaultEntry {
   title: string;
@@ -206,6 +207,40 @@ function newPasswordDialog(): Promise<string | null> {
         h('button', { class: 'btn primary', type: 'submit' }, 'Change password')));
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, h('h2', null, 'Change vault password')),
+      form));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done(null);
+    });
+    document.body.append(backdrop);
+    pw.focus();
+  });
+}
+
+// Asks for the current vault password (used to re-derive the key extractably
+// when adding a recovery code to an older vault).
+function vaultPasswordDialog(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const pw = h('input', { type: 'password', placeholder: 'Vault password' }) as HTMLInputElement;
+    const done = (value: string | null): void => {
+      backdrop.remove();
+      resolve(value);
+    };
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const form = h('form', {
+      onSubmit: (event: Event) => {
+        event.preventDefault();
+        if (pw.value === '') return;
+        done(pw.value);
+      },
+    },
+      h('div', { class: 'field' }, h('label', null, 'Vault password'), pw),
+      h('p', { class: 'p-muted vault-hint' },
+        'Confirm your vault password to wrap its key under a new one-time recovery code.'),
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
+        h('button', { class: 'btn primary', type: 'submit' }, 'Continue')));
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, 'Set up recovery code')),
       form));
     backdrop.addEventListener('click', (event) => {
       if (event.target === backdrop) done(null);
@@ -473,7 +508,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
     }
   };
 
-  const renderUnlocked = () => {
+  const renderUnlocked = (meta: VaultMeta) => {
     const query = h('input', {
       type: 'search', placeholder: 'Search entries…',
     }) as HTMLInputElement;
@@ -587,6 +622,45 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       })();
     });
 
+    // Vaults created before recovery codes existed have no wrap stored; this
+    // adds one without changing the key (same salt/check, no item re-seals).
+    const setUpRecovery = meta.recovery_blob === ''
+      ? h('button', { class: 'btn ghost' }, 'Set up recovery code')
+      : null;
+    setUpRecovery?.addEventListener('click', () => {
+      void (async () => {
+        if (key == null) return;
+        const password = await vaultPasswordDialog();
+        if (password == null) return;
+        try {
+          // The unlock copy of the key is non-exportable; re-derive it
+          // extractably and verify before wrapping it.
+          const derived = await deriveKey(password, meta.salt, true);
+          if (!(await checkKey(derived, JSON.parse(meta.check_blob) as Sealed))) {
+            toast('Wrong vault password', 'error');
+            return;
+          }
+          const code = generateRecoveryCode();
+          const recoverySalt = randomSaltHex();
+          const wrapped = await wrapVaultKey(derived, code, recoverySalt);
+          await api.rekeyVault({
+            salt: meta.salt,
+            iterations: meta.iterations,
+            check_blob: meta.check_blob,
+            master: password,
+            recovery_salt: recoverySalt,
+            recovery_blob: JSON.stringify(wrapped),
+            items: [],
+          });
+          toast('Recovery code set up', 'success');
+          await recoveryDialog(code);
+          render();
+        } catch (err) {
+          toast((err as Error).message || 'Could not set up the recovery code', 'error');
+        }
+      })();
+    });
+
     body.replaceChildren(
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('key'), ' Password vault'),
@@ -597,7 +671,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       h('div', { class: 'vault-foot' },
         h('span', { class: 'p-muted' },
           `${items.length} entr${items.length === 1 ? 'y' : 'ies'} · auto-locks after 5 min idle`),
-        changeMaster));
+        setUpRecovery, changeMaster));
     renderList();
     armAutoLock();
   };
@@ -614,7 +688,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         renderLocked(meta);
         return;
       }
-      renderUnlocked();
+      renderUnlocked(meta);
     })().catch((err) => toast((err as Error).message, 'error'));
   };
 
