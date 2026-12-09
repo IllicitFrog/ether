@@ -991,9 +991,6 @@ export const api = {
   async sharedWithMe(): Promise<SharedEntry[]> {
     return asArr(await req('GET', '/api/v1/shared-with-me')).map(sharedEntry);
   },
-  async listNodeGrants(nodeId: string): Promise<GrantInfo[]> {
-    return asArr(await req('GET', `/api/v1/nodes/${nodeId}/grants`)).map(grant);
-  },
   async listSpaceGrants(spaceId: string): Promise<GrantInfo[]> {
     return asArr(await req('GET', `/api/v1/spaces/${spaceId}/grants`)).map(grant);
   },

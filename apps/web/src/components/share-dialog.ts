@@ -1,8 +1,8 @@
-// Owner-side share modal: public links (read-only, optional password/expiry)
-// plus the People tab for user/group grants with viewer/editor roles.
+// Owner-side share modal: public read-only links with optional password and
+// expiry. Per-person access is granted at the space level in Sharing & groups.
 
-import { api, type GroupInfo, type NodeInfo, type ShareInfo } from '../api';
-import { clear, h } from '../dom';
+import { api, type NodeInfo, type ShareInfo } from '../api';
+import { h } from '../dom';
 import { fmtRelative } from '../format';
 import { icon } from '../icons';
 import { toast } from './toast';
@@ -18,7 +18,6 @@ const EXPIRY_CHOICES: Array<[string, number | null]> = [
 export async function shareDialog(node: NodeInfo): Promise<void> {
   const resultBox = h('div');
   const existingBox = h('div', { class: 'share-existing' });
-  const peopleBox = h('div', { class: 'share-existing' });
 
   const expiry = h('select', null,
     ...EXPIRY_CHOICES.map(([label, seconds]) =>
@@ -59,7 +58,6 @@ export async function shareDialog(node: NodeInfo): Promise<void> {
     ),
     resultBox,
     existingBox,
-    peopleBox,
   );
   backdrop.append(modal);
   backdrop.addEventListener('click', (event) => {
@@ -111,86 +109,6 @@ export async function shareDialog(node: NodeInfo): Promise<void> {
     }
   }
 
-  async function listPeople(): Promise<void> {
-    const groups = await api.listGroups();
-    const myGroups = groups.filter((group: GroupInfo) => group.owned);
-
-    const principal = h('input', {
-      type: 'text',
-      placeholder: 'user email, or pick a group',
-    }) as HTMLInputElement;
-    const role = h('select', null,
-      h('option', { value: 'viewer' }, 'Viewer — read only'),
-      h('option', { value: 'editor' }, 'Editor — can upload')) as HTMLSelectElement;
-    const groupSelect = h('select', null,
-      h('option', { value: '' }, '— one of your groups —'),
-      ...myGroups.map((group: GroupInfo) => h('option', { value: group.id }, group.name)),
-    ) as HTMLSelectElement;
-    const grantRows = h('div');
-    groupSelect.addEventListener('change', () => {
-      if (groupSelect.value) principal.value = groupSelect.value;
-    });
-
-    const renderGrants = async () => {
-      const list = await api.listNodeGrants(node.id);
-      clear(grantRows);
-      if (list.length === 0) {
-        grantRows.append(h('div', { class: 'share-row' }, 'Not shared with anyone yet'));
-        return;
-      }
-      for (const grant of list) {
-        grantRows.append(h('div', { class: 'share-row' },
-          icon(grant.principal_type === 'group' ? 'share' : 'ether'),
-          h('span', { class: 'share-meta' },
-            `${grant.principal_name} · ${grant.role === 'editor' ? 'editor' : 'viewer'}`),
-          h('button', {
-            class: 'icon-btn danger',
-            title: 'Revoke access',
-            onClick: async () => {
-              try {
-                await api.revokeGrant(grant.id);
-                toast('Access revoked');
-                await renderGrants();
-              } catch (err) {
-                toast((err as Error).message, 'error');
-              }
-            },
-          }, icon('trash'))));
-      }
-    };
-
-    peopleBox.replaceChildren(
-      h('div', { class: 'side-label' }, 'Share with people'),
-      h('form', {
-        onSubmit: async (event: Event) => {
-          event.preventDefault();
-          const value = principal.value.trim();
-          if (!value) return;
-          const asGroup = myGroups.some((group: GroupInfo) => group.id === value);
-          try {
-            await api.createGrant(node.space_id, node.id, asGroup ? 'group' : 'user', value,
-              role.value as 'viewer' | 'editor');
-            principal.value = '';
-            groupSelect.value = '';
-            toast('Shared', 'success');
-            await renderGrants();
-          } catch (err) {
-            toast((err as Error).message, 'error');
-          }
-        },
-      },
-        h('div', { class: 'grid-2' },
-          h('div', { class: 'field' }, h('label', null, 'User email / group id'), principal),
-          h('div', { class: 'field' }, h('label', null, 'Role'), role)),
-        myGroups.length > 0
-          ? h('div', { class: 'field' }, h('label', null, 'Your groups'), groupSelect)
-          : null,
-        h('button', { class: 'btn soft', type: 'submit' }, icon('plus'), 'Share')),
-      grantRows,
-    );
-    await renderGrants();
-  }
 
   await listExisting();
-  await listPeople();
 }
