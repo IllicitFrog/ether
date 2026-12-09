@@ -22,6 +22,23 @@ namespace json = boost::json;
 
 namespace {
 
+template <typename... Args> std::vector<std::optional<std::string>> params_of(Args... args) {
+    std::vector<std::optional<std::string>> out;
+    out.reserve(sizeof...(args));
+    (out.emplace_back(std::move(args)), ...);
+    return out;
+}
+
+net::awaitable<void> notify_user(db::pool& pool, std::string_view user_id, std::string_view kind,
+                                 std::string_view title, std::string_view body,
+                                 std::string_view link) {
+    co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link) "
+                        "VALUES ($1::uuid, $2, $3, $4, $5)",
+                        params_of(std::string{user_id}, std::string{kind}, std::string{title},
+                                  std::string{body}, std::string{link}));
+    co_return;
+}
+
 void validate_name(std::string_view name) {
     if (name.empty() || name.size() > 255 || name.find('/') != std::string_view::npos ||
         name == "." || name == "..") {
@@ -1185,6 +1202,9 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
             throw http::http_error{http::status::bad_request, "Redundant grant",
                                    "you already own this space"};
         }
+        if (co_await is_blocked(pool, record->u.id, actor.id)) {
+            throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
+        }
         principal_id = record->u.id;
         principal_name = record->u.email;
     } else if (principal_type == "group") {
@@ -1229,6 +1249,32 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
     grant.principal_name = principal_name;
     grant.role = std::string{role};
     grant.created_at = *inserted.rows[0].cells[1];
+    // Notify the grantee(s): "cory shared Pictures with you".
+    {
+        auto space_row =
+            co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid", {space_id});
+        const std::string space_name =
+            space_row.rows.empty() ? std::string{"a space"} : *space_row.rows[0].cells[0];
+        const std::string link = "#/s/" + space_id;
+        if (grant.principal_type == "user") {
+            co_await notify_user(pool, principal_id, "space",
+                                 actor.email + " shared "
+                                               " + space_name + "
+                                               " with you",
+                                 "role: " + std::string{role}, link);
+        } else {
+            auto members = co_await pool.query(
+                "SELECT user_id::text FROM group_members WHERE group_id = $1::uuid",
+                {principal_id});
+            for (const auto& row : members.rows) {
+                co_await notify_user(pool, *row.cells[0], "space",
+                                     actor.email + " shared "
+                                                   " + space_name + "
+                                                   " with your group",
+                                     "role: " + std::string{role}, link);
+            }
+        }
+    }
     co_return grant;
 }
 
@@ -1401,6 +1447,10 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
     if (!record.has_value()) {
         throw http::http_error{http::status::not_found, "Unknown user",
                                "no account with that email exists on this instance"};
+    }
+    // Adding to a group grants space access: respect the invitee's blocks.
+    if (co_await is_blocked(pool, record->u.id, actor.id)) {
+        throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
     }
     try {
         co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, "
@@ -1612,6 +1662,30 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
         {std::string{sid}, parent_id, actor.email, title_text, std::string{body}, cover_node_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
+    // Notify everyone with access to the space except the author.
+    {
+        const std::string sid_text{sid};
+        auto space_row =
+            co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid", {sid_text});
+        const std::string space_name =
+            space_row.rows.empty() ? std::string{"a space"} : *space_row.rows[0].cells[0];
+        auto watchers = co_await pool.query(
+            "SELECT DISTINCT uid FROM ("
+            "  SELECT principal_id::text AS uid FROM grants "
+            "  WHERE space_id = $1::uuid AND principal_type = 'user'"
+            "  UNION"
+            "  SELECT gm.user_id::text FROM group_members gm "
+            "  JOIN grants g ON g.principal_type = 'group' AND g.principal_id = gm.group_id "
+            "  WHERE g.space_id = $1::uuid"
+            ") u WHERE uid <> $2::text",
+            {sid_text, actor.id});
+        for (const auto& row : watchers.rows) {
+            co_await notify_user(pool, *row.cells[0], "board",
+                                 (parent_id.has_value() ? "New reply in " : "New thread in ") +
+                                     space_name,
+                                 title_text, "#/s/" + sid_text);
+        }
+    }
     co_return post;
 }
 
@@ -1965,6 +2039,339 @@ net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std
         "width = EXCLUDED.width, height = EXCLUDED.height, updated_at = now()",
         {std::string{nid}, std::string{sid}, meta.taken_at, opt_num(meta.lat), opt_num(meta.lon),
          meta.make, meta.model, std::to_string(meta.width), std::to_string(meta.height)});
+    co_return;
+}
+
+// ---- private messages, blocks, notifications ------------------------------------
+
+namespace {} // namespace
+
+net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_view b) {
+    auto rows = co_await pool.query(
+        "SELECT 1 FROM user_blocks WHERE (blocker = $1::uuid AND blocked = $2::uuid) "
+        "OR (blocker = $2::uuid AND blocked = $1::uuid)",
+        params_of(std::string{a}, std::string{b}));
+    co_return !rows.rows.empty();
+}
+
+net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& pool,
+                                                                     const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT c.id::text, c.kind, c.title, "
+        "COALESCE((SELECT body FROM messages m WHERE m.conversation_id = c.id "
+        "          ORDER BY created_at DESC LIMIT 1), ''), "
+        "COALESCE((SELECT created_at::text FROM messages m WHERE m.conversation_id = c.id "
+        "          ORDER BY created_at DESC LIMIT 1), ''), "
+        "(SELECT count(*) FROM messages m WHERE m.conversation_id = c.id "
+        " AND m.sender_id <> $1::uuid "
+        " AND m.created_at > COALESCE(cm.last_read_at, to_timestamp(0)))::text "
+        "FROM conversations c "
+        "JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $1::uuid "
+        "ORDER BY (SELECT created_at FROM messages WHERE conversation_id = c.id "
+        "          ORDER BY created_at DESC LIMIT 1) DESC NULLS LAST",
+        params_of(actor.id));
+    std::vector<std::string> ids;
+    for (const auto& row : rows.rows) {
+        ids.push_back(*row.cells[0]);
+    }
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> members;
+    if (!ids.empty()) {
+        std::string list = "{";
+        for (std::size_t i = 0; i < ids.size(); i++) {
+            list += (i > 0 ? "," : "") + ids[i];
+        }
+        list += "}";
+        auto member_rows =
+            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.email "
+                                "FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
+                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY u.email",
+                                params_of(list));
+        for (const auto& row : member_rows.rows) {
+            members[*row.cells[0]].emplace_back(*row.cells[1], *row.cells[2]);
+        }
+    }
+    std::vector<conversation_summary> out;
+    for (const auto& row : rows.rows) {
+        conversation_summary convo;
+        convo.id = *row.cells[0];
+        convo.kind = *row.cells[1];
+        convo.title = *row.cells[2];
+        convo.last_body = *row.cells[3];
+        convo.last_at = *row.cells[4];
+        convo.unread = std::stoll(*row.cells[5]);
+        convo.members = members[convo.id];
+        out.push_back(std::move(convo));
+    }
+    co_return out;
+}
+
+net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
+                                                         const std::vector<std::string>& member_ids,
+                                                         std::string_view title, bool* existing) {
+    for (const auto& member : member_ids) {
+        if (co_await is_blocked(pool, actor.id, member)) {
+            throw http::http_error{http::status::forbidden, "Blocked",
+                                   "you cannot message this user"};
+        }
+    }
+    const bool is_group = !std::string_view{title}.empty() || member_ids.size() > 1;
+    if (!is_group) {
+        // Reuse the existing DM between these two users.
+        if (member_ids.size() == 1) {
+            auto rows = co_await pool.query(
+                "SELECT c.id::text FROM conversations c "
+                "JOIN conversation_members a ON a.conversation_id = c.id AND a.user_id = $1::uuid "
+                "JOIN conversation_members b ON b.conversation_id = c.id AND b.user_id = $2::uuid "
+                "WHERE c.kind = 'dm'",
+                params_of(actor.id, member_ids[0]));
+            if (!rows.rows.empty()) {
+                const std::string cid = *rows.rows[0].cells[0];
+                if (existing != nullptr) {
+                    *existing = true;
+                }
+                const auto list = co_await list_conversations(pool, actor);
+                for (const auto& convo : list) {
+                    if (convo.id == cid) {
+                        co_return convo;
+                    }
+                }
+            }
+        }
+    }
+    std::string title_text{title};
+    if (title_text.size() > 100) {
+        throw http::http_error{http::status::bad_request, "Invalid title",
+                               "title must be at most 100 characters"};
+    }
+    conversation_summary convo;
+    convo.kind = is_group ? "group" : "dm";
+    convo.title = title_text;
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        auto created = co_await tx.query(
+            "INSERT INTO conversations (kind, title, created_by) VALUES ($1, $2, $3::uuid) "
+            "RETURNING id::text",
+            params_of(convo.kind, title_text, actor.id));
+        convo.id = *created.rows[0].cells[0];
+        co_await tx.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                          "VALUES ($1::uuid, $2::uuid)",
+                          params_of(convo.id, actor.id));
+        for (const auto& member : member_ids) {
+            co_await tx.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                              "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
+                              params_of(convo.id, member));
+        }
+        co_return;
+    });
+    if (existing != nullptr) {
+        *existing = false;
+    }
+    convo.members.emplace_back(actor.id, actor.email);
+    for (const auto& member : member_ids) {
+        if (member != actor.id) {
+            convo.members.emplace_back(member, "");
+        }
+    }
+    co_return convo;
+}
+
+namespace {
+
+net::awaitable<void> require_member(db::pool& pool, const auth::user& actor, std::string_view cid) {
+    auto rows = co_await pool.query("SELECT 1 FROM conversation_members WHERE conversation_id = "
+                                    "$1::uuid AND user_id = $2::uuid",
+                                    params_of(std::string{cid}, actor.id));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Conversation not found"};
+    }
+    co_return;
+}
+
+} // namespace
+
+net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
+                                                       std::string_view cid) {
+    co_await require_member(pool, actor, cid);
+    auto rows = co_await pool.query(
+        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.created_at::text "
+        "FROM messages m JOIN users u ON u.id = m.sender_id "
+        "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
+        params_of(std::string{cid}));
+    std::vector<message_row> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(message_row{.id = *row.cells[0],
+                                  .sender_id = *row.cells[1],
+                                  .sender_email = *row.cells[2],
+                                  .body = *row.cells[3],
+                                  .created_at = *row.cells[4]});
+    }
+    co_return out;
+}
+
+net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
+                                         std::string_view cid, std::string_view body) {
+    co_await require_member(pool, actor, cid);
+    if (body.empty() || body.size() > 8 * 1024) {
+        throw http::http_error{http::status::bad_request, "Invalid message",
+                               "body must be 1..8192 characters"};
+    }
+    auto member_rows = co_await pool.query(
+        "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
+        params_of(std::string{cid}));
+    for (const auto& row : member_rows.rows) {
+        if (*row.cells[0] != actor.id && co_await is_blocked(pool, actor.id, *row.cells[0])) {
+            throw http::http_error{http::status::forbidden, "Blocked",
+                                   "you cannot message this user"};
+        }
+    }
+    const std::string body_text{body};
+    auto rows = co_await pool.query(
+        "INSERT INTO messages (conversation_id, sender_id, body) VALUES ($1::uuid, $2::uuid, $3) "
+        "RETURNING id::text, created_at::text",
+        params_of(std::string{cid}, actor.id, body_text));
+    co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
+                        "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
+                        params_of(std::string{cid}, actor.id));
+    std::string snippet = body_text.substr(0, 80);
+    for (const auto& row : member_rows.rows) {
+        if (*row.cells[0] != actor.id) {
+            co_await notify_user(pool, *row.cells[0], "message",
+                                 actor.email + " sent you a message", snippet, "#/messages");
+        }
+    }
+    co_return message_row{.id = *rows.rows[0].cells[0],
+                          .sender_id = actor.id,
+                          .sender_email = actor.email,
+                          .body = body_text,
+                          .created_at = *rows.rows[0].cells[1]};
+}
+
+net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
+                                            std::string_view cid) {
+    co_await require_member(pool, actor, cid);
+    co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
+                        "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
+                        params_of(std::string{cid}, actor.id));
+    co_return;
+}
+
+net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
+                                        std::string_view cid) {
+    auto rows = co_await pool.query(
+        "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND user_id = $2::uuid "
+        "RETURNING 1",
+        params_of(std::string{cid}, actor.id));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Conversation not found"};
+    }
+    co_return;
+}
+
+net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
+                                             std::string_view cid, std::string_view user_id) {
+    co_await require_member(pool, actor, cid);
+    if (co_await is_blocked(pool, actor.id, user_id)) {
+        throw http::http_error{http::status::forbidden, "Blocked", "you cannot add this user"};
+    }
+    auto exists =
+        co_await pool.query("SELECT 1 FROM users WHERE id = $1::uuid AND NOT disabled AND approved "
+                            "AND deleted_at IS NULL",
+                            params_of(std::string{user_id}));
+    if (exists.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Unknown user"};
+    }
+    co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                        "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
+                        params_of(std::string{cid}, std::string{user_id}));
+    co_return;
+}
+
+net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT b.blocked::text, u.email, b.created_at::text FROM user_blocks b "
+        "JOIN users u ON u.id = b.blocked WHERE b.blocker = $1::uuid ORDER BY b.created_at DESC",
+        params_of(actor.id));
+    std::vector<block_entry> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(block_entry{
+            .user_id = *row.cells[0], .email = *row.cells[1], .created_at = *row.cells[2]});
+    }
+    co_return out;
+}
+
+net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
+                                       std::string_view email) {
+    const auto record = co_await auth::find_user_by_email(pool, email);
+    if (!record.has_value()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that email exists on this instance"};
+    }
+    if (record->u.id == actor.id) {
+        throw http::http_error{http::status::bad_request, "Cannot block yourself"};
+    }
+    const std::string blocked_id = record->u.id;
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        co_await tx.query("INSERT INTO user_blocks (blocker, blocked) VALUES ($1::uuid, $2::uuid) "
+                          "ON CONFLICT DO NOTHING",
+                          params_of(actor.id, blocked_id));
+        // Remove me from every space the blocked user owns: direct grants…
+        co_await tx.query(
+            "DELETE FROM grants g USING spaces s "
+            "WHERE g.space_id = s.id AND s.owner_id = $1::uuid AND g.principal_type = 'user' "
+            "AND g.principal_id = $2::uuid",
+            params_of(blocked_id, actor.id));
+        // …and groups they own (group grants would keep the access alive).
+        co_await tx.query(
+            "DELETE FROM group_members m USING groups g "
+            "WHERE m.group_id = g.id AND g.owner_id = $1::uuid AND m.user_id = $2::uuid",
+            params_of(blocked_id, actor.id));
+        // Conversations keep their members: the send path refuses delivery
+        // between blocked users, which is the visible effect of the block.
+        co_return;
+    });
+    co_return block_entry{.user_id = blocked_id, .email = record->u.email, .created_at = ""};
+}
+
+net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
+                                  std::string_view user_id) {
+    auto rows = co_await pool.query(
+        "DELETE FROM user_blocks WHERE blocker = $1::uuid AND blocked = $2::uuid RETURNING 1",
+        params_of(actor.id, std::string{user_id}));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Block not found"};
+    }
+    co_return;
+}
+
+net::awaitable<std::vector<notification_row>> list_notifications(db::pool& pool,
+                                                                 const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT id::text, kind, title, body, link, (read_at IS NULL)::int::text, created_at::text "
+        "FROM notifications WHERE user_id = $1::uuid ORDER BY created_at DESC LIMIT 100",
+        params_of(actor.id));
+    std::vector<notification_row> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(notification_row{.id = *row.cells[0],
+                                       .kind = *row.cells[1],
+                                       .title = *row.cells[2],
+                                       .body = *row.cells[3],
+                                       .link = *row.cells[4],
+                                       .unread = *row.cells[5] == "1",
+                                       .created_at = *row.cells[6]});
+    }
+    co_return out;
+}
+
+net::awaitable<std::int64_t> unread_notification_count(db::pool& pool, const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT count(*)::text FROM notifications WHERE user_id = $1::uuid AND read_at IS NULL",
+        params_of(actor.id));
+    co_return rows.rows.empty() ? 0 : std::stoll(*rows.rows[0].cells[0]);
+}
+
+net::awaitable<void> mark_notifications_read(db::pool& pool, const auth::user& actor) {
+    co_await pool.query(
+        "UPDATE notifications SET read_at = now() WHERE user_id = $1::uuid AND read_at IS NULL",
+        params_of(actor.id));
     co_return;
 }
 

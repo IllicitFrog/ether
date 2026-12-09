@@ -187,6 +187,13 @@ export function appShell(
             h('span', null, user?.email ?? ''),
           ),
           h('div', { class: 'user-actions' },
+            notificationBell(),
+            h('button', {
+              class: 'icon-btn',
+              title: 'Messages',
+              'aria-label': 'Messages',
+              onClick: () => go('#/messages'),
+            }, icon('chat')),
             h('button', {
               class: 'icon-btn',
               title: 'Settings',
@@ -220,4 +227,97 @@ export function appShell(
     ),
   );
   return main;
+}
+
+
+// ---- notifications -----------------------------------------------------------
+
+let bellBadge: HTMLElement | null = null;
+let bellPanel: HTMLElement | null = null;
+
+function refreshBellBadge(): void {
+  void (async () => {
+    try {
+      const count = await api.unreadNotificationCount();
+      if (bellBadge != null) {
+        bellBadge.textContent = count > 0 ? (count > 99 ? '99+' : String(count)) : '';
+        bellBadge.classList.toggle('show', count > 0);
+      }
+    } catch {
+      /* signed out mid-poll */
+    }
+  })();
+}
+
+function toggleBellPanel(): void {
+  if (bellPanel != null && document.body.contains(bellPanel)) {
+    bellPanel.remove();
+    return;
+  }
+  const close = () => {
+    bellPanel?.remove();
+    document.removeEventListener('click', onDocClick, true);
+  };
+  const onDocClick = (ev: Event) => {
+    if (bellPanel != null && !bellPanel.contains(ev.target as Node)) close();
+  };
+  bellPanel = h('div', { class: 'notif-panel' }, h('span', { class: 'p-muted' }, 'Loading…'));
+  document.body.append(bellPanel);
+  void (async () => {
+    const notes = await api.listNotifications();
+    if (!document.body.contains(bellPanel)) return;
+    const list = h('div', { class: 'notif-list' });
+    if (notes.length === 0) {
+      list.append(h('div', { class: 'notif-empty p-muted' }, 'No notifications'));
+    }
+    for (const note of notes.slice(0, 30)) {
+      list.append(h('button', {
+        class: `notif-item${note.unread ? ' unread' : ''}`,
+        onClick: () => {
+          close();
+          refreshBellBadge();
+          if (note.link) go(note.link);
+        },
+      },
+        h('span', { class: 'notif-icon' },
+          icon(note.kind === 'message' ? 'chat' : note.kind === 'board' ? 'board' : 'share')),
+        h('span', { class: 'notif-text' },
+          h('span', { class: 'notif-title' }, note.title),
+          note.body ? h('span', { class: 'p-muted' }, note.body) : null)));
+    }
+    const markAll = h('button', { class: 'btn ghost notif-markall' }, 'Mark all read');
+    markAll.addEventListener('click', async () => {
+      await api.markNotificationsRead();
+      refreshBellBadge();
+      close();
+    });
+    clear(bellPanel);
+    bellPanel.append(h('div', { class: 'notif-head' }, h('strong', null, 'Notifications'), markAll),
+      list);
+  })().catch(() => bellPanel?.remove());
+  document.addEventListener('click', onDocClick, true);
+}
+
+function notificationBell(): HTMLElement {
+  const badge = h('span', { class: 'notif-badge' });
+  bellBadge = badge;
+  refreshBellBadge();
+  window.clearInterval((notificationBell as unknown as { _t?: number })._t);
+  (notificationBell as unknown as { _t?: number })._t = window.setInterval(() => {
+    if (bellBadge == null || !document.body.contains(bellBadge)) {
+      window.clearInterval((notificationBell as unknown as { _t?: number })._t);
+      return;
+    }
+    refreshBellBadge();
+  }, 30000);
+  const btn = h('button', {
+    class: 'icon-btn',
+    title: 'Notifications',
+    'aria-label': 'Notifications',
+    onClick: (ev: Event) => {
+      ev.stopPropagation();
+      toggleBellPanel();
+    },
+  }, icon('bell'), badge);
+  return btn;
 }

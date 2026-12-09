@@ -1143,6 +1143,184 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                 json::object{{"id", book.id}, {"name", book.name}, {"recipes", book.recipes}});
         });
 
+    // ---- private messages -------------------------------------------------------
+
+    const auto convo_json = [](const conversation_summary& c) {
+        json::array members;
+        for (const auto& [id, email] : c.members) {
+            members.push_back(json::object{{"id", id}, {"email", email}});
+        }
+        return json::object{{"id", c.id},
+                            {"kind", c.kind},
+                            {"title", c.title},
+                            {"last_body", c.last_body},
+                            {"last_at", c.last_at},
+                            {"unread", c.unread},
+                            {"members", std::move(members)}};
+    };
+
+    routes.add(
+        http::verb::get, "/api/v1/messages",
+        [&pool, convo_json](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            json::array out;
+            for (const auto& convo : co_await list_conversations(pool, actor)) {
+                out.push_back(convo_json(convo));
+            }
+            co_return http::make_json(http::status::ok, out);
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/messages",
+        [&pool, convo_json](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::vector<std::string> member_ids;
+            if (const auto* value = body.if_contains("member_ids");
+                value != nullptr && value->is_array()) {
+                for (const auto& id : value->as_array()) {
+                    if (id.is_string()) {
+                        member_ids.push_back(std::string{id.as_string()});
+                    }
+                }
+            }
+            if (member_ids.empty()) {
+                co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                             "member_ids must list at least one user");
+            }
+            std::string title;
+            if (const auto* value = body.if_contains("title");
+                value != nullptr && value->is_string()) {
+                title = std::string{value->get_string()};
+            }
+            bool existing = false;
+            const auto convo =
+                co_await create_conversation(pool, actor, member_ids, title, &existing);
+            co_return http::make_json(existing ? http::status::ok : http::status::created,
+                                      convo_json(convo));
+        });
+
+    routes.add(http::verb::get, "/api/v1/messages/{cid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& message : co_await list_messages(pool, actor, p.at("cid"))) {
+                       out.push_back(json::object{{"id", message.id},
+                                                  {"sender_id", message.sender_id},
+                                                  {"sender_email", message.sender_email},
+                                                  {"body", message.body},
+                                                  {"created_at", message.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/messages/{cid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto message = co_await send_message(pool, actor, p.at("cid"),
+                                                              http::require_string(body, "body"));
+                   co_return http::make_json(http::status::created,
+                                             json::object{{"id", message.id},
+                                                          {"sender_id", message.sender_id},
+                                                          {"sender_email", message.sender_email},
+                                                          {"body", message.body},
+                                                          {"created_at", message.created_at}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/messages/{cid}/read",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await mark_conversation_read(pool, actor, p.at("cid"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/messages/{cid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await leave_conversation(pool, actor, p.at("cid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::post, "/api/v1/messages/{cid}/members",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   co_await add_conversation_member(pool, actor, p.at("cid"),
+                                                    http::require_string(body, "user_id"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // ---- notifications ----------------------------------------------------------
+
+    routes.add(http::verb::get, "/api/v1/notifications",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& note : co_await list_notifications(pool, actor)) {
+                       out.push_back(json::object{{"id", note.id},
+                                                  {"kind", note.kind},
+                                                  {"title", note.title},
+                                                  {"body", note.body},
+                                                  {"link", note.link},
+                                                  {"unread", note.unread},
+                                                  {"created_at", note.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::get, "/api/v1/notifications/unread-count",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"count", co_await unread_notification_count(pool, actor)}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/notifications/read",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await mark_notifications_read(pool, actor);
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // ---- blocks -----------------------------------------------------------------
+
+    routes.add(http::verb::get, "/api/v1/blocks",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& block : co_await list_blocks(pool, actor)) {
+                       out.push_back(json::object{{"user_id", block.user_id},
+                                                  {"email", block.email},
+                                                  {"created_at", block.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/blocks",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto entry =
+                       co_await block_user(pool, actor, http::require_string(body, "email"));
+                   co_return http::make_json(http::status::created,
+                                             json::object{{"user_id", entry.user_id},
+                                                          {"email", entry.email},
+                                                          {"created_at", entry.created_at}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/blocks/{uid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await unblock_user(pool, actor, p.at("uid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
     routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/recipe-books/{bid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

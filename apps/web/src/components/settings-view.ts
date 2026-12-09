@@ -1,7 +1,7 @@
 // Per-user settings: account (password change) and space lifecycle
 // (soft delete with a recoverable grace window, restore).
 
-import { api, type SpaceInfo } from '../api';
+import { api, type BlockEntry, type SpaceInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { emit } from '../state';
@@ -110,11 +110,71 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     return card;
   };
 
+  const renderBlocks = (blocks: BlockEntry[]) => {
+    const card = h('div', { class: 'card settings-card' },
+      h('div', { class: 'admin-table-head' }, h('h2', null, 'Blocked users'),
+        h('span', { class: 'drop-hint' },
+          'Blocking removes you from their spaces and stops new shares')));
+    const bodyBox = h('div', { class: 'settings-card-body' });
+    void (async () => {
+      const users = await api.listUsers();
+      const blockedIds = new Set(blocks.map((b) => b.user_id));
+      const available = users.filter((u) => !blockedIds.has(u.id));
+      const userPick = h('select', { class: 'select-regmode' },
+        h('option', { value: '' },
+          available.length > 0 ? '— pick a user —' : '— no users to block —'),
+        ...available.map((u) => h('option', { value: u.email }, u.email)),
+      ) as HTMLSelectElement;
+      const blockBtn = h('button', { class: 'btn primary' }, 'Block');
+      blockBtn.addEventListener('click', async () => {
+        if (!userPick.value) return;
+        try {
+          await api.blockUser(userPick.value);
+          toast(`Blocked ${userPick.value}`, 'success');
+          emit('spaces-changed');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      bodyBox.prepend(h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' },
+          h('span', null, 'Block someone'),
+          h('span', { class: 'p-muted' },
+            'They cannot share spaces with you or message you')),
+        h('span', { class: 'admin-actions' }, userPick, blockBtn)));
+    })();
+    if (blocks.length === 0) {
+      bodyBox.append(h('p', { class: 'p-muted' }, 'You have not blocked anyone.'));
+    }
+    for (const block of blocks) {
+      const row = h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' }, icon('close'),
+          h('span', null, block.email)),
+        h('button', { class: 'btn soft' }, 'Unblock'));
+      row.querySelector('button')!.addEventListener('click', async () => {
+        try {
+          await api.unblockUser(block.user_id);
+          toast(`Unblocked ${block.email}`, 'success');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      bodyBox.append(row);
+    }
+    card.append(bodyBox);
+    return card;
+  };
+
   async function render(): Promise<void> {
-    const [spaces, deleted] = await Promise.all([api.listSpaces(), api.deletedSpaces()]);
+    const [spaces, deleted, blocks] = await Promise.all([
+      api.listSpaces(), api.deletedSpaces(), api.listBlocks(),
+    ]);
     body.replaceChildren(
       h('h1', { class: 'page-title' }, 'Settings'),
       renderPassword(),
+      renderBlocks(blocks),
       renderSpaces(spaces),
       renderDeleted(deleted),
     );

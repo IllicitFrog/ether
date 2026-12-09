@@ -332,6 +332,71 @@ net::awaitable<recipe_book> create_recipe_book(db::pool& pool, const auth::user&
 net::awaitable<void> delete_recipe_book(db::pool& pool, const auth::user& actor,
                                         std::string_view sid, std::string_view bid);
 
+// ---- private messages, blocks, notifications ------------------------------------
+
+struct conversation_summary {
+    std::string id;
+    std::string kind; // "dm" | "group"
+    std::string title;
+    std::string last_body;
+    std::string last_at;
+    std::int64_t unread{0};
+    std::vector<std::pair<std::string, std::string>> members; // {user_id, email}
+};
+
+struct message_row {
+    std::string id;
+    std::string sender_id;
+    std::string sender_email;
+    std::string body;
+    std::string created_at;
+};
+
+struct block_entry {
+    std::string user_id;
+    std::string email;
+    std::string created_at;
+};
+
+struct notification_row {
+    std::string id;
+    std::string kind;
+    std::string title;
+    std::string body;
+    std::string link;
+    bool unread{false};
+    std::string created_at;
+};
+
+net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_view b);
+
+net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& pool,
+                                                                     const auth::user& actor);
+net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
+                                                         const std::vector<std::string>& member_ids,
+                                                         std::string_view title, bool* existing);
+net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
+                                                       std::string_view cid);
+net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
+                                         std::string_view cid, std::string_view body);
+net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
+                                            std::string_view cid);
+net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
+                                        std::string_view cid);
+net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
+                                             std::string_view cid, std::string_view user_id);
+
+net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor);
+net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
+                                       std::string_view email);
+net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
+                                  std::string_view user_id);
+
+net::awaitable<std::vector<notification_row>> list_notifications(db::pool& pool,
+                                                                 const auth::user& actor);
+net::awaitable<std::int64_t> unread_notification_count(db::pool& pool, const auth::user& actor);
+net::awaitable<void> mark_notifications_read(db::pool& pool, const auth::user& actor);
+
 // Photo metadata extracted on commit in pictures spaces.
 struct stored_photo_meta {
     std::string taken_at;

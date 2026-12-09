@@ -158,6 +158,45 @@ export interface RecipeBook {
   recipes: number;
 }
 
+export interface ConversationMember {
+  id: string;
+  email: string;
+}
+
+export interface Conversation {
+  id: string;
+  kind: 'dm' | 'group';
+  title: string;
+  last_body: string;
+  last_at: string;
+  unread: number;
+  members: ConversationMember[];
+}
+
+export interface ChatMessage {
+  id: string;
+  sender_id: string;
+  sender_email: string;
+  body: string;
+  created_at: string;
+}
+
+export interface BlockEntry {
+  user_id: string;
+  email: string;
+  created_at: string;
+}
+
+export interface NotificationRow {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  link: string;
+  unread: boolean;
+  created_at: string;
+}
+
 export interface BoardPost {
   id: string;
   parent_id: string | null;
@@ -570,6 +609,108 @@ export const api = {
   },
   async deleteRecipeBook(spaceId: string, bookId: string): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${spaceId}/recipe-books/${bookId}`);
+  },
+  async listConversations(): Promise<Conversation[]> {
+    return asArr(await req('GET', '/api/v1/messages')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        kind: o.kind === 'group' ? 'group' : 'dm',
+        title: String(o.title ?? ''),
+        last_body: String(o.last_body ?? ''),
+        last_at: String(o.last_at ?? ''),
+        unread: Number(o.unread ?? 0),
+        members: asArr(o.members).map((m) => {
+          const mo = asObj(m);
+          return { id: String(mo.id ?? ''), email: String(mo.email ?? '') };
+        }),
+      };
+    });
+  },
+  async createConversation(memberIds: string[], title = ''): Promise<Conversation> {
+    const o = asObj(await req('POST', '/api/v1/messages', { member_ids: memberIds, title }));
+    return {
+      id: String(o.id ?? ''),
+      kind: o.kind === 'group' ? 'group' : 'dm',
+      title: String(o.title ?? ''),
+      last_body: '',
+      last_at: '',
+      unread: 0,
+      members: asArr(o.members).map((m) => {
+        const mo = asObj(m);
+        return { id: String(mo.id ?? ''), email: String(mo.email ?? '') };
+      }),
+    };
+  },
+  async listMessages(convoId: string): Promise<ChatMessage[]> {
+    return asArr(await req('GET', `/api/v1/messages/${convoId}`)).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        sender_id: String(o.sender_id ?? ''),
+        sender_email: String(o.sender_email ?? ''),
+        body: String(o.body ?? ''),
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+  async sendMessage(convoId: string, body: string): Promise<ChatMessage> {
+    const o = asObj(await req('POST', `/api/v1/messages/${convoId}`, { body }));
+    return {
+      id: String(o.id ?? ''),
+      sender_id: String(o.sender_id ?? ''),
+      sender_email: String(o.sender_email ?? ''),
+      body: String(o.body ?? ''),
+      created_at: String(o.created_at ?? ''),
+    };
+  },
+  async markConvoRead(convoId: string): Promise<void> {
+    await req('POST', `/api/v1/messages/${convoId}/read`, {});
+  },
+  async leaveConversation(convoId: string): Promise<void> {
+    await req('DELETE', `/api/v1/messages/${convoId}`);
+  },
+  async listNotifications(): Promise<NotificationRow[]> {
+    return asArr(await req('GET', '/api/v1/notifications')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        kind: String(o.kind ?? ''),
+        title: String(o.title ?? ''),
+        body: String(o.body ?? ''),
+        link: String(o.link ?? ''),
+        unread: o.unread === true,
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+  async unreadNotificationCount(): Promise<number> {
+    const o = asObj(await req('GET', '/api/v1/notifications/unread-count'));
+    return Number(o.count ?? 0);
+  },
+  async markNotificationsRead(): Promise<void> {
+    await req('POST', '/api/v1/notifications/read', {});
+  },
+  async listBlocks(): Promise<BlockEntry[]> {
+    return asArr(await req('GET', '/api/v1/blocks')).map((v) => {
+      const o = asObj(v);
+      return {
+        user_id: String(o.user_id ?? ''),
+        email: String(o.email ?? ''),
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+  async blockUser(email: string): Promise<BlockEntry> {
+    const o = asObj(await req('POST', '/api/v1/blocks', { email }));
+    return {
+      user_id: String(o.user_id ?? ''),
+      email: String(o.email ?? ''),
+      created_at: String(o.created_at ?? ''),
+    };
+  },
+  async unblockUser(userId: string): Promise<void> {
+    await req('DELETE', `/api/v1/blocks/${userId}`);
   },
   async listSpaces(): Promise<SpaceInfo[]> {
     return asArr(await req('GET', '/api/v1/spaces')).map(space);

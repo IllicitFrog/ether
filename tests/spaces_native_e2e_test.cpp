@@ -502,6 +502,110 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 204);
     }
 
+    SECTION("messages, notifications and blocks") {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "msg-a@example.com"}, {"password", "msg pass 1"}}))
+                    .result_int() == 201);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "msg-b@example.com"}, {"password", "msg pass 2"}}))
+                    .result_int() == 201);
+        const std::string alice = login_token(s.port, "msg-a@example.com", "msg pass 1");
+        const std::string bob = login_token(s.port, "msg-b@example.com", "msg pass 2");
+        REQUIRE(!alice.empty());
+        REQUIRE(!bob.empty());
+        const std::string alice_id =
+            std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", alice).body())
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        const std::string bob_id =
+            std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", bob).body())
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+
+        // DM created, then reused on the second attempt.
+        const auto convo = send(s.port, http::verb::post, "/api/v1/messages", alice,
+                                json::serialize(json::object{{"member_ids", json::array{bob_id}}}));
+        REQUIRE(convo.result_int() == 201);
+        const std::string cid =
+            std::string{json::parse(convo.body()).as_object().at("id").as_string()};
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                   json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
+                  .result_int() == 200);
+
+        // Messages flow both ways; the recipient sees an unread count.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                     json::serialize(json::object{{"body", "hey there"}}))
+                    .result_int() == 201);
+        const auto bob_convos =
+            json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body()).as_array();
+        REQUIRE(bob_convos.size() == 1);
+        CHECK(bob_convos.at(0).as_object().at("unread").as_int64() == 1);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/read", bob, "{}")
+                    .result_int() == 200);
+        const auto after_read =
+            json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body()).as_array();
+        CHECK(after_read.at(0).as_object().at("unread").as_int64() == 0);
+
+        // The recipient was notified about the message.
+        const auto notes =
+            json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                .as_array();
+        REQUIRE(notes.size() >= 1);
+        CHECK(notes.at(0).as_object().at("kind").as_string() == "message");
+
+        // Strangers cannot read the conversation.
+        CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, token).result_int() == 404);
+
+        // Blocking cuts everything off: DM replies, new DMs, reshares.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/blocks", bob,
+                     json::serialize(json::object{{"email", "msg-a@example.com"}}))
+                    .result_int() == 201);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(json::object{{"body", "you there?"}}))
+                  .result_int() == 403);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                   json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
+                  .result_int() == 403);
+        const std::string sid = std::string{
+            json::parse(
+                send(s.port, http::verb::post, "/api/v1/spaces", alice,
+                     json::serialize(json::object{{"name", "BlockedShare"}, {"kind", "files"}}))
+                    .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        CHECK(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                   json::serialize(json::object{{"space_id", sid},
+                                                {"principal_type", "user"},
+                                                {"principal", "msg-b@example.com"},
+                                                {"role", "viewer"}}))
+                  .result_int() == 403);
+        // Unblock restores sharing…
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/blocks/" + alice_id, bob).result_int() ==
+                204);
+        CHECK(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                   json::serialize(json::object{{"space_id", sid},
+                                                {"principal_type", "user"},
+                                                {"principal", "msg-b@example.com"},
+                                                {"role", "viewer"}}))
+                  .result_int() == 201);
+        // …and the share notification arrived with it.
+        const auto bob_notes =
+            json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                .as_array();
+        bool saw_space_note = false;
+        for (const auto& note : bob_notes) {
+            if (note.as_object().at("kind").as_string() == "space") {
+                saw_space_note = true;
+            }
+        }
+        CHECK(saw_space_note);
+    }
+
     SECTION("gallery: commit indexes exif and photo-meta serves it") {
         const auto created =
             send(s.port, http::verb::post, "/api/v1/spaces", token,
