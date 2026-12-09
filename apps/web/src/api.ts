@@ -183,6 +183,11 @@ export interface RecipeBook {
   recipes: number;
 }
 
+export interface RecipeTag {
+  tag: string;
+  recipes: number;
+}
+
 // Internal /api/ image paths need the session token as a query parameter
 // (<img> tags cannot send headers); external links pass through untouched.
 export function mediaSrc(url: string): string {
@@ -704,6 +709,22 @@ export const api = {
   async createRecipeBook(spaceId: string, name: string): Promise<RecipeBook> {
     const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-books`, { name }));
     return { id: String(o.id ?? ''), name: String(o.name ?? ''), recipes: Number(o.recipes ?? 0) };
+  },
+  async listRecipeTags(spaceId: string): Promise<RecipeTag[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/recipe-tags`)).map((v) => {
+      const o = asObj(v);
+      return { tag: String(o.tag ?? ''), recipes: Number(o.recipes ?? 0) };
+    });
+  },
+  // Renaming onto an existing tag merges them; returns affected recipe count.
+  async renameRecipeTag(spaceId: string, from: string, to: string): Promise<number> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-tags/rename`,
+      { from, to }));
+    return Number(o.renamed ?? 0);
+  },
+  async deleteRecipeTag(spaceId: string, tag: string): Promise<number> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-tags/delete`, { tag }));
+    return Number(o.deleted ?? 0);
   },
   async deleteRecipeBook(spaceId: string, bookId: string): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${spaceId}/recipe-books/${bookId}`);

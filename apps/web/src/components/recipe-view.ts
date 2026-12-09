@@ -2,7 +2,7 @@
 // search, scraping recipes straight from popular sites, a per-recipe page at
 // #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
-import { api, mediaSrc, type NutritionRow, type Recipe, type RecipeBook } from '../api';
+import { api, mediaSrc, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { go } from './app-shell';
@@ -98,6 +98,81 @@ function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_ids: str
   });
 }
 
+// Per-space tag manager: renaming onto an existing tag merges them; delete
+// strips the tag from every recipe. onChanged refreshes the list view.
+function manageTagsDialog(spaceId: string, onChanged: () => void): void {
+  void (async () => {
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const list = h('div', { class: 'tag-manager-list' });
+
+    const row = (entry: RecipeTag, reload: () => Promise<void>) => {
+      const input = h('input', {
+        class: 'input', type: 'text', value: entry.tag,
+        placeholder: 'new name (Enter to merge)',
+      }) as HTMLInputElement;
+      const commit = async () => {
+        const to = input.value.trim();
+        if (!to || to === entry.tag) return;
+        try {
+          const affected = await api.renameRecipeTag(spaceId, entry.tag, to);
+          toast(`Tag renamed on ${affected} recipe${affected === 1 ? '' : 's'}`, 'success');
+          onChanged();
+          await reload();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      };
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          void commit();
+        }
+      });
+      const del = h('button', {
+        class: 'btn soft danger-hover', title: 'Delete tag',
+        'aria-label': `Delete tag ${entry.tag}`,
+      }, icon('trash'));
+      del.addEventListener('click', async () => {
+        const ok = await confirmDialog('Delete tag',
+          `“${entry.tag}” is removed from ${entry.recipes} recipe${entry.recipes === 1 ? '' : 's'}.`,
+          'Delete');
+        if (!ok) return;
+        try {
+          await api.deleteRecipeTag(spaceId, entry.tag);
+          toast(`Tag “${entry.tag}” deleted`, 'success');
+          onChanged();
+          await reload();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      return h('div', { class: 'tag-manager-row' },
+        h('span', { class: 'tag-manager-name' }, entry.tag,
+          h('span', { class: 'p-muted' }, ` · ${entry.recipes}`)),
+        input, del);
+    };
+
+    const reload = async () => {
+      const tags = await api.listRecipeTags(spaceId);
+      list.replaceChildren(...(tags.length > 0
+        ? tags.map((entry) => row(entry, reload))
+        : [h('p', { class: 'p-muted' }, 'No tags in this space yet.')]));
+    };
+
+    const close = h('button', { class: 'btn', type: 'button' }, 'Done');
+    close.addEventListener('click', () => backdrop.remove());
+    backdrop.append(h('div', { class: 'modal tag-manager' },
+      h('div', { class: 'modal-head' }, h('h2', null, 'Manage tags')),
+      list,
+      h('div', { class: 'row-between' }, close)));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) backdrop.remove();
+    });
+    document.body.append(backdrop);
+    await reload();
+  })();
+}
+
 export async function recipeView(main: HTMLElement, spaceId: string): Promise<void> {
   const body = h('div', { class: 'recipes' });
   let recipes: Recipe[] = [];
@@ -174,6 +249,13 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
         },
       }, `${tag} (${count})`));
     }
+    chips.append(h('button', {
+      class: 'icon-btn', title: 'Manage tags', 'aria-label': 'Manage tags',
+      onClick: () => manageTagsDialog(spaceId, () => {
+        filter.tag = '';
+        void refresh();
+      }),
+    }, icon('gear')));
     return chips;
   };
 
@@ -404,7 +486,12 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
   let titleValue = '';
 
   async function render(): Promise<void> {
-    const books = await api.listRecipeBooks(spaceId);
+    const [books, tagList] = await Promise.all([
+      api.listRecipeBooks(spaceId),
+      api.listRecipeTags(spaceId),
+    ]);
+    const datalist = h('datalist', { id: 'recipe-tags-list' },
+      ...tagList.map((t) => h('option', { value: t.tag })));
     const r = recipeId != null ? await api.getRecipe(spaceId, recipeId) : null;
     titleValue = r?.title ?? titleValue;
     imageUrls = r ? [...r.image_urls] : imageUrls;
@@ -415,6 +502,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
     }) as HTMLInputElement;
     const tags = h('input', {
       type: 'text', placeholder: 'breakfast, quick', value: r?.tags.join(', ') ?? '',
+      list: 'recipe-tags-list',
     }) as HTMLInputElement;
     const servings = h('input', {
       type: 'text', placeholder: '4 servings', value: r?.servings ?? '',
@@ -597,7 +685,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         h('h1', { class: 'page-title' }, recipeId == null ? 'New recipe' : `Edit “${titleValue}”`),
         h('span', { class: 'spacer' }),
         save),
-      h('div', { class: 'card recipe-editor' }, form));
+      h('div', { class: 'card recipe-editor' }, datalist, form));
     title.focus();
   }
 

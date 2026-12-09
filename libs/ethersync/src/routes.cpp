@@ -1349,6 +1349,35 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    co_return http::make_json(http::status::ok, out);
                });
 
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/recipe-tags",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& usage : co_await list_recipe_tags(pool, actor, p.at("sid"))) {
+                       out.push_back(json::object{{"tag", usage.tag}, {"recipes", usage.recipes}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/recipe-tags/rename",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto affected = co_await rename_recipe_tag(
+                       pool, actor, p.at("sid"), http::require_string(body, "from"),
+                       http::require_string(body, "to"));
+                   co_return http::make_json(http::status::ok, json::object{{"renamed", affected}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/recipe-tags/delete",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto affected = co_await delete_recipe_tag(
+                       pool, actor, p.at("sid"), http::require_string(body, "tag"));
+                   co_return http::make_json(http::status::ok, json::object{{"deleted", affected}});
+               });
+
     routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/recipe-books",
         [&pool](const request& req, const params& p) -> http::net::awaitable<response> {

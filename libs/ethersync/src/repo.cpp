@@ -2710,6 +2710,36 @@ std::string tags_array_literal(const std::vector<std::string>& tags) {
 
 constexpr std::size_t kMaxBooksPerRecipe = 20;
 
+// One canonical spelling per concept: lowercase, single inner spaces, no
+// edge spaces or hyphens, de-duplicated. " Cake " and "cake" unify here.
+std::vector<std::string> canonical_tags(std::vector<std::string> tags) {
+    std::vector<std::string> out;
+    for (auto& tag : tags) {
+        std::string cleaned;
+        bool last_space = true; // eats leading spaces too
+        for (const char c : tag) {
+            const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower == ' ') {
+                if (!last_space) {
+                    cleaned.push_back(' ');
+                    last_space = true;
+                }
+            } else {
+                cleaned.push_back(lower);
+                last_space = false;
+            }
+        }
+        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '-')) {
+            cleaned.pop_back();
+        }
+        cleaned.erase(0, cleaned.find_first_not_of('-'));
+        if (!cleaned.empty() && std::find(out.begin(), out.end(), cleaned) == out.end()) {
+            out.push_back(std::move(cleaned));
+        }
+    }
+    return out;
+}
+
 constexpr std::size_t kMaxRecipeImageBytes = 8 * 1024 * 1024;
 
 // Uploaded recipe pictures are served from inside the API; scraped ones are
@@ -2898,10 +2928,11 @@ net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::use
 }
 
 net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
-                                     const recipe_input& input) {
+                                     recipe_input input) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
+    input.tags = canonical_tags(std::move(input.tags));
     validate_recipe(input);
     co_await validate_book_ids(pool, sid, input.book_ids);
     std::string rid;
@@ -2966,11 +2997,12 @@ net::awaitable<recipe> get_recipe(db::pool& pool, const auth::user& actor, std::
 
 net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, const auth::user& actor,
                                      std::string_view sid, std::string_view rid,
-                                     const recipe_input& input) {
+                                     recipe_input input) {
     const access_role role = co_await role_on_space(pool, actor, sid);
     if (role < access_role::viewer) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
+    input.tags = canonical_tags(std::move(input.tags));
     validate_recipe(input);
     co_await validate_book_ids(pool, sid, input.book_ids);
     auto existing = co_await pool.query(
@@ -3135,6 +3167,56 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
         {std::string{sid}, std::string{mime}, std::to_string(bytes.size()), hash, actor.email});
     const auto& r = rows.rows[0].cells;
     co_return recipe_image{.id = *r[0], .mime = *r[1], .size = std::stoll(*r[2])};
+}
+
+net::awaitable<std::vector<tag_usage>> list_recipe_tags(db::pool& pool, const auth::user& actor,
+                                                        std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query("SELECT t, count(*)::text FROM recipes r, unnest(r.tags) AS t "
+                                    "WHERE r.space_id = $1::uuid GROUP BY t "
+                                    "ORDER BY count(*) DESC, t LIMIT 500",
+                                    {std::string{sid}});
+    std::vector<tag_usage> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(tag_usage{.tag = *row.cells[0], .recipes = std::stoll(*row.cells[1])});
+    }
+    co_return out;
+}
+
+net::awaitable<std::int64_t> rename_recipe_tag(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view from,
+                                               std::string_view to) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    const std::vector<std::string> target_tags = canonical_tags({std::string{to}});
+    if (target_tags.empty() || !valid_tag(target_tags.front())) {
+        throw http::http_error{
+            http::status::bad_request, "Invalid tag",
+            "tags are 1..30 characters of lowercase letters, digits, spaces and hyphens"};
+    }
+    // Renaming onto an existing tag merges: arrays re-aggregate distinct.
+    auto rows =
+        co_await pool.query("UPDATE recipes r SET tags = (SELECT array_agg(DISTINCT t) FROM "
+                            "(SELECT unnest(array_remove(r.tags, $2)) AS t UNION ALL "
+                            "SELECT $3 WHERE $2 = ANY(r.tags)) s) "
+                            "WHERE r.space_id = $1::uuid AND $2 = ANY(r.tags) RETURNING 1",
+                            {std::string{sid}, std::string{from}, target_tags.front()});
+    co_return static_cast<std::int64_t>(rows.rows.size());
+}
+
+net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view tag) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        "UPDATE recipes SET tags = COALESCE(array_remove(tags, $2), '{}'::text[]) "
+        "WHERE space_id = $1::uuid AND $2 = ANY(tags) RETURNING 1",
+        {std::string{sid}, std::string{tag}});
+    co_return static_cast<std::int64_t>(rows.rows.size());
 }
 
 net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::store& storage,

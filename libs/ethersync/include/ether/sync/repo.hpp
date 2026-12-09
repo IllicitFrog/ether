@@ -339,6 +339,12 @@ struct recipe_input {
     std::vector<std::pair<std::string, std::string>> nutrition;
 };
 
+// One row per distinct tag in a space, with how many recipes carry it.
+struct tag_usage {
+    std::string tag;
+    std::int64_t recipes{0};
+};
+
 struct recipe_book {
     std::string id;
     std::string name;
@@ -362,13 +368,13 @@ net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::use
                                                  std::string_view sid, std::string_view q,
                                                  std::string_view tag, std::string_view book);
 net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
-                                     const recipe_input& input);
+                                     recipe_input input);
 net::awaitable<recipe> get_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
                                   std::string_view rid);
 // Full replace; rewrites book membership wholesale.
 net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, const auth::user& actor,
                                      std::string_view sid, std::string_view rid,
-                                     const recipe_input& input);
+                                     recipe_input input);
 net::awaitable<void> delete_recipe(db::pool& pool, store::store& storage, const auth::user& actor,
                                    std::string_view sid, std::string_view rid);
 net::awaitable<std::vector<recipe_book>> list_recipe_books(db::pool& pool, const auth::user& actor,
@@ -384,6 +390,14 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
 net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::store& storage,
                                                        const auth::user& actor,
                                                        std::string_view sid, std::string_view iid);
+net::awaitable<std::vector<tag_usage>> list_recipe_tags(db::pool& pool, const auth::user& actor,
+                                                        std::string_view sid);
+// Renaming onto an existing tag merges them. Returns affected recipe count.
+net::awaitable<std::int64_t> rename_recipe_tag(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view from,
+                                               std::string_view to);
+net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view tag);
 
 // ---- private messages, blocks, notifications ------------------------------------
 

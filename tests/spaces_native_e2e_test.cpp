@@ -671,6 +671,88 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 204);
     }
 
+    SECTION("recipes: tag canonicalization and management") {
+        const auto created =
+            send(s.port, http::verb::post, "/api/v1/spaces", token,
+                 json::serialize(json::object{{"name", "Bakery"}, {"kind", "recipe"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        const auto add = [&](const char* title, const json::array& tags) {
+            return send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
+                        json::serialize(json::object{{"title", title}, {"tags", tags}}));
+        };
+
+        // Variants unify on write: case, edge junk and inner double spaces.
+        REQUIRE(add("Cake", json::array{" Cake ", "cake"}).result_int() == 201);
+        REQUIRE(add("Pie", json::array{"Sweet  Pie", "--pie--"}).result_int() == 201);
+        const auto listing =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes", token);
+        const auto recipes = json::parse(listing.body()).as_array();
+        REQUIRE(recipes.size() == 2);
+        const auto tags_of = [&recipes](const char* title) {
+            for (const auto& entry : recipes) {
+                if (entry.as_object().at("title").as_string() == title) {
+                    return entry.as_object().at("tags").as_array();
+                }
+            }
+            return json::array{};
+        };
+        const auto cake_tags = tags_of("Cake");
+        REQUIRE(cake_tags.size() == 1);
+        CHECK(cake_tags.at(0).as_string() == "cake");
+        const auto pie_tags = tags_of("Pie");
+        REQUIRE(pie_tags.size() == 2);
+        CHECK(pie_tags.at(0).as_string() == "sweet pie");
+        CHECK(pie_tags.at(1).as_string() == "pie");
+
+        // Usage listing aggregates per tag.
+        const auto tags =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipe-tags", token);
+        REQUIRE(tags.result_int() == 200);
+        const auto usage = json::parse(tags.body()).as_array();
+        REQUIRE(usage.size() == 3);
+        CHECK(usage.at(0).as_object().at("tag").as_string() == "cake");
+        CHECK(usage.at(0).as_object().at("recipes").as_int64() == 1);
+
+        // Renaming onto an existing tag merges: "pie" folds into "cake".
+        const auto merged =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-tags/rename", token,
+                 json::serialize(json::object{{"from", "pie"}, {"to", "cake"}}));
+        REQUIRE(merged.result_int() == 200);
+        CHECK(json::parse(merged.body()).as_object().at("renamed").as_int64() == 1);
+        const auto after =
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipes?tag=cake", token);
+        CHECK(json::parse(after.body()).as_array().size() == 2);
+
+        // Renames canonicalize their target; garbage stays rejected.
+        const auto sloppy =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-tags/rename", token,
+                 json::serialize(json::object{{"from", "sweet pie"}, {"to", " Sweet  Pie "}}));
+        REQUIRE(sloppy.result_int() == 200);
+        CHECK(json::parse(
+                  send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipe-tags", token)
+                      .body())
+                  .as_array()
+                  .size() == 2);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-tags/rename", token,
+                   json::serialize(json::object{{"from", "cake"}, {"to", "Not Valid!"}}))
+                  .result_int() == 400);
+
+        // Deleting strips the tag everywhere and reports the count.
+        const auto removed =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-tags/delete", token,
+                 json::serialize(json::object{{"tag", "sweet pie"}}));
+        REQUIRE(removed.result_int() == 200);
+        CHECK(json::parse(removed.body()).as_object().at("deleted").as_int64() == 1);
+        CHECK(json::parse(
+                  send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipe-tags", token)
+                      .body())
+                  .as_array()
+                  .size() == 1);
+    }
+
     SECTION("messages, notifications and blocks") {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
                      json::serialize(

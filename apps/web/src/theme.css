@@ -2593,6 +2593,36 @@ button {
   margin: 0;
 }
 
+/* Tag manager modal */
+.tag-manager {
+  max-width: 520px;
+  width: 100%;
+}
+
+.tag-manager-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55vh;
+  overflow-y: auto;
+  margin-bottom: 14px;
+}
+
+.tag-manager-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tag-manager-name {
+  min-width: 140px;
+  font-size: 13.5px;
+}
+
+.tag-manager-row .input {
+  flex: 1;
+}
+
 /* Editor picture manager */
 .recipe-pics {
   display: grid;
