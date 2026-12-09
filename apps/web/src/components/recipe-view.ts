@@ -477,6 +477,86 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
   main.append(body);
 }
 
+// Per-item editor for ingredients/steps: one row per item with move and
+// remove controls, plus add. Enter starts a new item below; pasting
+// multiline text splits into items.
+function itemsEditor(label: string, initial: string[], placeholder: string): { box: HTMLElement; values: () => string[] } {
+  let items: string[] = [...initial];
+  const list = h('div', { class: 'item-list' });
+  const sync = (focus?: HTMLInputElement) => {
+    list.replaceChildren(...items.map((value, i) => {
+      const input = h('input', {
+        class: 'input', type: 'text', value,
+        placeholder: `${placeholder} ${i + 1}`,
+        'aria-label': `${label} ${i + 1}`,
+      }) as HTMLInputElement;
+      input.addEventListener('input', () => {
+        items[i] = input.value; // the array is the source of truth on save
+      });
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault(); // new item, not a form submit
+          items.splice(i + 1, 0, '');
+          sync(input);
+        }
+      });
+      input.addEventListener('paste', (ev) => {
+        const text = ev.clipboardData?.getData('text') ?? '';
+        if (!text.includes('\n')) return;
+        ev.preventDefault();
+        const pasted = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        items.splice(i, 1, ...pasted);
+        sync();
+      });
+      const move = (delta: -1 | 1) => {
+        const target = i + delta;
+        if (target < 0 || target >= items.length) return;
+        [items[i], items[target]] = [items[target], items[i]];
+        sync();
+      };
+      const up = h('button', {
+        class: 'icon-btn item-move', type: 'button', title: 'Move up',
+        'aria-label': `Move ${label} ${i + 1} up`,
+        disabled: i === 0 ? 'disabled' : undefined,
+        onClick: () => move(-1),
+      }, icon('chevronUp'));
+      const down = h('button', {
+        class: 'icon-btn item-move', type: 'button', title: 'Move down',
+        'aria-label': `Move ${label} ${i + 1} down`,
+        disabled: i === items.length - 1 ? 'disabled' : undefined,
+        onClick: () => move(1),
+      }, icon('chevronDown'));
+      const remove = h('button', {
+        class: 'icon-btn item-remove', type: 'button', title: 'Remove',
+        'aria-label': `Remove ${label} ${i + 1}`,
+        onClick: () => {
+          items.splice(i, 1);
+          sync();
+        },
+      }, icon('close'));
+      return h('div', { class: 'item-row' }, input, up, down, remove);
+    }));
+    if (focus != null) {
+      const rows = [...list.querySelectorAll<HTMLInputElement>('.item-row input')];
+      rows[Math.min(items.length, rows.length - 1)]?.focus();
+    }
+  };
+  const add = h('button', { class: 'btn soft item-add', type: 'button' }, icon('plus'),
+    `Add ${label.toLowerCase()}`);
+  add.addEventListener('click', () => {
+    items.push('');
+    sync();
+    const rows = [...list.querySelectorAll<HTMLInputElement>('.item-row input')];
+    rows[rows.length - 1]?.focus();
+  });
+  sync();
+  return {
+    box: h('div', { class: 'field' },
+      h('label', null, label), list, add),
+    values: () => items.map((item) => item.trim()).filter(Boolean),
+  };
+}
+
 // Full-page recipe editor, shared by create (#/s/:space/r/new) and edit
 // (#/s/:space/r/:recipe/edit). Pictures are added from the device or with a
 // link; the first one is the thumbnail.
@@ -519,14 +599,8 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
       rows: '2', placeholder: 'Personal notes (not scraped)…',
     }) as HTMLTextAreaElement;
     description.value = r?.description ?? '';
-    const ingredients = h('textarea', {
-      rows: '8', placeholder: 'One ingredient per line',
-    }) as HTMLTextAreaElement;
-    ingredients.value = r?.ingredients.join('\n') ?? '';
-    const steps = h('textarea', {
-      rows: '8', placeholder: 'One step per line',
-    }) as HTMLTextAreaElement;
-    steps.value = r?.steps.join('\n') ?? '';
+    const ingredients = itemsEditor('Ingredients', r?.ingredients ?? [], 'Ingredient');
+    const steps = itemsEditor('Steps', r?.steps ?? [], 'Step');
     const sourceUrl = h('input', {
       type: 'url', placeholder: 'https://… (where it came from)', value: r?.source_url ?? '',
     }) as HTMLInputElement;
@@ -629,8 +703,8 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
           title: title.value.trim(),
           book_ids: [...picked],
           description: description.value.trim(),
-          ingredients: lines(ingredients.value),
-          steps: lines(steps.value),
+          ingredients: ingredients.values(),
+          steps: steps.values(),
           tags: tags.value.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
           servings: servings.value.trim(),
           prep_minutes: prep.value ? Number(prep.value) : null,
@@ -664,9 +738,9 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         thumbs,
         h('div', { class: 'recipe-img-actions' }, uploadBtn, fileInput),
         link),
-      h('div', { class: 'grid-2' },
-        h('div', { class: 'field' }, h('label', null, 'Ingredients'), ingredients),
-        h('div', { class: 'field' }, h('label', null, 'Steps'), steps)),
+      h('div', { class: 'grid-2 item-cols' },
+        ingredients.box,
+        steps.box),
       h('div', { class: 'grid-2' },
         h('div', { class: 'field' },
           h('label', null, 'Nutrition (label: value per line)'), nutrition),
