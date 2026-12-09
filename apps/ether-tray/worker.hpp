@@ -31,10 +31,6 @@ class SyncWorker : public QObject {
     explicit SyncWorker(QString host, QString port, QString token, bool tls,
                         QObject* parent = nullptr);
 
-    // Shared api client. Call only from this object's thread (the worker
-    // thread): functors invoked via QMetaObject::invokeMethod(this) qualify.
-    [[nodiscard]] ether::client::api_client& api() noexcept { return *api_; }
-
   public slots:
     void set_paused(bool paused);
     void bind_folder(const QString& space_id, const QString& space_name, const QString& folder);

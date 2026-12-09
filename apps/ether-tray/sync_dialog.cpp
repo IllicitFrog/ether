@@ -1,14 +1,15 @@
-#include "sync_page.hpp"
+#include "sync_dialog.hpp"
 
 #include <QBrush>
 #include <QColor>
 #include <QDateTime>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonArray>
-#include <QLabel>
+#include <QJsonObject>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTreeWidget>
@@ -16,11 +17,11 @@
 
 #include <ether/client/api.hpp>
 
-SyncPage::SyncPage(QString host, QString port, QString token, bool tls, QWidget* parent)
-    : QWidget{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
-      tls_{tls} {
-    auto* title = new QLabel{tr("Folder sync"), this};
-    title->setObjectName("page-title");
+SyncDialog::SyncDialog(const QString& host, const QString& port, const QString& token, bool tls,
+                       QWidget* parent)
+    : QDialog{parent}, host_{host}, port_{port}, token_{token}, tls_{tls} {
+    setWindowTitle(tr("Folder sync"));
+    resize(700, 380);
 
     tree_ = new QTreeWidget{this};
     tree_->setColumnCount(4);
@@ -39,6 +40,8 @@ SyncPage::SyncPage(QString host, QString port, QString token, bool tls, QWidget*
     pause_button_->setObjectName("ghost");
     pause_button_->setCheckable(true);
     auto* sync_now = new QPushButton(tr("Sync now"), this);
+    auto* close = new QPushButton(tr("Close"), this);
+    close->setObjectName("ghost");
 
     auto* buttons = new QHBoxLayout{};
     buttons->addWidget(add);
@@ -46,15 +49,14 @@ SyncPage::SyncPage(QString host, QString port, QString token, bool tls, QWidget*
     buttons->addStretch(1);
     buttons->addWidget(pause_button_);
     buttons->addWidget(sync_now);
+    buttons->addWidget(close);
 
     auto* layout = new QVBoxLayout{this};
-    layout->addWidget(title);
-    layout->addSpacing(6);
     layout->addWidget(tree_, 1);
     layout->addSpacing(8);
     layout->addLayout(buttons);
 
-    connect(add, &QPushButton::clicked, this, &SyncPage::add_binding);
+    connect(add, &QPushButton::clicked, this, &SyncDialog::add_binding);
     connect(remove, &QPushButton::clicked, this, [this]() {
         QTreeWidgetItem* selected = tree_->currentItem();
         if (selected == nullptr) {
@@ -66,10 +68,11 @@ SyncPage::SyncPage(QString host, QString port, QString token, bool tls, QWidget*
         pause_button_->setText(paused ? tr("Resume syncing") : tr("Pause syncing"));
         emit pause_toggled(paused);
     });
-    connect(sync_now, &QPushButton::clicked, this, &SyncPage::sync_now_requested);
+    connect(sync_now, &QPushButton::clicked, this, &SyncDialog::sync_now_requested);
+    connect(close, &QPushButton::clicked, this, &QDialog::close);
 }
 
-void SyncPage::refresh_bindings(const QJsonObject& state) {
+void SyncDialog::refresh_bindings(const QJsonObject& state) {
     const bool paused = state["paused"].toBool();
     if (pause_button_->isChecked() != paused) {
         pause_button_->blockSignals(true);
@@ -105,7 +108,7 @@ void SyncPage::refresh_bindings(const QJsonObject& state) {
     }
 }
 
-void SyncPage::add_binding() {
+void SyncDialog::add_binding() {
     ether::client::api_client api{host_.toStdString(), port_.toStdString(), tls_, false};
     api.set_token(token_.toStdString());
     std::vector<ether::client::remote_space> spaces;

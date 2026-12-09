@@ -1,18 +1,18 @@
-// ether-tray — Qt 6 system-tray folder agent for Ether.
-// Palette mark: coral -> magenta droplet on a warm dark tray icon.
+// ether-tray — thin native shell for Ether: system tray, folder sync and a
+// web engine view hosting the served web UI. Palette mark: coral -> magenta
+// droplet on a warm dark tray icon.
 
 #include "mainwindow.hpp"
 #include "worker.hpp"
 
 #include <QAction>
 #include <QApplication>
-#include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFileSystemWatcher>
 #include <QFormLayout>
-#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -25,6 +25,9 @@
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
+
+#include <ether/client/api.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -54,6 +57,24 @@ QIcon tray_icon() {
     return QIcon{pm};
 }
 
+// Ether palette in QSS for the native chrome (dialogs and message boxes);
+// everything inside the webview is styled by the web app itself.
+constexpr const char* kPalette =
+    "QTreeWidget, QListWidget { background: #FFFFFF; border: 1px solid #F0E2D6;"
+    "  border-radius: 10px; outline: none; }"
+    "QTreeWidget::item { padding: 5px; }"
+    "QTreeWidget::item:selected { background: #F5B673; color: #2D1C15; }"
+    "QHeaderView::section { background: #FDFAF6; border: none; padding: 6px;"
+    "  color: #8A7365; font-weight: 600; }"
+    "QPushButton { background: #E35336; color: white; border: none; border-radius: 8px;"
+    "  padding: 8px 14px; font-weight: 600; }"
+    "QPushButton:hover { background: #C74126; }"
+    "QPushButton#ghost { background: #FFFFFF; color: #2D1C15; border: 1px solid #F0E2D6; }"
+    "QPushButton#ghost:hover { border-color: #FF8340; color: #C74126; }"
+    "QPushButton:disabled { background: #D8CCC2; }"
+    "QComboBox { background: #FFFFFF; border: 1px solid #F0E2D6; border-radius: 8px;"
+    "  padding: 7px 10px; }";
+
 struct Connection {
     QString host{"127.0.0.1"};
     QString port{"8080"};
@@ -61,6 +82,16 @@ struct Connection {
     QString token;
     QString email;
 };
+
+// "host:port" or a full URL -> url with a scheme (bare hosts default to https,
+// the LAN deployment norm).
+QUrl normalize_server(QString text) {
+    text = text.trimmed();
+    if (!text.contains("://")) {
+        text.prepend("https://");
+    }
+    return QUrl{text};
+}
 
 bool sign_in(QWidget* parent, Connection& conn) {
     // Stored session first: no dialog when the token still works.
@@ -76,19 +107,21 @@ bool sign_in(QWidget* parent, Connection& conn) {
             /* server unreachable: fall through to the dialog for a retry */
         }
     }
+    QSettings settings;
+    QStringList servers = settings.value("servers").toStringList();
+    if (servers.isEmpty()) {
+        servers << "https://127.0.0.1:8080";
+    }
     QDialog dialog{parent};
     dialog.setWindowTitle(QApplication::tr("Ether — sign in"));
     auto* form = new QFormLayout{&dialog};
-    auto* host = new QLineEdit{conn.host, &dialog};
-    auto* port = new QLineEdit{conn.port, &dialog};
-    auto* tls = new QCheckBox{QApplication::tr("Use HTTPS (TLS)"), &dialog};
-    tls->setChecked(conn.tls);
+    auto* server = new QComboBox{&dialog};
+    server->setEditable(true);
+    server->addItems(servers);
     auto* email = new QLineEdit{conn.email, &dialog};
     auto* password = new QLineEdit{&dialog};
     password->setEchoMode(QLineEdit::Password);
-    form->addRow(QApplication::tr("Server host"), host);
-    form->addRow(QApplication::tr("Port"), port);
-    form->addRow(QString{}, tls);
+    form->addRow(QApplication::tr("Server"), server);
     form->addRow(QApplication::tr("Email"), email);
     form->addRow(QApplication::tr("Password"), password);
     auto* status = new QLabel{&dialog};
@@ -99,16 +132,30 @@ bool sign_in(QWidget* parent, Connection& conn) {
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     while (dialog.exec() == QDialog::Accepted) {
+        const QUrl url = normalize_server(server->currentText());
+        if (!url.isValid() || url.host().isEmpty()) {
+            status->setText(
+                QApplication::tr("Enter the server URL, e.g. https://192.168.1.10:8080"));
+            continue;
+        }
+        conn.tls = url.scheme() != "http";
+        conn.host = url.host();
+        conn.port = QString::number(url.port(conn.tls ? 443 : 80));
         auto api = std::make_unique<ether::client::api_client>(
-            host->text().toStdString(), port->text().toStdString(), tls->isChecked(), false);
+            conn.host.toStdString(), conn.port.toStdString(), conn.tls, false);
         try {
             api->register_account(email->text().toStdString(), password->text().toStdString());
             api->login(email->text().toStdString(), password->text().toStdString());
-            conn.host = host->text();
-            conn.port = port->text();
-            conn.tls = tls->isChecked();
             conn.token = QString::fromStdString(api->token());
             conn.email = QString::fromStdString(api->email());
+            // Remember the server in the recents list (most recent first).
+            const QString chosen = url.toString(QUrl::RemovePath | QUrl::RemoveQuery);
+            servers.removeAll(chosen);
+            servers.prepend(chosen);
+            while (servers.size() > 8) {
+                servers.removeLast();
+            }
+            settings.setValue("servers", servers);
             return true;
         } catch (const std::exception& err) {
             status->setText(QString::fromLocal8Bit(err.what()));
@@ -120,11 +167,15 @@ bool sign_in(QWidget* parent, Connection& conn) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // WebEngine hard requirement: shared GL contexts must be set up before
+    // the application object exists.
+    QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QApplication app{argc, argv};
     QApplication::setApplicationName("ether-tray");
     QApplication::setOrganizationName("ether");
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setWindowIcon(tray_icon());
+    app.setStyleSheet(kPalette);
 
     QSettings settings;
     Connection conn;
@@ -169,7 +220,9 @@ int main(int argc, char** argv) {
     QObject::connect(worker, &SyncWorker::bindings_changed,
                      [&](const QJsonObject&) { rebind_watches(); });
 
-    MainWindow window{conn.host, conn.port, conn.token, conn.email, worker, conn.tls};
+    const QUrl base = normalize_server(
+        QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));
+    MainWindow window{base, conn.email, conn.token, worker};
 
     QSystemTrayIcon tray{tray_icon()};
     QMenu menu;
@@ -257,6 +310,8 @@ int main(int argc, char** argv) {
     auto* sync_now = menu.addAction(QApplication::tr("Sync now"));
     QObject::connect(sync_now, &QAction::triggered,
                      [&]() { QMetaObject::invokeMethod(worker, "sync_all"); });
+    auto* sync_dialog_action = menu.addAction(QApplication::tr("Sync folders…"));
+    QObject::connect(sync_dialog_action, &QAction::triggered, [&]() { window.open_sync_dialog(); });
 
     auto* sign_out = menu.addAction(QApplication::tr("Sign out and quit"));
     QObject::connect(sign_out, &QAction::triggered, [&]() {
@@ -306,7 +361,6 @@ int main(int argc, char** argv) {
                                      : QApplication::tr("Pause syncing"));
         QMetaObject::invokeMethod(worker, "set_paused", Q_ARG(bool, paused));
     });
-    // bindings_changed -> sync page is wired inside MainWindow
 
     tray.setContextMenu(&menu);
     tray.setToolTip(QApplication::tr("Ether — %1").arg(conn.email));
@@ -315,7 +369,7 @@ int main(int argc, char** argv) {
     load_bindings();
     rebind_watches();
 
-    // open the status window when asked (or first run: nothing bound yet)
+    // open the webview window when asked (or first run: nothing bound yet)
     const bool want_window = (argc > 1 && qstrcmp(argv[1], "--show") == 0);
     settings.beginGroup("bindings");
     const bool first_run = settings.childGroups().isEmpty();
@@ -324,7 +378,7 @@ int main(int argc, char** argv) {
         window.show();
     }
     if (qEnvironmentVariableIsSet("ETHER_TRAY_SNAPSHOT")) {
-        QTimer::singleShot(1500, [&window]() {
+        QTimer::singleShot(3000, [&window]() {
             window.show();
             window.grab().save(qEnvironmentVariable("ETHER_TRAY_SNAPSHOT"));
             QApplication::quit();

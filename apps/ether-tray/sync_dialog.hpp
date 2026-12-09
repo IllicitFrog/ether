@@ -1,19 +1,21 @@
 #pragma once
 
+#include <QDialog>
 #include <QJsonObject>
-#include <QWidget>
+#include <QString>
 
-class QLabel;
 class QPushButton;
 class QTreeWidget;
 
-// Folder-sync page: one row per space<->folder binding with live sync state,
-// plus add/remove bindings and pause control.
-class SyncPage : public QWidget {
+// Folder-sync dialog: one row per space<->folder binding with live sync
+// state, plus add/remove bindings and pause control. Launched from the tray
+// menu — the webview shell has no other native UI.
+class SyncDialog : public QDialog {
     Q_OBJECT
 
   public:
-    SyncPage(QString host, QString port, QString token, bool tls, QWidget* parent = nullptr);
+    SyncDialog(const QString& host, const QString& port, const QString& token, bool tls,
+               QWidget* parent = nullptr);
 
     void refresh_bindings(const QJsonObject& state);
 
@@ -30,7 +32,6 @@ class SyncPage : public QWidget {
     QString port_;
     QString token_;
     bool tls_{false};
-    QLabel* header_{nullptr};
     QTreeWidget* tree_{nullptr};
     QPushButton* pause_button_{nullptr};
 };

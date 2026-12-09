@@ -175,39 +175,6 @@ remote_space api_client::create_space(std::string_view name, std::string_view ki
     return space;
 }
 
-void api_client::delete_space(std::string_view space_id) {
-    check(send("DELETE", "/api/v1/spaces/" + std::string{space_id}, {}, ""));
-}
-
-void api_client::restore_space(std::string_view space_id) {
-    check(send_json("/api/v1/spaces/" + std::string{space_id} + "/restore", "{}"));
-}
-
-std::vector<api_client::deleted_space_row> api_client::deleted_spaces() {
-    const auto res = send("GET", "/api/v1/deleted-spaces", {}, "");
-    check(res);
-    std::vector<deleted_space_row> out;
-    const auto parsed = json::parse(res.body);
-    for (const auto& value : parsed.as_array()) {
-        const auto& obj = value.as_object();
-        deleted_space_row row;
-        row.id = opt_string(obj, "id");
-        row.name = opt_string(obj, "name");
-        row.kind = opt_string(obj, "kind");
-        row.deleted_at = opt_string(obj, "deleted_at");
-        if (const auto& d = field(obj, "days_left"); d.is_int64()) {
-            row.days_left = static_cast<int>(d.as_int64());
-        }
-        out.push_back(std::move(row));
-    }
-    return out;
-}
-
-void api_client::change_password(std::string_view current, std::string_view next) {
-    const json::object body{{"current", std::string{current}}, {"next", std::string{next}}};
-    check(send_json("/api/v1/auth/password", json::serialize(body)));
-}
-
 std::vector<remote_node> api_client::list_children(std::string_view space_id,
                                                    const std::optional<std::string>& parent_id) {
     std::string target = "/api/v1/spaces/" + std::string{space_id} + "/nodes?parent_id=";
@@ -228,74 +195,6 @@ std::vector<std::byte> api_client::download(std::string_view node_id) {
             reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
-std::vector<remote_post> api_client::list_posts(std::string_view space_id) {
-    const auto res = send("GET", "/api/v1/spaces/" + std::string{space_id} + "/posts", {}, "");
-    check(res);
-    std::vector<remote_post> out;
-    for (const auto& value : json::parse(res.body).as_array()) {
-        const auto& obj = value.as_object();
-        remote_post post;
-        post.id = opt_string(obj, "id");
-        if (const auto& parent = field(obj, "parent_id"); parent.is_string()) {
-            post.parent_id = std::string{parent.as_string()};
-        }
-        post.author_email = opt_string(obj, "author_email");
-        post.title = opt_string(obj, "title");
-        post.body = opt_string(obj, "body");
-        post.created_at = opt_string(obj, "created_at");
-        out.push_back(std::move(post));
-    }
-    return out;
-}
-
-remote_post api_client::create_post(std::string_view space_id, std::string_view body_text,
-                                    const std::optional<std::string>& parent_id,
-                                    std::string_view title) {
-    json::object body{{"body", std::string{body_text}}, {"title", std::string{title}}};
-    if (parent_id.has_value()) {
-        body["parent_id"] = std::string{*parent_id};
-    }
-    const auto res =
-        send_json("/api/v1/spaces/" + std::string{space_id} + "/posts", json::serialize(body));
-    check(res);
-    // Bind by value: as_object() on the parse temporary returns a reference the
-    // temporary does not outlive.
-    const json::object obj = json::parse(res.body).as_object();
-    remote_post post;
-    post.id = opt_string(obj, "id");
-    if (const auto& parent = field(obj, "parent_id"); parent.is_string()) {
-        post.parent_id = std::string{parent.as_string()};
-    }
-    post.author_email = opt_string(obj, "author_email");
-    post.title = opt_string(obj, "title");
-    post.body = opt_string(obj, "body");
-    post.created_at = opt_string(obj, "created_at");
-    return post;
-}
-
-remote_photo_meta api_client::photo_meta(std::string_view node_id) {
-    const auto res = send("GET", "/api/v1/nodes/" + std::string{node_id} + "/photo-meta", {}, "");
-    check(res);
-    const json::object obj = json::parse(res.body).as_object();
-    remote_photo_meta meta;
-    meta.taken_at = opt_string(obj, "taken_at");
-    meta.make = opt_string(obj, "make");
-    meta.model = opt_string(obj, "model");
-    if (const auto& v = field(obj, "lat"); v.is_number()) {
-        meta.lat = v.as_double();
-    }
-    if (const auto& v = field(obj, "lon"); v.is_number()) {
-        meta.lon = v.as_double();
-    }
-    if (const auto& v = field(obj, "width"); v.is_int64()) {
-        meta.width = static_cast<int>(v.as_int64());
-    }
-    if (const auto& v = field(obj, "height"); v.is_int64()) {
-        meta.height = static_cast<int>(v.as_int64());
-    }
-    return meta;
-}
-
 bool api_client::chunk_exists(std::string_view hash_hex) {
     const auto res = send("HEAD", "/api/v1/chunks/" + std::string{hash_hex}, {}, "");
     if (res.status == 200) {
@@ -306,15 +205,6 @@ bool api_client::chunk_exists(std::string_view hash_hex) {
     }
     check(res);
     return false;
-}
-
-std::vector<std::byte> api_client::thumbnail(std::string_view node_id, int size) {
-    const auto res =
-        send("GET", "/api/v1/nodes/" + std::string{node_id} + "/thumb?size=" + std::to_string(size),
-             {}, "");
-    check(res);
-    return {reinterpret_cast<const std::byte*>(res.body.data()),
-            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
 void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed) {
@@ -439,67 +329,6 @@ commit_outcome api_client::upload_file(const std::filesystem::path& path, std::s
         return new_version(*node_id, base_version.value_or(""), manifest, offset);
     }
     return create_file(space_id, parent, path.filename().string(), manifest, offset);
-}
-
-std::vector<remote_group> api_client::list_groups() {
-    const auto res = send("GET", "/api/v1/groups", {}, "");
-    check(res);
-    std::vector<remote_group> out;
-    for (const auto& value : json::parse(res.body).as_array()) {
-        const auto& obj = value.as_object();
-        remote_group group;
-        group.id = opt_string(obj, "id");
-        group.name = opt_string(obj, "name");
-        group.owned = field(obj, "owned").is_bool() && field(obj, "owned").as_bool();
-        if (const auto& count = field(obj, "members"); count.is_int64()) {
-            group.members = count.as_int64();
-        }
-        out.push_back(std::move(group));
-    }
-    return out;
-}
-
-remote_group api_client::create_group(std::string_view name) {
-    const json::object body{{"name", std::string{name}}};
-    const auto res = send_json("/api/v1/groups", json::serialize(body));
-    check(res);
-    const auto obj = json::parse(res.body).as_object();
-    remote_group group;
-    group.id = opt_string(obj, "id");
-    group.name = opt_string(obj, "name");
-    group.owned = true;
-    return group;
-}
-
-void api_client::delete_group(std::string_view group_id) {
-    check(send("DELETE", "/api/v1/groups/" + std::string{group_id}, {}, ""));
-}
-
-std::vector<group_member> api_client::list_group_members(std::string_view group_id) {
-    const auto res = send("GET", "/api/v1/groups/" + std::string{group_id} + "/members", {}, "");
-    check(res);
-    std::vector<group_member> out;
-    for (const auto& value : json::parse(res.body).as_array()) {
-        const auto& obj = value.as_object();
-        out.push_back(
-            group_member{.user_id = opt_string(obj, "user_id"), .email = opt_string(obj, "email")});
-    }
-    return out;
-}
-
-group_member api_client::add_group_member(std::string_view group_id, std::string_view email) {
-    const json::object body{{"email", std::string{email}}};
-    const auto res =
-        send_json("/api/v1/groups/" + std::string{group_id} + "/members", json::serialize(body));
-    check(res);
-    const auto obj = json::parse(res.body).as_object();
-    return group_member{.user_id = opt_string(obj, "user_id"), .email = std::string{email}};
-}
-
-void api_client::remove_group_member(std::string_view group_id, std::string_view user_id) {
-    check(send("DELETE",
-               "/api/v1/groups/" + std::string{group_id} + "/members/" + std::string{user_id}, {},
-               ""));
 }
 
 std::string api_client::admin_get(std::string_view path) {

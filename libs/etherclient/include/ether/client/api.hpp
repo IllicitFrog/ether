@@ -41,37 +41,6 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
-struct remote_post {
-    std::string id;
-    std::optional<std::string> parent_id; // nullopt = thread root
-    std::string author_email;
-    std::string title;
-    std::string body;
-    std::string created_at;
-};
-
-struct remote_photo_meta {
-    std::string taken_at;
-    std::optional<double> lat;
-    std::optional<double> lon;
-    std::string make;
-    std::string model;
-    int width{0};
-    int height{0};
-};
-
-struct remote_group {
-    std::string id;
-    std::string name;
-    bool owned{false};
-    std::int64_t members{0};
-};
-
-struct group_member {
-    std::string user_id;
-    std::string email;
-};
-
 // Typed wrapper over the etherd REST API. All calls throw client_error on
 // non-2xx responses.
 class api_client {
@@ -90,29 +59,9 @@ class api_client {
 
     std::vector<remote_space> list_spaces();
     remote_space create_space(std::string_view name, std::string_view kind = "files");
-    // Owner soft delete; the space stays recoverable for the grace window.
-    void delete_space(std::string_view space_id);
-    void restore_space(std::string_view space_id);
-    struct deleted_space_row {
-        std::string id;
-        std::string name;
-        std::string kind;
-        std::string deleted_at;
-        int days_left{0};
-    };
-    std::vector<deleted_space_row> deleted_spaces();
-    void change_password(std::string_view current, std::string_view next);
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
     std::vector<std::byte> download(std::string_view node_id);
-    std::vector<std::byte> thumbnail(std::string_view node_id, int size = 256);
-
-    // Native spaces: message board (markdown bodies) and photo metadata.
-    std::vector<remote_post> list_posts(std::string_view space_id);
-    remote_post create_post(std::string_view space_id, std::string_view body,
-                            const std::optional<std::string>& parent_id = std::nullopt,
-                            std::string_view title = "");
-    remote_photo_meta photo_meta(std::string_view node_id);
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
@@ -133,15 +82,8 @@ class api_client {
                                const std::optional<std::string>& node_id,
                                const std::optional<std::string>& base_version);
 
-    std::vector<remote_group> list_groups();
-    remote_group create_group(std::string_view name);
-    void delete_group(std::string_view group_id);
-    std::vector<group_member> list_group_members(std::string_view group_id);
-    group_member add_group_member(std::string_view group_id, std::string_view email);
-    void remove_group_member(std::string_view group_id, std::string_view user_id);
-
     // Raw admin passthrough: the caller parses the JSON payload (etherctl
-    // prints it; the Qt/Web consoles shape it themselves).
+    // prints it; the web console shapes it itself).
     std::string admin_get(std::string_view path);
     std::string admin_send(std::string_view method, std::string_view path,
                            std::string_view body_json);

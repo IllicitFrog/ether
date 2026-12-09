@@ -11,3 +11,4 @@ dist/
 run/
 apps/web/package-lock.json
 run/
+.zcode/
