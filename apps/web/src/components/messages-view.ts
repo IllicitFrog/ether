@@ -139,6 +139,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let texts = new Map<string, string>(); // message id -> decrypted plaintext
   let identity: ChatIdentity | null = null;
   let lockedOut = false; // active conversation has no usable key here
+  let vaultPresent = false;
   let pollTimer = 0;
   const ckCache = new Map<string, CryptoKey>();
   // Bag blob per user, as last seen — detects rotations by other members.
@@ -245,7 +246,16 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   }
 
   // Legacy import: seal every plaintext row under a fresh key, one-shot.
+  // Crypto failures fall back to locked-out rather than killing the app.
   async function importLegacy(cid: string, legacy: ChatMessage[]): Promise<CryptoKey | null> {
+    try {
+      return await importLegacyInner(cid, legacy);
+    } catch {
+      return null;
+    }
+  }
+
+  async function importLegacyInner(cid: string, legacy: ChatMessage[]): Promise<CryptoKey | null> {
     if (identity == null) return null;
     const ck = await makeConversationKey();
     const memberKeys = await api.listMemberKeys(cid);
@@ -323,6 +333,16 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const convo = conversations.find((c) => c.id === active);
     if (!convo) return null;
     const isGroup = convo.kind === 'group';
+    // Seen: every other member read at or after the message's creation.
+    const seen = (createdAt: string): boolean => {
+      const at = Date.parse(createdAt);
+      if (Number.isNaN(at)) return false;
+      const others = convo.members.filter((m) => m.id !== me);
+      return others.length > 0 && others.every((m) => {
+        const read = Date.parse(m.read_at);
+        return !Number.isNaN(read) && read >= at;
+      });
+    };
     const messageRow = (message: ChatMessage) => h('div', {
       class: `dm-row${message.sender_id === me ? ' mine' : ''}`,
     },
@@ -331,17 +351,21 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           ? h('span', { class: 'dm-sender' }, message.sender_email.split('@')[0])
           : null,
         h('span', { class: 'dm-text' }, texts.get(message.id) ?? '••••••'),
-        h('span', { class: 'dm-time' }, timeShort(message.created_at))));
+        h('span', { class: 'dm-time' }, timeShort(message.created_at)),
+        message.sender_id === me && seen(message.created_at)
+          ? h('span', { class: 'dm-seen', title: 'Seen' }, icon('check'))
+          : null));
     const leave = h('button', {
       class: 'icon-btn danger',
       title: convo.kind === 'group' ? 'Leave group' : 'Delete conversation',
     }, icon('trash'));
     leave.addEventListener('click', async () => {
       try {
-        // Rotate the leaver out of the wraps first (a full replace by design).
+        // Rotate the leaver out of the wraps first (a full replace by design)
+        // — best-effort, leaving must not be hostage to a wrap failure.
         const ck = ckCache.get(convo.id);
         if (ck != null) {
-          await rotateBags(convo.id, ck, null);
+          await rotateBags(convo.id, ck, null).catch(() => undefined);
         }
         await api.leaveConversation(convo.id);
         ckCache.delete(convo.id);
@@ -354,8 +378,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     });
     const composer = lockedOut
       ? h('div', { class: 'dm-input-row dm-locked p-muted' },
-          'No chat key on this device — open the chat on a device that has it, or ask a ',
-          'member to send a message so the keys rotate to this one.')
+          'This conversation is sealed under a key this device does not hold. ',
+          'Create a vault and a chat key, or load an existing key — messages ',
+          'become readable as soon as a member who holds them re-wraps for it.')
       : h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
     return h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
@@ -382,8 +407,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       try {
         const convo = await api.createConversation(picked.memberIds, picked.title);
         const ck = await makeConversationKey();
-        await rotateBags(convo.id, ck, []);
-        ckCache.set(convo.id, ck);
+        // A 409 means the server deduped to an existing conversation with
+        // its own key: do NOT cache the fresh one — messages sealed with it
+        // would be unreadable to everyone, sender included.
+        if (await rotateBags(convo.id, ck, [])) {
+          ckCache.set(convo.id, ck);
+        }
         active = convo.id;
         await refresh();
       } catch (err) {
@@ -393,10 +422,20 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     list.append(h('div', { class: 'dm-list-head' },
       h('h1', { class: 'page-title' }, 'Messages'), newBtn));
     if (identity == null) {
+      const loadKey = h('button', { class: 'btn primary' }, 'Load chat key');
+      loadKey.addEventListener('click', async () => {
+        identity = await ensureChatIdentity(me).catch(() => null);
+        if (identity != null) await refresh();
+        else render();
+      });
+      // No vault — no chat key — no chat: point at the vault instead.
+      const hint = vaultPresent
+        ? 'Unlock your vault once to load your chat encryption key.'
+        : 'Create a password vault first — the chat encryption key lives inside it.';
       list.append(h('div', { class: 'empty-state' }, icon('lock'),
         h('strong', null, 'Chat key needed'),
-        h('span', { class: 'drop-hint' },
-          'Unlock your vault once to load your chat encryption key.')));
+        h('span', { class: 'drop-hint' }, hint),
+        vaultPresent ? loadKey : null));
     }
     if (identity != null && conversations.length === 0) {
       list.append(h('div', { class: 'empty-state' }, icon('ether'),
@@ -485,6 +524,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   }, 5000);
 
   identity = await ensureChatIdentity(me).catch(() => null);
+  if (identity == null) {
+    vaultPresent = await api.getVault().catch(() => null) != null;
+  }
   await refresh(true);
   clear(main);
   main.append(body);

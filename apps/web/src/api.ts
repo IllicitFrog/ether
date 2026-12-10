@@ -198,6 +198,7 @@ export function mediaSrc(url: string): string {
 export interface ConversationMember {
   id: string;
   email: string;
+  read_at: string; // '' when the member never read
 }
 
 export interface Conversation {
@@ -763,7 +764,11 @@ export const api = {
         unread: Number(o.unread ?? 0),
         members: asArr(o.members).map((m) => {
           const mo = asObj(m);
-          return { id: String(mo.id ?? ''), email: String(mo.email ?? '') };
+          return {
+            id: String(mo.id ?? ''),
+            email: String(mo.email ?? ''),
+            read_at: String(mo.read_at ?? ''),
+          };
         }),
       };
     });
@@ -779,7 +784,11 @@ export const api = {
       unread: 0,
       members: asArr(o.members).map((m) => {
         const mo = asObj(m);
-        return { id: String(mo.id ?? ''), email: String(mo.email ?? '') };
+        return {
+          id: String(mo.id ?? ''),
+          email: String(mo.email ?? ''),
+          read_at: String(mo.read_at ?? ''),
+        };
       }),
     };
   },
@@ -897,6 +906,12 @@ export const api = {
   },
   async markNotificationsRead(): Promise<void> {
     await req('POST', '/api/v1/notifications/read', {});
+  },
+  async deleteNotification(id: string): Promise<void> {
+    await req('DELETE', `/api/v1/notifications/${id}`);
+  },
+  async clearNotifications(): Promise<void> {
+    await req('DELETE', '/api/v1/notifications');
   },
   async listBlocks(): Promise<BlockEntry[]> {
     return asArr(await req('GET', '/api/v1/blocks')).map((v) => {

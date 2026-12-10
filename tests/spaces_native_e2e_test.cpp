@@ -216,6 +216,53 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     std::string token = login_token(s.port, "ana@example.com", "native pass 1");
     REQUIRE(!token.empty());
 
+    SECTION("deleting a group drops its grants, not the spaces") {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "gil@example.com"}, {"password", "native pass 3"}}))
+                    .result_int() == 201);
+        const std::string gil = login_token(s.port, "gil@example.com", "native pass 3");
+        REQUIRE(!gil.empty());
+        const std::string gid =
+            std::string{json::parse(send(s.port, http::verb::post, "/api/v1/groups", token,
+                                         json::serialize(json::object{{"name", "Pals"}}))
+                                        .body())
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/groups/" + gid + "/members", token,
+                     json::serialize(json::object{{"email", "gil@example.com"}}))
+                    .result_int() == 201);
+        const std::string sid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                             json::serialize(json::object{{"name", "Grouped"}, {"kind", "files"}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", token,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "group"},
+                                                  {"principal", gid},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
+        REQUIRE(json::parse(send(s.port, http::verb::get, "/api/v1/shared-with-me", gil).body())
+                    .as_array()
+                    .size() == 1);
+        // Deleting the group removes its grants; the space itself survives.
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/groups/" + gid, token).result_int() ==
+                204);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/shared-with-me", gil).body())
+                  .as_array()
+                  .empty());
+        const auto grants =
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/grants", token).body())
+                .as_array();
+        CHECK(grants.empty());
+        CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid, token).result_int() == 200);
+    }
+
     SECTION("space kinds are a closed native set") {
         for (const char* kind : {"files", "gallery", "board", "calendar", "recipe", "office"}) {
             CAPTURE(kind);
@@ -824,19 +871,47 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(bob_convos.size() == 1);
         CHECK(bob_convos.at(0).as_object().at("unread").as_int64() == 1);
         CHECK(bob_convos.at(0).as_object().at("last_body").as_string().empty());
+        // The recipient was notified about the message.
+        {
+            const auto notes =
+                json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                    .as_array();
+            REQUIRE(notes.size() >= 1);
+            CHECK(notes.at(0).as_object().at("kind").as_string() == "message");
+            CHECK(notes.at(0).as_object().at("body").as_string().empty());
+        }
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/read", bob, "{}")
                     .result_int() == 200);
         const auto after_read =
             json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body()).as_array();
         CHECK(after_read.at(0).as_object().at("unread").as_int64() == 0);
-
-        // The recipient was notified about the message.
-        const auto notes =
-            json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
-                .as_array();
-        REQUIRE(notes.size() >= 1);
-        CHECK(notes.at(0).as_object().at("kind").as_string() == "message");
-        CHECK(notes.at(0).as_object().at("body").as_string().empty());
+        // Reading consumed the message notification, and the sender sees the
+        // read receipt (read_at) to draw the seen check from.
+        {
+            const auto notes =
+                json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                    .as_array();
+            bool message_note = false;
+            for (const auto& note : notes) {
+                if (note.as_object().at("kind").as_string() == "message")
+                    message_note = true;
+            }
+            CHECK(!message_note);
+        }
+        {
+            const auto alice_convos =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", alice).body())
+                    .as_array();
+            const auto members = alice_convos.at(0).as_object().at("members").as_array();
+            bool bob_read = false;
+            for (const auto& member : members) {
+                if (member.as_object().at("id").as_string() == bob_id &&
+                    !member.as_object().at("read_at").as_string().empty()) {
+                    bob_read = true;
+                }
+            }
+            CHECK(bob_read);
+        }
 
         // Strangers cannot read the conversation.
         CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, token).result_int() == 404);
@@ -879,12 +954,95 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
                 .as_array();
         bool saw_space_note = false;
+        std::string note_id;
         for (const auto& note : bob_notes) {
             if (note.as_object().at("kind").as_string() == "space") {
                 saw_space_note = true;
+                note_id = std::string{note.as_object().at("id").as_string()};
             }
         }
         CHECK(saw_space_note);
+        // Opening the shared space consumes the share notification, single
+        // delete removes one row, and clearing removes the rest.
+        REQUIRE(send(s.port, http::verb::get, "/api/v1/spaces/" + sid, bob).result_int() == 200);
+        {
+            const auto notes =
+                json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                    .as_array();
+            bool space_note = false;
+            for (const auto& note : notes) {
+                if (note.as_object().at("kind").as_string() == "space")
+                    space_note = true;
+            }
+            CHECK(!space_note);
+        }
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications/" + note_id, bob)
+                    .result_int() == 404); // already consumed above
+        const auto remaining =
+            json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                .as_array();
+        if (!remaining.empty()) {
+            const std::string leftover =
+                std::string{remaining.at(0).as_object().at("id").as_string()};
+            REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, bob)
+                        .result_int() == 204);
+            // Someone else's notification is not theirs to delete.
+            CHECK(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, alice)
+                      .result_int() == 404);
+        }
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications", bob).result_int() ==
+                204);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                  .as_array()
+                  .empty());
+    }
+
+    SECTION("deleting a shared space clears it from shares") {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "del-a@example.com"}, {"password", "del pass 1"}}))
+                    .result_int() == 201);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(
+                         json::object{{"email", "del-b@example.com"}, {"password", "del pass 2"}}))
+                    .result_int() == 201);
+        const std::string alice = login_token(s.port, "del-a@example.com", "del pass 1");
+        const std::string bob = login_token(s.port, "del-b@example.com", "del pass 2");
+        const std::string sid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/spaces", alice,
+                             json::serialize(json::object{{"name", "Doomed"}, {"kind", "files"}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "del-b@example.com"},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
+        const auto shared = [&] {
+            return json::parse(send(s.port, http::verb::get, "/api/v1/shared-with-me", bob).body())
+                .as_array()
+                .size();
+        };
+        REQUIRE(shared() == 1);
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid, alice).result_int() ==
+                204);
+        // The grantee's shared list drops it and a notification explains why.
+        CHECK(shared() == 0);
+        const auto notes =
+            json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
+                .as_array();
+        bool saw_deleted_note = false;
+        for (const auto& note : notes) {
+            const auto& obj = note.as_object();
+            if (obj.at("kind").as_string() == "space" &&
+                obj.at("title").as_string().find("deleted") != std::string::npos) {
+                saw_deleted_note = true;
+            }
+        }
+        CHECK(saw_deleted_note);
     }
 
     SECTION("office: wopi host serves the editor protocol") {
@@ -1083,6 +1241,15 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(
                        json::object{{"public_key", ""}, {"blob", "Yg=="}, {"iv", "dg=="}}))
                   .result_int() == 400);
+        // Chat keys are always vault-sealed: no device-only identities.
+        CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                   json::serialize(
+                       json::object{{"public_key", "cHViLWI="}, {"blob", ""}, {"iv", "aXYx"}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                   json::serialize(
+                       json::object{{"public_key", "cHViLWI="}, {"blob", "Yg=="}, {"iv", ""}}))
+                  .result_int() == 400);
         REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
                      json::serialize(json::object{
                          {"public_key", "cHViLWI="}, {"blob", "YmxvYg=="}, {"iv", "aXZ2"}}))
@@ -1198,6 +1365,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(old_rows.size() == 1);
         CHECK(old_rows.at(0).as_object().at("body").as_string() == "b2xkIHBsYWludGV4dA==");
         CHECK(old_rows.at(0).as_object().at("iv").as_string() == "b2xk");
+
+        // Leaving works member by member; the last one out deletes the
+        // conversation entirely (no zero-member zombie rows).
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, bob).result_int() ==
+                204);
+        REQUIRE(send(s.port, http::verb::get, "/api/v1/messages", alice).body().find(cid) !=
+                std::string::npos);
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, alice).result_int() ==
+                204);
+        CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, alice).result_int() == 404);
     }
 
     SECTION("password vault: zero-knowledge storage and master rules") {

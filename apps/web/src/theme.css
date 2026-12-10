@@ -3137,6 +3137,18 @@ button {
   align-self: flex-end;
 }
 
+/* Seen receipt: green check beside the timestamp on my read messages. */
+.dm-seen {
+  align-self: flex-end;
+  color: #1f9d55;
+  display: inline-flex;
+}
+
+.dm-seen .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .dm-empty {
   margin: auto;
   text-align: center;
@@ -3305,13 +3317,71 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 10px 14px;
   border-bottom: 1px solid #f0e2d6;
+}
+
+.notif-head strong {
+  flex: 1;
+}
+
+/* Compact text actions; a mid-dot keeps Mark all read · Delete all apart. */
+.notif-head .btn {
+  padding: 2px 0;
+  font-size: 12px;
+  border: none;
+  background: none;
+  color: var(--c-ink-soft, #7a6a5f);
+}
+
+.notif-head .btn:hover {
+  color: var(--c-orange, #ff8340);
+  background: none;
+}
+
+.notif-head .btn.danger-hover:hover {
+  color: #c74126;
 }
 
 .notif-list {
   display: flex;
   flex-direction: column;
+}
+
+/* Row = clickable item + delete control that belongs to the row: it overlays
+   the row's hover highlight instead of taking a column, so rows run full
+   width and the trash only appears when the row is hovered. */
+.notif-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid #f8f1ea;
+}
+
+.notif-row:last-child {
+  border-bottom: none;
+}
+
+.notif-row .notif-item {
+  flex: 1;
+  min-width: 0;
+  border-bottom: none;
+  padding-right: 40px;
+}
+
+.notif-del {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.notif-row:hover .notif-del,
+.notif-del:focus-visible {
+  opacity: 1;
 }
 
 .notif-item {

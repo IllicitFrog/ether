@@ -60,7 +60,34 @@ async function idbPut(key: string, value: unknown): Promise<void> {
 export async function loadLocalIdentity(userId: string): Promise<ChatIdentity | null> {
   const stored = await idbGet<StoredIdentity>(userId);
   if (stored == null || stored.publicKeySpki == null) return null;
+  // A dev-phase or restore-damaged entry can hold a CryptoKey-shaped object
+  // with no underlying key: every operation on it throws. Probe with a
+  // derivation against the stored public key — extractability not required
+  // (older identities were minted non-extractable and still work).
+  try {
+    const pub = await crypto.subtle.importKey('spki', fromBase64(stored.publicKeySpki),
+      { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, stored.privateKey, 256);
+  } catch {
+    await forgetLocalIdentity(userId);
+    return null;
+  }
   return { userId, privateKey: stored.privateKey, publicKeySpki: stored.publicKeySpki };
+}
+
+// Drops the device copy so the next ensureChatIdentity falls through to the
+// vault-sealed one (recovery when the local key is stale or damaged).
+export async function forgetLocalIdentity(userId: string): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).delete(userId);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => reject(tx.error ?? new Error('indexedDB delete failed'));
+  });
 }
 
 async function saveLocalIdentity(identity: ChatIdentity): Promise<void> {
@@ -151,8 +178,10 @@ export async function unwrapConversationKey(
       info: new TextEncoder().encode('ether-chat-ck') },
     hkdf, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   const raw = await openBytes(wrapKey, sealed);
+  // Extractable: re-wrapping for members (rotations, top-ups, leaving)
+  // exports the raw key to wrap it for peers.
   return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 },
-    false, ['encrypt', 'decrypt']);
+    true, ['encrypt', 'decrypt']);
 }
 
 // ---- messages -------------------------------------------------------------------

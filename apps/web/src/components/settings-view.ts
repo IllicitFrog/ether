@@ -6,7 +6,9 @@ import { fingerprint, loadLocalIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit } from '../state';
-import { ensureChatIdentity, syncChatIdentityToVault } from './chat-identity';
+import {
+  ensureChatIdentity, newChatKey, reloadChatIdentityFromVault, syncChatIdentityToVault,
+} from './chat-identity';
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
@@ -226,7 +228,19 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
         api.getChatIdentity(),
         api.getVault(),
       ]);
-      if (local == null && row == null) {
+      if (vault == null) {
+        // No vault: no chat key, no chat — that is the whole model.
+        bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+          h('span', { class: 'settings-row-name' },
+            h('span', null, 'Chat needs a vault'),
+            h('span', { class: 'p-muted' },
+              'Create a password vault to get a chat encryption key')),
+          h('span', { class: 'admin-actions' })));
+        return;
+      }
+      if (local == null && (row == null || row.blob === '')) {
+        // Empty blob = a device-only key from before vault-required keys;
+        // there is nothing stored to load, only a new key to mint.
         const create = h('button', { class: 'btn primary' }, 'Create chat key');
         create.addEventListener('click', async () => {
           try {
@@ -240,7 +254,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
         });
         bodyBox.replaceChildren(h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
-            h('span', null, 'No chat key yet'),
+            h('span', null, row == null ? 'No chat key yet' : 'Chat key not synced from any device'),
             h('span', { class: 'p-muted' }, 'Needed to read and send encrypted messages')),
           h('span', { class: 'admin-actions' }, create)));
         return;
@@ -261,24 +275,59 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
           }
         });
         action = load;
-      } else if (row != null && row.blob !== '') {
-        status = 'Synced via your vault';
-      } else if (vault != null) {
-        status = 'This device only';
-        const sync = h('button', { class: 'btn soft' }, 'Sync to vault');
-        sync.addEventListener('click', async () => {
-          try {
-            const ok = await syncChatIdentityToVault(local);
-            toast(ok ? 'Chat key synced to your vault' : 'Could not sync the chat key',
-              ok ? 'success' : 'error');
-            if (ok) await render();
-          } catch (err) {
-            toast((err as Error).message, 'error');
-          }
-        });
-        action = sync;
       } else {
-        status = 'This device only — create a vault to sync it across devices';
+        // Key in hand: offer the explicit replacement (old conversations
+        // wrapped for the previous key go stale) plus a vault re-sync when
+        // the server copy is missing or was sealed pre-simplification.
+        status = row != null && row.blob !== '' ? 'Synced via your vault' : 'Not synced to your vault';
+        const actions = [h('button', {
+          class: 'btn soft danger-hover',
+          onClick: async () => {
+            const ok = await confirmDialog('New chat key?',
+              'A new key cannot read conversations wrapped for the old one — they stay unreadable unless a member who still holds them re-wraps. Continue?',
+              'New chat key');
+            if (!ok) return;
+            try {
+              const identity = await newChatKey(me.id);
+              if (identity == null) return;
+              toast('New chat key created', 'success');
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        }, icon('key'), 'New chat key')];
+        if (row != null && row.blob !== '') {
+          // A stale local key can shadow a good vault copy; this replaces
+          // the device copy from the seal without minting anything.
+          const reload = h('button', { class: 'btn soft' }, 'Reload from vault');
+          reload.addEventListener('click', async () => {
+            try {
+              const identity = await reloadChatIdentityFromVault(me.id);
+              if (identity == null) return;
+              toast('Chat key reloaded from your vault', 'success');
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          });
+          actions.push(reload);
+        }
+        if (row == null || row.blob === '') {
+          const sync = h('button', { class: 'btn soft' }, 'Sync to vault');
+          sync.addEventListener('click', async () => {
+            try {
+              const ok = await syncChatIdentityToVault(local);
+              toast(ok ? 'Chat key synced to your vault' : 'Could not sync the chat key',
+                ok ? 'success' : 'error');
+              if (ok) await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          });
+          actions.push(sync);
+        }
+        action = h('span', { class: 'admin-actions' }, ...actions);
       }
       const fp = await fingerprint(local?.publicKeySpki ?? row?.public_key ?? '');
       bodyBox.replaceChildren(h('div', { class: 'settings-row' },

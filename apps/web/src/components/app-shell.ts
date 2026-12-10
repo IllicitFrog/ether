@@ -258,6 +258,17 @@ function refreshBellBadge(): void {
         bellBadge.textContent = count > 0 ? (count > 99 ? '99+' : String(count)) : '';
         bellBadge.classList.toggle('show', count > 0);
       }
+      // Shares change server-side (a space deleted or a grant revoked) while
+      // the shared list is only fetched at render — reconcile it here so the
+      // sidebar drops gone spaces without a reload.
+      const shared = await api.sharedWithMe();
+      const lite = shared.map((entry) => ({
+        space_id: entry.space_id, node_id: entry.node_id, role: entry.role,
+      }));
+      if (JSON.stringify(lite) !== JSON.stringify(state.shared)) {
+        state.shared = lite;
+        emit('spaces-changed');
+      }
     } catch {
       /* signed out mid-poll */
     }
@@ -278,38 +289,60 @@ function toggleBellPanel(): void {
   };
   bellPanel = h('div', { class: 'notif-panel' }, h('span', { class: 'p-muted' }, 'Loading…'));
   document.body.append(bellPanel);
-  void (async () => {
+  const renderList = async (): Promise<void> => {
     const notes = await api.listNotifications();
     if (!document.body.contains(bellPanel)) return;
     const list = h('div', { class: 'notif-list' });
     if (notes.length === 0) {
       list.append(h('div', { class: 'notif-empty p-muted' }, 'No notifications'));
     }
-    for (const note of notes.slice(0, 30)) {
-      list.append(h('button', {
-        class: `notif-item${note.unread ? ' unread' : ''}`,
-        onClick: () => {
-          close();
-          refreshBellBadge();
-          if (note.link) go(note.link);
+    for (const note of notes) {
+      list.append(h('div', { class: 'notif-row' },
+        h('button', {
+          class: `notif-item${note.unread ? ' unread' : ''}`,
+          onClick: async () => {
+            // Viewing the subject consumes the notification.
+            await api.deleteNotification(note.id).catch(() => undefined);
+            close();
+            refreshBellBadge();
+            if (note.link) go(note.link);
+          },
         },
-      },
-        h('span', { class: 'notif-icon' },
-          icon(note.kind === 'message' ? 'chat' : note.kind === 'board' ? 'board' : 'share')),
-        h('span', { class: 'notif-text' },
-          h('span', { class: 'notif-title' }, note.title),
-          note.body ? h('span', { class: 'p-muted' }, note.body) : null)));
+          h('span', { class: 'notif-icon' },
+            icon(note.kind === 'message' ? 'chat' : note.kind === 'board' ? 'board' : 'share')),
+          h('span', { class: 'notif-text' },
+            h('span', { class: 'notif-title' }, note.title),
+            note.body ? h('span', { class: 'p-muted' }, note.body) : null)),
+        h('button', {
+          class: 'icon-btn danger notif-del',
+          title: 'Delete notification',
+          onClick: async (event: Event) => {
+            event.stopPropagation();
+            await api.deleteNotification(note.id).catch(() => undefined);
+            refreshBellBadge();
+            await renderList();
+          },
+        }, icon('trash'))));
     }
-    const markAll = h('button', { class: 'btn ghost notif-markall' }, 'Mark all read');
+    const markAll = h('button', { class: 'btn ghost' }, 'Mark all read');
     markAll.addEventListener('click', async () => {
       await api.markNotificationsRead();
       refreshBellBadge();
       close();
     });
+    const deleteAll = h('button', { class: 'btn ghost danger-hover' }, 'Delete all');
+    deleteAll.addEventListener('click', async () => {
+      await api.clearNotifications().catch(() => undefined);
+      refreshBellBadge();
+      close();
+    });
+    if (bellPanel == null) return;
     clear(bellPanel);
-    bellPanel.append(h('div', { class: 'notif-head' }, h('strong', null, 'Notifications'), markAll),
+    bellPanel.append(
+      h('div', { class: 'notif-head' }, h('strong', null, 'Notifications'), markAll, deleteAll),
       list);
-  })().catch(() => bellPanel?.remove());
+  };
+  void renderList().catch(() => bellPanel?.remove());
   document.addEventListener('click', onDocClick, true);
 }
 

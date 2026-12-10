@@ -294,6 +294,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     routes.add(http::verb::get, "/api/v1/spaces/{sid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
+                   // Opening a space consumes its share notifications.
+                   co_await consume_notifications(pool, actor, "space", p.at("sid"));
                    co_return http::make_json(
                        http::status::ok, space_json(co_await get_space(pool, actor, p.at("sid"))));
                });
@@ -846,6 +848,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/posts",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
+                   // Opening the board consumes its thread notifications.
+                   co_await consume_notifications(pool, actor, "board", p.at("sid"));
                    json::array out;
                    for (const auto& post : co_await list_posts(pool, actor, p.at("sid"))) {
                        out.push_back(post_json(post));
@@ -1394,8 +1398,9 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     const auto convo_json = [](const conversation_summary& c) {
         json::array members;
-        for (const auto& [id, email] : c.members) {
-            members.push_back(json::object{{"id", id}, {"email", email}});
+        for (const auto& member : c.members) {
+            members.push_back(json::object{
+                {"id", member.user_id}, {"email", member.email}, {"read_at", member.read_at}});
         }
         return json::object{{"id", c.id},
                             {"kind", c.kind},
@@ -1534,6 +1539,13 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    if (const auto* value = body.if_contains("iv");
                        value != nullptr && value->is_string()) {
                        iv = std::string{value->get_string()};
+                   }
+                   // Chat keys are always vault-sealed; device-only keys are
+                   // not a thing (no vault — no chat).
+                   if (blob.empty() || iv.empty()) {
+                       co_return http::make_problem(http::status::bad_request,
+                                                    "Chat key must be vault-sealed",
+                                                    "blob and iv carry the sealed private key");
                    }
                    co_await put_chat_identity(pool, actor, public_key, blob, iv);
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
@@ -1699,6 +1711,24 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await auth::require_user(pool, req);
                    co_await mark_notifications_read(pool, actor);
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/notifications/{id}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_notification(pool, actor, p.at("id"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/notifications",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await clear_notifications(pool, actor);
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
                });
 
     // ---- blocks -----------------------------------------------------------------

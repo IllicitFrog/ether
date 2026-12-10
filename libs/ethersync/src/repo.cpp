@@ -33,11 +33,11 @@ template <typename... Args> std::vector<std::optional<std::string>> params_of(Ar
 
 net::awaitable<void> notify_user(db::pool& pool, std::string_view user_id, std::string_view kind,
                                  std::string_view title, std::string_view body,
-                                 std::string_view link) {
-    co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link) "
-                        "VALUES ($1::uuid, $2, $3, $4, $5)",
+                                 std::string_view link, std::string_view subject_id = "") {
+    co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link, subject_id) "
+                        "VALUES ($1::uuid, $2, $3, $4, $5, $6)",
                         params_of(std::string{user_id}, std::string{kind}, std::string{title},
-                                  std::string{body}, std::string{link}));
+                                  std::string{body}, std::string{link}, std::string{subject_id}));
     co_return;
 }
 
@@ -268,7 +268,7 @@ net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
     // Checks ownership directly: role_on_space returns none once deleted.
     auto rows = co_await pool.query(
         "UPDATE spaces SET deleted_at = now() "
-        "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NULL RETURNING 1",
+        "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NULL RETURNING name",
         {std::string{sid}, actor.id});
     if (rows.rows.empty()) {
         auto still = co_await pool.query(
@@ -279,6 +279,23 @@ net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
             throw http::http_error{http::status::not_found, "Space not found"};
         }
         throw http::http_error{http::status::conflict, "Already deleted"};
+    }
+    // Grantees lose the space from their shared list: tell them why.
+    const std::string space_name = *rows.rows[0].cells[0];
+    auto grantees = co_await pool.query(
+        "SELECT DISTINCT user_id::text FROM ("
+        "  SELECT principal_id AS user_id FROM grants"
+        "   WHERE space_id = $1::uuid AND principal_type = 'user'"
+        "  UNION"
+        "  SELECT gm.user_id FROM grants g"
+        "   JOIN group_members gm ON g.principal_type = 'group' AND gm.group_id = g.principal_id"
+        "   WHERE g.space_id = $1::uuid"
+        ") ids JOIN users u ON u.id = ids.user_id AND u.deleted_at IS NULL",
+        {std::string{sid}});
+    for (const auto& row : grantees.rows) {
+        co_await notify_user(pool, *row.cells[0], "space",
+                             actor.email + " deleted the shared " + space_name,
+                             "it is no longer shared with you", "", std::string{sid});
     }
     co_return;
 }
@@ -404,6 +421,13 @@ net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool) {
     auto res = co_await pool.query("DELETE FROM nodes WHERE deleted_at IS NOT NULL "
                                    "AND deleted_at <= now() - ($1::int * interval '1 day')",
                                    {std::to_string(grace)});
+    co_return static_cast<std::int64_t>(res.affected);
+}
+
+net::awaitable<std::int64_t> purge_expired_notifications(db::pool& pool) {
+    // Notifications are transient pointers, not records; a month is plenty.
+    auto res = co_await pool.query(
+        "DELETE FROM notifications WHERE created_at <= now() - interval '30 days'");
     co_return static_cast<std::int64_t>(res.affected);
 }
 
@@ -1409,20 +1433,16 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         const std::string link = "#/s/" + space_id;
         if (grant.principal_type == "user") {
             co_await notify_user(pool, principal_id, "space",
-                                 actor.email + " shared "
-                                               " + space_name + "
-                                               " with you",
-                                 "role: " + std::string{role}, link);
+                                 actor.email + " shared " + space_name + " with you",
+                                 "role: " + std::string{role}, link, space_id);
         } else {
             auto members = co_await pool.query(
                 "SELECT user_id::text FROM group_members WHERE group_id = $1::uuid",
                 {principal_id});
             for (const auto& row : members.rows) {
                 co_await notify_user(pool, *row.cells[0], "space",
-                                     actor.email + " shared "
-                                                   " + space_name + "
-                                                   " with your group",
-                                     "role: " + std::string{role}, link);
+                                     actor.email + " shared " + space_name + " with your group",
+                                     "role: " + std::string{role}, link, space_id);
             }
         }
     }
@@ -1572,6 +1592,11 @@ net::awaitable<void> require_group_access(db::pool& pool, const auth::user& acto
 
 net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::string_view gid) {
     co_await require_group_access(pool, actor, gid, true);
+    // Grants have no FK to groups (polymorphic principal): drop them with the
+    // group or they linger as zombies the sharing view still renders.
+    co_await pool.query(
+        "DELETE FROM grants WHERE principal_type = 'group' AND principal_id = $1::uuid",
+        {std::string{gid}});
     co_await pool.query("DELETE FROM groups WHERE id = $1::uuid", {std::string{gid}});
     co_return;
 }
@@ -1834,7 +1859,7 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
             co_await notify_user(pool, *row.cells[0], "board",
                                  (parent_id.has_value() ? "New reply in " : "New thread in ") +
                                      space_name,
-                                 title_text, "#/s/" + sid_text);
+                                 title_text, "#/s/" + sid_text, sid_text);
         }
     }
     co_return post;
@@ -2264,7 +2289,7 @@ net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& p
     for (const auto& row : rows.rows) {
         ids.push_back(*row.cells[0]);
     }
-    std::map<std::string, std::vector<std::pair<std::string, std::string>>> members;
+    std::map<std::string, std::vector<conversation_member_summary>> members;
     if (!ids.empty()) {
         std::string list = "{";
         for (std::size_t i = 0; i < ids.size(); i++) {
@@ -2272,12 +2297,14 @@ net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& p
         }
         list += "}";
         auto member_rows =
-            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.email "
+            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.email, "
+                                "COALESCE(cm.last_read_at::text, '') "
                                 "FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
                                 "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY u.email",
                                 params_of(list));
         for (const auto& row : member_rows.rows) {
-            members[*row.cells[0]].emplace_back(*row.cells[1], *row.cells[2]);
+            members[*row.cells[0]].push_back(conversation_member_summary{
+                .user_id = *row.cells[1], .email = *row.cells[2], .read_at = *row.cells[3]});
         }
     }
     std::vector<conversation_summary> out;
@@ -2355,10 +2382,12 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
     if (existing != nullptr) {
         *existing = false;
     }
-    convo.members.emplace_back(actor.id, actor.email);
+    convo.members.push_back(
+        conversation_member_summary{.user_id = actor.id, .email = actor.email, .read_at = ""});
     for (const auto& member : member_ids) {
         if (member != actor.id) {
-            convo.members.emplace_back(member, "");
+            convo.members.push_back(
+                conversation_member_summary{.user_id = member, .email = "", .read_at = ""});
         }
     }
     co_return convo;
@@ -2428,7 +2457,8 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     for (const auto& row : member_rows.rows) {
         if (*row.cells[0] != actor.id) {
             co_await notify_user(pool, *row.cells[0], "message",
-                                 actor.email + " sent you a message", "", "#/messages");
+                                 actor.email + " sent you a message", "", "#/messages",
+                                 std::string{cid});
         }
     }
     co_return message_row{.id = *rows.rows[0].cells[0],
@@ -2445,6 +2475,37 @@ net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& ac
     co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
                         "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
                         params_of(std::string{cid}, actor.id));
+    // Reading the conversation consumes its message notifications.
+    co_await pool.query("DELETE FROM notifications WHERE user_id = $1::uuid AND kind = 'message' "
+                        "AND subject_id = $2",
+                        params_of(actor.id, std::string{cid}));
+    co_return;
+}
+
+// ---- notifications: manual deletion -----------------------------------------
+
+net::awaitable<void> delete_notification(db::pool& pool, const auth::user& actor,
+                                         std::string_view id) {
+    auto rows = co_await pool.query(
+        "DELETE FROM notifications WHERE id = $1::uuid AND user_id = $2::uuid RETURNING 1",
+        params_of(std::string{id}, actor.id));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Notification not found"};
+    }
+    co_return;
+}
+
+net::awaitable<void> clear_notifications(db::pool& pool, const auth::user& actor) {
+    co_await pool.query("DELETE FROM notifications WHERE user_id = $1::uuid", params_of(actor.id));
+    co_return;
+}
+
+// Viewing a subject consumes the notifications about it.
+net::awaitable<void> consume_notifications(db::pool& pool, const auth::user& actor,
+                                           std::string_view kind, std::string_view subject_id) {
+    co_await pool.query(
+        "DELETE FROM notifications WHERE user_id = $1::uuid AND kind = $2 AND subject_id = $3",
+        params_of(actor.id, std::string{kind}, std::string{subject_id}));
     co_return;
 }
 
@@ -2457,6 +2518,12 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Conversation not found"};
     }
+    // The last member out deletes the conversation: nobody can see (or
+    // decrypt) it anymore, so the row would only linger as cruft.
+    co_await pool.query(
+        "DELETE FROM conversations c WHERE c.id = $1::uuid "
+        "AND NOT EXISTS (SELECT 1 FROM conversation_members m WHERE m.conversation_id = c.id)",
+        params_of(std::string{cid}));
     co_return;
 }
 

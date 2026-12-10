@@ -63,10 +63,14 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
         const auto purged_spaces = co_await ether::sync::purge_expired_spaces(pool);
         const auto purged_users = co_await ether::sync::purge_expired_users(pool);
         const auto purged_trash = co_await ether::sync::purge_expired_trash(pool);
+        const auto purged_notes = co_await ether::sync::purge_expired_notifications(pool);
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
             co_await storage.gc();
+        }
+        if (purged_notes > 0) {
+            spdlog::info("retention: expired {} notifications", purged_notes);
         }
         timer->expires_after(std::chrono::hours{1});
         boost::system::error_code ec;

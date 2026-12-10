@@ -134,6 +134,7 @@ net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool);
 net::awaitable<std::int64_t> purge_expired_users(db::pool& pool);
 // Hard-deletes trashed nodes past trash_grace_days (0 keeps them forever).
 net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool);
+net::awaitable<std::int64_t> purge_expired_notifications(db::pool& pool);
 
 net::awaitable<node_info> mkdir(db::pool& pool, const auth::user& actor, std::string_view sid,
                                 const std::optional<std::string>& parent_id, std::string_view name);
@@ -401,6 +402,12 @@ net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user&
 
 // ---- private messages, blocks, notifications ------------------------------------
 
+struct conversation_member_summary {
+    std::string user_id;
+    std::string email;
+    std::string read_at; // '' when the member never read
+};
+
 struct conversation_summary {
     std::string id;
     std::string kind; // "dm" | "group"
@@ -408,7 +415,7 @@ struct conversation_summary {
     std::string last_body;
     std::string last_at;
     std::int64_t unread{0};
-    std::vector<std::pair<std::string, std::string>> members; // {user_id, email}
+    std::vector<conversation_member_summary> members;
 };
 
 struct message_row {
@@ -535,6 +542,11 @@ net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
 net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
                                   std::string_view user_id);
 
+net::awaitable<void> delete_notification(db::pool& pool, const auth::user& actor,
+                                         std::string_view id);
+net::awaitable<void> clear_notifications(db::pool& pool, const auth::user& actor);
+net::awaitable<void> consume_notifications(db::pool& pool, const auth::user& actor,
+                                           std::string_view kind, std::string_view subject_id);
 net::awaitable<std::vector<notification_row>> list_notifications(db::pool& pool,
                                                                  const auth::user& actor);
 net::awaitable<std::int64_t> unread_notification_count(db::pool& pool, const auth::user& actor);
