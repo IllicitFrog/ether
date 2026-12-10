@@ -188,6 +188,36 @@ std::vector<remote_node> api_client::list_children(std::string_view space_id,
     return out;
 }
 
+std::vector<remote_change> api_client::pull_changes(std::string_view space_id, std::int64_t cursor,
+                                                    std::int64_t limit) {
+    const auto res = send("GET",
+                          "/api/v1/spaces/" + std::string{space_id} + "/changes?cursor=" +
+                              std::to_string(cursor) + "&limit=" + std::to_string(limit),
+                          {}, "");
+    check(res);
+    std::vector<remote_change> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto& o = value.as_object();
+        remote_change change;
+        change.seq = o.at("seq").as_int64();
+        change.node_id = std::string{o.at("node_id").as_string()};
+        change.kind = std::string{o.at("kind").as_string()};
+        change.name = std::string{o.at("name").as_string()};
+        if (const auto* parent = o.if_contains("parent_id");
+            parent != nullptr && parent->is_string()) {
+            change.parent_id = std::string{parent->get_string()};
+        }
+        if (const auto* version = o.if_contains("version_id");
+            version != nullptr && version->is_string()) {
+            change.version_id = std::string{version->get_string()};
+        }
+        change.is_dir = o.at("is_dir").as_bool();
+        change.size = o.at("size").as_int64();
+        out.push_back(std::move(change));
+    }
+    return out;
+}
+
 std::vector<std::byte> api_client::download(std::string_view node_id) {
     const auto res = send("GET", "/api/v1/nodes/" + std::string{node_id} + "/content", {}, "");
     check(res);

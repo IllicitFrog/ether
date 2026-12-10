@@ -29,6 +29,19 @@ struct remote_node {
     std::optional<std::string> current_version_id;
 };
 
+// One journal row (GET /spaces/{sid}/changes) — the delta feed the sync
+// engine consumes instead of re-walking the whole remote tree per pass.
+struct remote_change {
+    std::int64_t seq{0};
+    std::string node_id;
+    std::string kind; // created | committed | renamed | moved | restored | trashed | purged
+    std::string name;
+    std::optional<std::string> parent_id;
+    std::optional<std::string> version_id;
+    bool is_dir{false};
+    std::int64_t size{0};
+};
+
 struct manifest_chunk {
     std::string hash_hex;
     std::uint64_t size{0};
@@ -61,6 +74,8 @@ class api_client {
     remote_space create_space(std::string_view name, std::string_view kind = "files");
     std::vector<remote_node> list_children(std::string_view space_id,
                                            const std::optional<std::string>& parent_id);
+    std::vector<remote_change> pull_changes(std::string_view space_id, std::int64_t cursor,
+                                            std::int64_t limit = 500);
     std::vector<std::byte> download(std::string_view node_id);
 
     // Hash-addressed dedup path: the server verifies the declared hash.

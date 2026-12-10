@@ -75,8 +75,11 @@ bool inside_root(const std::filesystem::path& root, const std::filesystem::path&
     return s == rs || (s.starts_with(rs) && (rs.back() == '/' || s[rs.size()] == '/'));
 }
 
+// Builds the response for bytes already read (the read itself hops to the
+// file pool in the handlers — etherd runs its io_context single-threaded).
 response file_response(const std::filesystem::path& path, const std::string& route_prefix,
-                       const std::string& frame_origin, bool head = false) {
+                       const std::string& frame_origin,
+                       const std::optional<std::vector<std::byte>>& bytes, bool head = false) {
     response res{http::status::ok, 11};
     res.set(http::field::content_type, mime_for(path));
     // Hashed build assets are immutable; everything else revalidates.
@@ -86,7 +89,6 @@ response file_response(const std::filesystem::path& path, const std::string& rou
         res.set(http::field::cache_control, "no-cache");
     }
     apply_security_headers(res, frame_origin);
-    auto bytes = read_file(path);
     if (!bytes.has_value()) {
         // Vanished between the is_regular_file check and the open.
         throw http_error{http::status::not_found, "Not Found"};
@@ -108,21 +110,36 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
     // resolved target look like an escape.
     const std::filesystem::path root = std::filesystem::weakly_canonical(web_root);
     const std::string origin = frame_origin; // captured per-route below
+    // Disk reads run off the event loop; the shared pool is owned by the
+    // handler closures and joins when the router goes away.
+    const auto files = std::make_shared<net::thread_pool>(2);
+    const auto read = [files](const std::filesystem::path& path)
+        -> net::awaitable<std::optional<std::vector<std::byte>>> {
+        co_return co_await net::co_spawn(
+            files->get_executor(),
+            [path]() -> net::awaitable<std::optional<std::vector<std::byte>>> {
+                co_return read_file(path);
+            },
+            net::use_awaitable);
+    };
     const auto serve = [&routes](const char* pattern, auto handler) {
         routes.add(http::verb::get, pattern, handler);
         routes.add(http::verb::head, pattern, handler);
     };
     serve("/",
-          [root, origin](const request& req, const router::params&) -> net::awaitable<response> {
+          [root, origin, read](const request& req,
+                               const router::params&) -> net::awaitable<response> {
               const auto index = root / "index.html";
               if (!std::filesystem::is_regular_file(index)) {
                   throw http_error{http::status::not_found, "No web UI installed"};
               }
-              co_return file_response(index, "/", origin, req.method() == http::verb::head);
+              co_return file_response(index, "/", origin, co_await read(index),
+                                      req.method() == http::verb::head);
           });
 
     serve("/{a}",
-          [root, origin](const request& req, const router::params& p) -> net::awaitable<response> {
+          [root, origin, read](const request& req,
+                               const router::params& p) -> net::awaitable<response> {
               const auto parsed = boost::urls::parse_origin_form(req.target());
               const std::string a = p.at("a");
               if (a.rfind("api", 0) == 0 ||
@@ -138,19 +155,20 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
                   co_return make_problem(http::status::bad_request, "Invalid path");
               }
               if (std::filesystem::is_regular_file(candidate)) {
-                  co_return file_response(candidate, "/" + a, origin,
+                  co_return file_response(candidate, "/" + a, origin, co_await read(candidate),
                                           req.method() == http::verb::head);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
-                  co_return file_response(index, "/" + a, origin,
+                  co_return file_response(index, "/" + a, origin, co_await read(index),
                                           req.method() == http::verb::head); // SPA fallback
               }
               co_return make_problem(http::status::not_found, "Not Found");
           });
 
     serve("/{a}/{b}",
-          [root, origin](const request& req, const router::params& p) -> net::awaitable<response> {
+          [root, origin, read](const request& req,
+                               const router::params& p) -> net::awaitable<response> {
               const std::string a = p.at("a");
               const std::string rel = a + "/" + p.at("b");
               // Same api-prefix guard as the single-segment handler above,
@@ -164,12 +182,12 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
               const bool safe =
                   !ec && (rel.find("..") == std::string::npos) && inside_root(root, resolved);
               if (safe && std::filesystem::is_regular_file(candidate)) {
-                  co_return file_response(candidate, "/" + rel, origin,
+                  co_return file_response(candidate, "/" + rel, origin, co_await read(candidate),
                                           req.method() == http::verb::head);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
-                  co_return file_response(index, "/" + rel, origin,
+                  co_return file_response(index, "/" + rel, origin, co_await read(index),
                                           req.method() == http::verb::head);
               }
               co_return make_problem(http::status::not_found, "Not Found");

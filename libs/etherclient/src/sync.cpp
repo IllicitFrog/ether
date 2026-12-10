@@ -53,6 +53,9 @@ void sync_engine::load_state() {
     }
     try {
         const auto doc = json::parse(read_text(file)).as_object();
+        if (const auto* cur = doc.find("cursor"); cur != doc.end() && cur->value().is_int64()) {
+            cursor_ = cur->value().as_int64();
+        }
         if (const auto* chunks = doc.find("chunks");
             chunks != doc.end() && chunks->value().is_array()) {
             for (const auto& hash : chunks->value().as_array()) {
@@ -93,11 +96,12 @@ void sync_engine::load_state() {
     } catch (const std::exception&) {
         // Corrupt state: start over rather than refuse to sync.
         state_.clear();
+        cursor_ = 0;
     }
 }
 
 void sync_engine::save_state() const {
-    json::object doc;
+    json::object doc{{"cursor", cursor_}};
     json::array chunks;
     for (const auto& hash : known_chunks_) {
         chunks.push_back(json::string{hash});
@@ -258,6 +262,108 @@ void sync_engine::push_local(state_map& state) {
     }
 }
 
+bool sync_engine::pull_delta(state_map& state) {
+    if (cursor_ <= 0) {
+        return false; // never synced: start with the full walk
+    }
+    // node_id -> relative path index over the state we trust.
+    std::map<std::string, std::string> where;
+    for (const auto& [key, entry] : state) {
+        if (!entry.node_id.empty()) {
+            where.emplace(entry.node_id, key);
+        }
+    }
+    std::vector<remote_change> batch;
+    try {
+        batch = api_.pull_changes(opts_.space_id, cursor_);
+    } catch (const client_error&) {
+        return false; // e.g. not the owner's space anymore: full walk decides
+    }
+    for (const auto& change : batch) {
+        // Resolve the parent directory path; unknown parent = gap.
+        std::string parent_key;
+        if (change.parent_id.has_value()) {
+            const auto parent = where.find(*change.parent_id);
+            if (parent == where.end()) {
+                return false;
+            }
+            parent_key = parent->second;
+        }
+        const std::string key = parent_key.empty() ? change.name : parent_key + "/" + change.name;
+        const fs::path path = opts_.root / fs::path{key};
+
+        if (change.kind == "created") {
+            std::error_code ec;
+            fs::create_directories(path, ec);
+            state[key] = file_state{.node_id = change.node_id, .version_id = {}, .is_dir = true};
+            where[change.node_id] = key;
+        } else if (change.kind == "committed" || change.kind == "restored") {
+            if (change.is_dir) {
+                return false; // unexpected shape: full walk
+            }
+            const auto prior = state.find(key);
+            if (prior != state.end() &&
+                prior->second.version_id == change.version_id.value_or("")) {
+                where[change.node_id] = key; // our own push echoing back
+                if (change.seq > cursor_) {
+                    cursor_ = change.seq;
+                }
+                continue;
+            }
+            // Untouched = the local file still carries the mtime we recorded;
+            // that is what makes the remote version safe to take (same rule
+            // as the full walk's "remote moved ahead" branch).
+            const bool untouched = prior == state.end() || prior->second.mtime == mtime_of(path);
+            if (!untouched && prior != state.end() && fs::exists(path)) {
+                // Local edits race the remote change: the next push pass
+                // resolves it; do not clobber, just record the version.
+                state[key] = file_state{.node_id = change.node_id,
+                                        .version_id = change.version_id.value_or(""),
+                                        .size = prior->second.size,
+                                        .mtime = prior->second.mtime};
+            } else {
+                download_file(change.node_id, path, static_cast<std::uint64_t>(change.size));
+                state[key] = file_state{.node_id = change.node_id,
+                                        .version_id = change.version_id.value_or(""),
+                                        .size = static_cast<std::uintmax_t>(change.size),
+                                        .mtime = mtime_of(path)};
+                last_.pulled_files += 1;
+            }
+            where[change.node_id] = key;
+        } else if (change.kind == "renamed" || change.kind == "moved") {
+            // Directory moves rewrite many keys at once; files move cheaply.
+            const auto old = where.find(change.node_id);
+            if (change.is_dir || old == where.end()) {
+                return false;
+            }
+            std::error_code ec;
+            const fs::path old_path = opts_.root / fs::path{old->second};
+            if (fs::exists(old_path)) {
+                fs::create_directories(path.parent_path(), ec);
+                fs::rename(old_path, path, ec);
+            }
+            auto node = state.extract(old->second);
+            node.key() = key;
+            state.insert(std::move(node));
+            where[change.node_id] = key;
+        } else if (change.kind == "trashed" || change.kind == "purged") {
+            std::error_code ec;
+            if (change.is_dir) {
+                fs::remove_all(path, ec);
+            } else {
+                fs::remove(path, ec);
+            }
+            state.erase(key);
+            where.erase(change.node_id);
+            last_.deleted += 1;
+        }
+        if (change.seq > cursor_) {
+            cursor_ = change.seq;
+        }
+    }
+    return true;
+}
+
 void sync_engine::pull_remote(state_map& state, const std::string& parent_node, const fs::path& dir,
                               std::set<std::string>& seen_keys) {
     const std::string parent_key = rel_key(opts_.root, dir);
@@ -351,9 +457,19 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
 sync_engine::stats sync_engine::sync_once() {
     last_ = stats{};
     push_local(state_);
-    std::set<std::string> seen_keys;
-    pull_remote(state_, "", opts_.root, seen_keys);
-    reconcile_deletions(state_, seen_keys);
+    if (!pull_delta(state_)) {
+        // No usable cursor (first run, gap, shape we do not understand):
+        // the full walk also learns the journal high-water mark.
+        std::set<std::string> seen_keys;
+        pull_remote(state_, "", opts_.root, seen_keys);
+        reconcile_deletions(state_, seen_keys);
+        const auto space = api_.list_spaces();
+        for (const auto& s : space) {
+            if (s.id == opts_.space_id && s.seq > cursor_) {
+                cursor_ = s.seq;
+            }
+        }
+    }
     save_state();
     return last_;
 }

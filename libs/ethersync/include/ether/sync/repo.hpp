@@ -172,6 +172,8 @@ net::awaitable<std::vector<std::byte>> node_content(db::pool& pool, store::store
 // Same bytes for an already-fetched (and access-checked) node.
 net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& storage,
                                                   const node_info& node);
+// Assembly-ordered chunk hashes, for streaming responses.
+net::awaitable<std::vector<std::string>> content_hashes(db::pool& pool, const node_info& node);
 
 net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const auth::user& actor,
                                                         std::string_view sid, std::int64_t cursor,
@@ -214,6 +216,8 @@ net::awaitable<share_view> unlock_share(db::pool& pool, std::string_view token,
 net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::string_view token,
                                                       const std::optional<std::string>& parent_id,
                                                       const std::optional<std::string>& password);
+net::awaitable<node_info> share_node(db::pool& pool, std::string_view token, std::string_view nid,
+                                     const std::optional<std::string>& password);
 net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
                                                      std::string_view token, std::string_view nid,
                                                      const std::optional<std::string>& password);

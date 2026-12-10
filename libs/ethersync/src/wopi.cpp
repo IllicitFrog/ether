@@ -426,12 +426,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 throw http::http_error{http::status::forbidden, "Token does not cover this file"};
             }
             const node_info node = co_await get_node(pool, grant.user, p.at("nid"));
-            const auto content = co_await node_content(pool, storage, grant.user, node.id);
-            response res{http::status::ok, 11};
-            res.set(http::field::content_type, office_mime(node.name));
-            res.body().assign(reinterpret_cast<const char*>(content.data()), content.size());
-            res.prepare_payload();
-            co_return res;
+            co_return co_await streamed_content(pool, storage, node, office_mime(node.name));
         });
 
     // The WOPI spec's PutFile endpoint: editors POST the saved bytes here

@@ -1017,9 +1017,8 @@ net::awaitable<std::vector<std::byte>> node_content(db::pool& pool, store::store
     co_return co_await content_of(pool, storage, node);
 }
 
-// For callers that already fetched (and access-checked) the node.
-net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& storage,
-                                                  const node_info& node) {
+// Chunk hashes of the node's current version, in assembly order.
+net::awaitable<std::vector<std::string>> content_hashes(db::pool& pool, const node_info& node) {
     if (node.is_dir || !node.current_version_id.has_value()) {
         throw http::http_error{http::status::conflict, "No content",
                                "directories and empty nodes have no content"};
@@ -1027,10 +1026,21 @@ net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& 
     auto rows = co_await pool.query(
         "SELECT encode(chunk_id, 'hex') FROM chunk_refs WHERE version_id = $1::uuid ORDER BY idx",
         {*node.current_version_id});
+    std::vector<std::string> out;
+    out.reserve(rows.rows.size());
+    for (const auto& row : rows.rows) {
+        out.push_back(*row.cells[0]);
+    }
+    co_return out;
+}
+
+// For callers that already fetched (and access-checked) the node.
+net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& storage,
+                                                  const node_info& node) {
     std::vector<std::byte> out;
     out.reserve(static_cast<std::size_t>(node.size));
-    for (const auto& row : rows.rows) {
-        auto chunk = co_await storage.get(*row.cells[0]);
+    for (const auto& hash : co_await content_hashes(pool, node)) {
+        auto chunk = co_await storage.get(hash);
         out.insert(out.end(), chunk.begin(), chunk.end());
     }
     co_return out;
@@ -1308,26 +1318,25 @@ net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::strin
     co_return out;
 }
 
-net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
-                                                     std::string_view token, std::string_view nid,
-                                                     const std::optional<std::string>& password) {
+// Access checks for one node of an unlocked share; the streaming and
+// buffered paths share it.
+net::awaitable<node_info> share_node(db::pool& pool, std::string_view token, std::string_view nid,
+                                     const std::optional<std::string>& password) {
     auto rows = co_await token_share_rows(pool, token);
     check_share_password(rows, password);
     const std::string root_id = *rows.rows[0].cells[1];
     (void)co_await require_in_subtree(pool, root_id, nid);
-    const node_info node = co_await fetch_node(pool, nid);
+    co_return co_await fetch_node(pool, nid);
+}
+
+net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
+                                                     std::string_view token, std::string_view nid,
+                                                     const std::optional<std::string>& password) {
+    const node_info node = co_await share_node(pool, token, nid, password);
     if (node.is_dir || !node.current_version_id.has_value()) {
         throw http::http_error{http::status::conflict, "No content"};
     }
-    auto refs = co_await pool.query(
-        "SELECT encode(chunk_id, 'hex') FROM chunk_refs WHERE version_id = $1::uuid ORDER BY idx",
-        {*node.current_version_id});
-    std::vector<std::byte> out;
-    for (const auto& ref : refs.rows) {
-        auto chunk = co_await storage.get(*ref.cells[0]);
-        out.insert(out.end(), chunk.begin(), chunk.end());
-    }
-    co_return out;
+    co_return co_await content_of(pool, storage, node);
 }
 
 // ---- collaboration: grants, groups, shared-with-me ----------------------------

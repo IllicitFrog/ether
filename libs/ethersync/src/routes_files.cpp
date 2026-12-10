@@ -1,0 +1,519 @@
+#include "routes_detail.hpp"
+
+#include <boost/json.hpp>
+#include <boost/url.hpp>
+#include <chrono>
+#include <optional>
+#include <string>
+
+#include <spdlog/spdlog.h>
+
+#include <ether/auth/http.hpp>
+#include <ether/auth/password.hpp>
+#include <ether/content/hash.hpp>
+#include <ether/http/json.hpp>
+#include <ether/http/problem.hpp>
+#include <ether/image/image.hpp>
+#include <ether/sync/repo.hpp>
+#include <ether/sync/scraper.hpp>
+
+namespace ether::sync {
+
+void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage) {
+    routes.add(http::verb::post, "/api/v1/spaces",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto name = http::require_string(body, "name");
+                   std::string kind = "files";
+                   if (const auto* value = body.if_contains("kind");
+                       value != nullptr && value->is_string()) {
+                       kind = std::string{value->get_string()};
+                   }
+                   co_return http::make_json(
+                       http::status::created,
+                       space_json(co_await create_space(pool, actor, name, kind)));
+               });
+
+    routes.add(http::verb::get, "/api/v1/spaces",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array spaces;
+                   for (const auto& space : co_await list_spaces(pool, actor)) {
+                       spaces.push_back(space_json(space));
+                   }
+                   co_return http::make_json(http::status::ok, spaces);
+               });
+
+    // Deleted-but-recoverable spaces of the caller (inside the grace window).
+    routes.add(http::verb::get, "/api/v1/deleted-spaces",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& s : co_await list_deleted_spaces(pool, actor)) {
+                       out.push_back(json::object{{"id", s.id},
+                                                  {"name", s.name},
+                                                  {"kind", s.kind},
+                                                  {"deleted_at", s.deleted_at},
+                                                  {"days_left", s.days_left}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    // Wholesale space reorder: body is {"ids": [...]} naming every live space.
+    routes.add(http::verb::put, "/api/v1/spaces/order",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto* ids = body.if_contains("ids");
+                   if (ids == nullptr || !ids->is_array()) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "expected ids: [space ids in order]");
+                   }
+                   std::vector<std::string> order;
+                   for (const auto& id : ids->as_array()) {
+                       if (!id.is_string()) {
+                           co_return http::make_problem(http::status::bad_request,
+                                                        "Invalid request",
+                                                        "expected ids: [space ids in order]");
+                       }
+                       order.push_back(std::string{id.as_string()});
+                   }
+                   co_await reorder_spaces(pool, actor, order);
+                   json::array out;
+                   for (const auto& space : co_await list_spaces(pool, actor)) {
+                       out.push_back(space_json(space));
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(
+        http::verb::delete_, "/api/v1/spaces/{sid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            // purge=1 skips the grace window and deletes for good.
+            if (query_param(req, "purge").value_or("0") == "1") {
+                co_await hard_delete_space(pool, storage, actor, p.at("sid"));
+            } else {
+                co_await soft_delete_space(pool, actor, p.at("sid"));
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/restore",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await restore_space(pool, actor, p.at("sid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   // Opening a space consumes its share notifications.
+                   co_await consume_notifications(pool, actor, "space", p.at("sid"));
+                   co_return http::make_json(
+                       http::status::ok, space_json(co_await get_space(pool, actor, p.at("sid"))));
+               });
+
+    routes.add(http::verb::patch, "/api/v1/spaces/{sid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   co_return http::make_json(
+                       http::status::ok,
+                       space_json(co_await rename_space(pool, actor, p.at("sid"),
+                                                        http::require_string(body, "name"))));
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/nodes",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto name = http::require_string(body, "name");
+            const auto kind = http::require_string(body, "kind");
+            std::optional<std::string> parent;
+            if (const auto* value = body.if_contains("parent_id");
+                value != nullptr && value->is_string()) {
+                parent = std::string{value->get_string()};
+            }
+            if (kind == "dir") {
+                co_return http::make_json(
+                    http::status::created,
+                    node_json(co_await mkdir(pool, actor, p.at("sid"), parent, name)));
+            }
+            if (kind != "file") {
+                throw http::http_error{http::status::bad_request, "Invalid kind",
+                                       "kind must be 'dir' or 'file'"};
+            }
+            std::uint64_t size = 0;
+            commit_request commit_req;
+            commit_req.parent_id = parent;
+            commit_req.name = name;
+            commit_req.chunks = parse_manifest(body, size);
+            commit_req.size = size;
+            const auto result = co_await commit(pool, actor, p.at("sid"), commit_req);
+            co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
+            co_return http::make_json(http::status::created,
+                                      json::object{{"node", node_json(result.node)},
+                                                   {"version_id", result.version_id},
+                                                   {"conflict_copied", result.conflict_copied}});
+        });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/nodes",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   std::optional<std::string> parent;
+                   if (const auto value = query_param(req, "parent_id")) {
+                       if (*value != "root") {
+                           parent = *value;
+                       }
+                   }
+                   const bool trashed = query_param(req, "trashed").value_or("0") == "1";
+                   // include=media joins EXIF onto every listed photo so the
+                   // gallery can sort/group without per-node metadata calls.
+                   const bool include_media = query_param(req, "include").value_or("") == "media";
+                   const auto nodes =
+                       co_await list_children(pool, actor, p.at("sid"), parent, trashed);
+                   std::map<std::string, stored_photo_meta> media;
+                   if (include_media) {
+                       media = co_await read_photo_meta_batch(pool, p.at("sid"), nodes);
+                   }
+                   // Trash listings carry a days-left countdown for the UI.
+                   std::map<std::string, int> trash_left;
+                   if (trashed) {
+                       const int grace = (co_await read_settings(pool)).trash_grace_days;
+                       if (grace > 0) {
+                           auto rows = co_await pool.query(
+                               "SELECT id::text, GREATEST(0, CEIL(EXTRACT(EPOCH FROM (deleted_at "
+                               "+ make_interval(days => $1::int) - now())) / 86400))::int::text "
+                               "FROM nodes WHERE space_id = $2::uuid AND deleted_at IS NOT NULL",
+                               {std::to_string(grace), p.at("sid")});
+                           for (const auto& row : rows.rows) {
+                               trash_left[*row.cells[0]] = std::stoi(*row.cells[1]);
+                           }
+                       }
+                   }
+                   json::array children;
+                   for (const auto& node : nodes) {
+                       json::value item = node_json(node);
+                       if (const auto meta = media.find(node.id); meta != media.end()) {
+                           json::object m{{"taken_at", meta->second.taken_at},
+                                          {"make", meta->second.make},
+                                          {"model", meta->second.model},
+                                          {"width", meta->second.width},
+                                          {"height", meta->second.height}};
+                           m["lat"] = meta->second.lat.has_value() ? json::value{*meta->second.lat}
+                                                                   : json::value{};
+                           m["lon"] = meta->second.lon.has_value() ? json::value{*meta->second.lon}
+                                                                   : json::value{};
+                           item.as_object()["media"] = std::move(m);
+                       }
+                       if (const auto left = trash_left.find(node.id); left != trash_left.end()) {
+                           item.as_object()["trash_days_left"] = left->second;
+                       }
+                       children.push_back(std::move(item));
+                   }
+                   co_return http::make_json(http::status::ok, children);
+               });
+
+    // Universal trash: every trashed node across the caller's spaces.
+    routes.add(http::verb::get, "/api/v1/trash",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array items;
+                   for (const auto& entry : co_await list_trash(pool, actor)) {
+                       json::value item = node_json(entry.node);
+                       item.as_object()["space_name"] = entry.space_name;
+                       if (entry.days_left >= 0) {
+                           item.as_object()["trash_days_left"] = entry.days_left;
+                       }
+                       items.push_back(std::move(item));
+                   }
+                   co_return http::make_json(http::status::ok, items);
+               });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/changes",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto cursor = query_int(req, "cursor", 0);
+                   const auto limit = std::min<std::int64_t>(query_int(req, "limit", 1000), 10000);
+                   json::array entries;
+                   for (const auto& entry :
+                        co_await pull_changes(pool, actor, p.at("sid"), cursor, limit)) {
+                       entries.push_back(entry_json(entry));
+                   }
+                   co_return http::make_json(http::status::ok, entries);
+               });
+
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_return http::make_json(
+                       http::status::ok, node_json(co_await get_node(pool, actor, p.at("nid"))));
+               });
+
+    routes.add(
+        http::verb::patch, "/api/v1/nodes/{nid}",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            if (!body.contains("name") && !body.contains("parent_id")) {
+                co_return http::make_problem(http::status::bad_request, "Nothing to change",
+                                             "provide name and/or parent_id");
+            }
+            node_info node;
+            if (const auto* name = body.if_contains("name"); name != nullptr && name->is_string()) {
+                node =
+                    co_await rename_node(pool, actor, p.at("nid"), std::string{name->get_string()});
+            }
+            if (const auto* parent = body.if_contains("parent_id");
+                parent != nullptr && parent->is_string()) {
+                node =
+                    co_await move_node(pool, actor, p.at("nid"), std::string{parent->get_string()});
+            } else if (const auto* root = body.if_contains("parent_id");
+                       root != nullptr && root->is_null()) {
+                node = co_await move_node(pool, actor, p.at("nid"), std::nullopt);
+            }
+            co_return http::make_json(http::status::ok, node_json(node));
+        });
+
+    routes.add(
+        http::verb::delete_, "/api/v1/nodes/{nid}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            // purge=1 deletes a trashed item for good, skipping the
+            // trash retention window.
+            if (query_param(req, "purge").value_or("0") == "1") {
+                co_await hard_delete_node(pool, storage, actor, p.at("nid"));
+            } else {
+                co_await trash_node(pool, actor, p.at("nid"));
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(http::verb::post, "/api/v1/nodes/{nid}/restore",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_return http::make_json(http::status::ok, node_json(co_await restore_node(
+                                                                   pool, actor, p.at("nid"))));
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/nodes/{nid}/versions",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::uint64_t size = 0;
+            commit_request commit_req;
+            commit_req.node_id = p.at("nid");
+            commit_req.chunks = parse_manifest(body, size);
+            commit_req.size = size;
+            if (const auto* base = body.if_contains("base_version");
+                base != nullptr && base->is_string()) {
+                commit_req.base_version = std::string{base->get_string()};
+            }
+            const auto result = co_await commit(pool, actor, "", commit_req);
+            co_await index_photo_meta(pool, storage, actor, result.node.space_id, result.node);
+            co_return http::make_json(http::status::created,
+                                      json::object{{"node", node_json(result.node)},
+                                                   {"version_id", result.version_id},
+                                                   {"conflict_copied", result.conflict_copied}});
+        });
+
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}/versions",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array versions;
+                   for (const auto& version : co_await list_versions(pool, actor, p.at("nid"))) {
+                       versions.push_back(json::object{{"id", version.id},
+                                                       {"size", version.size},
+                                                       {"created_at", version.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, versions);
+               });
+
+    routes.add(
+        http::verb::get, "/api/v1/nodes/{nid}/content",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            // Media elements cannot send headers; accept ?token= like the
+            // thumb route (gallery lightbox <video> playback).
+            // Media elements cannot send headers: the token rides in the query string.
+            std::optional<std::string> bearer = auth::bearer_token(req);
+            if (!bearer.has_value()) {
+                bearer = query_param(req, "token");
+            }
+            const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
+            if (!actor.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            const node_info node = co_await get_node(pool, *actor, p.at("nid"));
+            // Media elements refuse to play unknown types; map common ones.
+            co_return co_await streamed_content(pool, storage, node, content_mime(node.name));
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/chunks",
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            (void)actor;
+            const auto hash = req["X-Ether-Blake3"];
+            if (hash.empty()) {
+                // browser path: server hashes plaintext and reports it back
+                const auto hex = co_await storage.ingest_plain(
+                    store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
+                co_return http::make_json(http::status::ok, json::object{{"hash", hex}});
+            }
+            const auto body =
+                store::as_bytes(std::string_view{req.body().data(), req.body().size()});
+            try {
+                co_await storage.ingest_chunk(std::string{hash}, body);
+            } catch (const std::runtime_error& err) {
+                throw http::http_error{http::status::unprocessable_entity,
+                                       "Chunk verification failed", err.what()};
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(http::verb::post, "/api/v1/nodes/{nid}/shares",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::string perms = "read";
+                   if (const auto* value = body.if_contains("perms");
+                       value != nullptr && value->is_string()) {
+                       perms = std::string{value->get_string()};
+                   }
+                   std::optional<std::chrono::seconds> ttl;
+                   if (const auto* value = body.if_contains("ttl_seconds");
+                       value != nullptr && value->is_int64() && value->get_int64() > 0) {
+                       ttl = std::chrono::seconds{value->get_int64()};
+                   }
+                   std::optional<std::string> password;
+                   if (const auto* value = body.if_contains("password");
+                       value != nullptr && value->is_string()) {
+                       password = std::string{value->get_string()};
+                   }
+                   const auto share =
+                       co_await create_share(pool, actor, p.at("nid"), perms, ttl, password);
+                   co_return http::make_json(
+                       http::status::created,
+                       json::object{{"id", share.id},
+                                    {"node_id", share.node_id},
+                                    {"perms", share.perms},
+                                    {"has_password", share.has_password},
+                                    {"expires_at", share.expires_at.has_value()
+                                                       ? json::value{*share.expires_at}
+                                                       : json::value{}},
+                                    {"link_token", share.link_token}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}/shares",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array shares;
+                   for (const auto& share : co_await list_shares(pool, actor, p.at("nid"))) {
+                       shares.push_back(
+                           json::object{{"id", share.id},
+                                        {"node_id", share.node_id},
+                                        {"perms", share.perms},
+                                        {"has_password", share.has_password},
+                                        {"expires_at", share.expires_at.has_value()
+                                                           ? json::value{*share.expires_at}
+                                                           : json::value{}},
+                                        {"created_at", share.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, shares);
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/shares/{id}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await revoke_share(pool, actor, p.at("id"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/share/{token}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   std::optional<std::string> password;
+                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                       password = std::string{header};
+                   }
+                   const auto view = co_await resolve_share(pool, p.at("token"), password);
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"node", node_json(view.node)},
+                                    {"perms", view.share.perms},
+                                    {"locked", view.locked},
+                                    {"expires_at", view.share.expires_at.has_value()
+                                                       ? json::value{*view.share.expires_at}
+                                                       : json::value{}}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/share/{token}/unlock",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto body = http::require_object(req);
+                   const auto password = http::require_string(body, "password");
+                   const auto view = co_await unlock_share(pool, p.at("token"), password);
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"node", node_json(view.node)},
+                                                          {"perms", view.share.perms},
+                                                          {"locked", false}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/share/{token}/nodes",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   std::optional<std::string> parent;
+                   if (const auto value = query_param(req, "parent_id")) {
+                       if (*value != "root") {
+                           parent = *value;
+                       }
+                   }
+                   std::optional<std::string> password;
+                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                       password = std::string{header};
+                   }
+                   json::array children;
+                   for (const auto& node :
+                        co_await share_children(pool, p.at("token"), parent, password)) {
+                       children.push_back(node_json(node));
+                   }
+                   co_return http::make_json(http::status::ok, children);
+               });
+
+    routes.add(
+        http::verb::get, "/api/v1/share/{token}/nodes/{nid}/content",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            std::optional<std::string> password;
+            if (const auto header = req["X-Share-Password"]; !header.empty()) {
+                password = std::string{header};
+            }
+            const node_info node = co_await share_node(pool, p.at("token"), p.at("nid"), password);
+            co_return co_await streamed_content(pool, storage, node, content_mime(node.name));
+        });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/search",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto query = query_param(req, "q").value_or("");
+                   json::array results;
+                   for (const auto& node : co_await search_nodes(pool, actor, p.at("sid"), query)) {
+                       results.push_back(node_json(node));
+                   }
+                   co_return http::make_json(http::status::ok, results);
+               });
+
+} // wire_files_routes
+
+} // namespace ether::sync

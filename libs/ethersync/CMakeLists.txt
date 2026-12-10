@@ -8,6 +8,15 @@ add_library(ether_sync STATIC
   src/notifier.cpp
   src/repo.cpp
   src/routes.cpp
+  src/routes_admin.cpp
+  src/routes_board.cpp
+  src/routes_calendar.cpp
+  src/routes_chat.cpp
+  src/routes_collab.cpp
+  src/routes_detail.cpp
+  src/routes_files.cpp
+  src/routes_recipes.cpp
+  src/routes_vault.cpp
   src/scraper.cpp
   src/wopi.cpp)
 add_library(ether::sync ALIAS ether_sync)

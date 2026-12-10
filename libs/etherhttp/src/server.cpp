@@ -61,7 +61,7 @@ net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, con
     auto spaces = co_await ws.authorize(req);
     if (!spaces.has_value()) {
         response res = make_problem(http::status::unauthorized, "Missing or invalid token");
-        co_await http::async_write(stream, res);
+        co_await http::async_write(stream, res.plain());
         co_return;
     }
 
@@ -143,7 +143,30 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             res.set(http::field::server, "etherd");
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
-            co_await http::async_write(stream, res);
+            if (res.streamed()) {
+                // Head first, then chunked frames pulled from the source:
+                // a large download costs one chunk of memory, not its size.
+                // beast's prepare_payload insists on a Content-Length for
+                // string bodies; chunked framing is declared by hand.
+                res.plain().set(http::field::transfer_encoding, "chunked");
+                res.plain().erase(http::field::content_length);
+                http::serializer<false, http::string_body, http::fields> head_sr{res.plain()};
+                co_await http::async_write_header(stream, head_sr);
+                while (auto part = co_await res.source().next()) {
+                    if (part->empty()) {
+                        continue;
+                    }
+                    std::string frame;
+                    frame.reserve(part->size() + 16);
+                    frame += std::format("{:x}\r\n", part->size());
+                    frame.append(reinterpret_cast<const char*>(part->data()), part->size());
+                    frame += "\r\n";
+                    co_await net::async_write(stream, net::buffer(frame), net::use_awaitable);
+                }
+                co_await net::async_write(stream, net::buffer("0\r\n\r\n", 5), net::use_awaitable);
+            } else {
+                co_await http::async_write(stream, res.plain());
+            }
             if (!res.keep_alive()) {
                 break;
             }

@@ -6,11 +6,17 @@
 #include <ether/http/router.hpp>
 #include <ether/http/server.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/repo.hpp>
 
 namespace ether::sync {
 
 // Registers the sync API routes (spaces, nodes, versions, chunks, changes).
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage);
+
+// Streams a node's bytes chunk-by-chunk: one chunk of memory per response
+// instead of the file's whole size (shared by node, share and WOPI routes).
+http::net::awaitable<http::response> streamed_content(db::pool& pool, store::store& storage,
+                                                      const node_info& node, std::string_view mime);
 
 // Registers the WOPI host endpoints (/wopi/files/...) plus the SPA's office
 // helper routes. Empty `office_url` keeps editing disabled (editor-info

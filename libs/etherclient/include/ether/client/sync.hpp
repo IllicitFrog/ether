@@ -67,6 +67,9 @@ class sync_engine {
     static std::string rel_key(const std::filesystem::path& root, const std::filesystem::path& p);
 
     void push_local(state_map& state);
+    // Delta pass over the journal; returns false when the cursor is unusable
+    // (first run, gap, unfamiliar shape) and a full walk is needed instead.
+    bool pull_delta(state_map& state);
     void pull_remote(state_map& state, const std::string& parent_node,
                      const std::filesystem::path& dir, std::set<std::string>& seen_keys);
     void reconcile_deletions(state_map& state, const std::set<std::string>& seen_keys);
@@ -79,6 +82,7 @@ class sync_engine {
     options opts_;
     std::filesystem::path meta_dir_;
     stats last_{};
+    std::int64_t cursor_{0}; // last applied journal seq (0 = full walk)
     state_map state_;
     std::set<std::string> known_chunks_; // hashes this folder already pushed
 };
