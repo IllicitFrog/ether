@@ -1026,6 +1026,9 @@ export const api = {
   async renameNode(nodeId: string, name: string): Promise<NodeInfo> {
     return node(await req('PATCH', `/api/v1/nodes/${nodeId}`, { name }));
   },
+  async moveNode(nodeId: string, parentId: string | null): Promise<NodeInfo> {
+    return node(await req('PATCH', `/api/v1/nodes/${nodeId}`, { parent_id: parentId }));
+  },
   async mkdir(spaceId: string, parentId: string | null, name: string): Promise<NodeInfo> {
     const body: Record<string, unknown> = { name, kind: 'dir' };
     if (parentId) body.parent_id = parentId;

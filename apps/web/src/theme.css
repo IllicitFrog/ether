@@ -3674,6 +3674,18 @@ button {
   gap: 2px;
 }
 
+/* Folder tree reused as a move-destination picker inside a modal. */
+.move-tree {
+  max-height: 46vh;
+  overflow-y: auto;
+  margin: 12px 0;
+}
+
+.move-tree .folder-tree {
+  width: auto;
+  position: static;
+}
+
 .office-tile-icon .icon {
   width: 26px;
   height: 26px;

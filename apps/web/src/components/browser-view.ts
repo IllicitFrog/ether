@@ -20,6 +20,7 @@ export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
 }
 import { downloadNode, go } from './app-shell';
 import { makeFolderTree } from './folder-tree';
+import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
 import { shareDialog } from './share-dialog';
@@ -219,6 +220,33 @@ export async function browserView(
               void shareDialog(node);
             },
           }, icon('share'))
+        : null,
+      writable
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Rename',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              const to = await promptDialog('Rename', 'New name', node.name);
+              if (!to || to === node.name) return;
+              try {
+                await api.renameNode(node.id, to);
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('pencil'))
+        : null,
+      writable
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Move to folder',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              if (await moveDialog(spaceId, node)) await refresh();
+            },
+          }, icon('folder'))
         : null,
       writable
         ? h('button', {

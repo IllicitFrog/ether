@@ -10,6 +10,8 @@ import { icon } from '../icons';
 import { state } from '../state';
 import { confirmDialog, promptDialog } from './dialog';
 import { canWriteIn } from './browser-view';
+import { makeFolderTree } from './folder-tree';
+import { moveDialog } from './move-dialog';
 import { go } from './app-shell';
 import { toast } from './toast';
 
@@ -118,7 +120,6 @@ export async function officeView(
   state.spaceId = spaceId;
   state.dirId = dirId;
   const body = h('div', { class: 'office' });
-  let folders: NodeInfo[] = [];
   let documents: NodeInfo[] = [];
   let editingEnabled = true;
 
@@ -153,6 +154,10 @@ export async function officeView(
     );
   });
 
+  // Folder sidebar, same arrangement as the file browser and gallery.
+  const tree = makeFolderTree(spaceId, 'Documents', 'office', dirId, (id) =>
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`));
+
   const rename = async (node: NodeInfo): Promise<void> => {
     const to = await promptDialog('Rename', 'New name', node.name);
     if (!to || to === node.name) return;
@@ -166,7 +171,7 @@ export async function officeView(
   };
 
   // Hover controls tucked into a tile's top-right corner.
-  const tileActions = (node: NodeInfo, folder: boolean): HTMLElement | null =>
+  const tileActions = (node: NodeInfo): HTMLElement | null =>
     writable
       ? h('span', { class: 'office-tile-actions' },
           h('button', {
@@ -178,20 +183,29 @@ export async function officeView(
             },
           }, icon('pencil')),
           h('button', {
-            class: 'icon-btn danger',
-            title: folder ? 'Delete folder' : 'Move to trash',
+            class: 'icon-btn',
+            title: 'Move to folder',
             onClick: async (event: Event) => {
               event.stopPropagation();
-              const ok = await confirmDialog(folder ? 'Delete folder' : 'Delete document',
-                folder
-                  ? `“${node.name}” and everything inside move to the trash and can be restored from there.`
-                  : `“${node.name}” moves to the trash and can be restored from there.`,
-                'Delete');
+              if (await moveDialog(spaceId, node)) {
+                await refresh();
+                void tree.refresh();
+              }
+            },
+          }, icon('folder')),
+          h('button', {
+            class: 'icon-btn danger',
+            title: 'Move to trash',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              const ok = await confirmDialog('Delete document',
+                `“${node.name}” moves to the trash and can be restored from there.`, 'Delete');
               if (!ok) return;
               try {
                 await api.trash(node.id);
                 toast(`“${node.name}” moved to trash`);
                 await refresh();
+                void tree.refresh();
               } catch (err) {
                 toast((err as Error).message, 'error');
               }
@@ -199,20 +213,18 @@ export async function officeView(
           }, icon('trash')))
       : null;
 
-  const tileFor = (node: NodeInfo, folder: boolean): HTMLElement => {
+  const tileFor = (node: NodeInfo): HTMLElement => {
     const tile = h('div', {
       class: 'office-tile',
       role: 'button',
       tabindex: '0',
       title: node.name,
     },
-      h('span', { class: 'office-tile-icon' },
-        folder ? icon('folder') : documentIcon(node.name)),
+      h('span', { class: 'office-tile-icon' }, documentIcon(node.name)),
       h('span', { class: 'office-tile-name' }, node.name),
-      h('span', { class: 'office-tile-meta' },
-        folder ? 'folder' : `${extension(node.name)} · ${fmtBytes(node.size)}`),
-      folder ? null : h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)),
-      tileActions(node, folder));
+      h('span', { class: 'office-tile-meta' }, `${extension(node.name)} · ${fmtBytes(node.size)}`),
+      h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)),
+      tileActions(node));
     tile.addEventListener('click', () => {
       location.hash = `#/s/${spaceId}/n/${node.id}`;
     });
@@ -228,8 +240,6 @@ export async function officeView(
   const refresh = async (): Promise<void> => {
     try {
       const children = await api.listChildren(spaceId, dirId);
-      folders = children.filter((n) => n.is_dir)
-        .sort((a, b) => a.name.localeCompare(b.name));
       documents = children.filter(isDocument)
         .sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
     } catch (err) {
@@ -274,6 +284,7 @@ export async function officeView(
     try {
       await api.mkdir(spaceId, dirId, name);
       await refresh();
+      void tree.refresh();
     } catch (err) {
       toast((err as Error).message, 'error');
     }
@@ -283,9 +294,8 @@ export async function officeView(
 
   const render = (): void => {
     const grid = h('div', { class: 'office-grid' });
-    for (const folder of folders) grid.append(tileFor(folder, true));
-    for (const doc of documents) grid.append(tileFor(doc, false));
-    if (folders.length + documents.length === 0) {
+    for (const doc of documents) grid.append(tileFor(doc));
+    if (documents.length === 0) {
       grid.append(h('div', { class: 'empty-state' }, icon('office'),
         h('strong', null, 'No documents here yet'),
         h('span', { class: 'drop-hint' },
@@ -297,6 +307,29 @@ export async function officeView(
       : [h('div', { class: 'card office-note' },
           'In-browser editing is not configured on this server — documents open as downloads. ',
           h('span', { class: 'p-muted' }, 'Set the [office] section in ether.toml to enable it.'))];
+    // Folder delete lives in the header, only inside a folder (same as the
+    // file browser and gallery — the tree itself carries no actions).
+    const deleteFolder = writable && dirId && chain.length > 0
+      ? h('button', {
+          class: 'btn soft danger-hover browser-delete',
+          title: 'Delete folder',
+          onClick: async () => {
+            const current = chain[chain.length - 1];
+            const ok = await confirmDialog('Delete folder',
+              `“${current.name}” and everything inside move to the trash and can be restored from there.`,
+              'Delete folder');
+            if (!ok) return;
+            try {
+              await api.trash(dirId);
+              toast(`Folder “${current.name}” deleted`, 'success');
+              go(chain.length > 1 ? `#/s/${spaceId}/n/${chain[chain.length - 2].id}` : `#/s/${spaceId}`);
+              void tree.refresh();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        }, icon('trash'), 'Delete')
+      : null;
     body.replaceChildren(
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('office'), ' Documents'),
@@ -304,10 +337,13 @@ export async function officeView(
         writable ? folderBtn : null,
         writable ? uploadBtn : null,
         writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
+        deleteFolder,
         uploadInput),
       h('div', { class: 'office-crumbs' }, crumbs),
       ...note,
-      grid);
+      h('div', { class: 'browser-split' },
+        tree.el,
+        h('div', { class: 'browser-main' }, grid)));
   };
 
   try {
@@ -320,6 +356,7 @@ export async function officeView(
   await refresh();
   clear(main);
   main.append(body);
+  void tree.reveal(dirId);
 }
 
 // One document in the embedded WOPI editor; downloads stand in when the

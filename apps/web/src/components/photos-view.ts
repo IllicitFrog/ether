@@ -7,6 +7,7 @@ import { api, getToken, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { makeFolderTree } from './folder-tree';
+import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
@@ -225,6 +226,26 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
 
     const prev = h('button', { class: 'btn soft', title: 'Previous' }, '‹');
     const next = h('button', { class: 'btn soft', title: 'Next' }, '›');
+    const rename = h('button', { class: 'btn soft' }, icon('pencil'), 'Rename');
+    rename.addEventListener('click', async () => {
+      const current = order[index];
+      const to = await promptDialog('Rename', 'New name', current.name);
+      if (!to || to === current.name) return;
+      try {
+        order[index] = await api.renameNode(current.id, to);
+        show();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    const move = h('button', { class: 'btn soft' }, icon('folder'), 'Move');
+    move.addEventListener('click', async () => {
+      if (await moveDialog(spaceId, order[index])) {
+        close();
+        await refresh();
+        void tree.refresh();
+      }
+    });
     const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
     prev.addEventListener('click', () => step(-1));
     next.addEventListener('click', () => step(1));
@@ -252,7 +273,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     closer.addEventListener('click', close);
     const overlay = h('div', { class: 'lightbox' },
       stage,
-      h('div', { class: 'lightbox-bar' }, prev, counter, next, del),
+      h('div', { class: 'lightbox-bar' }, prev, counter, next, rename, move, del),
       closer,
       meta);
     overlay.addEventListener('click', (ev) => {
