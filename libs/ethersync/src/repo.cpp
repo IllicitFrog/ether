@@ -2246,7 +2246,8 @@ net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& p
                                                                      const auth::user& actor) {
     auto rows = co_await pool.query(
         "SELECT c.id::text, c.kind, c.title, "
-        "COALESCE((SELECT body FROM messages m WHERE m.conversation_id = c.id "
+        // Message bodies are opaque ciphertext now; the list shows no preview.
+        "COALESCE((SELECT '' FROM messages m WHERE m.conversation_id = c.id "
         "          ORDER BY created_at DESC LIMIT 1), ''), "
         "COALESCE((SELECT created_at::text FROM messages m WHERE m.conversation_id = c.id "
         "          ORDER BY created_at DESC LIMIT 1), ''), "
@@ -2380,7 +2381,7 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                                        std::string_view cid) {
     co_await require_member(pool, actor, cid);
     auto rows = co_await pool.query(
-        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.created_at::text "
+        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.iv, m.created_at::text "
         "FROM messages m JOIN users u ON u.id = m.sender_id "
         "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
         params_of(std::string{cid}));
@@ -2390,17 +2391,20 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                   .sender_id = *row.cells[1],
                                   .sender_email = *row.cells[2],
                                   .body = *row.cells[3],
-                                  .created_at = *row.cells[4]});
+                                  .iv = *row.cells[4],
+                                  .created_at = *row.cells[5]});
     }
     co_return out;
 }
 
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
-                                         std::string_view cid, std::string_view body) {
+                                         std::string_view cid, std::string_view blob,
+                                         std::string_view iv) {
     co_await require_member(pool, actor, cid);
-    if (body.empty() || body.size() > 8 * 1024) {
+    // Client-side sealed bodies: base64 ciphertext of up to 8 KiB plaintext.
+    if (blob.empty() || blob.size() > 16 * 1024 || iv.empty() || iv.size() > 64) {
         throw http::http_error{http::status::bad_request, "Invalid message",
-                               "body must be 1..8192 characters"};
+                               "blob must be 1..16384 characters with a 1..64 character iv"};
     }
     auto member_rows = co_await pool.query(
         "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
@@ -2411,25 +2415,26 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                                    "you cannot message this user"};
         }
     }
-    const std::string body_text{body};
+    const std::string blob_text{blob};
+    const std::string iv_text{iv};
     auto rows = co_await pool.query(
-        "INSERT INTO messages (conversation_id, sender_id, body) VALUES ($1::uuid, $2::uuid, $3) "
-        "RETURNING id::text, created_at::text",
-        params_of(std::string{cid}, actor.id, body_text));
+        "INSERT INTO messages (conversation_id, sender_id, body, iv) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4) RETURNING id::text, created_at::text",
+        params_of(std::string{cid}, actor.id, blob_text, iv_text));
     co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
                         "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
                         params_of(std::string{cid}, actor.id));
-    std::string snippet = body_text.substr(0, 80);
     for (const auto& row : member_rows.rows) {
         if (*row.cells[0] != actor.id) {
             co_await notify_user(pool, *row.cells[0], "message",
-                                 actor.email + " sent you a message", snippet, "#/messages");
+                                 actor.email + " sent you a message", "", "#/messages");
         }
     }
     co_return message_row{.id = *rows.rows[0].cells[0],
                           .sender_id = actor.id,
                           .sender_email = actor.email,
-                          .body = body_text,
+                          .body = blob_text,
+                          .iv = iv_text,
                           .created_at = *rows.rows[0].cells[1]};
 }
 
@@ -2470,6 +2475,198 @@ net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& a
     co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                         "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
                         params_of(std::string{cid}, std::string{user_id}));
+    co_return;
+}
+
+net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
+                                                               const auth::user& actor) {
+    auto rows = co_await pool.query(
+        "SELECT public_key, blob, iv FROM chat_identities WHERE user_id = $1::uuid",
+        params_of(actor.id));
+    if (rows.rows.empty()) {
+        co_return std::nullopt;
+    }
+    const auto& c = rows.rows[0].cells;
+    co_return chat_identity{.public_key = *c[0], .blob = *c[1], .iv = *c[2]};
+}
+
+net::awaitable<void> put_chat_identity(db::pool& pool, const auth::user& actor,
+                                       std::string_view public_key, std::string_view blob,
+                                       std::string_view iv) {
+    co_await pool.query(
+        "INSERT INTO chat_identities (user_id, public_key, blob, iv) VALUES ($1::uuid, $2, $3, $4) "
+        "ON CONFLICT (user_id) DO UPDATE SET public_key = $2, blob = $3, iv = $4, "
+        "updated_at = now()",
+        params_of(actor.id, std::string{public_key}, std::string{blob}, std::string{iv}));
+    co_return;
+}
+
+net::awaitable<std::vector<member_key>>
+list_conversation_member_keys(db::pool& pool, const auth::user& actor, std::string_view cid) {
+    co_await require_member(pool, actor, cid);
+    auto rows = co_await pool.query(
+        "SELECT u.id::text, u.email, ci.public_key FROM conversation_members cm "
+        "JOIN users u ON u.id = cm.user_id "
+        "JOIN chat_identities ci ON ci.user_id = cm.user_id "
+        "WHERE cm.conversation_id = $1::uuid ORDER BY u.email",
+        params_of(std::string{cid}));
+    std::vector<member_key> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(member_key{
+            .user_id = *row.cells[0], .email = *row.cells[1], .public_key = *row.cells[2]});
+    }
+    co_return out;
+}
+
+net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, const auth::user& actor,
+                                                            std::string_view cid) {
+    co_await require_member(pool, actor, cid);
+    auto rows = co_await pool.query(
+        "SELECT user_id::text, wrapped_by::text, blob, iv FROM conversation_keys "
+        "WHERE conversation_id = $1::uuid ORDER BY user_id",
+        params_of(std::string{cid}));
+    std::vector<key_bag> out;
+    for (const auto& row : rows.rows) {
+        const auto& c = row.cells;
+        out.push_back(key_bag{.user_id = *c[0], .wrapped_by = *c[1], .blob = *c[2], .iv = *c[3]});
+    }
+    co_return out;
+}
+
+net::awaitable<void>
+put_conversation_keys(db::pool& pool, const auth::user& actor, std::string_view cid,
+                      const std::vector<std::pair<std::string, key_bag>>& bags,
+                      const std::optional<std::vector<std::string>>& expected) {
+    co_await require_member(pool, actor, cid);
+    if (bags.empty() || bags.size() > 64) {
+        throw http::http_error{http::status::bad_request, "Invalid keys",
+                               "bags must hold 1..64 entries"};
+    }
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        // Compare-and-swap guard: the rotator saw a specific bag set.
+        if (expected.has_value()) {
+            auto current = co_await tx.query(
+                "SELECT user_id::text FROM conversation_keys WHERE conversation_id = $1::uuid "
+                "ORDER BY user_id",
+                params_of(std::string{cid}));
+            std::vector<std::string> have;
+            for (const auto& row : current.rows) {
+                have.push_back(*row.cells[0]);
+            }
+            std::vector<std::string> want = *expected;
+            std::sort(have.begin(), have.end());
+            std::sort(want.begin(), want.end());
+            if (have != want) {
+                throw http::http_error{http::status::conflict, "Keys changed",
+                                       "the key set changed; fetch and retry"};
+            }
+        }
+        // Every bag must target a current member; wrapped_by is always the actor.
+        for (const auto& [user_id, bag] : bags) {
+            if (bag.user_id != user_id || bag.blob.empty() || bag.blob.size() > 4096 ||
+                bag.iv.empty() || bag.iv.size() > 64) {
+                throw http::http_error{http::status::bad_request, "Invalid bag"};
+            }
+            auto member = co_await tx.query(
+                "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
+                "AND user_id = $2::uuid",
+                params_of(std::string{cid}, user_id));
+            if (member.rows.empty()) {
+                throw http::http_error{http::status::bad_request, "Not a member",
+                                       "key bags must target current conversation members"};
+            }
+        }
+        co_await tx.query("DELETE FROM conversation_keys WHERE conversation_id = $1::uuid",
+                          params_of(std::string{cid}));
+        for (const auto& [user_id, bag] : bags) {
+            co_await tx.query(
+                "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
+                "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5)",
+                params_of(std::string{cid}, user_id, actor.id, bag.blob, bag.iv));
+        }
+        co_return;
+    });
+    co_return;
+}
+
+net::awaitable<std::vector<message_row>>
+list_conversation_legacy(db::pool& pool, const auth::user& actor, std::string_view cid) {
+    co_await require_member(pool, actor, cid);
+    auto keys = co_await pool.query(
+        "SELECT 1 FROM conversation_keys WHERE conversation_id = $1::uuid LIMIT 1",
+        params_of(std::string{cid}));
+    if (!keys.rows.empty()) {
+        throw http::http_error{http::status::conflict, "Already encrypted"};
+    }
+    auto rows = co_await pool.query(
+        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.created_at::text "
+        "FROM messages m JOIN users u ON u.id = m.sender_id "
+        "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at",
+        params_of(std::string{cid}));
+    std::vector<message_row> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(message_row{.id = *row.cells[0],
+                                  .sender_id = *row.cells[1],
+                                  .sender_email = *row.cells[2],
+                                  .body = *row.cells[3],
+                                  .iv = {},
+                                  .created_at = *row.cells[4]});
+    }
+    co_return out;
+}
+
+net::awaitable<void> reseed_conversation(db::pool& pool, const auth::user& actor,
+                                         std::string_view cid,
+                                         const std::vector<message_row>& messages,
+                                         const std::vector<key_bag>& bags) {
+    co_await require_member(pool, actor, cid);
+    if (bags.empty() || messages.empty() || messages.size() > 500) {
+        throw http::http_error{http::status::bad_request, "Invalid reseed",
+                               "messages must hold 1..500 entries and bags at least one"};
+    }
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        // One-shot: only an as-yet-plaintext conversation can be reseeded.
+        auto keys = co_await tx.query(
+            "SELECT 1 FROM conversation_keys WHERE conversation_id = $1::uuid LIMIT 1",
+            params_of(std::string{cid}));
+        if (!keys.rows.empty()) {
+            throw http::http_error{http::status::conflict, "Already encrypted"};
+        }
+        for (const auto& message : messages) {
+            if (message.body.empty() || message.body.size() > 16 * 1024 || message.iv.empty() ||
+                message.iv.size() > 64) {
+                throw http::http_error{http::status::bad_request, "Invalid message"};
+            }
+            auto updated = co_await tx.query(
+                "UPDATE messages SET body = $3, iv = $4 WHERE id = $1::uuid "
+                "AND conversation_id = $2::uuid RETURNING 1",
+                params_of(message.id, std::string{cid}, message.body, message.iv));
+            if (updated.rows.empty()) {
+                throw http::http_error{http::status::bad_request, "Unknown message",
+                                       "messages must belong to this conversation"};
+            }
+        }
+        for (const auto& bag : bags) {
+            if (bag.blob.empty() || bag.iv.empty()) {
+                throw http::http_error{http::status::bad_request, "Invalid bag"};
+            }
+            auto member = co_await tx.query(
+                "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
+                "AND user_id = $2::uuid",
+                params_of(std::string{cid}, bag.user_id));
+            if (member.rows.empty()) {
+                throw http::http_error{http::status::bad_request, "Not a member",
+                                       "key bags must target current conversation members"};
+            }
+        }
+        for (const auto& bag : bags) {
+            co_await tx.query(
+                "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
+                "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5)",
+                params_of(std::string{cid}, bag.user_id, actor.id, bag.blob, bag.iv));
+        }
+        co_return;
+    });
     co_return;
 }
 

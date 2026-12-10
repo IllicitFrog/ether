@@ -10,13 +10,13 @@ export interface Sealed {
   iv: string;   // base64 nonce
 }
 
-function toBase64(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
 }
 
-function fromBase64(text: string): Uint8Array<ArrayBuffer> {
+export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
   const binary = atob(text);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
@@ -45,17 +45,23 @@ export async function deriveKey(
     ['encrypt', 'decrypt']);
 }
 
+// Optional AAD binds ciphertext to context (chat uses the conversation id).
 export async function sealBytes(
-  key: CryptoKey, plaintext: Uint8Array<ArrayBuffer>,
+  key: CryptoKey, plaintext: Uint8Array<ArrayBuffer>, aad?: Uint8Array<ArrayBuffer>,
 ): Promise<Sealed> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+  const params: AesGcmParams = { name: 'AES-GCM', iv };
+  if (aad != null) params.additionalData = aad;
+  const ciphertext = await crypto.subtle.encrypt(params, key, plaintext);
   return { blob: toBase64(new Uint8Array(ciphertext)), iv: toBase64(iv) };
 }
 
-export async function openBytes(key: CryptoKey, sealed: Sealed): Promise<Uint8Array<ArrayBuffer>> {
-  const plaintext = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: fromBase64(sealed.iv) }, key, fromBase64(sealed.blob));
+export async function openBytes(
+  key: CryptoKey, sealed: Sealed, aad?: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const params: AesGcmParams = { name: 'AES-GCM', iv: fromBase64(sealed.iv) };
+  if (aad != null) params.additionalData = aad;
+  const plaintext = await crypto.subtle.decrypt(params, key, fromBase64(sealed.blob));
   return new Uint8Array(plaintext);
 }
 
@@ -64,12 +70,16 @@ export async function importKeyBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Cr
     false, ['encrypt', 'decrypt']);
 }
 
-export async function seal(key: CryptoKey, plaintext: string): Promise<Sealed> {
-  return sealBytes(key, new TextEncoder().encode(plaintext));
+export async function seal(
+  key: CryptoKey, plaintext: string, aad?: string,
+): Promise<Sealed> {
+  const aadBytes = aad == null ? undefined : new TextEncoder().encode(aad);
+  return sealBytes(key, new TextEncoder().encode(plaintext), aadBytes);
 }
 
-export async function open(key: CryptoKey, sealed: Sealed): Promise<string> {
-  return new TextDecoder().decode(await openBytes(key, sealed));
+export async function open(key: CryptoKey, sealed: Sealed, aad?: string): Promise<string> {
+  const aadBytes = aad == null ? undefined : new TextEncoder().encode(aad);
+  return new TextDecoder().decode(await openBytes(key, sealed, aadBytes));
 }
 
 // The check blob lets the client verify a derived key without the server

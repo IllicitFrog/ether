@@ -214,8 +214,28 @@ export interface ChatMessage {
   id: string;
   sender_id: string;
   sender_email: string;
-  body: string;
+  body: string; // opaque ciphertext; iv=='' marks a legacy plaintext row
+  iv: string;
   created_at: string;
+}
+
+export interface ChatIdentityRow {
+  public_key: string;
+  blob: string;
+  iv: string;
+}
+
+export interface MemberKeyRow {
+  user_id: string;
+  email: string;
+  public_key: string;
+}
+
+export interface KeyBagRow {
+  user_id: string;
+  wrapped_by: string;
+  blob: string;
+  iv: string;
 }
 
 export interface BlockEntry {
@@ -771,17 +791,19 @@ export const api = {
         sender_id: String(o.sender_id ?? ''),
         sender_email: String(o.sender_email ?? ''),
         body: String(o.body ?? ''),
+        iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
       };
     });
   },
-  async sendMessage(convoId: string, body: string): Promise<ChatMessage> {
-    const o = asObj(await req('POST', `/api/v1/messages/${convoId}`, { body }));
+  async sendMessage(convoId: string, blob: string, iv: string): Promise<ChatMessage> {
+    const o = asObj(await req('POST', `/api/v1/messages/${convoId}`, { body: blob, iv }));
     return {
       id: String(o.id ?? ''),
       sender_id: String(o.sender_id ?? ''),
       sender_email: String(o.sender_email ?? ''),
       body: String(o.body ?? ''),
+      iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
     };
   },
@@ -790,6 +812,70 @@ export const api = {
   },
   async leaveConversation(convoId: string): Promise<void> {
     await req('DELETE', `/api/v1/messages/${convoId}`);
+  },
+
+  // ---- chat end-to-end encryption ----------------------------------------------
+
+  async getChatIdentity(): Promise<ChatIdentityRow | null> {
+    try {
+      const o = asObj(await req('GET', '/api/v1/chat/identity'));
+      return {
+        public_key: String(o.public_key ?? ''),
+        blob: String(o.blob ?? ''),
+        iv: String(o.iv ?? ''),
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  },
+  async putChatIdentity(publicKey: string, blob: string, iv: string): Promise<void> {
+    await req('PUT', '/api/v1/chat/identity', { public_key: publicKey, blob, iv });
+  },
+  async listMemberKeys(convoId: string): Promise<MemberKeyRow[]> {
+    return asArr(await req('GET', `/api/v1/conversations/${convoId}/member-keys`)).map((v) => {
+      const o = asObj(v);
+      return {
+        user_id: String(o.user_id ?? ''),
+        email: String(o.email ?? ''),
+        public_key: String(o.public_key ?? ''),
+      };
+    });
+  },
+  async listConversationKeys(convoId: string): Promise<KeyBagRow[]> {
+    return asArr(await req('GET', `/api/v1/conversations/${convoId}/keys`)).map((v) => {
+      const o = asObj(v);
+      return {
+        user_id: String(o.user_id ?? ''),
+        wrapped_by: String(o.wrapped_by ?? ''),
+        blob: String(o.blob ?? ''),
+        iv: String(o.iv ?? ''),
+      };
+    });
+  },
+  async putConversationKeys(convoId: string,
+    bags: Array<{ user_id: string; blob: string; iv: string }>,
+    expected?: string[]): Promise<void> {
+    await req('PUT', `/api/v1/conversations/${convoId}/keys`,
+      expected == null ? { bags } : { bags, expected });
+  },
+  async listLegacyMessages(convoId: string): Promise<ChatMessage[]> {
+    return asArr(await req('GET', `/api/v1/conversations/${convoId}/legacy`)).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        sender_id: String(o.sender_id ?? ''),
+        sender_email: String(o.sender_email ?? ''),
+        body: String(o.body ?? ''),
+        iv: '',
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+  async reseedConversation(convoId: string,
+    messages: Array<{ id: string; body: string; iv: string }>,
+    bags: Array<{ user_id: string; blob: string; iv: string }>): Promise<void> {
+    await req('POST', `/api/v1/conversations/${convoId}/reseed`, { messages, bags });
   },
   async listNotifications(): Promise<NotificationRow[]> {
     return asArr(await req('GET', '/api/v1/notifications')).map((v) => {

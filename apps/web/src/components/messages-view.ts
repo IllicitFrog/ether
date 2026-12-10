@@ -1,11 +1,18 @@
-// Private messages: text-app-style DMs and group chats. Two panes — the
-// conversation list and the active chat — with bubbles, emoji picker, and
-// light polling so new messages arrive without a websocket client.
+// Private messages: text-app-style DMs and group chats, end-to-end encrypted
+// (see chat-crypto.ts — the server stores only opaque ciphertext and wrapped
+// conversation keys). Two panes with bubbles, emoji picker, and light polling
+// so new messages arrive without a websocket client.
 
-import { api, type ChatMessage, type Conversation } from '../api';
+import { api, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
+import {
+  makeConversationKey, openMessage, sealMessage, unwrapConversationKey,
+  wrapConversationKey,
+} from '../chat-crypto';
+import type { ChatIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { state } from '../state';
+import { ensureChatIdentity } from './chat-identity';
 import { toast } from './toast';
 
 const EMOJIS = [
@@ -13,6 +20,29 @@ const EMOJIS = [
   '👍', '👎', '❤️', '🎉', '🙏', '🔥', '✨', '💯',
   '😅', '🤝', '😴', '🤤', '👀', '🤗', '😇', '🥳',
 ];
+
+const SNIPPETS_KEY = 'ether-chat-snippets';
+
+function readSnippets(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(SNIPPETS_KEY) ?? '{}') as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function rememberSnippet(convoId: string, text: string): void {
+  if (!text) return;
+  const all = readSnippets();
+  if (all[convoId] === text) return;
+  all[convoId] = text;
+  // Keep the cache bounded: recent conversations only.
+  const keys = Object.keys(all);
+  if (keys.length > 200) {
+    for (const key of keys.slice(0, keys.length - 200)) delete all[key];
+  }
+  localStorage.setItem(SNIPPETS_KEY, JSON.stringify(all));
+}
 
 function convoName(convo: Conversation, me: string): string {
   if (convo.kind === 'group') {
@@ -106,18 +136,158 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let conversations: Conversation[] = [];
   let active: string | null = null;
   let messages: ChatMessage[] = [];
+  let texts = new Map<string, string>(); // message id -> decrypted plaintext
+  let identity: ChatIdentity | null = null;
+  let lockedOut = false; // active conversation has no usable key here
   let pollTimer = 0;
+  const ckCache = new Map<string, CryptoKey>();
+  // Bag blob per user, as last seen — detects rotations by other members.
+  let bagState = new Map<string, string>();
+
+  // ---- key management ------------------------------------------------------------
+
+  const myBagOf = (bags: KeyBagRow[]): KeyBagRow | undefined =>
+    bags.find((bag) => bag.user_id === me);
+
+  async function unwrapBag(cid: string, bag: KeyBagRow): Promise<CryptoKey | null> {
+    if (identity == null) return null;
+    const memberKeys = await api.listMemberKeys(cid);
+    const wrapper = memberKeys.find((key) => key.user_id === bag.wrapped_by);
+    if (wrapper == null) return null;
+    try {
+      return await unwrapConversationKey(
+        { blob: bag.blob, iv: bag.iv }, wrapper.public_key, identity.privateKey, cid);
+    } catch {
+      return null;
+    }
+  }
+
+  // Wraps `ck` for every member identity and swaps the bag set in. Pass the
+  // member set the current bags cover so concurrent rotators get a 409
+  // instead of silently replacing each other's differently keyed wraps.
+  async function rotateBags(cid: string, ck: CryptoKey, expected: string[] | null): Promise<boolean> {
+    if (identity == null) return false;
+    try {
+      const memberKeys = await api.listMemberKeys(cid);
+      if (memberKeys.length === 0) return false;
+      const bags = [];
+      for (const member of memberKeys) {
+        const sealed = await wrapConversationKey(ck, member.public_key, identity.privateKey, cid);
+        bags.push({ user_id: member.user_id, blob: sealed.blob, iv: sealed.iv });
+      }
+      await api.putConversationKeys(cid, bags, expected ?? undefined);
+      return true;
+    } catch (err) {
+      if ((err as { status?: number }).status === 409) return false; // someone else rotated
+      throw err;
+    }
+  }
+
+  // Acquires the conversation key: unwrap my bag, or bootstrap (seed a key
+  // for a fresh conversation, import a legacy plaintext one).
+  async function acquireKey(cid: string): Promise<CryptoKey | null> {
+    const cached = ckCache.get(cid);
+    if (cached != null) return cached;
+    if (identity == null) return null;
+    const bags = await api.listConversationKeys(cid);
+    const seen = new Map(bags.map((bag) => [bag.user_id, bag.blob] as const));
+
+    if (bags.length === 0) {
+      // No bags yet: either a brand-new conversation (seed) or a legacy
+      // plaintext one (import), depending on whether messages exist.
+      const legacy = await api.listLegacyMessages(cid).catch(() => [] as ChatMessage[]);
+      if (legacy.length > 0) {
+        return importLegacy(cid, legacy);
+      }
+      const ck = await makeConversationKey();
+      if (await rotateBags(cid, ck, [])) {
+        ckCache.set(cid, ck);
+        bagState = seen;
+        return ck;
+      }
+      return recheckAfterConflict(cid);
+    }
+
+    const mine = myBagOf(bags);
+    if (mine == null) {
+      // Another member's identity was registered after the last rotation;
+      // whoever holds the key will re-wrap on their next poll.
+      bagState = seen;
+      return null;
+    }
+    // A changed blob for my row means someone rotated: drop stale plaintext.
+    if (bagState.get(me) != null && bagState.get(me) !== mine.blob) {
+      texts = new Map();
+    }
+    const ck = await unwrapBag(cid, mine);
+    if (ck == null) {
+      bagState = seen;
+      return null;
+    }
+    ckCache.set(cid, ck);
+    bagState = seen;
+
+    // Top up wraps for member identities that appeared since (mine included).
+    const memberKeys = await api.listMemberKeys(cid);
+    const missing = memberKeys.filter((key) => !seen.has(key.user_id));
+    if (missing.length > 0) {
+      await rotateBags(cid, ck, [...seen.keys()]);
+    }
+    return ck;
+  }
+
+  async function recheckAfterConflict(cid: string): Promise<CryptoKey | null> {
+    ckCache.delete(cid);
+    const bags = await api.listConversationKeys(cid);
+    const mine = myBagOf(bags);
+    if (mine == null) return null;
+    return unwrapBag(cid, mine);
+  }
+
+  // Legacy import: seal every plaintext row under a fresh key, one-shot.
+  async function importLegacy(cid: string, legacy: ChatMessage[]): Promise<CryptoKey | null> {
+    if (identity == null) return null;
+    const ck = await makeConversationKey();
+    const memberKeys = await api.listMemberKeys(cid);
+    const bags = [];
+    for (const member of memberKeys) {
+      const sealed = await wrapConversationKey(ck, member.public_key, identity.privateKey, cid);
+      bags.push({ user_id: member.user_id, blob: sealed.blob, iv: sealed.iv });
+    }
+    const sealedMessages = [];
+    for (const message of legacy) {
+      const sealed = await sealMessage(ck, cid, message.body);
+      sealedMessages.push({ id: message.id, body: sealed.blob, iv: sealed.iv });
+    }
+    try {
+      await api.reseedConversation(cid, sealedMessages, bags);
+    } catch (err) {
+      if ((err as { status?: number }).status === 409) {
+        // Another member imported first: adopt their key.
+        return recheckAfterConflict(cid);
+      }
+      throw err;
+    }
+    ckCache.set(cid, ck);
+    toast('Conversation history encrypted', 'success');
+    return ck;
+  }
+
+  // ---- view ----------------------------------------------------------------------
 
   const input = h('input', {
     type: 'text', placeholder: 'Type a message…',
   }) as HTMLInputElement;
   const send = (): void => {
     const text = input.value.trim();
-    if (!text || !active) return;
+    if (!text || !active || text.length > 8192) return;
+    const ck = ckCache.get(active);
+    if (ck == null) return;
     input.value = '';
     void (async () => {
       try {
-        await api.sendMessage(active, text);
+        const sealed = await sealMessage(ck, active, text);
+        await api.sendMessage(active, sealed.blob, sealed.iv);
         await refresh(true);
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -160,7 +330,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         isGroup && message.sender_id !== me
           ? h('span', { class: 'dm-sender' }, message.sender_email.split('@')[0])
           : null,
-        h('span', { class: 'dm-text' }, message.body),
+        h('span', { class: 'dm-text' }, texts.get(message.id) ?? '••••••'),
         h('span', { class: 'dm-time' }, timeShort(message.created_at))));
     const leave = h('button', {
       class: 'icon-btn danger',
@@ -168,7 +338,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }, icon('trash'));
     leave.addEventListener('click', async () => {
       try {
+        // Rotate the leaver out of the wraps first (a full replace by design).
+        const ck = ckCache.get(convo.id);
+        if (ck != null) {
+          await rotateBags(convo.id, ck, null);
+        }
         await api.leaveConversation(convo.id);
+        ckCache.delete(convo.id);
         toast('Left the conversation', 'success');
         active = null;
         await refresh();
@@ -176,6 +352,11 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         toast((err as Error).message, 'error');
       }
     });
+    const composer = lockedOut
+      ? h('div', { class: 'dm-input-row dm-locked p-muted' },
+          'No chat key on this device — open the chat on a device that has it, or ask a ',
+          'member to send a message so the keys rotate to this one.')
+      : h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
     return h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
@@ -189,8 +370,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         messages.length === 0
           ? h('div', { class: 'dm-empty p-muted' }, 'No messages yet — say hi 👋')
           : null),
-      h('div', { class: 'dm-input-row' },
-        emojiPicker, emojiBtn, input, sendBtn));
+      composer);
   };
 
   const render = () => {
@@ -198,9 +378,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New message');
     newBtn.addEventListener('click', async () => {
       const picked = await newConversationDialog();
-      if (!picked) return;
+      if (!picked || identity == null) return;
       try {
         const convo = await api.createConversation(picked.memberIds, picked.title);
+        const ck = await makeConversationKey();
+        await rotateBags(convo.id, ck, []);
+        ckCache.set(convo.id, ck);
         active = convo.id;
         await refresh();
       } catch (err) {
@@ -209,11 +392,18 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     });
     list.append(h('div', { class: 'dm-list-head' },
       h('h1', { class: 'page-title' }, 'Messages'), newBtn));
-    if (conversations.length === 0) {
+    if (identity == null) {
+      list.append(h('div', { class: 'empty-state' }, icon('lock'),
+        h('strong', null, 'Chat key needed'),
+        h('span', { class: 'drop-hint' },
+          'Unlock your vault once to load your chat encryption key.')));
+    }
+    if (identity != null && conversations.length === 0) {
       list.append(h('div', { class: 'empty-state' }, icon('ether'),
         h('strong', null, 'No conversations yet'),
         h('span', { class: 'drop-hint' }, 'Start a direct message or a group chat.')));
     }
+    const snippets = readSnippets();
     for (const convo of conversations) {
       const row = h('div', {
         class: `dm-item${convo.id === active ? ' active' : ''}`,
@@ -230,7 +420,8 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           h('span', { class: `dm-item-name${convo.unread > 0 ? ' bold' : ''}` },
             convoName(convo, me)),
           h('span', { class: 'p-muted dm-item-snippet' },
-            convo.last_body.slice(0, 40) || 'No messages yet')),
+            snippets[convo.id]?.slice(0, 40)
+            ?? (convo.last_at ? '🔒 Encrypted message' : 'No messages yet'))),
         convo.unread > 0
           ? h('span', { class: 'dm-unread-badge' }, String(convo.unread))
           : h('span', { class: 'p-muted dm-item-time' }, timeShort(convo.last_at)));
@@ -244,7 +435,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             h('span', { class: 'p-muted' }, ' or start a new one.'))))));
     const scroll = body.querySelector('.dm-scroll');
     if (scroll != null) scroll.scrollTop = scroll.scrollHeight;
-    if (active != null) input.focus();
+    if (active != null && !lockedOut) input.focus();
   };
 
   async function refresh(markRead = false): Promise<void> {
@@ -252,10 +443,32 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     if (active == null && conversations.length > 0) {
       active = conversations[0].id;
     }
-    if (active != null) {
-      messages = await api.listMessages(active);
-      if (markRead) {
-        await api.markConvoRead(active);
+    lockedOut = false;
+    if (active != null && identity != null) {
+      const ck = await acquireKey(active);
+      if (ck == null) {
+        lockedOut = true;
+        messages = [];
+      } else {
+        messages = await api.listMessages(active);
+        texts = new Map();
+        for (const message of messages) {
+          if (message.iv === '') {
+            texts.set(message.id, message.body); // pre-encryption row
+            continue;
+          }
+          try {
+            texts.set(message.id,
+              await openMessage(ck, active, { blob: message.body, iv: message.iv }));
+          } catch {
+            texts.set(message.id, '⚠ Cannot decrypt');
+          }
+        }
+        const last = messages[messages.length - 1];
+        if (last != null) rememberSnippet(active, texts.get(last.id) ?? '');
+        if (markRead) {
+          await api.markConvoRead(active);
+        }
       }
     }
     render();
@@ -271,6 +484,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     void refresh(true).catch(() => window.clearInterval(pollTimer));
   }, 5000);
 
+  identity = await ensureChatIdentity(me).catch(() => null);
   await refresh(true);
   clear(main);
   main.append(body);

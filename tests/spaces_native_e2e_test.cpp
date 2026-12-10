@@ -787,14 +787,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
                   .result_int() == 200);
 
-        // Messages flow both ways; the recipient sees an unread count.
+        // Messages flow both ways as opaque blobs; the recipient sees an
+        // unread count and never any plaintext in the summary.
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
-                     json::serialize(json::object{{"body", "hey there"}}))
+                     json::serialize(json::object{{"body", "aGV5IHRoZXJl"}, {"iv", "aXZ2"}}))
                     .result_int() == 201);
         const auto bob_convos =
             json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body()).as_array();
         REQUIRE(bob_convos.size() == 1);
         CHECK(bob_convos.at(0).as_object().at("unread").as_int64() == 1);
+        CHECK(bob_convos.at(0).as_object().at("last_body").as_string().empty());
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/read", bob, "{}")
                     .result_int() == 200);
         const auto after_read =
@@ -807,6 +809,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                 .as_array();
         REQUIRE(notes.size() >= 1);
         CHECK(notes.at(0).as_object().at("kind").as_string() == "message");
+        CHECK(notes.at(0).as_object().at("body").as_string().empty());
 
         // Strangers cannot read the conversation.
         CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, token).result_int() == 404);
@@ -816,7 +819,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                      json::serialize(json::object{{"email", "msg-a@example.com"}}))
                     .result_int() == 201);
         CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
-                   json::serialize(json::object{{"body", "you there?"}}))
+                   json::serialize(json::object{{"body", "eW91IHRoZXJlPw=="}, {"iv", "aXZ2"}}))
                   .result_int() == 403);
         CHECK(send(s.port, http::verb::post, "/api/v1/messages", alice,
                    json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
@@ -855,6 +858,172 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             }
         }
         CHECK(saw_space_note);
+    }
+
+    SECTION("chat e2ee: identities, key bags and legacy import") {
+        for (const auto& [email, password] :
+             std::array{std::pair{"e2ee-a@example.com", "e2ee pass 1"},
+                        std::pair{"e2ee-b@example.com", "e2ee pass 2"},
+                        std::pair{"e2ee-c@example.com", "e2ee pass 3"}}) {
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                         json::serialize(json::object{{"email", email}, {"password", password}}))
+                        .result_int() == 201);
+        }
+        const std::string alice = login_token(s.port, "e2ee-a@example.com", "e2ee pass 1");
+        const std::string bob = login_token(s.port, "e2ee-b@example.com", "e2ee pass 2");
+        const std::string carol = login_token(s.port, "e2ee-c@example.com", "e2ee pass 3");
+        REQUIRE(!alice.empty());
+        REQUIRE(!bob.empty());
+        REQUIRE(!carol.empty());
+        const auto me_id = [&](const std::string& who) {
+            return std::string{
+                json::parse(send(s.port, http::verb::get, "/api/v1/me", who).body())
+                    .as_object()
+                    .at("id")
+                    .as_string()};
+        };
+        const std::string alice_id = me_id(alice);
+        const std::string bob_id = me_id(bob);
+        const std::string carol_id = me_id(carol);
+
+        // Identity: 404 before creation, opaque round-trip, re-seal overwrites.
+        CHECK(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).result_int() == 404);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                     json::serialize(json::object{
+                         {"public_key", "cHViLWE="}, {"blob", "YmxvYjE="}, {"iv", "aXYx"}}))
+                    .result_int() == 200);
+        auto identity =
+            json::parse(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).body())
+                .as_object();
+        CHECK(identity.at("public_key").as_string() == "cHViLWE=");
+        CHECK(identity.at("blob").as_string() == "YmxvYjE=");
+        // A vault rekey re-seals the same public key under the new vault key.
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                     json::serialize(json::object{
+                         {"public_key", "cHViLWE="}, {"blob", "YmxvYjI="}, {"iv", "aXYy"}}))
+                    .result_int() == 200);
+        identity = json::parse(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).body())
+                       .as_object();
+        CHECK(identity.at("blob").as_string() == "YmxvYjI=");
+        CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                   json::serialize(
+                       json::object{{"public_key", ""}, {"blob", "Yg=="}, {"iv", "dg=="}}))
+                  .result_int() == 400);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                     json::serialize(json::object{
+                         {"public_key", "cHViLWI="}, {"blob", "YmxvYg=="}, {"iv", "aXZ2"}}))
+                    .result_int() == 200);
+
+        // Conversation: members see each other's public keys; strangers nothing.
+        const std::string cid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                             json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        const auto member_keys =
+            json::parse(send(s.port, http::verb::get,
+                             "/api/v1/conversations/" + cid + "/member-keys", alice)
+                            .body())
+                .as_array();
+        REQUIRE(member_keys.size() == 2);
+        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/member-keys", carol)
+                  .result_int() == 404);
+        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", carol)
+                  .result_int() == 404);
+
+        // Key bags: whole-set replace with a compare-and-swap guard.
+        const auto bags =
+            json::array{json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
+                        json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}};
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
+                     json::serialize(json::object{{"bags", bags}, {"expected", json::array{}}}))
+                    .result_int() == 200);
+        CHECK(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", bob,
+                   json::serialize(json::object{
+                       {"bags", json::array{json::object{
+                                    {"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}}}}))
+                  .result_int() == 400); // non-member target
+        CHECK(
+            send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
+                 json::serialize(json::object{{"bags", bags}, {"expected", json::array{alice_id}}}))
+                .result_int() == 409); // stale member set loses the race
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
+                     json::serialize(
+                         json::object{{"bags", bags}, {"expected", json::array{alice_id, bob_id}}}))
+                    .result_int() == 200);
+        const auto bob_bags =
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
+                .as_array();
+        REQUIRE(bob_bags.size() == 2);
+        CHECK(bob_bags.at(0).as_object().at("wrapped_by").as_string() == alice_id);
+
+        // Messages are opaque blobs end to end; iv is mandatory.
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(json::object{{"body", "no iv"}}))
+                  .result_int() == 400);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                     json::serialize(json::object{{"body", "c3VwZXIgc2VjcmV0"}, {"iv", "aXY5"}}))
+                    .result_int() == 201);
+        const auto rows =
+            json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + cid, bob).body())
+                .as_array();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows.at(0).as_object().at("body").as_string() == "c3VwZXIgc2VjcmV0");
+        CHECK(rows.at(0).as_object().at("iv").as_string() == "aXY5");
+
+        // Legacy import: a plaintext row from before encryption is exposed
+        // once, re-encrypted, and never exposed again.
+        const std::string old_cid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/messages", bob,
+                             json::serialize(json::object{{"member_ids", json::array{carol_id}}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        ether::test::run(pool.exec(
+            "INSERT INTO messages (conversation_id, sender_id, body) VALUES ('" + old_cid +
+            "'::uuid, (SELECT id FROM users WHERE email = 'e2ee-b@example.com'), "
+            "'old plaintext')"));
+        const auto legacy = json::parse(send(s.port, http::verb::get,
+                                             "/api/v1/conversations/" + old_cid + "/legacy", bob)
+                                            .body())
+                                .as_array();
+        REQUIRE(legacy.size() == 1);
+        CHECK(legacy.at(0).as_object().at("body").as_string() == "old plaintext");
+        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + old_cid + "/legacy", alice)
+                  .result_int() == 404);
+        REQUIRE(
+            send(
+                s.port, http::verb::post, "/api/v1/conversations/" + old_cid + "/reseed", bob,
+                json::serialize(json::object{
+                    {"messages", json::array{json::object{{"id", legacy.at(0).as_object().at("id")},
+                                                          {"body", "b2xkIHBsYWludGV4dA=="},
+                                                          {"iv", "b2xk"}}}},
+                    {"bags",
+                     json::array{
+                         json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}},
+                         json::object{{"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}}}}))
+                .result_int() == 200);
+        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + old_cid + "/legacy", bob)
+                  .result_int() == 409);
+        CHECK(send(s.port, http::verb::post, "/api/v1/conversations/" + old_cid + "/reseed", bob,
+                   json::serialize(json::object{
+                       {"messages",
+                        json::array{json::object{{"id", legacy.at(0).as_object().at("id")},
+                                                 {"body", "YWdhaW4="},
+                                                 {"iv", "YWdhaW4="}}}},
+                       {"bags", json::array{json::object{
+                                    {"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}}}}))
+                  .result_int() == 409);
+        const auto old_rows =
+            json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + old_cid, carol).body())
+                .as_array();
+        REQUIRE(old_rows.size() == 1);
+        CHECK(old_rows.at(0).as_object().at("body").as_string() == "b2xkIHBsYWludGV4dA==");
+        CHECK(old_rows.at(0).as_object().at("iv").as_string() == "b2xk");
     }
 
     SECTION("password vault: zero-knowledge storage and master rules") {

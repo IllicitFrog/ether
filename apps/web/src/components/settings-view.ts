@@ -2,9 +2,11 @@
 // (soft delete with a recoverable grace window, restore).
 
 import { api, type BlockEntry, type SpaceInfo } from '../api';
+import { fingerprint, loadLocalIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit } from '../state';
+import { ensureChatIdentity, syncChatIdentityToVault } from './chat-identity';
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
@@ -211,6 +213,86 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     return card;
   };
 
+  const renderChatIdentity = () => {
+    const card = h('div', { class: 'card settings-card' },
+      h('div', { class: 'admin-table-head' }, h('h2', null, 'Chat identity'),
+        h('span', { class: 'drop-hint' }, 'Key for end-to-end encrypted messages')));
+    const bodyBox = h('div', { class: 'settings-card-body' });
+    bodyBox.append(h('p', { class: 'p-muted' }, 'Loading…'));
+    card.append(bodyBox);
+    void (async () => {
+      const [local, row, vault] = await Promise.all([
+        loadLocalIdentity(me.id).catch(() => null),
+        api.getChatIdentity(),
+        api.getVault(),
+      ]);
+      if (local == null && row == null) {
+        const create = h('button', { class: 'btn primary' }, 'Create chat key');
+        create.addEventListener('click', async () => {
+          try {
+            const identity = await ensureChatIdentity(me.id);
+            if (identity == null) return;
+            toast('Chat key created', 'success');
+            await render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+          h('span', { class: 'settings-row-name' },
+            h('span', null, 'No chat key yet'),
+            h('span', { class: 'p-muted' }, 'Needed to read and send encrypted messages')),
+          h('span', { class: 'admin-actions' }, create)));
+        return;
+      }
+      let status: string;
+      let action: HTMLElement | null = null;
+      if (local == null) {
+        status = 'Stored in your vault — load it to use chat here';
+        const load = h('button', { class: 'btn primary' }, 'Load on this device');
+        load.addEventListener('click', async () => {
+          try {
+            const identity = await ensureChatIdentity(me.id);
+            if (identity == null) return;
+            toast('Chat key loaded', 'success');
+            await render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        action = load;
+      } else if (row != null && row.blob !== '') {
+        status = 'Synced via your vault';
+      } else if (vault != null) {
+        status = 'This device only';
+        const sync = h('button', { class: 'btn soft' }, 'Sync to vault');
+        sync.addEventListener('click', async () => {
+          try {
+            const ok = await syncChatIdentityToVault(local);
+            toast(ok ? 'Chat key synced to your vault' : 'Could not sync the chat key',
+              ok ? 'success' : 'error');
+            if (ok) await render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        action = sync;
+      } else {
+        status = 'This device only — create a vault to sync it across devices';
+      }
+      const fp = await fingerprint(local?.publicKeySpki ?? row?.public_key ?? '');
+      bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' }, icon('key'),
+          h('code', { class: 'p-muted' }, fp),
+          h('span', { class: 'p-muted' }, status)),
+        h('span', { class: 'admin-actions' }, action)));
+    })().catch(() => {
+      bodyBox.replaceChildren(
+        h('p', { class: 'p-muted' }, 'Could not load the chat identity.'));
+    });
+    return card;
+  };
+
   async function render(): Promise<void> {
     const [spaces, deleted, blocks] = await Promise.all([
       api.listSpaces(), api.deletedSpaces(), api.listBlocks(),
@@ -218,6 +300,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     body.replaceChildren(
       h('h1', { class: 'page-title' }, 'Settings'),
       renderPassword(),
+      renderChatIdentity(),
       renderBlocks(blocks),
       renderSpaces(spaces),
       renderDeleted(deleted),

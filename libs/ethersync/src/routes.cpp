@@ -1456,6 +1456,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                   {"sender_id", message.sender_id},
                                                   {"sender_email", message.sender_email},
                                                   {"body", message.body},
+                                                  {"iv", message.iv},
                                                   {"created_at", message.created_at}});
                    }
                    co_return http::make_json(http::status::ok, out);
@@ -1466,12 +1467,14 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    const auto message = co_await send_message(pool, actor, p.at("cid"),
-                                                              http::require_string(body, "body"));
+                                                              http::require_string(body, "body"),
+                                                              http::require_string(body, "iv"));
                    co_return http::make_json(http::status::created,
                                              json::object{{"id", message.id},
                                                           {"sender_id", message.sender_id},
                                                           {"sender_email", message.sender_email},
                                                           {"body", message.body},
+                                                          {"iv", message.iv},
                                                           {"created_at", message.created_at}});
                });
 
@@ -1499,6 +1502,171 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                                                     http::require_string(body, "user_id"));
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
+
+    // ---- chat end-to-end encryption (blobs only, like the vault) -----------------
+
+    routes.add(http::verb::get, "/api/v1/chat/identity",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto identity = co_await get_chat_identity(pool, actor);
+                   if (!identity.has_value()) {
+                       co_return http::make_problem(http::status::not_found, "No chat identity");
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"public_key", identity->public_key},
+                                                          {"blob", identity->blob},
+                                                          {"iv", identity->iv}});
+               });
+
+    routes.add(http::verb::put, "/api/v1/chat/identity",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto public_key = http::require_string(body, "public_key");
+                   if (public_key.empty() || public_key.size() > 4096) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid key");
+                   }
+                   std::string blob, iv;
+                   if (const auto* value = body.if_contains("blob");
+                       value != nullptr && value->is_string()) {
+                       blob = std::string{value->get_string()};
+                   }
+                   if (const auto* value = body.if_contains("iv");
+                       value != nullptr && value->is_string()) {
+                       iv = std::string{value->get_string()};
+                   }
+                   co_await put_chat_identity(pool, actor, public_key, blob, iv);
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/conversations/{cid}/member-keys",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& key :
+                        co_await list_conversation_member_keys(pool, actor, p.at("cid"))) {
+                       out.push_back(json::object{{"user_id", key.user_id},
+                                                  {"email", key.email},
+                                                  {"public_key", key.public_key}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::get, "/api/v1/conversations/{cid}/keys",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& bag :
+                        co_await list_conversation_keys(pool, actor, p.at("cid"))) {
+                       out.push_back(json::object{{"user_id", bag.user_id},
+                                                  {"wrapped_by", bag.wrapped_by},
+                                                  {"blob", bag.blob},
+                                                  {"iv", bag.iv}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    // Replaces the whole bag set (create, rotation on membership change, import).
+    // `expected` is the member set the rotator saw; a mismatch is a 409 so
+    // concurrent rotators cannot clobber each other's differently keyed wraps.
+    routes.add(http::verb::put, "/api/v1/conversations/{cid}/keys",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto* bags = body.if_contains("bags");
+                   if (bags == nullptr || !bags->is_array() || bags->as_array().size() > 64) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "bags must be an array (max 64)");
+                   }
+                   std::optional<std::vector<std::string>> expected;
+                   if (const auto* value = body.if_contains("expected");
+                       value != nullptr && value->is_array()) {
+                       expected = std::vector<std::string>{};
+                       for (const auto& id : value->as_array()) {
+                           if (id.is_string()) {
+                               expected->push_back(std::string{id.as_string()});
+                           }
+                       }
+                   }
+                   std::vector<std::pair<std::string, key_bag>> parsed;
+                   for (const auto& value : bags->as_array()) {
+                       if (!value.is_object()) {
+                           co_return http::make_problem(http::status::bad_request, "Invalid bag");
+                       }
+                       const auto& obj = value.as_object();
+                       const auto* user_id = obj.if_contains("user_id");
+                       const auto* blob = obj.if_contains("blob");
+                       const auto* iv = obj.if_contains("iv");
+                       if (user_id == nullptr || !user_id->is_string() || blob == nullptr ||
+                           !blob->is_string() || iv == nullptr || !iv->is_string()) {
+                           co_return http::make_problem(http::status::bad_request, "Invalid bag");
+                       }
+                       parsed.emplace_back(std::string{user_id->as_string()},
+                                           key_bag{.user_id = std::string{user_id->as_string()},
+                                                   .wrapped_by = actor.id,
+                                                   .blob = std::string{blob->as_string()},
+                                                   .iv = std::string{iv->as_string()}});
+                   }
+                   co_await put_conversation_keys(pool, actor, p.at("cid"), parsed, expected);
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // Legacy import: plaintext rows, only for a not-yet-encrypted conversation.
+    routes.add(http::verb::get, "/api/v1/conversations/{cid}/legacy",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   json::array out;
+                   for (const auto& message :
+                        co_await list_conversation_legacy(pool, actor, p.at("cid"))) {
+                       out.push_back(json::object{{"id", message.id},
+                                                  {"sender_id", message.sender_id},
+                                                  {"sender_email", message.sender_email},
+                                                  {"body", message.body},
+                                                  {"created_at", message.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/conversations/{cid}/reseed",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto* messages = body.if_contains("messages");
+            const auto* bags = body.if_contains("bags");
+            if (messages == nullptr || !messages->is_array() || messages->as_array().size() > 500 ||
+                bags == nullptr || !bags->is_array() || bags->as_array().empty()) {
+                co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                             "messages (max 500) and bags are required");
+            }
+            std::vector<message_row> parsed_messages;
+            for (const auto& value : messages->as_array()) {
+                if (!value.is_object()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid message");
+                }
+                const auto& obj = value.as_object();
+                parsed_messages.push_back(
+                    message_row{.id = std::string{obj.at("id").as_string()},
+                                .sender_id = {},
+                                .sender_email = {},
+                                .body = std::string{obj.at("body").as_string()},
+                                .iv = std::string{obj.at("iv").as_string()},
+                                .created_at = {}});
+            }
+            std::vector<key_bag> parsed_bags;
+            for (const auto& value : bags->as_array()) {
+                if (!value.is_object()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid bag");
+                }
+                const auto& obj = value.as_object();
+                parsed_bags.push_back(key_bag{.user_id = std::string{obj.at("user_id").as_string()},
+                                              .wrapped_by = actor.id,
+                                              .blob = std::string{obj.at("blob").as_string()},
+                                              .iv = std::string{obj.at("iv").as_string()}});
+            }
+            co_await reseed_conversation(pool, actor, p.at("cid"), parsed_messages, parsed_bags);
+            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+        });
 
     // ---- notifications ----------------------------------------------------------
 

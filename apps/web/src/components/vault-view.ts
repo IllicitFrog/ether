@@ -3,8 +3,11 @@
 // on lock, on 5 minutes of inactivity, or when the view is left.
 
 import { api, VaultMeta } from '../api';
+import { loadLocalIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { state } from '../state';
+import { resealIdentityAfterRekey } from './chat-identity';
 import { confirmDialog } from './dialog';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
@@ -460,6 +463,14 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             });
             key = newKey;
             items = loaded;
+            // The chat identity is sealed under the vault key: follow the
+            // rekey so other devices can still load it. Best-effort — a
+            // missing identity must not block vault recovery.
+            const chatIdentity =
+              await loadLocalIdentity(state.user?.id ?? '').catch(() => null);
+            if (chatIdentity != null) {
+              await resealIdentityAfterRekey(chatIdentity, newKey).catch(() => undefined);
+            }
             render();
             armAutoLock();
             await recoveryDialog(newCode);
@@ -617,6 +628,14 @@ export async function vaultView(main: HTMLElement): Promise<void> {
           recovery_salt: recoverySalt, recovery_blob: JSON.stringify(wrapped),
         });
         key = newKey;
+        // The chat identity is sealed under the vault key: follow the
+        // rekey so other devices can still load it. Best-effort — a
+        // missing identity must not block the password change.
+        const chatIdentity =
+          await loadLocalIdentity(state.user?.id ?? '').catch(() => null);
+        if (chatIdentity != null) {
+          await resealIdentityAfterRekey(chatIdentity, newKey).catch(() => undefined);
+        }
         toast('Vault password changed', 'success');
         await recoveryDialog(code);
       })();

@@ -415,8 +415,30 @@ struct message_row {
     std::string id;
     std::string sender_id;
     std::string sender_email;
-    std::string body;
+    std::string body; // opaque ciphertext once encrypted; iv=="" marks legacy
+    std::string iv;
     std::string created_at;
+};
+
+// End-to-end-encrypted chat: one ECDH identity per user, conversation keys
+// wrapped per member, everything server-side is opaque blobs.
+struct chat_identity {
+    std::string public_key; // base64 SPKI
+    std::string blob;       // private key sealed under the vault key ('' if none)
+    std::string iv;
+};
+
+struct member_key {
+    std::string user_id;
+    std::string email;
+    std::string public_key;
+};
+
+struct key_bag {
+    std::string user_id;    // wrapped for
+    std::string wrapped_by; // sealed by
+    std::string blob;
+    std::string iv;
 };
 
 struct block_entry {
@@ -445,13 +467,40 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid);
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
-                                         std::string_view cid, std::string_view body);
+                                         std::string_view cid, std::string_view blob,
+                                         std::string_view iv);
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
                                             std::string_view cid);
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
                                         std::string_view cid);
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
                                              std::string_view cid, std::string_view user_id);
+
+net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
+                                                               const auth::user& actor);
+net::awaitable<void> put_chat_identity(db::pool& pool, const auth::user& actor,
+                                       std::string_view public_key, std::string_view blob,
+                                       std::string_view iv);
+net::awaitable<std::vector<member_key>>
+list_conversation_member_keys(db::pool& pool, const auth::user& actor, std::string_view cid);
+net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, const auth::user& actor,
+                                                            std::string_view cid);
+// Replaces the conversation's key bag set; wrapped_by is always the actor.
+// `expected` (when set) must match the current member set of the bags or the
+// write is rejected, so two simultaneous rotators cannot silently clobber
+// each other's (differently keyed) wraps.
+net::awaitable<void> put_conversation_keys(db::pool& pool, const auth::user& actor,
+                                           std::string_view cid,
+                                           const std::vector<std::pair<std::string, key_bag>>& bags,
+                                           const std::optional<std::vector<std::string>>& expected);
+// Legacy import: plaintext bodies (only while the conversation has no key
+// rows) and the one-shot reseed that flips it to encrypted.
+net::awaitable<std::vector<message_row>>
+list_conversation_legacy(db::pool& pool, const auth::user& actor, std::string_view cid);
+net::awaitable<void> reseed_conversation(db::pool& pool, const auth::user& actor,
+                                         std::string_view cid,
+                                         const std::vector<message_row>& messages,
+                                         const std::vector<key_bag>& bags);
 
 net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor);
 net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
