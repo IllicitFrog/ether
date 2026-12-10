@@ -390,7 +390,9 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                                     {"ReadOnly", !can_write},
                                     {"SupportsUpdate", true},
                                     {"SupportsLocks", true},
-                                    {"UserCanNotWriteRelative", false}});
+                                    // No PutRelativeFile yet: advertising Save As
+                                    // makes editors offer it and then fail.
+                                    {"UserCanNotWriteRelative", true}});
                });
 
     routes.add(

@@ -7,6 +7,7 @@ import { api, ApiError, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { fmtBytes, fmtWhen } from '../format';
 import { icon } from '../icons';
+import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
 const OFFICE_EXT = /\.(odt|ods|odp|doc|docx|xls|xlsx|ppt|pptx|csv|rtf|txt)$/i;
@@ -79,8 +80,18 @@ function newDocumentDialog(spaceId: string): void {
   backdrop.addEventListener('click', (event) => {
     if (event.target === backdrop) done();
   });
+  const nameInput = h('input', {
+    type: 'text',
+    placeholder: 'Untitled document',
+    maxlength: '80',
+  }) as HTMLInputElement;
+  const pickedName = (base: string): string => {
+    const typed = nameInput.value.trim().replace(/[\\/]/g, '');
+    return typed || base;
+  };
   backdrop.append(h('div', { class: 'modal' },
     h('div', { class: 'modal-head' }, h('h2', null, 'New document')),
+    h('div', { class: 'field' }, h('label', null, 'Name'), nameInput),
     h('div', { class: 'office-new-grid' },
       ...kinds.map((kind) => {
         const tile = h('button', { class: 'office-tile office-new-tile', type: 'button' },
@@ -89,13 +100,14 @@ function newDocumentDialog(spaceId: string): void {
           h('span', { class: 'office-tile-meta' }, `.${kind.ext}`));
         tile.addEventListener('click', () => {
           done();
-          void newFromTemplate(spaceId, kind.base, kind.ext);
+          void newFromTemplate(spaceId, pickedName(kind.base), kind.ext);
         });
         return tile;
       })),
     h('div', { class: 'row-between' },
       h('button', { class: 'btn ghost', type: 'button', onClick: done }, 'Cancel'))));
   document.body.append(backdrop);
+  nameInput.focus();
 }
 
 export async function officeView(main: HTMLElement, spaceId: string): Promise<void> {
@@ -112,7 +124,7 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
     type: 'file',
     multiple: 'true',
     accept: '.odt,.ods,.odp,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.rtf,.txt',
-    style: 'display:none',
+    class: 'hidden',
   }) as HTMLInputElement;
   uploadInput.addEventListener('change', async () => {
     const files = [...uploadInput.files ?? []];
@@ -134,13 +146,42 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
   const render = (): void => {
     const grid = h('div', { class: 'office-grid' });
     for (const doc of documents) {
-      const tile = h('button', { class: 'office-tile', title: doc.name },
+      // div, not button: the tile carries a nested delete control.
+      const tile = h('div', {
+        class: 'office-tile',
+        role: 'button',
+        tabindex: '0',
+        title: doc.name,
+      },
         h('span', { class: 'office-tile-icon' }, documentIcon(doc.name)),
         h('span', { class: 'office-tile-name' }, doc.name),
         h('span', { class: 'office-tile-meta' }, `${extension(doc.name)} · ${fmtBytes(doc.size)}`),
-        h('span', { class: 'office-tile-meta' }, fmtWhen(doc.created_at)));
+        h('span', { class: 'office-tile-meta' }, fmtWhen(doc.created_at)),
+        h('button', {
+          class: 'icon-btn danger office-tile-del',
+          title: 'Move to trash',
+          onClick: async (event: Event) => {
+            event.stopPropagation();
+            const ok = await confirmDialog('Delete document',
+              `“${doc.name}” moves to the trash and can be restored from there.`, 'Delete');
+            if (!ok) return;
+            try {
+              await api.trash(doc.id);
+              toast(`“${doc.name}” moved to trash`);
+              await refresh();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        }, icon('trash')));
       tile.addEventListener('click', () => {
         location.hash = `#/s/${spaceId}/n/${doc.id}`;
+      });
+      tile.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          location.hash = `#/s/${spaceId}/n/${doc.id}`;
+        }
       });
       grid.append(tile);
     }
@@ -226,6 +267,17 @@ export async function officeDocView(main: HTMLElement, spaceId: string, nodeId: 
       allowfullscreen: 'true',
       title: node.name,
     }) as HTMLIFrameElement;
+    const expand = h('button', {
+      class: 'btn soft',
+      title: 'Toggle fullscreen editor',
+      onClick: () => {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen();
+        } else {
+          void frame.requestFullscreen();
+        }
+      },
+    }, icon('maximize'), 'Fullscreen');
     const form = h('form', {
       method: 'post',
       action: `${info.url}?wopisrc=${encodeURIComponent(wopiSrc)}`,
@@ -243,7 +295,7 @@ export async function officeDocView(main: HTMLElement, spaceId: string, nodeId: 
     body.replaceChildren(
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('office'), ` ${node.name}`),
-        h('span', { class: 'spacer' }), back),
+        h('span', { class: 'spacer' }), expand, back),
       form, frame);
     // The form and its target iframe must be in the document before submit —
     // a detached form.submit() is a silent no-op and the editor never loads.

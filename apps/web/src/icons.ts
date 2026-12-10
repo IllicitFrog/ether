@@ -14,6 +14,7 @@ const ICONS = {
   link: `<svg viewBox="0 0 24 24" ${stroke}><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>`,
   copy: `<svg viewBox="0 0 24 24" ${stroke}><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
   close: `<svg viewBox="0 0 24 24" ${stroke}><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`,
+  maximize: `<svg viewBox="0 0 24 24" ${stroke}><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>`,
   chevron: `<svg viewBox="0 0 24 24" ${stroke}><path d="m9 18 6-6-6-6"/></svg>`,
   chevronLeft: `<svg viewBox="0 0 24 24" ${stroke}><path d="m15 18-6-6 6-6"/></svg>`,
   chevronUp: `<svg viewBox="0 0 24 24" ${stroke}><path d="m18 15-6-6-6 6"/></svg>`,

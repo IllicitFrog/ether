@@ -3584,10 +3584,18 @@ button {
   background: var(--c-surface, #fff);
   cursor: pointer;
   text-align: left;
+  position: relative;
 }
 
 .office-tile:hover {
   border-color: var(--c-orange, #ff8340);
+}
+
+/* Trash control tucked into the tile's top-right corner. */
+.office-tile-del {
+  position: absolute;
+  top: 8px;
+  right: 8px;
 }
 
 .office-tile-icon .icon {
@@ -3619,11 +3627,20 @@ button {
 
 .office-editor {
   width: 100%;
-  min-height: 70vh;
-  height: calc(100vh - 190px);
+  min-height: 60vh;
+  height: calc(100vh - 150px);
   border: 1px solid var(--c-line, #f0e2d6);
   border-radius: 12px;
   background: var(--c-surface, #fff);
+}
+
+/* Fullscreen toggle: the editor iframe itself goes full-viewport. */
+.office-editor:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
 }
 
 .office-new-grid {
