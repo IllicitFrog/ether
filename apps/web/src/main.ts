@@ -202,7 +202,10 @@ async function render(): Promise<void> {
 
   watchSpace(nav.spaceId);
   const main = appShell(appRoot, nav, spaces, state.user, shared);
-  const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind ?? 'files';
+  // Shared spaces are not in the owned list; their kind comes from the grant.
+  const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind
+    ?? shared.find((e) => e.space_id === nav.spaceId)?.space_kind
+    ?? 'files';
   if (nav.view === 'search') {
     await searchView(main, nav.spaceId, route.query ?? '');
   } else if (route.recipeNew && spaceKind === 'recipe') {

@@ -7,10 +7,18 @@ import { api, ApiError, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { fmtBytes, fmtWhen } from '../format';
 import { icon } from '../icons';
+import { state } from '../state';
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
-const OFFICE_EXT = /\.(odt|ods|odp|doc|docx|xls|xlsx|ppt|pptx|csv|rtf|txt)$/i;
+// One list drives the grid filter, the picker's accept filter and the
+// upload-side check (accept alone is only advisory).
+const OFFICE_EXTS = [
+  'odt', 'ods', 'odp', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  'csv', 'rtf', 'txt', 'pdf', 'djvu', 'oxps', 'xps',
+] as const;
+const OFFICE_EXT = new RegExp(`\\.(${OFFICE_EXTS.join('|')})$`, 'i');
+const OFFICE_ACCEPT = OFFICE_EXTS.map((ext) => `.${ext}`).join(',');
 const isDocument = (n: NodeInfo) => !n.is_dir && OFFICE_EXT.test(n.name);
 
 const extension = (name: string): string => {
@@ -114,6 +122,10 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
   const body = h('div', { class: 'office' });
   let documents: NodeInfo[] = [];
   let editingEnabled = true;
+  // Same rule the file browser grooms its UI by; the server enforces anyway.
+  const writable = state.ownedSpaceIds.has(spaceId)
+    || state.shared.some((e) => e.space_id === spaceId && e.node_id === null
+      && e.role === 'editor');
 
   const refresh = async (): Promise<void> => {
     documents = await collectDocuments(spaceId);
@@ -123,13 +135,17 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
   const uploadInput = h('input', {
     type: 'file',
     multiple: 'true',
-    accept: '.odt,.ods,.odp,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.rtf,.txt',
+    accept: OFFICE_ACCEPT,
     class: 'hidden',
   }) as HTMLInputElement;
   uploadInput.addEventListener('change', async () => {
     const files = [...uploadInput.files ?? []];
     uploadInput.value = '';
     for (const file of files) {
+      if (!OFFICE_EXT.test(file.name)) {
+        toast(`${file.name}: not a document type`, 'error');
+        continue;
+      }
       try {
         await api.uploadFile(spaceId, null, file);
       } catch (err) {
@@ -157,7 +173,7 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
         h('span', { class: 'office-tile-name' }, doc.name),
         h('span', { class: 'office-tile-meta' }, `${extension(doc.name)} · ${fmtBytes(doc.size)}`),
         h('span', { class: 'office-tile-meta' }, fmtWhen(doc.created_at)),
-        h('button', {
+        writable ? h('button', {
           class: 'icon-btn danger office-tile-del',
           title: 'Move to trash',
           onClick: async (event: Event) => {
@@ -173,7 +189,7 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
               toast((err as Error).message, 'error');
             }
           },
-        }, icon('trash')));
+        }, icon('trash')) : null);
       tile.addEventListener('click', () => {
         location.hash = `#/s/${spaceId}/n/${doc.id}`;
       });
@@ -199,7 +215,9 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('office'), ' Documents'),
         h('span', { class: 'spacer' }),
-        uploadBtn, newBtn, uploadInput),
+        writable ? uploadBtn : null,
+        writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
+        uploadInput),
       ...note,
       grid);
   };

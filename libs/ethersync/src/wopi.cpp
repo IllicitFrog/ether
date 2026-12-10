@@ -126,6 +126,11 @@ std::string_view office_mime(std::string_view name) {
         {".csv", "text/csv"},
         {".rtf", "application/rtf"},
         {".txt", "text/plain"},
+        // Editor handles these too (DS 10: pdf editing, the rest view-only).
+        {".pdf", "application/pdf"},
+        {".djvu", "image/vnd.djvu"},
+        {".oxps", "application/oxps"},
+        {".xps", "application/vnd.ms-xpsdocument"},
     };
     for (const auto& [ext, type] : kTypes) {
         if (name.size() >= ext.size() && name.substr(name.size() - ext.size()) == ext) {
