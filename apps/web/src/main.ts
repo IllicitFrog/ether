@@ -224,7 +224,7 @@ async function render(): Promise<void> {
     await recipeView(main, nav.spaceId);
   } else if (spaceKind === 'office') {
     if (route.node == null) {
-      await officeView(main, nav.spaceId);
+      await officeView(main, nav.spaceId, null);
     } else {
       await officeDocView(main, nav.spaceId, route.node);
     }

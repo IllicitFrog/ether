@@ -1,14 +1,16 @@
 // Native office view: a document suite over the node tree. Documents are
 // ordinary files (so tray folder-sync just works); the browser view is a
-// flat grid, and opening a document embeds the configured WOPI editor
-// (OnlyOffice/Collabora) with a short-lived per-file token.
+// folder-browsing grid, and opening a document embeds the configured WOPI
+// editor (OnlyOffice/Collabora) with a short-lived per-file token.
 
 import { api, ApiError, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { fmtBytes, fmtWhen } from '../format';
 import { icon } from '../icons';
 import { state } from '../state';
-import { confirmDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
+import { canWriteIn } from './browser-view';
+import { go } from './app-shell';
 import { toast } from './toast';
 
 // One list drives the grid filter, the picker's accept filter and the
@@ -26,24 +28,6 @@ const extension = (name: string): string => {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 };
 
-// Documents live anywhere in the tree (synced folders included) — walk it.
-async function collectDocuments(spaceId: string): Promise<NodeInfo[]> {
-  const out: NodeInfo[] = [];
-  const walk = async (parent: string | null): Promise<void> => {
-    const children = await api.listChildren(spaceId, parent);
-    for (const child of children) {
-      if (child.is_dir) {
-        await walk(child.id);
-      } else if (isDocument(child)) {
-        out.push(child);
-      }
-    }
-  };
-  await walk(null);
-  out.sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
-  return out;
-}
-
 function documentIcon(name: string): ReturnType<typeof icon> {
   const ext = extension(name);
   if (ext === 'xlsx' || ext === 'xls' || ext === 'ods' || ext === 'csv') return icon('listOl');
@@ -51,7 +35,12 @@ function documentIcon(name: string): ReturnType<typeof icon> {
   return icon('office');
 }
 
-const newFromTemplate = async (spaceId: string, base: string, ext: string): Promise<void> => {
+const newFromTemplate = async (
+  spaceId: string,
+  dirId: string | null,
+  base: string,
+  ext: string,
+): Promise<void> => {
   try {
     const template = await fetch(`/templates/blank.${ext}`);
     if (!template.ok) throw new Error('Template missing');
@@ -60,7 +49,7 @@ const newFromTemplate = async (spaceId: string, base: string, ext: string): Prom
       const name = attempt === 0 ? `${base}.${ext}` : `${base} ${attempt + 1}.${ext}`;
       try {
         const file = new File([blob], name, { type: blob.type });
-        const node = await api.uploadFile(spaceId, null, file);
+        const node = await api.uploadFile(spaceId, dirId, file);
         location.hash = `#/s/${spaceId}/n/${node.id}`;
         return;
       } catch (err) {
@@ -74,14 +63,17 @@ const newFromTemplate = async (spaceId: string, base: string, ext: string): Prom
   }
 };
 
-// Minimal picker over the template set; the blank files land in the space
-// root and open straight into the editor.
-function newDocumentDialog(spaceId: string): void {
+// Minimal picker over the template set; the blank files land in the current
+// folder and open straight into the editor.
+function newDocumentDialog(spaceId: string, dirId: string | null): void {
   const kinds = [
     { label: 'Document', ext: 'docx', base: 'Untitled document', glyph: 'office' },
     { label: 'Spreadsheet', ext: 'xlsx', base: 'Untitled spreadsheet', glyph: 'listOl' },
     { label: 'Presentation', ext: 'pptx', base: 'Untitled presentation', glyph: 'photo' },
     { label: 'Text', ext: 'odt', base: 'Untitled text', glyph: 'file' },
+    // Forms live here too: the PDF editor's Forms tab builds fillable PDFs
+    // (DS 10 dropped the separate docxf/oform formats).
+    { label: 'PDF', ext: 'pdf', base: 'Untitled pdf', glyph: 'file' },
   ] as const;
   const done = (): void => backdrop.remove();
   const backdrop = h('div', { class: 'modal-backdrop' });
@@ -108,7 +100,7 @@ function newDocumentDialog(spaceId: string): void {
           h('span', { class: 'office-tile-meta' }, `.${kind.ext}`));
         tile.addEventListener('click', () => {
           done();
-          void newFromTemplate(spaceId, pickedName(kind.base), kind.ext);
+          void newFromTemplate(spaceId, dirId, pickedName(kind.base), kind.ext);
         });
         return tile;
       })),
@@ -118,17 +110,136 @@ function newDocumentDialog(spaceId: string): void {
   nameInput.focus();
 }
 
-export async function officeView(main: HTMLElement, spaceId: string): Promise<void> {
+export async function officeView(
+  main: HTMLElement,
+  spaceId: string,
+  dirId: string | null,
+): Promise<void> {
+  state.spaceId = spaceId;
+  state.dirId = dirId;
   const body = h('div', { class: 'office' });
+  let folders: NodeInfo[] = [];
   let documents: NodeInfo[] = [];
   let editingEnabled = true;
+
+  // Breadcrumb chain: walk parents so deep links into folders work.
+  let chain: Array<{ id: string; name: string }> = [];
+  if (dirId) {
+    try {
+      chain = (await api.pathTo(dirId)).map((n) => ({ id: n.id, name: n.name }));
+    } catch {
+      chain = [{ id: dirId, name: '…' }];
+    }
+  }
   // Same rule the file browser grooms its UI by; the server enforces anyway.
-  const writable = state.ownedSpaceIds.has(spaceId)
-    || state.shared.some((e) => e.space_id === spaceId && e.node_id === null
-      && e.role === 'editor');
+  const writable = canWriteIn(spaceId, chain.map((c) => c.id));
+
+  const crumbs = h('div', { class: 'breadcrumbs' }, h(
+    'button',
+    {
+      class: `crumb${dirId ? '' : ' here'}`,
+      onClick: () => go(`#/s/${spaceId}`),
+    },
+    'Documents',
+  ));
+  chain.forEach((entry, index) => {
+    const last = index === chain.length - 1;
+    crumbs.append(
+      h('span', { class: 'crumb-sep' }, icon('chevron')),
+      h('button', {
+        class: `crumb${last ? ' here' : ''}`,
+        onClick: () => go(`#/s/${spaceId}/n/${entry.id}`),
+      }, entry.name),
+    );
+  });
+
+  const rename = async (node: NodeInfo): Promise<void> => {
+    const to = await promptDialog('Rename', 'New name', node.name);
+    if (!to || to === node.name) return;
+    try {
+      await api.renameNode(node.id, to);
+      toast(`Renamed to “${to}”`, 'success');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  };
+
+  // Hover controls tucked into a tile's top-right corner.
+  const tileActions = (node: NodeInfo, folder: boolean): HTMLElement | null =>
+    writable
+      ? h('span', { class: 'office-tile-actions' },
+          h('button', {
+            class: 'icon-btn',
+            title: 'Rename',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              await rename(node);
+            },
+          }, icon('pencil')),
+          h('button', {
+            class: 'icon-btn danger',
+            title: folder ? 'Delete folder' : 'Move to trash',
+            onClick: async (event: Event) => {
+              event.stopPropagation();
+              const ok = await confirmDialog(folder ? 'Delete folder' : 'Delete document',
+                folder
+                  ? `“${node.name}” and everything inside move to the trash and can be restored from there.`
+                  : `“${node.name}” moves to the trash and can be restored from there.`,
+                'Delete');
+              if (!ok) return;
+              try {
+                await api.trash(node.id);
+                toast(`“${node.name}” moved to trash`);
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('trash')))
+      : null;
+
+  const tileFor = (node: NodeInfo, folder: boolean): HTMLElement => {
+    const tile = h('div', {
+      class: 'office-tile',
+      role: 'button',
+      tabindex: '0',
+      title: node.name,
+    },
+      h('span', { class: 'office-tile-icon' },
+        folder ? icon('folder') : documentIcon(node.name)),
+      h('span', { class: 'office-tile-name' }, node.name),
+      h('span', { class: 'office-tile-meta' },
+        folder ? 'folder' : `${extension(node.name)} · ${fmtBytes(node.size)}`),
+      folder ? null : h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)),
+      tileActions(node, folder));
+    tile.addEventListener('click', () => {
+      location.hash = `#/s/${spaceId}/n/${node.id}`;
+    });
+    tile.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        location.hash = `#/s/${spaceId}/n/${node.id}`;
+      }
+    });
+    return tile;
+  };
 
   const refresh = async (): Promise<void> => {
-    documents = await collectDocuments(spaceId);
+    try {
+      const children = await api.listChildren(spaceId, dirId);
+      folders = children.filter((n) => n.is_dir)
+        .sort((a, b) => a.name.localeCompare(b.name));
+      documents = children.filter(isDocument)
+        .sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        go(`#/s/${spaceId}`);
+        return;
+      }
+      toast((err as Error).message, 'error');
+      return;
+    }
     render();
   };
 
@@ -147,7 +258,7 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
         continue;
       }
       try {
-        await api.uploadFile(spaceId, null, file);
+        await api.uploadFile(spaceId, dirId, file);
       } catch (err) {
         toast(`${file.name}: ${(err as Error).message}`, 'error');
       }
@@ -156,55 +267,30 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
   });
   const uploadBtn = h('button', { class: 'btn soft' }, icon('upload'), 'Upload');
   uploadBtn.addEventListener('click', () => uploadInput.click());
+  const folderBtn = h('button', { class: 'btn soft' }, icon('plus'), 'New folder');
+  folderBtn.addEventListener('click', async () => {
+    const name = await promptDialog('New folder', 'Folder name');
+    if (!name) return;
+    try {
+      await api.mkdir(spaceId, dirId, name);
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  });
   const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New document');
-  newBtn.addEventListener('click', () => newDocumentDialog(spaceId));
+  newBtn.addEventListener('click', () => newDocumentDialog(spaceId, dirId));
 
   const render = (): void => {
     const grid = h('div', { class: 'office-grid' });
-    for (const doc of documents) {
-      // div, not button: the tile carries a nested delete control.
-      const tile = h('div', {
-        class: 'office-tile',
-        role: 'button',
-        tabindex: '0',
-        title: doc.name,
-      },
-        h('span', { class: 'office-tile-icon' }, documentIcon(doc.name)),
-        h('span', { class: 'office-tile-name' }, doc.name),
-        h('span', { class: 'office-tile-meta' }, `${extension(doc.name)} · ${fmtBytes(doc.size)}`),
-        h('span', { class: 'office-tile-meta' }, fmtWhen(doc.created_at)),
-        writable ? h('button', {
-          class: 'icon-btn danger office-tile-del',
-          title: 'Move to trash',
-          onClick: async (event: Event) => {
-            event.stopPropagation();
-            const ok = await confirmDialog('Delete document',
-              `“${doc.name}” moves to the trash and can be restored from there.`, 'Delete');
-            if (!ok) return;
-            try {
-              await api.trash(doc.id);
-              toast(`“${doc.name}” moved to trash`);
-              await refresh();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          },
-        }, icon('trash')) : null);
-      tile.addEventListener('click', () => {
-        location.hash = `#/s/${spaceId}/n/${doc.id}`;
-      });
-      tile.addEventListener('keydown', (event: KeyboardEvent) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          location.hash = `#/s/${spaceId}/n/${doc.id}`;
-        }
-      });
-      grid.append(tile);
-    }
-    if (documents.length === 0) {
+    for (const folder of folders) grid.append(tileFor(folder, true));
+    for (const doc of documents) grid.append(tileFor(doc, false));
+    if (folders.length + documents.length === 0) {
       grid.append(h('div', { class: 'empty-state' }, icon('office'),
-        h('strong', null, 'No documents yet'),
-        h('span', { class: 'drop-hint' }, 'Create one above, upload, or drop files in a synced folder.')));
+        h('strong', null, 'No documents here yet'),
+        h('span', { class: 'drop-hint' },
+          writable ? 'Create one above, upload, or drop files in a synced folder.'
+            : 'This folder has no documents')));
     }
     const note = editingEnabled
       ? []
@@ -215,9 +301,11 @@ export async function officeView(main: HTMLElement, spaceId: string): Promise<vo
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('office'), ' Documents'),
         h('span', { class: 'spacer' }),
+        writable ? folderBtn : null,
         writable ? uploadBtn : null,
         writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
         uploadInput),
+      h('div', { class: 'office-crumbs' }, crumbs),
       ...note,
       grid);
   };
@@ -246,10 +334,15 @@ export async function officeDocView(main: HTMLElement, spaceId: string, nodeId: 
     location.hash = `#/s/${spaceId}`;
     return;
   }
+  // A folder deep link is a browse, not an editor session.
+  if (node.is_dir) {
+    await officeView(main, spaceId, node.id);
+    return;
+  }
 
-  const back = h('button', { class: 'btn ghost' }, icon('chevronLeft'), ' All documents');
+  const back = h('button', { class: 'btn ghost' }, icon('chevronLeft'), ' Back');
   back.addEventListener('click', () => {
-    location.hash = `#/s/${spaceId}`;
+    location.hash = node.parent_id ? `#/s/${spaceId}/n/${node.parent_id}` : `#/s/${spaceId}`;
   });
 
   const downloadCard = (message: string) => {

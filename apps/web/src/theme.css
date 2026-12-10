@@ -3661,11 +3661,17 @@ button {
   border-color: var(--c-orange, #ff8340);
 }
 
-/* Trash control tucked into the tile's top-right corner. */
-.office-tile-del {
+.office-crumbs {
+  margin: 2px 0 14px;
+}
+
+/* Rename + trash controls tucked into the tile's top-right corner. */
+.office-tile-actions {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: flex;
+  gap: 2px;
 }
 
 .office-tile-icon .icon {

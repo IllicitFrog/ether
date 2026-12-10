@@ -1023,6 +1023,9 @@ export const api = {
   async getNode(nodeId: string): Promise<NodeInfo> {
     return node(await req('GET', `/api/v1/nodes/${nodeId}`));
   },
+  async renameNode(nodeId: string, name: string): Promise<NodeInfo> {
+    return node(await req('PATCH', `/api/v1/nodes/${nodeId}`, { name }));
+  },
   async mkdir(spaceId: string, parentId: string | null, name: string): Promise<NodeInfo> {
     const body: Record<string, unknown> = { name, kind: 'dir' };
     if (parentId) body.parent_id = parentId;

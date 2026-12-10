@@ -8,7 +8,7 @@ import { on, state } from '../state';
 
 // Write access: owned space, a space-level grant, or a grant on the dir or an
 // ancestor. The server enforces the same rule; this only grooms the UI.
-function canWriteIn(spaceId: string, chainIds: string[]): boolean {
+export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   if (state.ownedSpaceIds.has(spaceId)) return true;
   for (const entry of state.shared) {
     if (entry.space_id !== spaceId) continue;
