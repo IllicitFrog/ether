@@ -165,9 +165,7 @@ export function appShell(
         spaceList,
         newSpace,
         ...sharedSections,
-        // Trash is per-space; with no space there is nothing to trash (an
-        // empty spaceId would collapse to "#/s/trash" and 500 server-side).
-        ...(nav.spaceId ? [h(
+        h(
           'div',
           { class: 'side-links' },
           h('button', {
@@ -178,14 +176,7 @@ export function appShell(
             class: `side-link${nav.view === 'sharing' ? ' active' : ''}`,
             onClick: () => go('#/sharing'),
           }, icon('share'), 'Sharing'),
-        )] : [h(
-          'div',
-          { class: 'side-links' },
-          h('button', {
-            class: 'side-link',
-            onClick: () => go('#/sharing'),
-          }, icon('share'), 'Sharing'),
-        )]),
+        ),
         h(
           'div',
           { class: 'side-foot' },
