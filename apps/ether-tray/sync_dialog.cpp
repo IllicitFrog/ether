@@ -120,7 +120,18 @@ void SyncDialog::add_binding() {
     }
     QStringList names;
     for (const auto& space : spaces) {
+        // Only folder-shaped kinds make sense on disk; board, calendar and
+        // recipe spaces are database-backed pages, not file trees.
+        if (space.kind != "files" && space.kind != "gallery" && space.kind != "office") {
+            continue;
+        }
         names << QString::fromStdString(space.name);
+    }
+    if (names.isEmpty()) {
+        QMessageBox::information(this, tr("Bind a space"),
+                                 tr("No syncable spaces yet — folder sync covers files, gallery "
+                                    "and office spaces."));
+        return;
     }
     bool ok = false;
     const QString chosen =
