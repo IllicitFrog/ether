@@ -78,8 +78,11 @@ export function appShell(
         try {
           await api.revokeGrant(entry.grant_id);
           toast(`Removed “${label}”`, 'success');
-          if (nav.spaceId === entry.space_id) go('#/');
-          emit('spaces-changed');
+          if (nav.spaceId === entry.space_id) {
+            go('#/'); // the ensuing render refetches spaces and shares
+          } else {
+            emit('spaces-changed');
+          }
         } catch (err) {
           toast((err as Error).message, 'error');
         }
@@ -129,8 +132,8 @@ export function appShell(
       try {
         const space = await api.createSpace(picked.name, picked.kind);
         toast(`Space “${space.name}” created`, 'success');
+        // The navigation re-renders and refetches spaces on its own.
         go(`#/s/${space.id}`);
-        emit('spaces-changed');
       } catch (err) {
         toast((err as Error).message, 'error');
       }

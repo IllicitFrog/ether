@@ -103,7 +103,7 @@ net::awaitable<response> put_file(db::pool& pool, store::store& storage, const w
     commit_req.chunks.push_back(
         manifest_chunk{.hash_hex = hash, .size = bytes.size(), .offset = 0});
     commit_req.size = bytes.size();
-    const auto result = co_await commit(pool, storage, grant.user, "", commit_req);
+    const auto result = co_await commit(pool, grant.user, "", commit_req);
     response res{http::status::ok, 11};
     res.set("X-WOPI-ItemVersion", result.version_id);
     res.prepare_payload();
@@ -270,13 +270,14 @@ void parse_discovery(std::string_view xml) {
 }
 
 ssl::context& client_tls() {
-    static ssl::context ctx{ssl::context::tls_client};
-    static bool ready = false;
-    if (!ready) {
-        ctx.set_default_verify_paths();
-        ctx.set_verify_mode(ssl::verify_peer);
-        ready = true;
-    }
+    // Magic static: initialized exactly once, thread-safely (a hand-rolled
+    // "static bool ready" let concurrent first callers race on the context).
+    static ssl::context ctx = [] {
+        ssl::context c{ssl::context::tls_client};
+        c.set_default_verify_paths();
+        c.set_verify_mode(ssl::verify_peer);
+        return c;
+    }();
     return ctx;
 }
 
@@ -347,6 +348,18 @@ net::awaitable<void> refresh_discovery(const std::string& office_url) {
             co_return;
         }
     }
+    // One refresh at a time: without this gate every concurrent request
+    // fetched discovery simultaneously once the cache went stale.
+    static std::mutex refresh_mu;
+    {
+        const std::lock_guard refresh_lock{refresh_mu};
+        const discovery_cache& cache = discovery();
+        const std::lock_guard lock{cache.mu};
+        if (std::chrono::steady_clock::now() - cache.fetched < std::chrono::hours{1} &&
+            !cache.edit.empty()) {
+            co_return; // someone else refreshed while we waited
+        }
+    }
     const std::string url = office_url + "/hosting/discovery";
     try {
         parse_discovery(co_await http_get(url));
@@ -377,9 +390,14 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                        grant.can_write &&
                        (co_await role_on_node(pool, grant.user, node)) >= access_role::editor;
                    std::string last_modified = node.created_at;
-                   if (const auto versions = co_await list_versions(pool, grant.user, node.id);
-                       !versions.empty()) {
-                       last_modified = versions.front().created_at;
+                   {
+                       auto newest = co_await pool.query(
+                           "SELECT created_at::text FROM versions WHERE node_id = $1::uuid "
+                           "ORDER BY created_at DESC LIMIT 1",
+                           {node.id});
+                       if (!newest.rows.empty()) {
+                           last_modified = *newest.rows[0].cells[0];
+                       }
                    }
                    co_return http::make_json(
                        http::status::ok,

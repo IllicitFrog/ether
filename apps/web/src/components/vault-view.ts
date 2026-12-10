@@ -1,6 +1,7 @@
 // Password manager: zero-knowledge vault. Entries are encrypted in the
-// browser (see vault-crypto.ts); the key lives in tab memory and is dropped
-// on lock, on 5 minutes of inactivity, or when the view is left.
+// browser (see vault-crypto.ts); the key lives in tab memory until the vault
+// is locked explicitly or after 5 minutes of inactivity — navigating away
+// alone does not drop it.
 
 import { api, VaultMeta } from '../api';
 import { loadLocalIdentity } from '../chat-crypto';

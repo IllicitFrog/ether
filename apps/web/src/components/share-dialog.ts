@@ -110,5 +110,5 @@ export async function shareDialog(node: NodeInfo): Promise<void> {
   }
 
 
-  await listExisting();
+  await listExisting().catch(() => undefined); // section stays hidden on failure
 }

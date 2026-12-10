@@ -4,6 +4,8 @@
 
 #include <ether/http/problem.hpp>
 
+#include <boost/url.hpp>
+
 namespace ether::auth {
 
 std::optional<std::string> bearer_token(const http::request& req) {
@@ -19,20 +21,19 @@ std::optional<std::string> bearer_token(const http::request& req) {
 }
 
 std::optional<std::string> query_token(const http::request& req) {
-    const std::string_view target{req.target().data(), req.target().size()};
-    const auto pos = target.find("token=");
-    if (pos == std::string_view::npos) {
+    // Media elements (<img src>, <video>) cannot send headers: the token rides
+    // in the query string. Parse the query properly so "access_token=" (the
+    // WOPI flow) is not mistaken for it.
+    const auto parsed = boost::urls::parse_origin_form(req.target());
+    if (!parsed.has_value()) {
         return std::nullopt;
     }
-    std::string_view value = target.substr(pos + 6);
-    const auto end = value.find('&');
-    if (end != std::string_view::npos) {
-        value = value.substr(0, end);
+    for (const auto& param : parsed->params()) {
+        if (param.key == "token" && !param.value.empty()) {
+            return std::string{param.value.begin(), param.value.end()};
+        }
     }
-    if (value.empty()) {
-        return std::nullopt;
-    }
-    return std::string{value};
+    return std::nullopt;
 }
 
 net::awaitable<user> require_user(db::pool& pool, const http::request& req) {

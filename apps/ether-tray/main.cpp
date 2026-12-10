@@ -13,6 +13,8 @@
 #include <QFileDialog>
 #include <QFileSystemWatcher>
 #include <QFormLayout>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -26,6 +28,8 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <utility>
+#include <vector>
 
 #include <ether/client/api.hpp>
 
@@ -60,7 +64,7 @@ QIcon tray_icon() {
 // Ether palette in QSS for the native chrome (dialogs and message boxes);
 // everything inside the webview is styled by the web app itself.
 constexpr const char* kPalette =
-    "QTreeWidget, QListWidget { background: #FFFFFF; border: 1px solid #F0E2D6;"
+    "QTreeWidget { background: #FFFFFF; border: 1px solid #F0E2D6;"
     "  border-radius: 10px; outline: none; }"
     "QTreeWidget::item { padding: 5px; }"
     "QTreeWidget::item:selected { background: #F5B673; color: #2D1C15; }"
@@ -200,8 +204,9 @@ int main(int argc, char** argv) {
     QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
     thread->start();
 
-    // inotify-backed push trigger: any bound folder change debounces into
-    // one sync pass on the worker (the 5 s ticker remains the fallback)
+    // inotify-backed push trigger: changes in bound folder roots debounce
+    // into one early pass on the worker; the periodic ticker stays primary
+    // because nested folders are not watched
     QFileSystemWatcher watcher{&app};
     QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged,
                      [&](const QString&) { QMetaObject::invokeMethod(worker, "watch_event"); });
@@ -269,16 +274,16 @@ int main(int argc, char** argv) {
         settings.endGroup();
     };
 
-    // spaces submenu, rebuilt on demand
+    // spaces submenu, rebuilt from a cache the worker refreshes — a
+    // synchronous list_spaces() in aboutToShow froze the menu on a dead
+    // server for as long as the connect timeout allowed.
     auto* spaces_menu = menu.addMenu(QApplication::tr("Spaces"));
+    std::vector<std::pair<QString, QString>> spaces_cache;
     auto rebuild_spaces = [&]() {
         spaces_menu->clear();
-        ether::client::api_client api{conn.host.toStdString(), conn.port.toStdString()};
-        api.set_token(conn.token.toStdString());
+        QMetaObject::invokeMethod(worker, "refresh_spaces");
         try {
-            for (const auto& space : api.list_spaces()) {
-                const QString id = QString::fromStdString(space.id);
-                const QString name = QString::fromStdString(space.name);
+            for (const auto& [id, name] : spaces_cache) {
                 auto* sub = spaces_menu->addMenu(name);
                 auto* pick = sub->addAction(QApplication::tr("Choose folder…"));
                 QObject::connect(pick, &QAction::triggered, [&, id, name]() {
@@ -305,6 +310,13 @@ int main(int argc, char** argv) {
             spaces_menu->addAction(QApplication::tr("Could not list spaces"))->setEnabled(false);
         }
     };
+    QObject::connect(worker, &SyncWorker::spaces_ready, [&](const QJsonArray& spaces) {
+        spaces_cache.clear();
+        for (const auto& value : spaces) {
+            const QJsonObject space = value.toObject();
+            spaces_cache.emplace_back(space["id"].toString(), space["name"].toString());
+        }
+    });
     spaces_menu->connect(spaces_menu, &QMenu::aboutToShow, [&]() { rebuild_spaces(); });
 
     auto* sync_now = menu.addAction(QApplication::tr("Sync now"));

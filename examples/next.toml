@@ -1,0 +1,60 @@
+
+# etherd configuration (TOML). Absent fields use built-in defaults; bad
+# values fail fast at boot with the offending key.
+
+[server]
+tls = true
+host = "127.0.0.1"
+port = 8443
+health_port = 8444
+workers = 0 # 0 = one worker per hardware thread
+domain = "thefamilyt.ca"
+friends = [
+  {
+  domain = "thefamilyq",
+  keys = "keys",
+  pair = "server"
+  },
+  domain = "199.126.116.x",
+  keys = "keys",
+  pair = "client"
+]
+
+[log]
+level = "info" # trace, debug, info, warn, error, critical
+json = true
+
+[storage]
+root = "/var/lib/ether"
+zstd_level = 10
+chunk_min_kib = 256
+chunk_avg_kib = 1024
+chunk_max_kib = 4096
+
+[db]
+route = "host=/run/postgresql" #192.168.0.5/database.thefamilyt.ca
+name = "ether"
+password = "password"
+
+[web]
+root = "apps/web/dist"
+
+[tls]
+cert = "thefamilyt.cert"
+key = "thefamilyt.key"
+
+[office]
+enabled = true
+url = "127.0.0.1"
+wopi_url = "127.0.0.1"
+port = 6080
+password = "password"
+
+#Users become relative to the domain, add a password duplication check and email to signup
+#Admin password recovery for users
+#Default admin account with password <--- on creation admin/admin
+#friends let servers sync and share spaces/chat, drop downs to add users are drop down to available
+#domains, then a user drop down for that domain
+#chat gains drop down for groups you are a part of
+#admin db file backup and load
+#Discussion************************************

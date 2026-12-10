@@ -2,11 +2,14 @@
 //
 // Routes:
 //   #/login                          auth view
-//   #/s/:space                       file browser (space root)
-//   #/s/:space/n/:node               file browser (directory)
+//   #/s/:space                       space root (view depends on kind)
+//   #/s/:space/n/:node               folder / document (files, gallery, office)
 //   #/s/:space/r/:recipe             recipe page (recipe spaces)
-//   #/s/:space/trash                 trash
 //   #/s/:space/search?q=...          search
+//   #/trash                          global trash (every space, owner-labeled)
+//   #/sharing                        sharing management page
+//   #/messages                       end-to-end encrypted chat
+//   #/vault                          password vault
 //   #/share/:token[ /n/:node ]       public share
 //   #/admin                          admin console (role === admin)
 //   #/settings                       user settings (password, spaces)

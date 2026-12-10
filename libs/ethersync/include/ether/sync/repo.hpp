@@ -129,7 +129,8 @@ net::awaitable<void> restore_space(db::pool& pool, const auth::user& actor, std:
 net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
                                                                const auth::user& actor);
 // Hard-deletes spaces past their grace window; returns how many were purged.
-// Callers should run chunk GC afterwards (chunk_refs cascade with spaces).
+// Callers should run chunk GC afterwards — gc() reconciles chunk refcounts
+// against the reference tables, so cascaded refs are reclaimed there.
 net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool);
 net::awaitable<std::int64_t> purge_expired_users(db::pool& pool);
 // Hard-deletes trashed nodes past trash_grace_days (0 keeps them forever).
@@ -162,12 +163,15 @@ struct trash_entry {
 };
 net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::user& actor);
 
-net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, const auth::user& actor,
-                                     std::string_view sid, const commit_request& request);
+net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     const commit_request& request);
 net::awaitable<std::vector<version_info>> list_versions(db::pool& pool, const auth::user& actor,
                                                         std::string_view nid);
 net::awaitable<std::vector<std::byte>> node_content(db::pool& pool, store::store& storage,
                                                     const auth::user& actor, std::string_view nid);
+// Same bytes for an already-fetched (and access-checked) node.
+net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& storage,
+                                                  const node_info& node);
 
 net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const auth::user& actor,
                                                         std::string_view sid, std::int64_t cursor,
@@ -431,7 +435,7 @@ struct message_row {
 // wrapped per member, everything server-side is opaque blobs.
 struct chat_identity {
     std::string public_key; // base64 SPKI
-    std::string blob;       // private key sealed under the vault key ('' if none)
+    std::string blob;       // private key sealed under the vault key (vault-required)
     std::string iv;
 };
 
@@ -466,8 +470,9 @@ struct notification_row {
 
 net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_view b);
 
-net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& pool,
-                                                                     const auth::user& actor);
+net::awaitable<std::vector<conversation_summary>>
+list_conversations(db::pool& pool, const auth::user& actor,
+                   const std::optional<std::string>& only_id = std::nullopt);
 net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
                                                          const std::vector<std::string>& member_ids,
                                                          std::string_view title, bool* existing);
@@ -552,7 +557,7 @@ net::awaitable<std::vector<notification_row>> list_notifications(db::pool& pool,
 net::awaitable<std::int64_t> unread_notification_count(db::pool& pool, const auth::user& actor);
 net::awaitable<void> mark_notifications_read(db::pool& pool, const auth::user& actor);
 
-// Photo metadata extracted on commit in pictures spaces.
+// Photo metadata extracted on commit for image files in any space.
 struct stored_photo_meta {
     std::string taken_at;
     std::optional<double> lat;

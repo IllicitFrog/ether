@@ -52,19 +52,31 @@ void apply_security_headers(response& res, const std::string& frame_origin) {
 }
 
 std::optional<std::vector<std::byte>> read_file(const std::filesystem::path& path) {
-    std::ifstream in{path, std::ios::binary};
+    std::ifstream in{path, std::ios::binary | std::ios::ate};
     if (!in) {
         return std::nullopt;
     }
     std::vector<std::byte> out;
-    for (std::istreambuf_iterator<char> it{in}, end; it != end; ++it) {
-        out.push_back(static_cast<std::byte>(static_cast<unsigned char>(*it)));
+    const auto size = in.tellg();
+    if (size > 0) {
+        out.resize(static_cast<std::size_t>(size));
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(out.data()), size);
+        out.resize(static_cast<std::size_t>(in.gcount()));
     }
     return out;
 }
 
+// Resolved target must sit inside root — a plain string prefix would accept
+// sibling directories that merely share the root's name (web -> web-evil).
+bool inside_root(const std::filesystem::path& root, const std::filesystem::path& resolved) {
+    const std::string rs = root.string();
+    const std::string s = resolved.string();
+    return s == rs || (s.starts_with(rs) && (rs.back() == '/' || s[rs.size()] == '/'));
+}
+
 response file_response(const std::filesystem::path& path, const std::string& route_prefix,
-                       const std::string& frame_origin) {
+                       const std::string& frame_origin, bool head = false) {
     response res{http::status::ok, 11};
     res.set(http::field::content_type, mime_for(path));
     // Hashed build assets are immutable; everything else revalidates.
@@ -75,8 +87,16 @@ response file_response(const std::filesystem::path& path, const std::string& rou
     }
     apply_security_headers(res, frame_origin);
     auto bytes = read_file(path);
+    if (!bytes.has_value()) {
+        // Vanished between the is_regular_file check and the open.
+        throw http_error{http::status::not_found, "Not Found"};
+    }
     res.body().assign(reinterpret_cast<const char*>(bytes->data()), bytes->size());
     res.prepare_payload();
+    if (head) {
+        // HEAD answers with the real Content-Length but no body.
+        res.body().clear();
+    }
     return res;
 }
 
@@ -92,13 +112,14 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
         routes.add(http::verb::get, pattern, handler);
         routes.add(http::verb::head, pattern, handler);
     };
-    serve("/", [root, origin](const request&, const router::params&) -> net::awaitable<response> {
-        const auto index = root / "index.html";
-        if (!std::filesystem::is_regular_file(index)) {
-            throw http_error{http::status::not_found, "No web UI installed"};
-        }
-        co_return file_response(index, "/", origin);
-    });
+    serve("/",
+          [root, origin](const request& req, const router::params&) -> net::awaitable<response> {
+              const auto index = root / "index.html";
+              if (!std::filesystem::is_regular_file(index)) {
+                  throw http_error{http::status::not_found, "No web UI installed"};
+              }
+              co_return file_response(index, "/", origin, req.method() == http::verb::head);
+          });
 
     serve("/{a}",
           [root, origin](const request& req, const router::params& p) -> net::awaitable<response> {
@@ -113,34 +134,43 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
               // path traversal guard: resolved target must stay inside root
               std::error_code ec;
               const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
-              if (ec || !std::string_view{resolved.string()}.starts_with(root.string()) ||
-                  a.find("..") != std::string::npos) {
+              if (ec || !inside_root(root, resolved) || a.find("..") != std::string::npos) {
                   co_return make_problem(http::status::bad_request, "Invalid path");
               }
               if (std::filesystem::is_regular_file(candidate)) {
-                  co_return file_response(candidate, "/" + a, origin);
+                  co_return file_response(candidate, "/" + a, origin,
+                                          req.method() == http::verb::head);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
-                  co_return file_response(index, "/" + a, origin); // SPA fallback
+                  co_return file_response(index, "/" + a, origin,
+                                          req.method() == http::verb::head); // SPA fallback
               }
               co_return make_problem(http::status::not_found, "Not Found");
           });
 
     serve("/{a}/{b}",
-          [root, origin](const request&, const router::params& p) -> net::awaitable<response> {
-              const std::string rel = p.at("a") + "/" + p.at("b");
+          [root, origin](const request& req, const router::params& p) -> net::awaitable<response> {
+              const std::string a = p.at("a");
+              const std::string rel = a + "/" + p.at("b");
+              // Same api-prefix guard as the single-segment handler above,
+              // so unknown api paths get a JSON 404 instead of the SPA.
+              if (a.rfind("api", 0) == 0) {
+                  co_return make_problem(http::status::not_found, "Not Found");
+              }
               const std::filesystem::path candidate = root / rel;
               std::error_code ec;
               const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
-              const bool safe = !ec && (rel.find("..") == std::string::npos) &&
-                                std::string_view{resolved.string()}.starts_with(root.string());
+              const bool safe =
+                  !ec && (rel.find("..") == std::string::npos) && inside_root(root, resolved);
               if (safe && std::filesystem::is_regular_file(candidate)) {
-                  co_return file_response(candidate, "/" + rel, origin);
+                  co_return file_response(candidate, "/" + rel, origin,
+                                          req.method() == http::verb::head);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
-                  co_return file_response(index, "/" + rel, origin);
+                  co_return file_response(index, "/" + rel, origin,
+                                          req.method() == http::verb::head);
               }
               co_return make_problem(http::status::not_found, "Not Found");
           });

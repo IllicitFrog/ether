@@ -2,7 +2,6 @@
 
 #include <QBrush>
 #include <QColor>
-#include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QHBoxLayout>

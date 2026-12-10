@@ -139,8 +139,11 @@ async function renderBrowse(
     h('div', { class: 'page-head' }, crumbs),
     card));
 
-  const children = await api.shareChildren(token, currentId === rootId ? null : currentId,
-    passwordFor(token));
+  const children = await api.shareChildren(token,
+    currentId === rootId ? null : currentId, passwordFor(token)).catch((err: Error) => {
+    toast(`Could not list folder contents: ${err.message}`, 'error');
+    return [];
+  });
   rememberChain(currentId === rootId ? null : currentId, children);
   if (children.length === 0) {
     body.append(h('tr', null, h('td', { colspan: '3' },

@@ -78,9 +78,16 @@ export function dropdown(opts: {
       close();
     }
   });
-  document.addEventListener('click', (ev) => {
+  // Views rebuild dropdowns on every render: this listener detaches itself
+  // once its dropdown has left the document, instead of piling up forever.
+  const onDocClick = (ev: Event) => {
+    if (!document.contains(wrap)) {
+      document.removeEventListener('click', onDocClick);
+      return;
+    }
     if (open && !wrap.contains(ev.target as Node)) close();
-  });
+  };
+  document.addEventListener('click', onDocClick);
 
   const wrap = h('div', { class: 'dropdown' }, trigger, menu);
   syncTrigger();

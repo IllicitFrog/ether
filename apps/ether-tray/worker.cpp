@@ -62,6 +62,19 @@ QJsonObject SyncWorker::bindings_description() const {
     return QJsonObject{{"bindings", out}, {"paused", paused_}};
 }
 
+void SyncWorker::refresh_spaces() {
+    QJsonArray out;
+    try {
+        for (const auto& space : api_->list_spaces()) {
+            out.append(QJsonObject{{"id", QString::fromStdString(space.id)},
+                                   {"name", QString::fromStdString(space.name)}});
+        }
+        emit spaces_ready(out);
+    } catch (const std::exception&) {
+        // Leave the previous list in place; the menu shows its own error hint.
+    }
+}
+
 void SyncWorker::watch_event() {
     if (!paused_) {
         debounce_.start();
@@ -83,11 +96,12 @@ void SyncWorker::run_binding(FolderBinding& binding) {
         return;
     }
     binding.busy = true;
-    emit bindings_changed(bindings_description());
+    emit state_changed(bindings_description());
     emit status(tr("Syncing %1…").arg(binding.space_name));
     try {
         binding.last_stats = it->second->sync_once();
         binding.last_error.clear();
+        consecutive_errors_ = 0;
         binding.last_pass = QLocale{}.toString(QDateTime::currentDateTime(), QLocale::ShortFormat);
         emit status(tr("%1 up to date (%2 pushed, %3 pulled)")
                         .arg(binding.space_name)
@@ -101,10 +115,19 @@ void SyncWorker::run_binding(FolderBinding& binding) {
             binding.last_error = QString::fromStdString(err.title());
             emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
         }
+        ++consecutive_errors_;
     } catch (const std::exception& err) {
         binding.last_error = QString::fromLocal8Bit(err.what());
         emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
+        ++consecutive_errors_;
     }
     binding.busy = false;
-    emit bindings_changed(bindings_description());
+    // An unreachable server should not be retried at full cadence forever:
+    // back off exponentially (5s base, x2, capped at 60s) until a pass
+    // succeeds again.
+    ticker_.setInterval(
+        consecutive_errors_ > 0
+            ? std::chrono::seconds{std::min(60, 5 * (1 << std::min(4, consecutive_errors_ - 1)))}
+            : std::chrono::seconds{5});
+    emit state_changed(bindings_description());
 }

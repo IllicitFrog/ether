@@ -86,7 +86,6 @@ class pool {
     // transaction; safe to call on every boot.
     net::awaitable<void> migrate(std::span<const migration> migrations);
 
-    [[nodiscard]] bool healthy() const;
     [[nodiscard]] const std::string& dsn() const noexcept;
 
   private:

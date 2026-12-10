@@ -38,9 +38,9 @@ class json_formatter final : public spdlog::formatter {
         const std::time_t time = std::chrono::system_clock::to_time_t(msg.time);
         std::tm tm{};
 #ifdef _WIN32
-        localtime_s(&tm, &time);
+        gmtime_s(&tm, &time);
 #else
-        localtime_r(&time, &tm);
+        gmtime_r(&time, &tm);
 #endif
         const std::string timestamp =
             std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", tm.tm_year + 1900,

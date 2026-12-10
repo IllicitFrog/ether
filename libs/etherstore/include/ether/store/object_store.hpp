@@ -39,7 +39,6 @@ class object_store {
     bool erase(const std::string& hex_hash);
     std::vector<std::string> list_objects();
 
-    [[nodiscard]] const std::filesystem::path& root() const { return root_; }
     [[nodiscard]] std::filesystem::path object_path(const std::string& hex_hash) const;
 
   private:

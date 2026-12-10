@@ -3,7 +3,7 @@
 // conversation keys). Two panes with bubbles, emoji picker, and light polling
 // so new messages arrive without a websocket client.
 
-import { api, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
+import { api, ApiError, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
 import {
   makeConversationKey, openMessage, sealMessage, unwrapConversationKey,
   wrapConversationKey,
@@ -69,7 +69,14 @@ function timeShort(iso: string): string {
 function newConversationDialog(): Promise<{ memberIds: string[]; title: string } | null> {
   return new Promise((resolve) => {
     void (async () => {
-      const users = await api.listUsers();
+      let users: Array<{ id: string; email: string }> = [];
+      try {
+        users = await api.listUsers();
+      } catch (err) {
+        toast(`Could not load users: ${(err as Error).message}`, 'error');
+        resolve(null);
+        return;
+      }
       const errorBox = h('div', { class: 'form-error' });
       const done = (value: { memberIds: string[]; title: string } | null) => {
         backdrop.remove();
@@ -137,6 +144,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let active: string | null = null;
   let messages: ChatMessage[] = [];
   let texts = new Map<string, string>(); // message id -> decrypted plaintext
+  let focusedFor: string | null = null; // conversation the input last focused on
   let identity: ChatIdentity | null = null;
   let lockedOut = false; // active conversation has no usable key here
   let vaultPresent = false;
@@ -371,6 +379,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         ckCache.delete(convo.id);
         toast('Left the conversation', 'success');
         active = null;
+        refreshEpoch += 1;
         await refresh();
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -414,6 +423,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           ckCache.set(convo.id, ck);
         }
         active = convo.id;
+        refreshEpoch += 1;
         await refresh();
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -450,6 +460,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         tabindex: '0',
         onClick: () => {
           active = convo.id;
+          refreshEpoch += 1;
           void refresh();
         },
       },
@@ -474,24 +485,40 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             h('span', { class: 'p-muted' }, ' or start a new one.'))))));
     const scroll = body.querySelector('.dm-scroll');
     if (scroll != null) scroll.scrollTop = scroll.scrollHeight;
-    if (active != null && !lockedOut) input.focus();
+    // Only grab focus on a real conversation switch — the old unconditional
+    // focus yanked the caret out of open dialogs every poll tick.
+    if (active != null && active !== focusedFor && !lockedOut) {
+      focusedFor = active;
+      input.focus();
+    }
   };
 
+  // Bumped whenever the active conversation changes: an in-flight refresh
+  // for a previous conversation must not paint under the new one.
+  let refreshEpoch = 0;
   async function refresh(markRead = false): Promise<void> {
+    const epoch = refreshEpoch;
     conversations = await api.listConversations();
     if (active == null && conversations.length > 0) {
       active = conversations[0].id;
     }
+    if (epoch !== refreshEpoch) return;
     lockedOut = false;
     if (active != null && identity != null) {
       const ck = await acquireKey(active);
+      if (epoch !== refreshEpoch) return;
       if (ck == null) {
         lockedOut = true;
         messages = [];
+        texts = new Map();
       } else {
         messages = await api.listMessages(active);
-        texts = new Map();
+        if (epoch !== refreshEpoch) return;
+        const prevIds = new Set(texts.keys());
+        let fresh = 0;
         for (const message of messages) {
+          if (texts.has(message.id)) continue;
+          fresh += 1;
           if (message.iv === '') {
             texts.set(message.id, message.body); // pre-encryption row
             continue;
@@ -503,9 +530,11 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             texts.set(message.id, '⚠ Cannot decrypt');
           }
         }
+        // Re-keyed conversation? Drop plaintexts that no longer belong.
+        if (prevIds.size > 0 && fresh === messages.length) texts = new Map(texts);
         const last = messages[messages.length - 1];
         if (last != null) rememberSnippet(active, texts.get(last.id) ?? '');
-        if (markRead) {
+        if (markRead && (fresh > 0 || prevIds.size === 0)) {
           await api.markConvoRead(active);
         }
       }
@@ -514,13 +543,19 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   }
 
   // Poll for new messages while the view is attached; stop when it is not.
+  // A transient failure (laptop sleep, blip) keeps polling — only the loss
+  // of the session permanently stops it.
   window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
     if (!document.body.contains(body)) {
       window.clearInterval(pollTimer);
       return;
     }
-    void refresh(true).catch(() => window.clearInterval(pollTimer));
+    void refresh(true).catch((err: unknown) => {
+      if (err instanceof ApiError && err.status === 401) {
+        window.clearInterval(pollTimer);
+      }
+    });
   }, 5000);
 
   identity = await ensureChatIdentity(me).catch(() => null);

@@ -2484,15 +2484,6 @@ button {
   flex-wrap: wrap;
 }
 
-.recipe-modal {
-  max-width: 560px;
-  width: 100%;
-}
-
-.recipe-detail-meta {
-  font-size: 12.5px;
-}
-
 .books-picker {
   display: flex;
   flex-wrap: wrap;
@@ -2808,11 +2799,6 @@ button {
 }
 
 .recipe-layout-steps h3,
-.recipe-ingredients h3 {
-  margin: 0 0 8px;
-  font-size: 14px;
-}
-
 /* Items read as individuals, not a paragraph. */
 .recipe-ing,
 .recipe-steps {
@@ -2944,12 +2930,6 @@ button {
 .recipe-source {
   font-size: 13px;
   color: #c74126;
-}
-
-.grid-3 {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 12px;
 }
 
 /* ---- private messages ---- */

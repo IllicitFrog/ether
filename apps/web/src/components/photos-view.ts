@@ -1,12 +1,13 @@
 // Native media view for gallery spaces: folder navigation over the node tree,
 // a responsive thumbnail grid (photos + videos), and a click-to-enlarge
 // lightbox — <img> for photos, <video> for videos — with EXIF details.
-// Mirrors the Qt photos page.
 
 import { api, getToken, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { on, state } from '../state';
 import { makeFolderTree } from './folder-tree';
+import { canWriteIn } from './browser-view';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
@@ -102,9 +103,12 @@ interface Crumb {
 }
 
 export async function photosView(main: HTMLElement, spaceId: string): Promise<void> {
+  state.spaceId = spaceId;
   const body = h('div', { class: 'photos' });
   let path: Crumb[] = [];
   let sortMode: SortMode = 'name';
+  // Same rule the file browser grooms its UI by; the server enforces anyway.
+  let writable = false;
 
   const contentUrl = (nodeId: string): string =>
     `/api/v1/nodes/${nodeId}/content?token=${encodeURIComponent(getToken())}`;
@@ -226,8 +230,8 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
 
     const prev = h('button', { class: 'btn soft', title: 'Previous' }, '‹');
     const next = h('button', { class: 'btn soft', title: 'Next' }, '›');
-    const rename = h('button', { class: 'btn soft' }, icon('pencil'), 'Rename');
-    rename.addEventListener('click', async () => {
+    const rename = writable ? h('button', { class: 'btn soft' }, icon('pencil'), 'Rename') : null;
+    rename?.addEventListener('click', async () => {
       const current = order[index];
       const to = await promptDialog('Rename', 'New name', current.name);
       if (!to || to === current.name) return;
@@ -238,18 +242,20 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
         toast((err as Error).message, 'error');
       }
     });
-    const move = h('button', { class: 'btn soft' }, icon('folder'), 'Move');
-    move.addEventListener('click', async () => {
+    const move = writable ? h('button', { class: 'btn soft' }, icon('folder'), 'Move') : null;
+    move?.addEventListener('click', async () => {
       if (await moveDialog(spaceId, order[index])) {
         close();
         await refresh();
         void tree.refresh();
       }
     });
-    const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
+    const del = writable
+      ? h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete')
+      : null;
     prev.addEventListener('click', () => step(-1));
     next.addEventListener('click', () => step(1));
-    del.addEventListener('click', async () => {
+    del?.addEventListener('click', async () => {
       const current = order[index];
       const ok = await confirmDialog('Delete',
         `“${current.name}” moves to the trash and can be restored from there.`);
@@ -273,7 +279,8 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     closer.addEventListener('click', close);
     const overlay = h('div', { class: 'lightbox' },
       stage,
-      h('div', { class: 'lightbox-bar' }, prev, counter, next, rename, move, del),
+      h('div', { class: 'lightbox-bar' },
+        prev, counter, next, rename, move, del),
       closer,
       meta);
     overlay.addEventListener('click', (ev) => {
@@ -286,6 +293,8 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
 
   async function refresh(): Promise<void> {
     const parent = path.length > 0 ? path[path.length - 1].id : null;
+    writable = canWriteIn(spaceId,
+      path.map((c) => c.id).filter((id): id is string => id != null));
     const crumbs = h('nav', { class: 'photo-crumbs' },
       h('button', {
         class: 'crumb',
@@ -359,7 +368,7 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
 
     // The delete action lives in the header bar, only inside a folder.
     let deleteFolderBtn: HTMLElement | null = null;
-    if (path.length > 0) {
+    if (path.length > 0 && writable) {
       const current = path[path.length - 1];
       deleteFolderBtn = h('button', {
         class: 'btn soft danger-hover browser-delete',
@@ -387,7 +396,9 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
     body.replaceChildren(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
-        h('div', { class: 'browser-actions' }, newFolder, upload),
+        h('div', { class: 'browser-actions' },
+          writable ? newFolder : null,
+          writable ? upload : h('span', { class: 'badge soft' }, 'view-only')),
         deleteFolderBtn),
       h('div', { class: 'sort-row' }, sortSelect),
       h('div', { class: 'browser-split' },
@@ -399,4 +410,11 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
   clear(main);
   main.append(body);
   void tree.reveal(null);
+  const off = on('refresh', () => {
+    if (state.spaceId === spaceId) void refresh();
+  });
+  const offNav = on('nav-away', () => {
+    off();
+    offNav();
+  });
 }

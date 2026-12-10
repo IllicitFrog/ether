@@ -40,6 +40,8 @@ MainWindow::MainWindow(const QUrl& server, const QString& email, const QString& 
     const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
     sync_dialog_ = new SyncDialog{server_.host(), QString::number(port), token_,
                                   server_.scheme() == "https", this};
+    // Pass-level status updates: refresh the dialog only, never the watches.
+    connect(worker_, &SyncWorker::state_changed, sync_dialog_, &SyncDialog::refresh_bindings);
     connect(worker_, &SyncWorker::bindings_changed, sync_dialog_, &SyncDialog::refresh_bindings);
     connect(sync_dialog_, &SyncDialog::bind_requested, this, &MainWindow::bind_requested);
     connect(sync_dialog_, &SyncDialog::unbind_requested, this, &MainWindow::unbind_requested);

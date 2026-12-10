@@ -57,11 +57,6 @@ function bytes(n: number): string {
   return `${v.toFixed(1)} ${units[u]}`;
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  const o = await api.adminGet<T>(path);
-  return o;
-}
-
 // Red force-delete: only shown for users already inside the grace window.
 function forceDeleteBtn(u: { id: string; email: string }, rerender: () => void): HTMLElement {
   const btn = h('button', {
@@ -100,7 +95,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   const body = h('div', { class: 'admin' });
 
   const refreshStats = async () => {
-    const stats = await getJson<AdminStats>('/api/v1/admin/stats');
+    const stats = await api.adminGet<AdminStats>('/api/v1/admin/stats');
     const box = h('div', { class: 'admin-stats' });
     const cards: Array<[string, string]> = [
       ['Users', String(stats.users)],
@@ -127,7 +122,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   };
 
   const renderInstance = async () => {
-    currentSettings = await getJson<AdminSettings>('/api/v1/admin/settings');
+    currentSettings = await api.adminGet<AdminSettings>('/api/v1/admin/settings');
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Instance settings')));
 
@@ -216,7 +211,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   };
 
   const renderUsers = async () => {
-    const users = await getJson<AdminUser[]>('/api/v1/admin/users');
+    const users = await api.adminGet<AdminUser[]>('/api/v1/admin/users');
     const wrap = h('div', { class: 'admin-users' });
     const pending = users.filter((u) => !u.approved && !u.deleted_at);
     const deleted = users.filter((u) => u.deleted_at);
@@ -414,7 +409,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   };
 
   const renderAudit = async () => {
-    const rows = await getJson<AuditRow[]>('/api/v1/admin/audit?limit=100');
+    const rows = await api.adminGet<AuditRow[]>('/api/v1/admin/audit?limit=100');
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Audit log')));
     const table = h('table', { class: 'admin-table' });

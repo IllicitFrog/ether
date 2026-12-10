@@ -179,13 +179,17 @@ void object_store::put(const std::string& hex_hash, std::span<const std::byte> d
 
 std::vector<std::byte> object_store::get(const std::string& hex_hash) {
     const auto path = object_path(hex_hash);
-    std::ifstream in{path, std::ios::binary};
+    std::ifstream in{path, std::ios::binary | std::ios::ate};
     if (!in) {
         throw std::runtime_error{"object not found: " + hex_hash};
     }
     std::vector<std::byte> out;
-    for (std::istreambuf_iterator<char> it{in}, end; it != end; ++it) {
-        out.push_back(static_cast<std::byte>(static_cast<unsigned char>(*it)));
+    const auto size = in.tellg();
+    if (size > 0) {
+        out.resize(static_cast<std::size_t>(size));
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(out.data()), size);
+        out.resize(static_cast<std::size_t>(in.gcount()));
     }
     return out;
 }
@@ -195,9 +199,7 @@ bool object_store::erase(const std::string& hex_hash) {
     std::error_code ec;
     const bool removed = std::filesystem::remove(path, ec);
     if (removed && !ec) {
-        std::error_code dir_ec;
         fsync_dir(path.parent_path());
-        (void)dir_ec;
     }
     return removed && !ec;
 }

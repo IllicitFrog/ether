@@ -53,9 +53,6 @@ void sync_engine::load_state() {
     }
     try {
         const auto doc = json::parse(read_text(file)).as_object();
-        if (const auto* cur = doc.find("cursor"); cur != doc.end() && cur->value().is_int64()) {
-            cursor_ = cur->value().as_int64();
-        }
         if (const auto* chunks = doc.find("chunks");
             chunks != doc.end() && chunks->value().is_array()) {
             for (const auto& hash : chunks->value().as_array()) {
@@ -96,12 +93,11 @@ void sync_engine::load_state() {
     } catch (const std::exception&) {
         // Corrupt state: start over rather than refuse to sync.
         state_.clear();
-        cursor_ = 0;
     }
 }
 
 void sync_engine::save_state() const {
-    json::object doc{{"cursor", cursor_}};
+    json::object doc;
     json::array chunks;
     for (const auto& hash : known_chunks_) {
         chunks.push_back(json::string{hash});
@@ -211,18 +207,14 @@ void sync_engine::push_local(state_map& state) {
         }
 
         if (!fs::is_regular_file(path, attr_ec)) {
-            continue; // sockets, symlinks: out of scope for M5
+            continue; // symlinked files are skipped; symlinked dirs
+                      // are followed above via is_directory
         }
         const std::uintmax_t size = fs::file_size(path, attr_ec);
         const std::int64_t mtime = mtime_of(path);
         if (prior != state.end() && prior->second.size == size && prior->second.mtime == mtime) {
             continue; // unchanged since last pass
         }
-        if (on_progress) {
-            on_progress("push " + key, static_cast<std::uint64_t>(last_.pushed_bytes),
-                        static_cast<std::uint64_t>(size));
-        }
-
         std::uint64_t uploaded_size = 0;
         const auto manifest = upload_file_chunks(path, uploaded_size);
         const std::string parent_key = rel_key(opts_.root, path.parent_path());
@@ -266,18 +258,17 @@ void sync_engine::push_local(state_map& state) {
     }
 }
 
-void sync_engine::pull_remote(state_map& state, const std::string& parent_node,
-                              const fs::path& dir) {
+void sync_engine::pull_remote(state_map& state, const std::string& parent_node, const fs::path& dir,
+                              std::set<std::string>& seen_keys) {
     const std::string parent_key = rel_key(opts_.root, dir);
     const auto children = api_.list_children(
         opts_.space_id,
         parent_node.empty() || parent_key == "." ? std::nullopt : std::optional{parent_node});
-    std::set<std::string> seen;
     for (const auto& node : children) {
-        seen.insert(node.name);
         const fs::path path = dir / node.name;
         const std::string key = rel_key(opts_.root, path);
         const auto prior = state.find(key);
+        seen_keys.insert(key);
 
         if (node.is_dir) {
             std::error_code ec;
@@ -285,7 +276,7 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node,
             if (prior == state.end()) {
                 state[key] = file_state{.node_id = node.id, .version_id = {}, .is_dir = true};
             }
-            pull_remote(state, node.id, path);
+            pull_remote(state, node.id, path, seen_keys);
             continue;
         }
 
@@ -312,20 +303,16 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node,
             prior->second.version_id = node.current_version_id.value_or("");
         }
     }
+}
 
-    // Entries known here but gone remotely are deleted locally — unless they
-    // carry unpushed local edits, which re-push next pass instead.
-    const std::string prefix = parent_key == "." ? std::string{} : parent_key + "/";
+// Entries known from earlier passes but absent from this pull are deleted
+// locally — unless they carry unpushed local edits, which re-push next pass
+// instead. One sweep over the whole state map (the per-directory form used
+// to rescan it once per visited folder).
+void sync_engine::reconcile_deletions(state_map& state, const std::set<std::string>& seen_keys) {
     std::vector<std::string> dropped;
     for (const auto& [key, entry] : state) {
-        const auto slash = key.rfind('/');
-        const std::string parent_of =
-            slash == std::string::npos ? std::string{"."} : key.substr(0, slash);
-        if (parent_of != parent_key) {
-            continue;
-        }
-        const std::string name = key.substr(parent_key == "." ? 0 : prefix.size());
-        if (seen.count(name) != 0) {
+        if (seen_keys.count(key) != 0) {
             continue;
         }
         const fs::path path = opts_.root / fs::path{key};
@@ -364,7 +351,9 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node,
 sync_engine::stats sync_engine::sync_once() {
     last_ = stats{};
     push_local(state_);
-    pull_remote(state_, "", opts_.root);
+    std::set<std::string> seen_keys;
+    pull_remote(state_, "", opts_.root, seen_keys);
+    reconcile_deletions(state_, seen_keys);
     save_state();
     return last_;
 }

@@ -94,7 +94,10 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
       }, icon('chevronDown'));
       const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
       del.addEventListener('click', async () => {
-        if (!confirm(`Delete space “${s.name}”? You can restore it during the grace period.`)) return;
+        const ok = await confirmDialog('Delete space',
+          `“${s.name}” moves to the trash and can be restored during the grace period.`,
+          'Delete');
+        if (!ok) return;
         try {
           await api.deleteSpace(s.id);
           toast(`Space “${s.name}” deleted (recoverable)`, 'success');

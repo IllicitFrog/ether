@@ -1,7 +1,7 @@
-// Shared folder sidebar for the files and gallery views: folders live in
-// their own area as an expanding tree next to the content grid. Children are
-// lazy-loaded per folder; expansion state survives route re-renders (which
-// rebuild the whole view) through a per-space module cache.
+// Shared folder sidebar for the files, gallery and office views: folders
+// live in their own area as an expanding tree next to the content grid.
+// Children are lazy-loaded per folder; expansion state survives route
+// re-renders (which rebuild the whole view) through a per-space module cache.
 
 import { api, ApiError, type NodeInfo } from '../api';
 import { h } from '../dom';

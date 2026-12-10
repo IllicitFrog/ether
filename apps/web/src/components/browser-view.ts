@@ -73,7 +73,6 @@ export async function browserView(
   dirId: string | null,
 ): Promise<void> {
   state.spaceId = spaceId;
-  state.dirId = dirId;
   let sortMode: FileSort = 'name';
   const sortFiles = (a: NodeInfo, b: NodeInfo): number => {
     switch (sortMode) {
@@ -257,7 +256,7 @@ export async function browserView(
               try {
                 await api.trash(node.id);
                 toast(`“${node.name}” moved to trash`);
-                void tree.refresh();
+                await refresh();
               } catch (err) {
                 toast((err as Error).message, 'error');
               }
@@ -294,17 +293,26 @@ export async function browserView(
   }
 
   async function handleFiles(files: File[]): Promise<void> {
+    // One listing for the whole batch: same name in this folder? -> new
+    // version of the existing file (re-listing per file was N round trips).
+    let existingNames: Map<string, string> | null = null;
     for (const file of files) {
       const job = trackUpload(file.name);
       try {
-        // Same name in this folder? -> new version of the existing file.
-        const existing = (await api.listChildren(spaceId, dirId, false))
-          .find((n) => !n.is_dir && n.name === file.name);
-        if (existing?.current_version_id) {
-          await api.newVersion(existing.id, file, existing.current_version_id,
+        if (existingNames == null) {
+          existingNames = new Map((await api.listChildren(spaceId, dirId, false))
+            .filter((n) => !n.is_dir && n.current_version_id)
+            .map((n) => [n.name, n.id] as const));
+        }
+        const existingId = existingNames.get(file.name);
+        if (existingId != null) {
+          const existing = await api.getNode(existingId);
+          await api.newVersion(existingId, file, existing.current_version_id,
             withProgress(job, file.name));
         } else {
-          await api.uploadFile(spaceId, dirId, file, withProgress(job, file.name));
+          const created = await api.uploadFile(spaceId, dirId, file,
+            withProgress(job, file.name));
+          existingNames.set(created.name, created.id);
         }
         job.label.textContent = `${file.name} · done`;
         setTimeout(() => job.el.remove(), 1800);

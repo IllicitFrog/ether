@@ -55,7 +55,8 @@ struct pool_impl {
             const std::lock_guard lock{checkout_mu};
             conn.busy = false;
         }
-        checkout_cv.notify_all();
+        // Exactly one connection was freed; one waiter can proceed.
+        checkout_cv.notify_one();
     }
 
     net::thread_pool workers;
@@ -321,16 +322,6 @@ net::awaitable<void> pool::migrate(std::span<const migration> migrations) {
             co_return;
         },
         net::use_awaitable);
-}
-
-bool pool::healthy() const {
-    for (const auto& conn : impl_->conns) {
-        const std::lock_guard lock{conn->mu};
-        if (PQstatus(conn->pg) != CONNECTION_OK) {
-            return false;
-        }
-    }
-    return true;
 }
 
 const std::string& pool::dsn() const noexcept {

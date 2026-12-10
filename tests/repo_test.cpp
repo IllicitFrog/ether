@@ -85,8 +85,7 @@ TEST_CASE("spaces, dirs and files compose a tree") {
 
     auto request = upload_and_manifest(e, make_random(200 * 1024, 10), 10);
     request.parent_id = dir.id;
-    const auto committed =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request));
+    const auto committed = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
     CHECK_FALSE(committed.conflict_copied);
     CHECK(committed.node.parent_id == dir.id);
 
@@ -122,8 +121,7 @@ TEST_CASE("the journal records events in order and honors cursors") {
 
     (void)ether::test::run(sync::mkdir(e.pool, e.actor, e.space.id, std::nullopt, "a"));
     auto request = upload_and_manifest(e, make_random(50 * 1024, 30), 30);
-    const auto committed =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request));
+    const auto committed = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
     (void)ether::test::run(sync::rename_node(e.pool, e.actor, committed.node.id, "renamed.bin"));
 
     const auto all = ether::test::run(sync::pull_changes(e.pool, e.actor, e.space.id, 0, 1000));
@@ -144,16 +142,14 @@ TEST_CASE("stale-base commits produce conflict copies, both survive") {
     env e{4};
 
     auto request = upload_and_manifest(e, make_random(100 * 1024, 40), 40);
-    const auto first =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request));
+    const auto first = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
 
     // client B commits on top of v1
     auto b_request = upload_and_manifest(e, make_random(100 * 1024, 41), 41);
     b_request.node_id = first.node.id;
     b_request.name.clear();
     b_request.base_version = first.version_id;
-    const auto second =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, b_request));
+    const auto second = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, b_request));
     CHECK_FALSE(second.conflict_copied);
 
     // client A also commits on top of v1 (stale base) -> conflict copy
@@ -161,8 +157,7 @@ TEST_CASE("stale-base commits produce conflict copies, both survive") {
     a_request.node_id = first.node.id;
     a_request.name.clear();
     a_request.base_version = first.version_id;
-    const auto third =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, a_request));
+    const auto third = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, a_request));
     REQUIRE(third.conflict_copied);
     CHECK(third.node.current_version_id == third.version_id);
 
@@ -179,8 +174,7 @@ TEST_CASE("trash and restore adjust visibility and usage") {
     env e{5};
 
     auto request = upload_and_manifest(e, make_random(80 * 1024, 50), 50);
-    const auto committed =
-        ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request));
+    const auto committed = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
 
     auto used = ether::test::run(
         e.pool.query("SELECT used_bytes::text FROM users WHERE id = $1::uuid", {e.actor.id}));
@@ -207,7 +201,7 @@ TEST_CASE("quota blocks oversized commits") {
         e.pool.query("UPDATE users SET quota_bytes = 100000 WHERE id = $1::uuid", {e.actor.id}));
 
     auto request = upload_and_manifest(e, make_random(200 * 1024, 60), 60);
-    CHECK_THROWS_AS(ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request)),
+    CHECK_THROWS_AS(ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request)),
                     http::http_error);
 }
 
@@ -226,8 +220,7 @@ TEST_CASE("retention prunes old versions and collects chunks") {
             request.node_id = node_id;
             request.name.clear();
         }
-        const auto result =
-            ether::test::run(sync::commit(e.pool, e.storage, e.actor, e.space.id, request));
+        const auto result = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
         node_id = result.node.id;
         if (i == 0) {
             first_chunk = result.node.current_version_id.value();
@@ -254,4 +247,37 @@ TEST_CASE("moves reject cycles") {
 
     CHECK_THROWS_AS(ether::test::run(sync::move_node(e.pool, e.actor, parent.id, child.id)),
                     http::http_error);
+}
+
+TEST_CASE("purging a user with versions in other spaces survives") {
+    // A grantee who committed into someone else's space leaves
+    // versions.creator_id rows behind; the NO ACTION FK used to make the
+    // retention purge throw forever (and take the detached retention loop
+    // down with it). SET NULL (migration 029) plus the reconciling gc()
+    // must clean it all up.
+    env e{9};
+    const auto grantee =
+        ether::test::run(auth::create_user(e.pool, "grantee-purge@example.com", "hash"));
+    // create_grant resolves the grantee by email.
+    ether::test::run(sync::create_grant(e.pool, e.actor, std::nullopt, e.space.id, "user",
+                                        "grantee-purge@example.com", "editor"));
+    auto request = upload_and_manifest(e, make_random(64 * 1024, 90), 90);
+    ether::test::run(sync::commit(e.pool, grantee, e.space.id, request));
+
+    // Soft-delete the grantee and backdate past any grace window.
+    ether::test::run(e.pool.query(
+        "UPDATE users SET deleted_at = now() - interval '999 days' WHERE id = $1::uuid",
+        {grantee.id}));
+    const auto purged = ether::test::run(sync::purge_expired_users(e.pool));
+    CHECK(purged >= 1);
+    // Attribution is gone, the version itself survives.
+    const auto rows = ether::test::run(
+        e.pool.query("SELECT count(*) FROM versions v JOIN nodes n ON v.node_id = n.id "
+                     "WHERE n.space_id = $1::uuid AND v.creator_id IS NULL",
+                     {e.space.id}));
+    CHECK(*rows.rows[0].cells[0] == "1");
+    // The space owner's file is still readable.
+    const auto nodes =
+        ether::test::run(sync::list_children(e.pool, e.actor, e.space.id, std::nullopt, false));
+    CHECK(nodes.size() == 1);
 }

@@ -155,10 +155,10 @@ TEST_CASE("duplicate puts do not duplicate chunks or touch refcounts") {
     CHECK(*rows.rows[0].cells[0] == std::to_string(first.chunks.size()));
 }
 
-TEST_CASE("refcounts drive garbage collection") {
+TEST_CASE("reference tables drive garbage collection") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    ether::test::run(pool.exec("TRUNCATE users, chunks CASCADE"));
     temp_root root;
 
     store::store storage{small_params(root.path, true), pool};
@@ -168,12 +168,23 @@ TEST_CASE("refcounts drive garbage collection") {
         ether::test::run(storage.put(std::vector<std::byte>(100 * 1024, std::byte{'g'})));
     const auto& hex = result.chunks[0].hash_hex;
 
+    // A chunk_refs row (as commit() writes) is what protects a chunk; the
+    // refcount column is a cache that gc() reconciles against the tables.
+    ether::test::run(pool.exec(
+        "INSERT INTO users (email, pass_hash) VALUES ('gc@test', 'x');"
+        "INSERT INTO spaces (owner_id, name) SELECT id, 'gc' FROM users;"
+        "INSERT INTO nodes (space_id, name, is_dir) SELECT id, 'f.bin', false FROM spaces;"
+        "INSERT INTO versions (node_id, size) SELECT id, 1024 FROM nodes;"
+        "INSERT INTO chunk_refs (version_id, chunk_id, idx, plain_offset, size) "
+        "SELECT id, decode('" +
+        hex + "', 'hex'), 0, 0, 1024 FROM versions"));
+
     CHECK(ether::test::run(storage.inc_ref(hex)) == 1);
-    CHECK(ether::test::run(storage.inc_ref(hex)) == 2);
-    CHECK(ether::test::run(storage.dec_ref(hex)) == 1);
     CHECK(ether::test::run(storage.gc()) == 0); // still referenced
 
-    CHECK(ether::test::run(storage.dec_ref(hex)) == 0);
+    // A cascade delete drops the ref rows without telling the store; gc()
+    // must reconcile and collect both the row and the stored object.
+    ether::test::run(pool.exec("DELETE FROM users"));
     CHECK(ether::test::run(storage.gc()) >= 1);
     CHECK_FALSE(std::filesystem::exists(root.path / "objects" / hex.substr(0, 2) / hex.substr(2)));
 

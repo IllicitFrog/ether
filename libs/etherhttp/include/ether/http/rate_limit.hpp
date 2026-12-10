@@ -18,9 +18,6 @@ class rate_limiter {
     // (and counts the event); false when the key is over budget.
     bool allow(const std::string& key, std::size_t limit, std::chrono::seconds window);
 
-    // Drops all counters (used by tests and admin tooling).
-    void reset();
-
   private:
     struct bucket {
         std::uint64_t window_id{0};

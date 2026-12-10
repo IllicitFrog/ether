@@ -22,6 +22,12 @@ namespace {
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
+
+// Shared e2e helpers (support.hpp) live in ether::test.
+using ether::test::body_request;
+using ether::test::body_response;
+using ether::test::send;
+using ether::test::temp_dir;
 namespace json = boost::json;
 
 using body_request = http::request<http::string_body>;
@@ -64,42 +70,6 @@ struct native_stack {
         }
     }
 };
-
-struct temp_dir {
-    std::filesystem::path path;
-    explicit temp_dir(const std::string& tag) {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = std::filesystem::temp_directory_path() / (tag + std::to_string(stamp));
-        std::filesystem::create_directories(path);
-    }
-    ~temp_dir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
-
-body_response send(const std::string& port, http::verb method, std::string target,
-                   const std::string& token = {}, std::string body = {}) {
-    body_request req{method, std::move(target), 11};
-    if (!token.empty()) {
-        req.set(http::field::authorization, "Bearer " + token);
-    }
-    if (!body.empty()) {
-        req.set(http::field::content_type, "application/json");
-        req.body() = std::move(body);
-        req.prepare_payload();
-    }
-    net::io_context io;
-    beast::tcp_stream stream{io};
-    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
-    http::write(stream, req);
-    beast::flat_buffer buffer;
-    body_response res;
-    http::read(stream, buffer, res);
-    boost::system::error_code ec;
-    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
-    return res;
-}
 
 // Like send(), but with an explicit content type (binary uploads).
 body_response send_raw(const std::string& port, http::verb method, std::string target,
@@ -289,6 +259,46 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid, token,
                    json::serialize(json::object{{"name", "bad/name"}}))
                   .result_int() == 400);
+    }
+
+    SECTION("nodes: rename, move and empty PATCH rules") {
+        const auto made = send(s.port, http::verb::post, "/api/v1/spaces", token,
+                               json::serialize(json::object{{"name", "patched"}}));
+        REQUIRE(made.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(made.body()).as_object().at("id").as_string()};
+        const std::string nid =
+            upload_file(s.port, token, sid, "a.bin", std::vector<std::byte>(64, std::byte{'x'}));
+        const auto dir = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                              json::serialize(json::object{{"name", "d"}, {"kind", "dir"}}));
+        REQUIRE(dir.result_int() == 201);
+        const std::string dir_id =
+            std::string{json::parse(dir.body()).as_object().at("id").as_string()};
+
+        const auto renamed = send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, token,
+                                  json::serialize(json::object{{"name", "b.bin"}}));
+        REQUIRE(renamed.result_int() == 200);
+        CHECK(json::parse(renamed.body()).as_object().at("name").as_string() == "b.bin");
+        CHECK(send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, token,
+                   json::serialize(json::object{{"name", "bad/name"}}))
+                  .result_int() == 400);
+
+        const auto moved = send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, token,
+                                json::serialize(json::object{{"parent_id", dir_id}}));
+        REQUIRE(moved.result_int() == 200);
+        CHECK(json::parse(moved.body()).as_object().at("parent_id").as_string() == dir_id);
+        const auto rooted = send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, token,
+                                 json::serialize(json::object{{"parent_id", nullptr}}));
+        REQUIRE(rooted.result_int() == 200);
+        CHECK(json::parse(rooted.body()).as_object().at("parent_id").is_null());
+
+        // Nothing to change is a client error, not an empty node JSON.
+        CHECK(send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, token,
+                   json::serialize(json::object{}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::patch, "/api/v1/nodes/" + nid, "",
+                   json::serialize(json::object{{"name", "steal"}}))
+                  .result_int() == 401);
     }
 
     SECTION("board: threads, markdown replies and delete rules") {
@@ -978,18 +988,30 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         }
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications/" + note_id, bob)
                     .result_int() == 404); // already consumed above
+        // Seed a guaranteed leftover (a fresh share notification) so the
+        // per-item delete path always runs instead of only when earlier
+        // traffic happens to leave one behind.
+        const auto probe = send(s.port, http::verb::post, "/api/v1/spaces", alice,
+                                json::serialize(json::object{{"name", "note-probe"}}));
+        REQUIRE(probe.result_int() == 201);
+        const std::string probe_sid =
+            std::string{json::parse(probe.body()).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                     json::serialize(json::object{{"space_id", probe_sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "msg-b@example.com"},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
         const auto remaining =
             json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
                 .as_array();
-        if (!remaining.empty()) {
-            const std::string leftover =
-                std::string{remaining.at(0).as_object().at("id").as_string()};
-            REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, bob)
-                        .result_int() == 204);
-            // Someone else's notification is not theirs to delete.
-            CHECK(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, alice)
-                      .result_int() == 404);
-        }
+        REQUIRE(!remaining.empty());
+        const std::string leftover = std::string{remaining.at(0).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, bob)
+                    .result_int() == 204);
+        // Someone else's notification is not theirs to delete.
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/notifications/" + leftover, alice)
+                  .result_int() == 404);
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/notifications", bob).result_int() ==
                 204);
         CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())

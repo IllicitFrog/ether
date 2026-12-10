@@ -21,6 +21,12 @@ namespace {
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
+
+// Shared e2e helpers (support.hpp) live in ether::test.
+using ether::test::body_request;
+using ether::test::body_response;
+using ether::test::send;
+using ether::test::temp_dir;
 namespace json = boost::json;
 
 using body_request = http::request<http::string_body>;
@@ -62,42 +68,6 @@ struct settings_stack {
         }
     }
 };
-
-struct temp_dir {
-    std::filesystem::path path;
-    explicit temp_dir(const std::string& tag) {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = std::filesystem::temp_directory_path() / (tag + std::to_string(stamp));
-        std::filesystem::create_directories(path);
-    }
-    ~temp_dir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
-
-body_response send(const std::string& port, http::verb method, std::string target,
-                   const std::string& token = {}, std::string body = {}) {
-    body_request req{method, std::move(target), 11};
-    if (!token.empty()) {
-        req.set(http::field::authorization, "Bearer " + token);
-    }
-    if (!body.empty()) {
-        req.set(http::field::content_type, "application/json");
-        req.body() = std::move(body);
-        req.prepare_payload();
-    }
-    net::io_context io;
-    beast::tcp_stream stream{io};
-    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
-    http::write(stream, req);
-    beast::flat_buffer buffer;
-    body_response res;
-    http::read(stream, buffer, res);
-    boost::system::error_code ec;
-    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
-    return res;
-}
 
 std::string login_token(const std::string& port, const std::string& email,
                         const std::string& password) {

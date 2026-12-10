@@ -41,6 +41,29 @@ net::awaitable<void> notify_user(db::pool& pool, std::string_view user_id, std::
     co_return;
 }
 
+// Batched fan-out: one INSERT for all recipients instead of a round trip
+// each. Ids are uuid strings, so the array literal needs no escaping.
+net::awaitable<void> notify_users(db::pool& pool, const std::vector<std::string>& user_ids,
+                                  std::string_view kind, std::string_view title,
+                                  std::string_view body, std::string_view link,
+                                  std::string_view subject_id = "") {
+    if (user_ids.empty()) {
+        co_return;
+    }
+    std::string ids;
+    for (const auto& id : user_ids) {
+        if (!ids.empty()) {
+            ids += ',';
+        }
+        ids += id;
+    }
+    co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link, subject_id) "
+                        "SELECT u::uuid, $2, $3, $4, $5, $6 FROM unnest($1::uuid[]) AS u",
+                        params_of("{" + ids + "}", std::string{kind}, std::string{title},
+                                  std::string{body}, std::string{link}, std::string{subject_id}));
+    co_return;
+}
+
 void validate_name(std::string_view name) {
     if (name.empty() || name.size() > 255 || name.find('/') != std::string_view::npos ||
         name == "." || name == "..") {
@@ -65,8 +88,8 @@ net::awaitable<void> journal_append(db::session& tx, const std::string& space_id
     if (res.rows.size() != 1) {
         throw std::runtime_error{"journal append failed"};
     }
-    co_await tx.exec("SELECT pg_notify('ether_journal', '" + space_id + ":" +
-                     *res.rows[0].cells[0] + "')");
+    co_await tx.query("SELECT pg_notify('ether_journal', $1)",
+                      {space_id + ":" + *res.rows[0].cells[0]});
 }
 
 space_info parse_space(const db::row& row) {
@@ -292,11 +315,14 @@ net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
         "   WHERE g.space_id = $1::uuid"
         ") ids JOIN users u ON u.id = ids.user_id AND u.deleted_at IS NULL",
         {std::string{sid}});
+    std::vector<std::string> grantee_ids;
+    grantee_ids.reserve(grantees.rows.size());
     for (const auto& row : grantees.rows) {
-        co_await notify_user(pool, *row.cells[0], "space",
-                             actor.email + " deleted the shared " + space_name,
-                             "it is no longer shared with you", "", std::string{sid});
+        grantee_ids.push_back(*row.cells[0]);
     }
+    co_await notify_users(pool, grantee_ids, "space",
+                          actor.email + " deleted the shared " + space_name,
+                          "it is no longer shared with you", "", std::string{sid});
     co_return;
 }
 
@@ -305,9 +331,6 @@ net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
     // Force delete only applies to spaces already inside the grace window:
     // same ownership check as soft delete (role_on_space is none once
     // deleted, so the owner_id match is the only workable one).
-    auto images = co_await pool.query(
-        "SELECT encode(chunk_hash, 'hex') FROM recipe_images WHERE space_id = $1::uuid",
-        {std::string{sid}});
     auto rows =
         co_await pool.query("DELETE FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid "
                             "AND deleted_at IS NOT NULL RETURNING 1",
@@ -325,10 +348,8 @@ net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
         }
         throw http::http_error{http::status::not_found, "Space not found"};
     }
-    // Recipe image rows cascade with the space; their chunks must be let go.
-    for (const auto& row : images.rows) {
-        co_await storage.dec_ref(*row.cells[0]);
-    }
+    // Rows cascade with the space; gc() reconciles chunk refcounts against
+    // the surviving reference tables and collects what is now unreferenced.
     co_await storage.gc();
     co_return;
 }
@@ -610,21 +631,22 @@ net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std
         throw http::http_error{http::status::forbidden, "Forbidden",
                                "editor access is required in the destination"};
     }
-    if (new_parent_id.has_value()) {
-        // reject cycles: walk up from the new parent, the node must not appear
-        std::optional<std::string> cursor = new_parent_id;
-        while (cursor.has_value()) {
-            if (*cursor == node.id) {
-                throw http::http_error{http::status::bad_request, "Invalid move",
-                                       "cannot move a node into its own subtree"};
-            }
-            auto up = co_await pool.query("SELECT parent_id::text FROM nodes WHERE id = $1::uuid",
-                                          {*cursor});
-            cursor = up.rows.empty() ? std::nullopt : up.rows[0].cells[0];
-        }
-    }
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
+        // Cycle check inside the space lock: running it before the
+        // transaction left a window for a concurrent move to build a cycle.
+        if (new_parent_id.has_value()) {
+            std::optional<std::string> cursor = new_parent_id;
+            while (cursor.has_value()) {
+                if (*cursor == node.id) {
+                    throw http::http_error{http::status::bad_request, "Invalid move",
+                                           "cannot move a node into its own subtree"};
+                }
+                auto up = co_await tx.query("SELECT parent_id::text FROM nodes WHERE id = $1::uuid",
+                                            {*cursor});
+                cursor = up.rows.empty() ? std::nullopt : up.rows[0].cells[0];
+            }
+        }
         try {
             co_await tx.query("UPDATE nodes SET parent_id = $1::uuid WHERE id = $2::uuid",
                               {new_parent_id, node.id});
@@ -640,6 +662,20 @@ net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std
     });
     node.parent_id = new_parent_id;
     co_return node;
+}
+
+// Sum of every version in the node's subtree — the amount that stops
+// counting against quota when a folder is trashed (the dir row itself has no
+// version and sizes 0). Must run inside the space lock like its callers.
+net::awaitable<std::int64_t> subtree_version_bytes(db::session& tx, const std::string& nid) {
+    auto rows = co_await tx.query(
+        "WITH RECURSIVE sub(id) AS ("
+        "  SELECT id FROM nodes WHERE id = $1::uuid"
+        "  UNION ALL"
+        "  SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id"
+        ") SELECT COALESCE(sum(v.size), 0) FROM versions v JOIN sub ON v.node_id = sub.id",
+        {nid});
+    co_return rows.rows.empty() ? 0 : std::stoll(*rows.rows[0].cells[0]);
 }
 
 net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
@@ -662,8 +698,9 @@ net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
         if (res.affected != 1) {
             throw http::http_error{http::status::conflict, "Already trashed"};
         }
+        const auto bytes = node.is_dir ? co_await subtree_version_bytes(tx, node.id) : node.size;
         co_await tx.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = $2::uuid",
-                          {std::to_string(node.size), billing_id});
+                          {std::to_string(bytes), billing_id});
         co_await journal_append(tx, node.space_id, node.id, "trashed", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
@@ -698,8 +735,10 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
             }
             throw;
         }
+        // Mirrors trash_node: restoring a folder re-bills its whole subtree.
+        const auto bytes = node.is_dir ? co_await subtree_version_bytes(tx, node.id) : node.size;
         co_await tx.query("UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid",
-                          {std::to_string(node.size), billing_id});
+                          {std::to_string(bytes), billing_id});
         co_await journal_append(tx, node.space_id, node.id, "restored", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
@@ -759,8 +798,8 @@ net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::
     co_return out;
 }
 
-net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, const auth::user& actor,
-                                     std::string_view sid, const commit_request& request) {
+net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     const commit_request& request) {
     // An empty file is a zero-chunk manifest; anything else needs content.
     if ((request.chunks.empty()) != (request.size == 0)) {
         throw http::http_error{http::status::bad_request, "Invalid manifest",
@@ -872,13 +911,23 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
                                    "commit would exceed the storage quota"};
         }
 
-        for (const auto& chunk : request.chunks) {
-            auto known = co_await tx.query("SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')",
-                                           {chunk.hash_hex});
-            if (known.rows.empty()) {
+        // One existence probe for the whole manifest instead of a round trip
+        // per chunk (chunk hashes/sizes are plain values — no escaping).
+        {
+            std::string hashes;
+            for (const auto& chunk : request.chunks) {
+                if (!hashes.empty()) {
+                    hashes += ',';
+                }
+                hashes += chunk.hash_hex;
+            }
+            auto known = co_await tx.query(
+                "SELECT count(*) = cardinality($1::text[]) FROM unnest($1::text[]) AS h "
+                "JOIN chunks ON chunks.hash = decode(h, 'hex')",
+                {"{" + hashes + "}"});
+            if (known.rows.empty() || *known.rows[0].cells[0] != "t") {
                 throw http::http_error{http::status::precondition_failed, "Unknown chunk",
-                                       "upload chunk " + chunk.hash_hex.substr(0, 12) +
-                                           " before committing"};
+                                       "upload all chunks before committing"};
             }
         }
 
@@ -901,15 +950,35 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
         co_await tx.query("UPDATE nodes SET current_version_id = $1::uuid WHERE id = $2::uuid",
                           {version_id, result.node.id});
 
-        for (std::size_t i = 0; i < request.chunks.size(); ++i) {
+        // Multi-row ref insert + one batched refcount bump: a 1000-chunk
+        // manifest used to cost 2000 sequential queries under the space lock.
+        if (!request.chunks.empty()) {
+            std::string hashes;
+            std::string idxs;
+            std::string offsets;
+            std::string sizes;
+            for (std::size_t i = 0; i < request.chunks.size(); ++i) {
+                if (i > 0) {
+                    hashes += ',';
+                    idxs += ',';
+                    offsets += ',';
+                    sizes += ',';
+                }
+                hashes += request.chunks[i].hash_hex;
+                idxs += std::to_string(i);
+                offsets += std::to_string(request.chunks[i].offset);
+                sizes += std::to_string(request.chunks[i].size);
+            }
             co_await tx.query(
-                "INSERT INTO chunk_refs (version_id, chunk_id, idx, plain_offset, size) VALUES "
-                "($1::uuid, decode($2, 'hex'), $3, $4, $5)",
-                {version_id, request.chunks[i].hash_hex, std::to_string(i),
-                 std::to_string(request.chunks[i].offset), std::to_string(request.chunks[i].size)});
+                "INSERT INTO chunk_refs (version_id, chunk_id, idx, plain_offset, size) "
+                "SELECT $1::uuid, decode(h, 'hex'), i, o, s FROM "
+                "unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[]) AS t(h, i, o, s)",
+                {version_id, "{" + hashes + "}", "{" + idxs + "}", "{" + offsets + "}",
+                 "{" + sizes + "}"});
             co_await tx.query(
-                "UPDATE chunks SET refcount = refcount + 1 WHERE hash = decode($1, 'hex')",
-                {request.chunks[i].hash_hex});
+                "UPDATE chunks SET refcount = refcount + 1 "
+                "WHERE hash IN (SELECT decode(h, 'hex') FROM unnest($1::text[]) AS h)",
+                {"{" + hashes + "}"});
         }
 
         co_await tx.query(
@@ -924,7 +993,6 @@ net::awaitable<commit_result> commit(db::pool& pool, store::store& storage, cons
         result.node.size = static_cast<std::int64_t>(request.size);
         co_return;
     });
-    (void)storage;
     co_return result;
 }
 
@@ -946,6 +1014,12 @@ net::awaitable<std::vector<version_info>> list_versions(db::pool& pool, const au
 net::awaitable<std::vector<std::byte>> node_content(db::pool& pool, store::store& storage,
                                                     const auth::user& actor, std::string_view nid) {
     const node_info node = co_await get_node(pool, actor, nid);
+    co_return co_await content_of(pool, storage, node);
+}
+
+// For callers that already fetched (and access-checked) the node.
+net::awaitable<std::vector<std::byte>> content_of(db::pool& pool, store::store& storage,
+                                                  const node_info& node) {
     if (node.is_dir || !node.current_version_id.has_value()) {
         throw http::http_error{http::status::conflict, "No content",
                                "directories and empty nodes have no content"};
@@ -1124,14 +1198,15 @@ namespace {
 
 // Token -> share row + node, honoring expiry. lock flag reflects passwords.
 net::awaitable<db::result> token_share_rows(db::pool& pool, std::string_view token) {
+    const std::string token_hash = auth::sha256_hex(std::string{token});
     auto rows = co_await pool.query(
         std::string{kShareSelect} +
             "WHERE s.link_token_hash = $1 AND (s.expires_at IS NULL OR s.expires_at > now())",
-        {auth::sha256_hex(std::string{token})});
+        {token_hash});
     if (rows.rows.empty()) {
         auto expired = co_await pool.query(
             "SELECT 1 FROM shares WHERE link_token_hash = $1 AND expires_at <= now()",
-            {auth::sha256_hex(std::string{token})});
+            {token_hash});
         if (!expired.rows.empty()) {
             throw http::http_error{http::status::gone, "Share link expired"};
         }
@@ -1439,11 +1514,14 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
             auto members = co_await pool.query(
                 "SELECT user_id::text FROM group_members WHERE group_id = $1::uuid",
                 {principal_id});
+            std::vector<std::string> member_ids;
+            member_ids.reserve(members.rows.size());
             for (const auto& row : members.rows) {
-                co_await notify_user(pool, *row.cells[0], "space",
-                                     actor.email + " shared " + space_name + " with your group",
-                                     "role: " + std::string{role}, link, space_id);
+                member_ids.push_back(*row.cells[0]);
             }
+            co_await notify_users(pool, member_ids, "space",
+                                  actor.email + " shared " + space_name + " with your group",
+                                  "role: " + std::string{role}, link, space_id);
         }
     }
     co_return grant;
@@ -1593,11 +1671,15 @@ net::awaitable<void> require_group_access(db::pool& pool, const auth::user& acto
 net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::string_view gid) {
     co_await require_group_access(pool, actor, gid, true);
     // Grants have no FK to groups (polymorphic principal): drop them with the
-    // group or they linger as zombies the sharing view still renders.
-    co_await pool.query(
-        "DELETE FROM grants WHERE principal_type = 'group' AND principal_id = $1::uuid",
-        {std::string{gid}});
-    co_await pool.query("DELETE FROM groups WHERE id = $1::uuid", {std::string{gid}});
+    // group or they linger as zombies the sharing view still renders. One
+    // transaction so a failure can't leave a live group without its grants.
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        co_await tx.query(
+            "DELETE FROM grants WHERE principal_type = 'group' AND principal_id = $1::uuid",
+            {std::string{gid}});
+        co_await tx.query("DELETE FROM groups WHERE id = $1::uuid", {std::string{gid}});
+        co_return;
+    });
     co_return;
 }
 
@@ -1628,10 +1710,13 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
     if (co_await is_blocked(pool, record->u.id, actor.id)) {
         throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
     }
+    std::string added_at;
     try {
-        co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, "
-                            "$2::uuid)",
-                            {std::string{gid}, record->u.id});
+        auto inserted = co_await pool.query(
+            "INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid) "
+            "RETURNING added_at::text",
+            {std::string{gid}, record->u.id});
+        added_at = *inserted.rows[0].cells[0];
     } catch (const db::error& err) {
         if (err.sqlstate() == "23505") {
             throw http::http_error{http::status::conflict, "Already a member"};
@@ -1639,7 +1724,7 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
         throw;
     }
     co_return group_member_info{
-        .user_id = record->u.id, .email = record->u.email, .added_at = std::string{}};
+        .user_id = record->u.id, .email = record->u.email, .added_at = added_at};
 }
 
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
@@ -1855,12 +1940,15 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
             "  WHERE g.space_id = $1::uuid"
             ") u WHERE uid <> $2::text",
             {sid_text, actor.id});
+        std::vector<std::string> watcher_ids;
+        watcher_ids.reserve(watchers.rows.size());
         for (const auto& row : watchers.rows) {
-            co_await notify_user(pool, *row.cells[0], "board",
-                                 (parent_id.has_value() ? "New reply in " : "New thread in ") +
-                                     space_name,
-                                 title_text, "#/s/" + sid_text, sid_text);
+            watcher_ids.push_back(*row.cells[0]);
         }
+        co_await notify_users(pool, watcher_ids, "board",
+                              (parent_id.has_value() ? "New reply in " : "New thread in ") +
+                                  space_name,
+                              title_text, "#/s/" + sid_text, sid_text);
     }
     co_return post;
 }
@@ -2258,8 +2346,6 @@ net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std
 
 // ---- private messages, blocks, notifications ------------------------------------
 
-namespace {} // namespace
-
 net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_view b) {
     auto rows = co_await pool.query(
         "SELECT 1 FROM user_blocks WHERE (blocker = $1::uuid AND blocked = $2::uuid) "
@@ -2268,8 +2354,9 @@ net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_
     co_return !rows.rows.empty();
 }
 
-net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& pool,
-                                                                     const auth::user& actor) {
+net::awaitable<std::vector<conversation_summary>>
+list_conversations(db::pool& pool, const auth::user& actor,
+                   const std::optional<std::string>& only_id) {
     auto rows = co_await pool.query(
         "SELECT c.id::text, c.kind, c.title, "
         // Message bodies are opaque ciphertext now; the list shows no preview.
@@ -2282,9 +2369,10 @@ net::awaitable<std::vector<conversation_summary>> list_conversations(db::pool& p
         " AND m.created_at > COALESCE(cm.last_read_at, to_timestamp(0)))::text "
         "FROM conversations c "
         "JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $1::uuid "
+        "AND ($2::uuid IS NULL OR c.id = $2::uuid) "
         "ORDER BY (SELECT created_at FROM messages WHERE conversation_id = c.id "
         "          ORDER BY created_at DESC LIMIT 1) DESC NULLS LAST",
-        params_of(actor.id));
+        params_of(actor.id, only_id));
     std::vector<std::string> ids;
     for (const auto& row : rows.rows) {
         ids.push_back(*row.cells[0]);
@@ -2346,11 +2434,9 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
                 if (existing != nullptr) {
                     *existing = true;
                 }
-                const auto list = co_await list_conversations(pool, actor);
-                for (const auto& convo : list) {
-                    if (convo.id == cid) {
-                        co_return convo;
-                    }
+                const auto list = co_await list_conversations(pool, actor, cid);
+                if (!list.empty()) {
+                    co_return list.front();
                 }
             }
         }
@@ -2439,8 +2525,24 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     auto member_rows = co_await pool.query(
         "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
         params_of(std::string{cid}));
+    std::string others;
     for (const auto& row : member_rows.rows) {
-        if (*row.cells[0] != actor.id && co_await is_blocked(pool, actor.id, *row.cells[0])) {
+        if (*row.cells[0] == actor.id) {
+            continue;
+        }
+        if (!others.empty()) {
+            others += ',';
+        }
+        others += *row.cells[0];
+    }
+    // One blocked-pair check across all other members instead of per-member
+    // round trips in the chat hot path.
+    if (!others.empty()) {
+        auto blocked = co_await pool.query(
+            "SELECT 1 FROM user_blocks WHERE (blocker = $1::uuid AND blocked = ANY($2::uuid[])) "
+            "OR (blocker = ANY($2::uuid[]) AND blocked = $1::uuid)",
+            params_of(actor.id, "{" + others + "}"));
+        if (!blocked.rows.empty()) {
             throw http::http_error{http::status::forbidden, "Blocked",
                                    "you cannot message this user"};
         }
@@ -2454,12 +2556,16 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
                         "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
                         params_of(std::string{cid}, actor.id));
-    for (const auto& row : member_rows.rows) {
-        if (*row.cells[0] != actor.id) {
-            co_await notify_user(pool, *row.cells[0], "message",
-                                 actor.email + " sent you a message", "", "#/messages",
-                                 std::string{cid});
+    {
+        std::vector<std::string> recipient_ids;
+        recipient_ids.reserve(member_rows.rows.size());
+        for (const auto& row : member_rows.rows) {
+            if (*row.cells[0] != actor.id) {
+                recipient_ids.push_back(*row.cells[0]);
+            }
         }
+        co_await notify_users(pool, recipient_ids, "message", actor.email + " sent you a message",
+                              "", "#/messages", std::string{cid});
     }
     co_return message_row{.id = *rows.rows[0].cells[0],
                           .sender_id = actor.id,
@@ -2742,7 +2848,7 @@ net::awaitable<void> reseed_conversation(db::pool& pool, const auth::user& actor
 
 net::awaitable<std::string> mint_wopi_token(db::pool& pool, const auth::user& actor,
                                             std::string_view nid) {
-    const node_info node = co_await get_node(pool, actor, nid); // throws 404 for strangers
+    const node_info node = co_await get_node(pool, actor, nid); // throws 403 for strangers
     const bool can_write = (co_await role_on_node(pool, actor, node)) >= access_role::editor;
     const std::string raw = auth::new_session_token();
     co_await pool.query("DELETE FROM wopi_tokens WHERE expires_at <= now()");
@@ -2818,10 +2924,15 @@ net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::bad_request, "Cannot block yourself"};
     }
     const std::string blocked_id = record->u.id;
+    std::string created_at;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-        co_await tx.query("INSERT INTO user_blocks (blocker, blocked) VALUES ($1::uuid, $2::uuid) "
-                          "ON CONFLICT DO NOTHING",
-                          params_of(actor.id, blocked_id));
+        auto inserted = co_await tx.query(
+            "INSERT INTO user_blocks (blocker, blocked) VALUES ($1::uuid, $2::uuid) "
+            "ON CONFLICT DO NOTHING RETURNING created_at::text",
+            params_of(actor.id, blocked_id));
+        if (!inserted.rows.empty()) {
+            created_at = *inserted.rows[0].cells[0];
+        }
         // Remove me from every space the blocked user owns: direct grants…
         co_await tx.query(
             "DELETE FROM grants g USING spaces s "
@@ -2837,7 +2948,8 @@ net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
         // between blocked users, which is the visible effect of the block.
         co_return;
     });
-    co_return block_entry{.user_id = blocked_id, .email = record->u.email, .created_at = ""};
+    co_return block_entry{
+        .user_id = blocked_id, .email = record->u.email, .created_at = created_at};
 }
 
 net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,

@@ -337,7 +337,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             commit_req.name = name;
             commit_req.chunks = parse_manifest(body, size);
             commit_req.size = size;
-            const auto result = co_await commit(pool, storage, actor, p.at("sid"), commit_req);
+            const auto result = co_await commit(pool, actor, p.at("sid"), commit_req);
             co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
@@ -443,6 +443,10 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
         [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
+            if (!body.contains("name") && !body.contains("parent_id")) {
+                co_return http::make_problem(http::status::bad_request, "Nothing to change",
+                                             "provide name and/or parent_id");
+            }
             node_info node;
             if (const auto* name = body.if_contains("name"); name != nullptr && name->is_string()) {
                 node =
@@ -496,7 +500,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
                 base != nullptr && base->is_string()) {
                 commit_req.base_version = std::string{base->get_string()};
             }
-            const auto result = co_await commit(pool, storage, actor, "", commit_req);
+            const auto result = co_await commit(pool, actor, "", commit_req);
             co_await index_photo_meta(pool, storage, actor, result.node.space_id, result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
@@ -521,20 +525,17 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
             // Media elements cannot send headers; accept ?token= like the
             // thumb route (gallery lightbox <video> playback).
-            std::optional<std::string> bearer;
-            const auto auth_header = req[http::field::authorization];
-            if (!auth_header.empty()) {
-                bearer = std::string{auth_header}.substr(7);
-            } else if (const auto query_token = query_param(req, "token");
-                       query_token.has_value()) {
-                bearer = query_token;
+            // Media elements cannot send headers: the token rides in the query string.
+            std::optional<std::string> bearer = auth::bearer_token(req);
+            if (!bearer.has_value()) {
+                bearer = query_param(req, "token");
             }
             const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
             if (!actor.has_value()) {
                 co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
             }
-            const auto content = co_await node_content(pool, storage, *actor, p.at("nid"));
             const node_info node = co_await get_node(pool, *actor, p.at("nid"));
+            const auto content = co_await content_of(pool, storage, node);
             response res{http::status::ok, 11};
             // Media elements refuse to play unknown types; map common ones.
             res.set(http::field::content_type, content_mime(node.name));
@@ -546,11 +547,11 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     routes.add(
         http::verb::post, "/api/v1/chunks",
         [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            (void)actor;
             const auto hash = req["X-Ether-Blake3"];
             if (hash.empty()) {
                 // browser path: server hashes plaintext and reports it back
-                const auto actor = co_await auth::require_user(pool, req);
-                (void)actor;
                 const auto hex = co_await storage.ingest_plain(
                     store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
                 co_return http::make_json(http::status::ok, json::object{{"hash", hex}});
@@ -834,7 +835,8 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 
     // Cheap existence probe so sync clients skip uploading known chunks.
     routes.add(http::verb::head, "/api/v1/chunks/{hash}",
-               [&pool](const request&, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   co_await auth::require_user(pool, req);
                    auto known = co_await pool.query(
                        "SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')", {p.at("hash")});
                    response res{known.rows.empty() ? http::status::not_found : http::status::ok,
@@ -1237,13 +1239,10 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
         http::verb::get, "/api/v1/spaces/{sid}/recipe-images/{iid}",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
             // <img> tags cannot send headers; accept ?token= like node content.
-            std::optional<std::string> bearer;
-            const auto auth_header = req[http::field::authorization];
-            if (!auth_header.empty()) {
-                bearer = std::string{auth_header}.substr(7);
-            } else if (const auto query_token = query_param(req, "token");
-                       query_token.has_value()) {
-                bearer = query_token;
+            // Media elements cannot send headers: the token rides in the query string.
+            std::optional<std::string> bearer = auth::bearer_token(req);
+            if (!bearer.has_value()) {
+                bearer = query_param(req, "token");
             }
             const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
             if (!actor.has_value()) {
@@ -1314,12 +1313,12 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             constexpr std::size_t kDownload = 3;
             std::vector<std::string> stored;
             for (std::size_t i = 0; i < input.image_urls.size(); i++) {
-                const std::string& url = input.image_urls[i];
+                const std::string& image_url = input.image_urls[i];
                 if (i >= kDownload) {
-                    stored.push_back(url);
+                    stored.push_back(image_url);
                     continue;
                 }
-                const auto fetched = co_await fetch_recipe_image(url);
+                const auto fetched = co_await fetch_recipe_image(image_url);
                 bool saved = false;
                 if (fetched.has_value() && fetched->mime.starts_with("image/")) {
                     try {
@@ -2055,13 +2054,10 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
         http::verb::get, "/api/v1/nodes/{nid}/thumb",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
             // <img> tags cannot send headers; accept ?token= like the events socket
-            std::optional<std::string> bearer;
-            const auto auth_header = req[http::field::authorization];
-            if (!auth_header.empty()) {
-                bearer = std::string{auth_header}.substr(7);
-            } else if (const auto query_token = query_param(req, "token");
-                       query_token.has_value()) {
-                bearer = query_token;
+            // Media elements cannot send headers: the token rides in the query string.
+            std::optional<std::string> bearer = auth::bearer_token(req);
+            if (!bearer.has_value()) {
+                bearer = query_param(req, "token");
             }
             auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
             if (!actor.has_value()) {
@@ -2097,15 +2093,17 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
             co_return res;
         });
 
-    routes.add(http::verb::get, "/api/v1/chunks/{hash}",
-               [&storage](const request&, const params& p) -> http::net::awaitable<response> {
-                   const auto chunk = co_await storage.get(p.at("hash"));
-                   response res{http::status::ok, 11};
-                   res.set(http::field::content_type, "application/octet-stream");
-                   res.body().assign(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-                   res.prepare_payload();
-                   co_return res;
-               });
+    routes.add(
+        http::verb::get, "/api/v1/chunks/{hash}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            co_await auth::require_user(pool, req);
+            const auto chunk = co_await storage.get(p.at("hash"));
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, "application/octet-stream");
+            res.body().assign(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+            res.prepare_payload();
+            co_return res;
+        });
 
     // ---- admin & ops endpoints (require role == "admin") ----------------------
 
@@ -2533,7 +2531,7 @@ http::ws_config make_ws_config(db::pool& pool) {
             co_return std::nullopt;
         }
         auto allowed = co_await pool.query(
-            "SELECT 1 FROM spaces s WHERE s.id = $1::uuid AND ("
+            "SELECT 1 FROM spaces s WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND ("
             "  s.owner_id = $2::uuid OR EXISTS ("
             "    SELECT 1 FROM grants g WHERE"
             "      ((g.node_id IS NULL AND g.space_id = s.id)"

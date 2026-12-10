@@ -10,14 +10,15 @@ bool rate_limiter::allow(const std::string& key, std::size_t limit, std::chrono:
     const std::uint64_t wid =
         static_cast<std::uint64_t>(now / window); // integer division = window id
     std::lock_guard lock{mu_};
+    // Prune stale buckets BEFORE taking any reference into the map — erasing
+    // stale entries after would free the very node `slot` points into.
+    if (buckets_.size() > 10'000) {
+        for (auto it = buckets_.begin(); it != buckets_.end();) {
+            it = it->second.window_id != wid ? buckets_.erase(it) : std::next(it);
+        }
+    }
     auto& slot = buckets_[key];
     if (slot.window_id != wid) {
-        // Prune stale buckets while we hold the lock (bounded by key count).
-        if (buckets_.size() > 10'000) {
-            for (auto it = buckets_.begin(); it != buckets_.end();) {
-                it = it->second.window_id != wid ? buckets_.erase(it) : std::next(it);
-            }
-        }
         slot.window_id = wid;
         slot.count = 0;
     }
@@ -26,11 +27,6 @@ bool rate_limiter::allow(const std::string& key, std::size_t limit, std::chrono:
     }
     ++slot.count;
     return true;
-}
-
-void rate_limiter::reset() {
-    std::lock_guard lock{mu_};
-    buckets_.clear();
 }
 
 } // namespace ether::http

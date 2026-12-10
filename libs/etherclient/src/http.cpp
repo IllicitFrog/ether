@@ -66,6 +66,9 @@ http_response http_transport::request(std::string_view method, std::string_view 
 
     if (!tls_) {
         beast::tcp_stream stream{io};
+        // Connect under its own short clock: menu/dialog callers share this
+        // transport, and a dead host must not hang them near a minute.
+        stream.expires_after(std::chrono::seconds{5});
         stream.connect(endpoints);
         stream.expires_after(std::chrono::seconds{60});
         http_response out = talk(stream, host_, port_, method, target, body, content_type, headers);
@@ -88,6 +91,7 @@ http_response http_transport::request(std::string_view method, std::string_view 
 #pragma GCC diagnostic ignored "-Wold-style-cast"
     SSL_set_tlsext_host_name(stream.native_handle(), host_.c_str());
 #pragma GCC diagnostic pop
+    stream.next_layer().expires_after(std::chrono::seconds{5});
     stream.next_layer().connect(endpoints);
     stream.next_layer().expires_after(std::chrono::seconds{60});
     stream.handshake(ssl::stream_base::client);

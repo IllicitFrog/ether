@@ -28,7 +28,6 @@ interface SharedEntryLite {
 export const state = {
   user: null as UserInfo | null,
   spaceId: '',
-  dirId: null as string | null,
   ownedSpaceIds: new Set<string>(),
   shared: [] as SharedEntryLite[],
 };

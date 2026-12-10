@@ -5,7 +5,7 @@ import { api } from '../api';
 import { clear, h } from '../dom';
 import { fmtBytes } from '../format';
 import { icon } from '../icons';
-import { state, on } from '../state';
+import { state } from '../state';
 import { go } from './app-shell';
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
@@ -86,9 +86,4 @@ export async function trashView(root: HTMLElement): Promise<void> {
   } catch (err) {
     toast((err as Error).message, 'error');
   }
-  const off = on('refresh', () => void refresh());
-  const offNav = on('nav-away', () => {
-    off();
-    offNav();
-  });
 }

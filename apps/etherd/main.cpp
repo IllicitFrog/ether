@@ -52,25 +52,48 @@ std::optional<asio::ssl::context> make_tls_context(const ether::core::config& cf
 }
 
 // Hourly retention sweep: prune stale versions, then collect dead chunks.
-// The shared timer is cancelled on shutdown so io.run() can drain.
+// Each phase runs isolated — one failing purge must not take down the
+// detached coroutine (an escaping exception terminates the process) nor
+// starve the other phases until the next tick. The shared timer is cancelled
+// on shutdown so io.run() can drain.
 asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store& storage,
                                      std::shared_ptr<asio::steady_timer> timer) {
-    for (;;) {
-        const auto removed = co_await ether::sync::enforce_retention_all(pool, storage);
-        if (removed > 0) {
-            spdlog::info("retention: pruned {} versions", removed);
+    const auto phase = [](std::string_view name, auto&& fn) -> asio::awaitable<void> {
+        try {
+            co_await fn();
+        } catch (const std::exception& err) {
+            spdlog::error("retention: {} failed: {}", name, err.what());
         }
-        const auto purged_spaces = co_await ether::sync::purge_expired_spaces(pool);
-        const auto purged_users = co_await ether::sync::purge_expired_users(pool);
-        const auto purged_trash = co_await ether::sync::purge_expired_trash(pool);
-        const auto purged_notes = co_await ether::sync::purge_expired_notifications(pool);
+    };
+    for (;;) {
+        std::int64_t purged_spaces = 0;
+        std::int64_t purged_users = 0;
+        std::int64_t purged_trash = 0;
+        co_await phase("version prune", [&]() -> asio::awaitable<void> {
+            const auto removed = co_await ether::sync::enforce_retention_all(pool, storage);
+            if (removed > 0) {
+                spdlog::info("retention: pruned {} versions", removed);
+            }
+        });
+        co_await phase("space purge", [&]() -> asio::awaitable<void> {
+            purged_spaces = co_await ether::sync::purge_expired_spaces(pool);
+        });
+        co_await phase("user purge", [&]() -> asio::awaitable<void> {
+            purged_users = co_await ether::sync::purge_expired_users(pool);
+        });
+        co_await phase("trash purge", [&]() -> asio::awaitable<void> {
+            purged_trash = co_await ether::sync::purge_expired_trash(pool);
+        });
+        co_await phase("notification expiry", [&]() -> asio::awaitable<void> {
+            const auto purged_notes = co_await ether::sync::purge_expired_notifications(pool);
+            if (purged_notes > 0) {
+                spdlog::info("retention: expired {} notifications", purged_notes);
+            }
+        });
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
-            co_await storage.gc();
-        }
-        if (purged_notes > 0) {
-            spdlog::info("retention: expired {} notifications", purged_notes);
+            co_await phase("chunk gc", [&]() -> asio::awaitable<void> { co_await storage.gc(); });
         }
         timer->expires_after(std::chrono::hours{1});
         boost::system::error_code ec;

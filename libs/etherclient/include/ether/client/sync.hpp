@@ -48,12 +48,6 @@ class sync_engine {
     // Runs one full pass; returns stats. Throws client_error/filesystem_error.
     stats sync_once();
 
-    [[nodiscard]] const stats& last_stats() const noexcept { return last_; }
-
-    // Progress sink: (activity, current, total). Never called concurrently.
-    std::function<void(const std::string& activity, std::uint64_t current, std::uint64_t total)>
-        on_progress;
-
   private:
     struct file_state {
         std::string node_id;
@@ -74,7 +68,8 @@ class sync_engine {
 
     void push_local(state_map& state);
     void pull_remote(state_map& state, const std::string& parent_node,
-                     const std::filesystem::path& dir);
+                     const std::filesystem::path& dir, std::set<std::string>& seen_keys);
+    void reconcile_deletions(state_map& state, const std::set<std::string>& seen_keys);
     std::vector<manifest_chunk> upload_file_chunks(const std::filesystem::path& path,
                                                    std::uint64_t& size_out);
     void download_file(const std::string& node_id, const std::filesystem::path& path,
@@ -84,7 +79,6 @@ class sync_engine {
     options opts_;
     std::filesystem::path meta_dir_;
     stats last_{};
-    std::int64_t cursor_{0};
     state_map state_;
     std::set<std::string> known_chunks_; // hashes this folder already pushed
 };

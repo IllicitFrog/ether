@@ -7,7 +7,7 @@ import { api, ApiError, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { fmtBytes, fmtWhen } from '../format';
 import { icon } from '../icons';
-import { state } from '../state';
+import { on, state } from '../state';
 import { confirmDialog, promptDialog } from './dialog';
 import { canWriteIn } from './browser-view';
 import { makeFolderTree } from './folder-tree';
@@ -118,7 +118,6 @@ export async function officeView(
   dirId: string | null,
 ): Promise<void> {
   state.spaceId = spaceId;
-  state.dirId = dirId;
   const body = h('div', { class: 'office' });
   let documents: NodeInfo[] = [];
   let editingEnabled = true;
@@ -187,10 +186,7 @@ export async function officeView(
             title: 'Move to folder',
             onClick: async (event: Event) => {
               event.stopPropagation();
-              if (await moveDialog(spaceId, node)) {
-                await refresh();
-                void tree.refresh();
-              }
+              if (await moveDialog(spaceId, node)) await refresh();
             },
           }, icon('folder')),
           h('button', {
@@ -205,7 +201,6 @@ export async function officeView(
                 await api.trash(node.id);
                 toast(`“${node.name}” moved to trash`);
                 await refresh();
-                void tree.refresh();
               } catch (err) {
                 toast((err as Error).message, 'error');
               }
@@ -357,6 +352,13 @@ export async function officeView(
   clear(main);
   main.append(body);
   void tree.reveal(dirId);
+  const off = on('refresh', () => {
+    if (state.spaceId === spaceId) void refresh();
+  });
+  const offNav = on('nav-away', () => {
+    off();
+    offNav();
+  });
 }
 
 // One document in the embedded WOPI editor; downloads stand in when the

@@ -1,9 +1,9 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
-#include <QStringList>
 #include <QTimer>
 
 #include <map>
@@ -37,12 +37,18 @@ class SyncWorker : public QObject {
     void unbind_folder(const QString& space_id);
     void sync_all();
     void watch_event();
+    void refresh_spaces();
 
   signals:
-    // Emitted whenever any binding changes or finishes a pass.
+    // The set of bindings changed (bind/unbind/config load) — watchers and
+    // persisted state must be rebuilt.
     void bindings_changed(const QJsonObject& bindings);
+    // A pass updated status text or counters; cheap to consume, fires often.
+    void state_changed(const QJsonObject& bindings);
     void status(const QString& line);
     void auth_failed();
+    // Space list fetched off the GUI thread: [{id, name}] pairs.
+    void spaces_ready(const QJsonArray& spaces);
 
   private:
     void run_binding(FolderBinding& binding);
@@ -52,6 +58,7 @@ class SyncWorker : public QObject {
     QString port_;
     QString token_;
     bool paused_{false};
+    int consecutive_errors_{0};
     std::unique_ptr<ether::client::api_client> api_;
     std::map<QString, std::unique_ptr<ether::client::sync_engine>> engines_;
     std::map<QString, FolderBinding> bindings_;

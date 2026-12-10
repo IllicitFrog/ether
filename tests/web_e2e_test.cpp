@@ -252,11 +252,12 @@ TEST_CASE("share links with password and expiry") {
     const std::string hash = upload_plain(s, data);
     const std::string node_id = create_file(s, "shared.bin", hash, data.size());
 
-    // password-protected, expiring link
+    // password-protected link; generous TTL so the valid-phase assertions
+    // below cannot race expiry on a slow machine (a 2 s TTL did).
     const auto shared = request(
         s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares", s.token,
                            json::serialize(json::object{
-                               {"perms", "read"}, {"ttl_seconds", 2}, {"password", "hunter2"}})));
+                               {"perms", "read"}, {"ttl_seconds", 60}, {"password", "hunter2"}})));
     REQUIRE(shared.result_int() == 201);
     const std::string token = std::string{body_json(shared).at("link_token").as_string()};
     const std::string share_id = std::string{body_json(shared).at("id").as_string()};
@@ -310,10 +311,21 @@ TEST_CASE("share links with password and expiry") {
     REQUIRE(mine.result_int() == 200);
     CHECK(json::parse(mine.body()).as_array().size() == 1);
 
-    // expiry
-    std::this_thread::sleep_for(std::chrono::seconds{3});
-    const auto expired = request(s.port, make_request(http::verb::get, "/api/v1/share/" + token));
-    CHECK(expired.result_int() == 410);
+    // expiry: a short-lived link, polled to 410 — a fixed sleep could beat
+    // the TTL on a loaded runner or lose the valid window before it.
+    const auto brief = request(
+        s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares", s.token,
+                           json::serialize(json::object{{"perms", "read"}, {"ttl_seconds", 1}})));
+    REQUIRE(brief.result_int() == 201);
+    const std::string brief_token = std::string{body_json(brief).at("link_token").as_string()};
+    bool gone = false;
+    for (int attempt = 0; attempt < 40 && !gone; attempt++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{250});
+        const auto expired =
+            request(s.port, make_request(http::verb::get, "/api/v1/share/" + brief_token));
+        gone = expired.result_int() == 410;
+    }
+    CHECK(gone);
 
     // revocation of a fresh link
     const auto again =
