@@ -46,6 +46,7 @@ struct native_stack {
         ether::test::run(storage.open());
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
         ether::sync::wire_sync_routes(api, pool, storage);
+        ether::sync::wire_wopi_routes(api, pool, storage, "", "");
         ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
@@ -123,6 +124,32 @@ body_response send_raw(const std::string& port, http::verb method, std::string t
     return res;
 }
 
+// Like send(), but with arbitrary headers — the WOPI protocol lives on
+// X-WOPI-Override / X-WOPI-Lock headers and query-string tokens.
+body_response send_with_headers(const std::string& port, http::verb method, std::string target,
+                                const std::map<std::string, std::string>& headers,
+                                std::string body = {}) {
+    body_request req{method, std::move(target), 11};
+    for (const auto& [name, value] : headers) {
+        req.set(name, value);
+    }
+    if (!body.empty()) {
+        req.set(http::field::content_type, "application/octet-stream");
+        req.body() = std::move(body);
+        req.prepare_payload();
+    }
+    net::io_context io;
+    beast::tcp_stream stream{io};
+    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", port));
+    http::write(stream, req);
+    beast::flat_buffer buffer;
+    body_response res;
+    http::read(stream, buffer, res);
+    boost::system::error_code ec;
+    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
+    return res;
+}
+
 std::string login_token(const std::string& port, const std::string& email,
                         const std::string& password) {
     const auto res = send(port, http::verb::post, "/api/v1/auth/login", "",
@@ -176,7 +203,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
                                "chunk_refs, shares, grants, groups, group_members, "
                                "board_posts, photo_meta, photo_thumbnails, audit_log, "
-                               "settings CASCADE"));
+                               "wopi_tokens, wopi_locks, settings CASCADE"));
     ether::test::run(
         pool.exec("INSERT INTO settings (key, value) VALUES ('space_grace_days', '30'::jsonb)"));
     temp_dir store{"ether-native-"};
@@ -190,7 +217,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     REQUIRE(!token.empty());
 
     SECTION("space kinds are a closed native set") {
-        for (const char* kind : {"files", "gallery", "board", "calendar", "recipe"}) {
+        for (const char* kind : {"files", "gallery", "board", "calendar", "recipe", "office"}) {
             CAPTURE(kind);
             REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces", token,
                          json::serialize(json::object{{"name", "Ok"}, {"kind", kind}}))
@@ -860,6 +887,154 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(saw_space_note);
     }
 
+    SECTION("office: wopi host serves the editor protocol") {
+        for (const auto& [email, password] :
+             std::array{std::pair{"wopi-a@example.com", "wopi pass 1"},
+                        std::pair{"wopi-b@example.com", "wopi pass 2"},
+                        std::pair{"wopi-c@example.com", "wopi pass 3"}}) {
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                         json::serialize(json::object{{"email", email}, {"password", password}}))
+                        .result_int() == 201);
+        }
+        const std::string alice = login_token(s.port, "wopi-a@example.com", "wopi pass 1");
+        const std::string bob = login_token(s.port, "wopi-b@example.com", "wopi pass 2");
+        const std::string carol = login_token(s.port, "wopi-c@example.com", "wopi pass 3");
+        REQUIRE(!alice.empty());
+        REQUIRE(!bob.empty());
+        REQUIRE(!carol.empty());
+
+        const std::string sid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/spaces", alice,
+                             json::serialize(json::object{{"name", "Docs"}, {"kind", "office"}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "wopi-b@example.com"},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "wopi-c@example.com"},
+                                                  {"role", "editor"}}))
+                    .result_int() == 201);
+
+        const auto as_bytes = [](std::string_view text) {
+            return std::vector<std::byte>{reinterpret_cast<const std::byte*>(text.data()),
+                                          reinterpret_cast<const std::byte*>(text.data()) +
+                                              text.size()};
+        };
+        const std::string nid =
+            upload_file(s.port, alice, sid, "notes.docx", as_bytes("first draft"));
+
+        const auto mint = [&](const std::string& who) {
+            const auto res = send(s.port, http::verb::post, "/api/v1/office/tokens", who,
+                                  json::serialize(json::object{{"node_id", nid}}));
+            REQUIRE(res.result_int() == 200);
+            return std::string{json::parse(res.body()).as_object().at("token").as_string()};
+        };
+        const std::string alice_token = mint(alice);
+        const std::string bob_token = mint(bob);
+        const std::string carol_token = mint(carol);
+
+        // CheckFileInfo follows the live grant, not the mint-time bit.
+        const auto info = json::parse(send(s.port, http::verb::get,
+                                           "/wopi/files/" + nid + "?access_token=" + alice_token)
+                                          .body())
+                              .as_object();
+        CHECK(info.at("BaseFileName").as_string() == "notes.docx");
+        CHECK(info.at("FileExtension").as_string() == ".docx");
+        CHECK(info.at("UserCanWrite").as_bool());
+        CHECK(info.at("SupportsLocks").as_bool());
+        const auto viewer = json::parse(send(s.port, http::verb::get,
+                                             "/wopi/files/" + nid + "?access_token=" + bob_token)
+                                            .body())
+                                .as_object();
+        CHECK_FALSE(viewer.at("UserCanWrite").as_bool());
+        CHECK(viewer.at("ReadOnly").as_bool());
+
+        CHECK(send(s.port, http::verb::get, "/wopi/files/" + nid + "?access_token=garbage")
+                  .result_int() == 401);
+        CHECK(send(s.port, http::verb::get, "/wopi/files/" + nid).result_int() == 401);
+
+        // Contents round-trip as bytes with an office content type.
+        const auto contents = send(s.port, http::verb::get,
+                                   "/wopi/files/" + nid + "/contents?access_token=" + alice_token);
+        REQUIRE(contents.result_int() == 200);
+        CHECK(contents.body() == "first draft");
+        CHECK(contents[http::field::content_type] ==
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+
+        // PutFile lands as a new node version on the spec's /contents
+        // endpoint (where OnlyOffice and Collabora POST saves).
+        const auto put =
+            send_with_headers(s.port, http::verb::post,
+                              "/wopi/files/" + nid + "/contents?access_token=" + alice_token,
+                              {{"X-WOPI-Override", "PUT"}}, "second draft");
+        REQUIRE(put.result_int() == 200);
+        CHECK(!put["X-WOPI-ItemVersion"].empty());
+        CHECK(send(s.port, http::verb::get,
+                   "/wopi/files/" + nid + "/contents?access_token=" + alice_token)
+                  .body() == "second draft");
+        CHECK(json::parse(
+                  send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/versions", alice).body())
+                  .as_array()
+                  .size() == 2);
+        // Viewer tokens are read-only end to end.
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "/contents?access_token=" + bob_token,
+                                {{"X-WOPI-Override", "PUT"}}, "nope")
+                  .result_int() == 403);
+
+        // Locks are cooperative and reject foreign writers.
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "?access_token=" + alice_token,
+                                {{"X-WOPI-Override", "LOCK"}, {"X-WOPI-Lock", "lock-1"}})
+                  .result_int() == 200);
+        const auto lock_state = send_with_headers(
+            s.port, http::verb::post, "/wopi/files/" + nid + "?access_token=" + bob_token,
+            {{"X-WOPI-Override", "GET_LOCK"}});
+        CHECK(lock_state.result_int() == 200);
+        CHECK(lock_state["X-WOPI-Lock"] == "lock-1");
+        const auto stolen = send_with_headers(
+            s.port, http::verb::post, "/wopi/files/" + nid + "?access_token=" + carol_token,
+            {{"X-WOPI-Override", "LOCK"}, {"X-WOPI-Lock", "lock-2"}});
+        REQUIRE(stolen.result_int() == 409);
+        CHECK(stolen["X-WOPI-Lock"] == "lock-1");
+        // A writer cannot save under someone else's lock; the holder can.
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "/contents?access_token=" + carol_token,
+                                {{"X-WOPI-Override", "PUT"}}, "snuck in")
+                  .result_int() == 409);
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "?access_token=" + alice_token,
+                                {{"X-WOPI-Override", "PUT"}}, "third draft")
+                  .result_int() == 200);
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "?access_token=" + alice_token,
+                                {{"X-WOPI-Override", "UNLOCK"}, {"X-WOPI-Lock", "wrong"}})
+                  .result_int() == 409);
+        CHECK(send_with_headers(s.port, http::verb::post,
+                                "/wopi/files/" + nid + "?access_token=" + alice_token,
+                                {{"X-WOPI-Override", "UNLOCK"}, {"X-WOPI-Lock", "lock-1"}})
+                  .result_int() == 200);
+        const auto unlocked = send_with_headers(
+            s.port, http::verb::post, "/wopi/files/" + nid + "?access_token=" + alice_token,
+            {{"X-WOPI-Override", "GET_LOCK"}});
+        CHECK(unlocked["X-WOPI-Lock"].empty());
+
+        // Minting is membership-gated; editor-info needs the [office] config.
+        CHECK(send(s.port, http::verb::post, "/api/v1/office/tokens", token,
+                   json::serialize(json::object{{"node_id", nid}}))
+                  .result_int() == 403);
+        CHECK(send(s.port, http::verb::get, "/api/v1/office/editor-info?ext=docx", alice)
+                  .result_int() == 503);
+    }
+
     SECTION("chat e2ee: identities, key bags and legacy import") {
         for (const auto& [email, password] :
              std::array{std::pair{"e2ee-a@example.com", "e2ee pass 1"},
@@ -876,11 +1051,10 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(!bob.empty());
         REQUIRE(!carol.empty());
         const auto me_id = [&](const std::string& who) {
-            return std::string{
-                json::parse(send(s.port, http::verb::get, "/api/v1/me", who).body())
-                    .as_object()
-                    .at("id")
-                    .as_string()};
+            return std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", who).body())
+                                   .as_object()
+                                   .at("id")
+                                   .as_string()};
         };
         const std::string alice_id = me_id(alice);
         const std::string bob_id = me_id(bob);

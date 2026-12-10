@@ -3558,3 +3558,82 @@ button {
   accent-color: var(--c-orange);
   cursor: pointer;
 }
+
+/* ---- office view (office spaces) ---- */
+
+.office {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.office-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.office-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px 14px;
+  border: 1px solid var(--c-line, #f0e2d6);
+  border-radius: 12px;
+  background: var(--c-surface, #fff);
+  cursor: pointer;
+  text-align: left;
+}
+
+.office-tile:hover {
+  border-color: var(--c-orange, #ff8340);
+}
+
+.office-tile-icon .icon {
+  width: 26px;
+  height: 26px;
+  color: var(--c-primary, #e35336);
+}
+
+.office-tile-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.office-tile-meta {
+  font-size: 12.5px;
+  color: var(--c-ink-soft, #8a7365);
+}
+
+.office-note {
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.office-editor {
+  width: 100%;
+  min-height: 70vh;
+  height: calc(100vh - 190px);
+  border: 1px solid var(--c-line, #f0e2d6);
+  border-radius: 12px;
+  background: var(--c-surface, #fff);
+}
+
+.office-new-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+  padding: 4px 0 12px;
+}
+
+.office-new-tile {
+  align-items: center;
+  text-align: center;
+}

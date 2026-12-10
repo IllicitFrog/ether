@@ -21,6 +21,7 @@ import { boardView } from './components/board-view';
 import { browserView } from './components/browser-view';
 import { calendarView } from './components/calendar-view';
 import { messagesView } from './components/messages-view';
+import { officeDocView, officeView } from './components/office-view';
 import { photosView } from './components/photos-view';
 import { vaultView } from './components/vault-view';
 import { recipeEditView, recipePageView, recipeView } from './components/recipe-view';
@@ -218,6 +219,12 @@ async function render(): Promise<void> {
     await calendarView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'recipe') {
     await recipeView(main, nav.spaceId);
+  } else if (spaceKind === 'office') {
+    if (route.node == null) {
+      await officeView(main, nav.spaceId);
+    } else {
+      await officeDocView(main, nav.spaceId, route.node);
+    }
   } else {
     await browserView(main, nav.spaceId, route.node ?? null);
   }

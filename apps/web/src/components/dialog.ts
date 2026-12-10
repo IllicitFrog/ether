@@ -62,7 +62,9 @@ export function confirmDialog(title: string, message: string, action = 'Delete')
 }
 
 // Single modal for creating a space: name input + space kind dropdown.
-export function newSpaceDialog(): Promise<{ name: string; kind: 'files' | 'gallery' | 'board' } | null> {
+export type SpaceKind = 'files' | 'gallery' | 'board' | 'calendar' | 'recipe' | 'office';
+
+export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | null> {
   return new Promise((resolve) => {
     const input = h('input', { type: 'text', placeholder: 'Space name' }) as HTMLInputElement;
     const kind = h('select', null,
@@ -71,9 +73,10 @@ export function newSpaceDialog(): Promise<{ name: string; kind: 'files' | 'galle
       h('option', { value: 'board' }, 'Message board — threads & replies'),
       h('option', { value: 'calendar' }, 'Calendar — events & date polls'),
       h('option', { value: 'recipe' }, 'Recipe book — recipes, tags & scraping'),
+      h('option', { value: 'office' }, 'Office — documents & spreadsheets'),
     ) as HTMLSelectElement;
     const errorBox = h('div', { class: 'form-error' });
-    const done = (value: { name: string; kind: 'files' | 'gallery' | 'board' } | null) => {
+    const done = (value: { name: string; kind: SpaceKind } | null) => {
       backdrop.remove();
       resolve(value);
     };
@@ -86,7 +89,7 @@ export function newSpaceDialog(): Promise<{ name: string; kind: 'files' | 'galle
           errorBox.textContent = 'Please enter a space name.';
           return;
         }
-        done({ name, kind: kind.value as 'files' | 'gallery' | 'board' });
+        done({ name, kind: kind.value as SpaceKind });
       },
     },
       h('div', { class: 'field' }, h('label', null, 'Name'), input),

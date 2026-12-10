@@ -41,6 +41,13 @@ struct config {
 
     // [web] filesystem root of the built SPA; empty = web ui disabled
     std::string web_root;
+
+    // [office] external WOPI editor service (OnlyOffice/Collabora). Both
+    // empty = in-browser editing disabled (office spaces still list and
+    // download documents). `url` is where browsers reach the editor;
+    // `wopi_url` is where the editor reaches etherd's /wopi endpoints.
+    std::string office_url;
+    std::string office_wopi_url;
 };
 
 struct config_error {

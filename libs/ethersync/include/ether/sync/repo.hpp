@@ -502,6 +502,33 @@ net::awaitable<void> reseed_conversation(db::pool& pool, const auth::user& actor
                                          const std::vector<message_row>& messages,
                                          const std::vector<key_bag>& bags);
 
+// ---- office: WOPI host (in-browser document editing) ---------------------------
+
+// Short-lived access tokens presented by the external editor service; they
+// carry no Ether session and never outlive their TTL (1 h).
+struct wopi_grant {
+    auth::user user;
+    std::string node_id;
+    bool can_write{false};
+};
+
+// Mints a token for a node the actor can see; the write bit follows the
+// actor's role. Returns the raw token (only its sha256 is stored).
+net::awaitable<std::string> mint_wopi_token(db::pool& pool, const auth::user& actor,
+                                            std::string_view nid);
+// nullopt when the token is unknown, expired, or its user was disabled.
+net::awaitable<std::optional<wopi_grant>> resolve_wopi_token(db::pool& pool,
+                                                             std::string_view raw_token);
+
+// LOCK bookkeeping; lock_value is the editor's opaque X-WOPI-Lock string.
+struct wopi_lock {
+    std::string lock_value;
+    std::string user_id;
+};
+net::awaitable<std::optional<wopi_lock>> get_wopi_lock(db::pool& pool, std::string_view nid);
+net::awaitable<void> set_wopi_lock(db::pool& pool, std::string_view nid, const wopi_lock& lock);
+net::awaitable<void> clear_wopi_lock(db::pool& pool, std::string_view nid);
+
 net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor);
 net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
                                        std::string_view email);

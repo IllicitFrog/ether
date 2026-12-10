@@ -1,4 +1,5 @@
 #include <boost/asio/ssl.hpp>
+#include <boost/url.hpp>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -91,8 +92,19 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
     ether::sync::wire_sync_routes(api_routes, pool, storage);
+    ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url);
+    if (!cfg.office_url.empty()) {
+        spdlog::info("office editing via {} (wopi {})", cfg.office_url, cfg.office_wopi_url);
+    }
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
-        ether::http::serve_directory(api_routes, cfg.web_root);
+        // The editor service is the one CSP exception: its origin is allowed
+        // as a frame src / form action so the SPA can embed it.
+        std::string editor_origin;
+        if (const auto parsed = boost::urls::parse_uri(cfg.office_url); parsed.has_value()) {
+            editor_origin =
+                std::string{parsed->scheme()} + "://" + std::string{parsed->encoded_authority()};
+        }
+        ether::http::serve_directory(api_routes, cfg.web_root, editor_origin);
         spdlog::info("web ui served from {}", cfg.web_root);
     }
     ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);

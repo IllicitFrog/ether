@@ -25,5 +25,7 @@ root = "apps/web/dist"
 #   storage.zstd_level (1..19), storage.encryption
 #   storage.chunk_min_kib / chunk_avg_kib / chunk_max_kib
 #   tls.cert + tls.key (both required) enable the TLS listener.
+#   office.url + office.wopi_url enable in-browser document editing
+#     (see docs/deploy/office.md).
 # Omit web.root to serve the API without the web UI; the path resolves
 # relative to the etherd working directory.

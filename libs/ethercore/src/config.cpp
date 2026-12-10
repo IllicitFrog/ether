@@ -82,6 +82,10 @@ std::expected<config, config_error> validate(config cfg) {
     if (cfg.tls_cert.empty() != cfg.tls_key.empty()) {
         return std::unexpected(config_error{"tls.cert and tls.key must be set together"});
     }
+    if (cfg.office_url.empty() && !cfg.office_wopi_url.empty()) {
+        return std::unexpected(
+            config_error{"office.wopi_url requires office.url (set both or neither)"});
+    }
     return cfg;
 }
 
@@ -226,6 +230,18 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.web_root = **v;
+    }
+
+    if (auto v = opt_string(tbl, "office.url"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.office_url = **v;
+    }
+
+    if (auto v = opt_string(tbl, "office.wopi_url"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.office_wopi_url = **v;
     }
 
     return validate(std::move(cfg));

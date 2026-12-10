@@ -139,3 +139,22 @@ TEST_CASE("rejects bad storage settings") {
                                           "chunk_max_kib = 99999\n")
                     .has_value());
 }
+
+TEST_CASE("parses office keys") {
+    const auto result = ether::core::parse_config(
+        "[office]\nurl = \"http://127.0.0.1:8081\"\nwopi_url = \"http://127.0.0.1:8080/wopi\"\n");
+    REQUIRE(result.has_value());
+    CHECK(result->office_url == "http://127.0.0.1:8081");
+    CHECK(result->office_wopi_url == "http://127.0.0.1:8080/wopi");
+}
+
+TEST_CASE("office keys default to empty and reject half-set pairs") {
+    const auto result = ether::core::parse_config("[storage]\nroot = \"/tmp/ether\"\n");
+    REQUIRE(result.has_value());
+    CHECK(result->office_url.empty());
+    CHECK(result->office_wopi_url.empty());
+
+    CHECK_FALSE(ether::core::parse_config("[office]\nwopi_url = \"http://x/wopi\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[office]\nurl = 7\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[office]\nwopi_url = []\n").has_value());
+}

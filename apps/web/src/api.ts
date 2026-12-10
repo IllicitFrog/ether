@@ -1097,6 +1097,21 @@ export const api = {
     return (await req('GET', `/api/v1/nodes/${nodeId}/content`)) as Blob;
   },
 
+  // ---- office (WOPI editor) ------------------------------------------------------
+  // Short-lived token the editor service presents back to /wopi/files/...
+  async officeToken(nodeId: string): Promise<string> {
+    const out = asObj(await req('POST', '/api/v1/office/tokens', { node_id: nodeId }));
+    return String(out.token ?? '');
+  },
+  // Editor page template (discovery urlsrc) plus the base URL the editor
+  // uses to reach etherd's WOPI endpoints. 503 when [office] is unset.
+  async officeEditorInfo(ext: string): Promise<{ url: string; wopi_url: string }> {
+    const out = asObj(
+      await req('GET', `/api/v1/office/editor-info?ext=${encodeURIComponent(ext)}`),
+    );
+    return { url: String(out.url ?? ''), wopi_url: String(out.wopi_url ?? '') };
+  },
+
   // ---- search -----------------------------------------------------------------
   async search(spaceId: string, query: string): Promise<NodeInfo[]> {
     const params = new URLSearchParams({ q: query });
