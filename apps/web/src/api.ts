@@ -1199,6 +1199,15 @@ export const api = {
     );
   },
 
+  // Global fuzzy search across every visible space (owned + shared); hits
+  // carry space_name so the results can label where they came from.
+  async searchAll(query: string): Promise<Array<NodeInfo & { space_name?: string }>> {
+    const params = new URLSearchParams({ q: query });
+    return (await req('GET', `/api/v1/search?${params.toString()}`)) as Array<
+      NodeInfo & { space_name?: string }
+    >;
+  },
+
   // ---- shares (owner side) ------------------------------------------------------
   async createShare(
     nodeId: string,

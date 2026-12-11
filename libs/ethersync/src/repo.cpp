@@ -1818,10 +1818,10 @@ net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::
     if (query.size() < 2) {
         co_return std::vector<node_info>{};
     }
-    auto owner =
-        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                            {std::string{sid}, actor.id});
-    if (owner.rows.empty()) {
+    // Shared spaces search exactly like they list: viewer grant suffices —
+    // the old owner-only gate made every shared space unsearchable.
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::viewer) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
     auto rows = co_await pool.query(
@@ -1833,6 +1833,39 @@ net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::
     std::vector<node_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(parse_node(row));
+    }
+    co_return out;
+}
+
+net::awaitable<std::vector<search_hit>> search_all_nodes(db::pool& pool, const auth::user& actor,
+                                                         std::string_view query) {
+    if (query.size() < 2) {
+        co_return std::vector<search_hit>{};
+    }
+    // Same visibility rule as list_spaces: owned spaces plus space-level
+    // grants (direct or via group membership); node-scoped grants do not
+    // widen a search, matching the listing routes. Column list mirrors
+    // kNodeSelect (parse_node reads the first nine cells) plus the space
+    // name kNodeSelect's FROM clause cannot carry.
+    auto rows = co_await pool.query(
+        "SELECT n.id::text, n.space_id::text, n.parent_id::text, n.name, n.is_dir::int, "
+        "n.current_version_id::text, COALESCE((SELECT size FROM versions WHERE id = "
+        "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, n.created_at::text, "
+        "s.name, s.kind FROM nodes n JOIN spaces s ON s.id = n.space_id "
+        "WHERE n.deleted_at IS NULL AND s.deleted_at IS NULL AND "
+        "(s.owner_id = $1::uuid OR EXISTS (SELECT 1 FROM grants g "
+        "WHERE g.node_id IS NULL AND g.space_id = s.id AND "
+        "((g.principal_type = 'user' AND g.principal_id = $1::uuid) OR "
+        "(g.principal_type = 'group' AND g.principal_id IN (SELECT group_id FROM "
+        "group_members WHERE user_id = $1::uuid))))) AND "
+        "(similarity(lower(n.name), lower($2)) > 0.15 OR n.name ILIKE '%' || $2 || '%') "
+        "ORDER BY similarity(lower(n.name), lower($2)) DESC LIMIT 50",
+        {actor.id, std::string{query}});
+    std::vector<search_hit> out;
+    for (const auto& row : rows.rows) {
+        // kNodeSelect's nine columns come first; the joined space columns last.
+        out.push_back(search_hit{parse_node(row), row.cells[9].has_value() ? *row.cells[9] : "",
+                                 row.cells[10].has_value() ? *row.cells[10] : ""});
     }
     co_return out;
 }

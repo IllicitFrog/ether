@@ -224,6 +224,17 @@ net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::stor
 net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
                                                     std::string_view sid, std::string_view query);
 
+// One fuzzy hit plus the space it lives in, for the global search page.
+struct search_hit {
+    node_info node;
+    std::string space_name;
+    std::string space_kind;
+};
+
+// Fuzzy name search across every space the actor can see (owned + granted).
+net::awaitable<std::vector<search_hit>> search_all_nodes(db::pool& pool, const auth::user& actor,
+                                                         std::string_view query);
+
 // ---- generic thumbnail cache --------------------------------------------------
 
 net::awaitable<std::optional<std::vector<std::byte>>>

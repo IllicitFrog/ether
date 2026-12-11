@@ -102,7 +102,11 @@ interface Crumb {
   name: string;
 }
 
-export async function photosView(main: HTMLElement, spaceId: string): Promise<void> {
+export async function photosView(
+  main: HTMLElement,
+  spaceId: string,
+  openNodeId?: string | null,
+): Promise<void> {
   state.spaceId = spaceId;
   const body = h('div', { class: 'photos' });
   let path: Crumb[] = [];
@@ -410,6 +414,17 @@ export async function photosView(main: HTMLElement, spaceId: string): Promise<vo
   clear(main);
   main.append(body);
   void tree.reveal(null);
+  // Deep link from global search: open the lightbox directly on the routed
+  // photo when it sits at the root; a moved or trashed one just shows the grid.
+  if (openNodeId) {
+    try {
+      const nodes = await api.listChildren(spaceId, null, false, true);
+      const target = nodes.find((n) => n.id === openNodeId && isMedia(n));
+      if (target) openLightbox(target, nodes);
+    } catch {
+      /* stale deep link — the grid is the right fallback */
+    }
+  }
   const off = on('refresh', () => {
     if (state.spaceId === spaceId) void refresh();
   });

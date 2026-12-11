@@ -142,12 +142,12 @@ export function appShell(
 
   const searchInput = h('input', {
     type: 'search',
-    placeholder: 'Search this space…',
+    placeholder: 'Search all spaces…',
     value: '',
     onInput: () => {
       const query = (searchInput as HTMLInputElement).value.trim();
-      if (query && nav.spaceId) go(`#/s/${nav.spaceId}/search?q=${encodeURIComponent(query)}`);
-      else if (!query && nav.view === 'search') go(`#/s/${nav.spaceId}`);
+      if (query) go(`#/search?q=${encodeURIComponent(query)}`);
+      else if (nav.view === 'search') go('#/search');
     },
   });
 

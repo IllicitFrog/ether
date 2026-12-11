@@ -514,6 +514,20 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                    co_return http::make_json(http::status::ok, results);
                });
 
+    routes.add(http::verb::get, "/api/v1/search",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto query = query_param(req, "q").value_or("");
+                   json::array results;
+                   for (const auto& hit : co_await search_all_nodes(pool, actor, query)) {
+                       json::object row = json::value_to<json::object>(node_json(hit.node));
+                       row.emplace("space_name", hit.space_name);
+                       row.emplace("space_kind", hit.space_kind);
+                       results.push_back(row);
+                   }
+                   co_return http::make_json(http::status::ok, results);
+               });
+
 } // wire_files_routes
 
 } // namespace ether::sync

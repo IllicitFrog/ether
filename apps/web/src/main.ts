@@ -81,6 +81,9 @@ function parseHash(): Route {
   if (segments[0] === 'vault') {
     return { view: 'vault' };
   }
+  if (segments[0] === 'search') {
+    return { view: 'search', query: query.get('q') ?? '' };
+  }
   if (segments[0] === 's' && segments[1]) {
     if (segments[2] === 'trash') return { view: 'trash' }; // legacy per-space URL
     if (segments[2] === 'search') {
@@ -257,6 +260,14 @@ async function render(): Promise<void> {
     );
     return;
   }
+  if (route.view === 'search' && !route.space) {
+    // Global search across every visible space, shared ones included.
+    disconnect();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'search' }, spaces, state.user, shared);
+    await searchView(main, null, route.query ?? '');
+    return;
+  }
   if (!route.space) {
     location.hash = `#/s/${nav.spaceId}`;
     return;
@@ -269,15 +280,18 @@ async function render(): Promise<void> {
     ?? shared.find((e) => e.space_id === nav.spaceId)?.space_kind
     ?? 'files';
   if (nav.view === 'search') {
-    await searchView(main, nav.spaceId, route.query ?? '');
+    // The routed space, never the first-space fallback: a stale or foreign
+    // sid must 403 the search, not silently search someone else's space.
+    await searchView(main, routedSpace ?? null, route.query ?? '');
   } else if (route.recipeNew && spaceKind === 'recipe') {
     await recipeEditView(main, nav.spaceId, null);
   } else if (route.recipeEdit && route.recipe != null && spaceKind === 'recipe') {
     await recipeEditView(main, nav.spaceId, route.recipe);
   } else if (route.recipe != null && spaceKind === 'recipe') {
     await recipePageView(main, nav.spaceId, route.recipe);
-  } else if (route.node == null && spaceKind === 'gallery') {
-    await photosView(main, nav.spaceId);
+  } else if (spaceKind === 'gallery') {
+    // Search deep links carry the photo id; the lightbox opens on it.
+    await photosView(main, nav.spaceId, route.node ?? null);
   } else if (route.node == null && spaceKind === 'board') {
     await boardView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'calendar') {

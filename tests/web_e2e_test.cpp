@@ -371,6 +371,37 @@ TEST_CASE("trigram search finds files by fuzzy name") {
     create_file(s, "quarterly-notes.txt", hash, data.size());
     create_file(s, "cat.jpg", hash, data.size());
 
+    // A second user with a viewer grant on the space: search must see shared
+    // spaces exactly like listings do (the old owner-only gate 403'd them).
+    const auto peer_reg = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                             json::serialize(json::object{{"username", "searchpeer"},
+                                                          {"password", "correct horse battery"}})));
+    REQUIRE(peer_reg.result_int() == 201);
+    const auto peer_login = request(
+        s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                             json::serialize(json::object{{"username", "searchpeer"},
+                                                          {"password", "correct horse battery"}})));
+    const std::string peer_token = std::string{body_json(peer_login).at("token").as_string()};
+    // The peer's own space with a file nobody else can find.
+    const auto peer_space =
+        request(s.port, authorized(http::verb::post, "/api/v1/spaces", peer_token,
+                                   json::serialize(json::object{{"name", "peer secrets"}})));
+    const std::string peer_space_id = std::string{body_json(peer_space).at("id").as_string()};
+    const auto peer_data = make_random(512, 7);
+    const std::string peer_hash = upload_plain(s, peer_data);
+    const auto peer_file = request(
+        s.port,
+        authorized(
+            http::verb::post, "/api/v1/spaces/" + peer_space_id + "/nodes", peer_token,
+            json::serialize(json::object{
+                {"name", "hidden-private.txt"},
+                {"kind", "file"},
+                {"chunks", json::array{json::object{
+                               {"hash", peer_hash}, {"size", peer_data.size()}, {"offset", 0}}}},
+                {"size", peer_data.size()}})));
+    REQUIRE(peer_file.result_int() == 201);
+
     const auto found =
         request(s.port, authorized(http::verb::get,
                                    "/api/v1/spaces/" + s.space_id + "/search?q=quartely", s.token));
@@ -382,6 +413,49 @@ TEST_CASE("trigram search finds files by fuzzy name") {
         request(s.port, authorized(http::verb::get,
                                    "/api/v1/spaces/" + s.space_id + "/search?q=zzz", s.token));
     CHECK(json::parse(none.body()).as_array().empty());
+
+    // A viewer grant makes the shared space searchable for the grantee.
+    const auto granted =
+        request(s.port, authorized(http::verb::post, "/api/v1/grants", s.token,
+                                   json::serialize(json::object{{"space_id", s.space_id},
+                                                                {"principal_type", "user"},
+                                                                {"principal", "searchpeer"},
+                                                                {"role", "viewer"}})));
+    REQUIRE(granted.result_int() == 201);
+    const auto shared_search = request(
+        s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/search?q=quarterly",
+                           peer_token));
+    CHECK(shared_search.result_int() == 200); // owner-only gate used to 403 here
+    CHECK(json::parse(shared_search.body()).as_array().size() >= 2);
+    // …but the grantee's own private files stay invisible to the owner.
+    const auto leak = request(
+        s.port, authorized(http::verb::get, "/api/v1/spaces/" + peer_space_id + "/search?q=hidden",
+                           s.token));
+    CHECK(leak.result_int() == 403);
+
+    // Global search spans owned AND granted spaces, labels the space, and
+    // never leaks spaces the caller cannot see.
+    const auto global =
+        request(s.port, authorized(http::verb::get, "/api/v1/search?q=quarterly", s.token));
+    REQUIRE(global.result_int() == 200);
+    const auto global_hits = json::parse(global.body()).as_array();
+    REQUIRE(global_hits.size() >= 2);
+    CHECK(json::value_to<std::string>(global_hits[0].at("space_name")) == "s");
+
+    const auto peer_global =
+        request(s.port, authorized(http::verb::get, "/api/v1/search?q=private", peer_token));
+    REQUIRE(peer_global.result_int() == 200);
+    const auto peer_hits = json::parse(peer_global.body()).as_array();
+    REQUIRE(peer_hits.size() == 1); // hidden-private.txt: own space only, no leak of s.space_id
+    CHECK(json::value_to<std::string>(peer_hits[0].at("space_id")) != s.space_id);
+    CHECK(json::value_to<std::string>(peer_hits[0].at("space_name")) == "peer secrets");
+    // …and after the grant, the peer also finds the owner's quarterly files.
+    const auto peer_both =
+        request(s.port, authorized(http::verb::get, "/api/v1/search?q=quarterly", peer_token));
+    CHECK(json::parse(peer_both.body()).as_array().size() >= 2);
+
+    const auto anon = request(s.port, make_request(http::verb::get, "/api/v1/search?q=quarterly"));
+    CHECK(anon.result_int() == 401);
 }
 
 TEST_CASE("browser-path upload through plain chunks round-trips") {
