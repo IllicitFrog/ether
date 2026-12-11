@@ -20,19 +20,39 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_backup_routes(routes, pool, storage);
 }
 
-http::ws_config make_ws_config(db::pool& pool) {
+http::ws_config make_ws_config(
+    db::pool& pool,
+    std::function<std::optional<std::string>(const std::string& ticket)> consume_ticket) {
     http::ws_config config;
     config.path = "/api/v1/events";
     config.authorize =
-        [&pool](
+        [&pool, consume_ticket](
             const request& req) -> http::net::awaitable<std::optional<std::vector<std::string>>> {
-        const auto token = auth::query_token(req);
-        if (!token.has_value()) {
-            co_return std::nullopt;
+        std::string user_id;
+        // Tickets win: one-time, so a leaked URL carries nothing usable.
+        if (const auto parsed = boost::urls::parse_origin_form(req.target());
+            parsed.has_value() && consume_ticket != nullptr) {
+            for (const auto& param : parsed->params()) {
+                if (param.key == "ticket" && !param.value.empty()) {
+                    if (auto id =
+                            consume_ticket(std::string{param.value.begin(), param.value.end()});
+                        id.has_value()) {
+                        user_id = *id;
+                    }
+                    break;
+                }
+            }
         }
-        const auto user = co_await auth::resolve_session(pool, *token);
-        if (!user.has_value()) {
-            co_return std::nullopt;
+        if (user_id.empty()) {
+            const auto token = auth::query_token(req);
+            if (!token.has_value()) {
+                co_return std::nullopt;
+            }
+            const auto user = co_await auth::resolve_session(pool, *token);
+            if (!user.has_value()) {
+                co_return std::nullopt;
+            }
+            user_id = user->id;
         }
         const auto parsed = boost::urls::parse_origin_form(req.target());
         if (!parsed.has_value()) {
@@ -57,7 +77,7 @@ http::ws_config make_ws_config(db::pool& pool) {
             "      AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid)"
             "        OR (g.principal_type = 'group' AND g.principal_id IN"
             "            (SELECT group_id FROM group_members WHERE user_id = $2::uuid)))))",
-            {space_id, user->id});
+            {space_id, user_id});
         if (allowed.rows.empty()) {
             co_return std::nullopt;
         }

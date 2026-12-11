@@ -9,6 +9,7 @@
 #include <ether/sync/repo.hpp>
 
 #include <ether/sync/federation.hpp>
+#include <functional>
 
 namespace ether::sync {
 
@@ -34,6 +35,12 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
 
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.
-http::ws_config make_ws_config(db::pool& pool);
+// `consume_ticket` (optional) resolves a one-time ws-ticket issued by
+// POST /api/v1/ws-ticket into a user id — lets the SPA connect its events
+// websocket without the session token riding in the URL. The bearer token
+// query param keeps working for native clients.
+http::ws_config make_ws_config(
+    db::pool& pool,
+    std::function<std::optional<std::string>(const std::string& ticket)> consume_ticket = {});
 
 } // namespace ether::sync

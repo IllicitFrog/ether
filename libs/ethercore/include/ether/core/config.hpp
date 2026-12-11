@@ -30,6 +30,12 @@ struct config {
     // [server] this instance's federated domain (hostname or IP). Empty =
     // local-only instance; users render as name@domain once set.
     std::string server_domain;
+    // [server] closed signups: POST /api/v1/auth/register returns 403 when
+    // false (the admin console creates users instead).
+    bool open_registration{true};
+    // [server] minimum accepted password length for new passwords
+    // (8..128). Existing passwords are unaffected — only new sets.
+    unsigned min_password_len{10};
 
     // [[friends]] paired instances (validated, not yet acted upon)
     std::vector<friend_server> friends;

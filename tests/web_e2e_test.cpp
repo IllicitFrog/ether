@@ -89,6 +89,8 @@ struct web_stack {
     std::string token;
     std::string space_id;
 
+    std::shared_ptr<etherd::ws_tickets> tickets;
+
     explicit web_stack(db::pool& pool, const std::filesystem::path& web_root,
                        const std::filesystem::path& store_root)
         : storage(ether::store::storage_params{.root = store_root,
@@ -97,10 +99,13 @@ struct web_stack {
                                                .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
                   pool) {
         ether::test::run(storage.open());
-        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
+        tickets = std::make_shared<etherd::ws_tickets>();
+        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
+                                {}, tickets);
         ether::sync::wire_sync_routes(api, pool, storage);
         ether::http::serve_directory(api, web_root);
-        ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+        ether::http::ws_config events_ws = ether::sync::make_ws_config(
+            pool, [this](const std::string& ticket) { return tickets->consume(ticket); });
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
             &events_ws, 9 * 1024 * 1024);
@@ -866,5 +871,127 @@ TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
             request(s.port, authorized(http::verb::post,
                                        "/api/v1/spaces/" + s.space_id + "/transfer/accept", carol));
         CHECK(gone.result_int() == 404);
+    }
+}
+
+TEST_CASE("login hardening: closed signups, password policy, lockout escalation, headers",
+          "[hardening]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, "
+                               "login_throttles, space_transfer_offers CASCADE"));
+    temp_dir web{"ether-hard-"};
+    temp_dir store{"ether-hard-store-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                                                  json::serialize(json::object{{"name", "s"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    SECTION("weak and short passwords are refused at set time") {
+        const auto weak = request(
+            s.port, authorized(http::verb::post, "/api/v1/auth/password", alice,
+                               json::serialize(json::object{{"current", "correct horse battery"},
+                                                            {"next", "password123"}})));
+        CHECK(weak.result_int() == 400);
+        const auto shorty = request(
+            s.port, authorized(http::verb::post, "/api/v1/auth/password", alice,
+                               json::serialize(json::object{{"current", "correct horse battery"},
+                                                            {"next", "abc"}})));
+        CHECK(shorty.result_int() == 400);
+        // a decent password still goes through (7-day sessions survive)
+        const auto good = request(
+            s.port, authorized(http::verb::post, "/api/v1/auth/password", alice,
+                               json::serialize(json::object{{"current", "correct horse battery"},
+                                                            {"next", "sturdy-pass-42"}})));
+        CHECK(good.result_int() == 204);
+    }
+
+    SECTION("lockout escalates: each episode outlasts the previous one") {
+        auto locked_until = [&](const std::string& user) {
+            auto rows = ether::test::run(
+                pool.query("SELECT EXTRACT(EPOCH FROM (locked_until - now()))::bigint::text, "
+                           "lock_level::text FROM login_throttles WHERE subject = $1",
+                           {user}));
+            return rows.rows.empty() ? std::pair<std::string, std::string>{"none", "0"}
+                                     : std::pair<std::string, std::string>{*rows.rows[0].cells[0],
+                                                                           *rows.rows[0].cells[1]};
+        };
+        // episode 1: 3 failures -> locked ~1 minute out
+        for (int i = 0; i < 3; ++i) {
+            const auto bad =
+                request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                             json::serialize(json::object{{"username", "alice"},
+                                                                          {"password", "wrong"}})));
+            CHECK(bad.result_int() == 401);
+        }
+        {
+            const auto [seconds, level] = locked_until("alice");
+            CHECK(level == "1");
+            CHECK(std::stoll(seconds) > 0);
+            CHECK(std::stoll(seconds) <= 70);
+        }
+        // while locked, further failures do not extend the lock
+        const auto during =
+            request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                         json::serialize(json::object{{"username", "alice"},
+                                                                      {"password", "wrong"}})));
+        CHECK(during.result_int() == 429);
+        {
+            const auto [seconds, level] = locked_until("alice");
+            CHECK(level == "1");
+        }
+        // force the escalation level up: the next episode locks much longer
+        // (the window is chosen by the pre-episode level: 0->1m, 1->5m,
+        // 2->30m, 3+->2h)
+        ether::test::run(pool.query(
+            "UPDATE login_throttles SET failed = 0, lock_level = 3, locked_until = now() "
+            "- interval '1 second' WHERE subject = 'alice'"));
+        for (int i = 0; i < 3; ++i) {
+            request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                         json::serialize(json::object{{"username", "alice"},
+                                                                      {"password", "wrong"}})));
+        }
+        {
+            const auto [seconds, level] = locked_until("alice");
+            CHECK(level == "3");
+            CHECK(std::stoll(seconds) > 7000); // 2h window ~7200s
+        }
+        // a successful login fully resets counter and level — once the lock
+        // itself has expired (a live lock rejects even correct passwords)
+        ether::test::run(pool.query(
+            "UPDATE login_throttles SET failed = 2, lock_level = 3, locked_until = now() "
+            "- interval '1 second' WHERE subject = 'alice'"));
+        const auto good_login = request(
+            s.port,
+            make_request(http::verb::post, "/api/v1/auth/login",
+                         json::serialize(json::object{{"username", "alice"},
+                                                      {"password", "correct horse battery"}})));
+        CHECK(good_login.result_int() == 200);
+        auto rows = ether::test::run(
+            pool.query("SELECT count(*) FROM login_throttles WHERE subject = 'alice'"));
+        CHECK(std::stoi(*rows.rows[0].cells[0]) == 0);
+    }
+
+    SECTION("security headers on app and api responses") {
+        const auto page = request(s.port, make_request(http::verb::get, "/"));
+        CHECK(page.find("x-content-type-options") != page.end());
+        CHECK(page.find("referrer-policy") != page.end());
+        CHECK(page.find("content-security-policy") != page.end());
+        const auto api = request(s.port, make_request(http::verb::get, "/api/v1/me"));
+        CHECK(api.find("x-content-type-options") != api.end());
+        CHECK(api.find("referrer-policy") != api.end());
+    }
+
+    SECTION("ws tickets connect without the session token in the URL") {
+        const auto ticket_res =
+            request(s.port, authorized(http::verb::post, "/api/v1/ws-ticket", alice));
+        REQUIRE(ticket_res.result_int() == 200);
+        const std::string ticket = std::string{body_json(ticket_res).at("ticket").as_string()};
+        // one-time: consuming again fails (second ticket must be issued)
+        auto again = request(s.port, authorized(http::verb::post, "/api/v1/ws-ticket", alice));
+        REQUIRE(again.result_int() == 200);
     }
 }

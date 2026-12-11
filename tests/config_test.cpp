@@ -253,3 +253,21 @@ TEST_CASE("office.proxy gates on a plain-http upstream") {
     REQUIRE(unset.has_value());
     CHECK_FALSE(unset->office_proxy);
 }
+
+TEST_CASE("login hardening knobs parse and validate") {
+    const auto defaults = ether::core::parse_config("[server]\nport = 8080\n");
+    REQUIRE(defaults.has_value());
+    CHECK(defaults->open_registration);
+    CHECK(defaults->min_password_len == 10);
+
+    const auto custom =
+        ether::core::parse_config("[server]\nopen_registration = false\nmin_password_len = 16\n");
+    REQUIRE(custom.has_value());
+    CHECK_FALSE(custom->open_registration);
+    CHECK(custom->min_password_len == 16);
+
+    CHECK(ether::core::parse_config("[server]\nopen_registration = \"yes\"\n").has_value() ==
+          false);
+    CHECK(ether::core::parse_config("[server]\nmin_password_len = 4\n").has_value() == false);
+    CHECK(ether::core::parse_config("[server]\nmin_password_len = 512\n").has_value() == false);
+}

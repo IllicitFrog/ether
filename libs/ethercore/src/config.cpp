@@ -133,6 +133,9 @@ std::expected<config, config_error> validate(config cfg) {
     if (cfg.server_tls && cfg.tls_cert.empty()) {
         return std::unexpected(config_error{"server.tls = true requires tls.cert and tls.key"});
     }
+    if (cfg.min_password_len < 8 || cfg.min_password_len > 128) {
+        return std::unexpected(config_error{"server.min_password_len must be 8..128"});
+    }
     if (!cfg.server_domain.empty()) {
         const std::string& d = cfg.server_domain;
         const bool domain_ok = d.size() <= 253 && d.find("://") == std::string::npos &&
@@ -219,6 +222,16 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.server_domain = **v;
+    }
+    if (auto v = opt_bool(tbl, "server.open_registration"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.open_registration = **v;
+    }
+    if (auto v = opt_int(tbl, "server.min_password_len"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.min_password_len = static_cast<unsigned>(**v);
     }
 
     if (auto v = parse_friends(tbl); !v) {

@@ -28,10 +28,26 @@ export function disconnect(): void {
   }
 }
 
-function connect(): void {
+// Connect via a one-time ticket so the session token never rides in the
+// URL (access logs, browser history). Falls back to the token param only
+// if the ticket endpoint is unavailable (older server).
+async function connect(): Promise<void> {
   if (!spaceId || !getToken()) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const url = `${proto}://${location.host}/api/v1/events?token=${encodeURIComponent(getToken())}&space=${encodeURIComponent(spaceId)}`;
+  let query = `token=${encodeURIComponent(getToken())}`;
+  try {
+    const res = await fetch('/api/v1/ws-ticket', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+    if (res.ok) {
+      const body = (await res.json()) as { ticket?: string };
+      if (body.ticket) query = `ticket=${encodeURIComponent(body.ticket)}`;
+    }
+  } catch {
+    // ticketing unavailable — the token fallback still connects
+  }
+  const url = `${proto}://${location.host}/api/v1/events?${query}&space=${encodeURIComponent(spaceId)}`;
   socket = new WebSocket(url);
   socket.onmessage = (event) => {
     try {

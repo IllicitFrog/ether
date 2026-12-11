@@ -115,7 +115,24 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // would resolve to the message overload, whose internal parser
             // enforces Beast's 1 MiB default request body limit.
             co_await http::async_read(stream, buffer, parser);
-            const request req = parser.release();
+            request req = parser.release();
+
+            // Stamp the peer address so handlers can rate-limit per source
+            // without socket access. Set by the server, never by the client.
+            {
+                boost::system::error_code ec;
+                auto& wire = [&]() -> auto& {
+                    if constexpr (std::is_same_v<Stream, plain_stream>) {
+                        return stream.socket();
+                    } else {
+                        return stream.next_layer().socket();
+                    }
+                }();
+                const auto remote = wire.remote_endpoint(ec);
+                if (!ec) {
+                    req.set("X-Ether-Remote-Addr", remote.address().to_string());
+                }
+            }
 
             // Federation endpoints authenticate by pinned-key signature, not
             // by session; unsigned or failed requests get a signed 401.
@@ -194,6 +211,23 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
                          res.result_int(), ms);
 
             res.set(http::field::server, "etherd");
+            res.set("x-content-type-options", "nosniff");
+            res.set("referrer-policy", "no-referrer");
+            // CSP headers enforce conjunctively: append frame-ancestors to
+            // whatever policy the route set, never replace it.
+            const std::string existing_csp{res[http::field::content_security_policy]};
+            if (existing_csp.find("frame-ancestors") == std::string::npos) {
+                if (existing_csp.empty()) {
+                    res.set("content-security-policy", "frame-ancestors 'self'");
+                } else {
+                    res.set(http::field::content_security_policy,
+                            existing_csp + "; frame-ancestors 'self'");
+                }
+            }
+            if constexpr (std::is_same_v<Stream, tls_stream>) {
+                // Only over TLS: browsers ignore HSTS on plain HTTP.
+                res.set("strict-transport-security", "max-age=31536000");
+            }
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
             if (federated) {

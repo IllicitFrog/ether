@@ -128,7 +128,11 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                  cfg.storage_root.string());
 
     ether::http::router api_routes;
-    etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
+    const auto ws_tickets = std::make_shared<etherd::ws_tickets>();
+    etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{},
+                            etherd::auth_limits{.min_password_len = cfg.min_password_len,
+                                                .open_registration = cfg.open_registration},
+                            ws_tickets);
     // Federation identity: only when a domain is configured. Friend key
     // files must load, or boot fails — a half-pinned pair is worse than none.
     std::optional<ether::fed::instance> fed;
@@ -160,7 +164,9 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         ether::http::serve_directory(api_routes, cfg.web_root, editor_origin);
         spdlog::info("web ui served from {}", cfg.web_root);
     }
-    ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+    ether::http::ws_config events_ws = ether::sync::make_ws_config(
+        pool, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
+                  const std::string& ticket) { return tickets->consume(ticket); });
     ether::http::router ops_routes;
     etherd::wire_ops_routes(ops_routes, pool, metrics);
 
