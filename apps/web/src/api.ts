@@ -594,16 +594,24 @@ export const api = {
     >;
   },
 
-  async listUsers(): Promise<Array<{ id: string; username: string; email?: string }>> {
-    return asArr(await req('GET', '/api/v1/users')).map((v) => {
-      const o = asObj(v);
-      return {
-        id: String(o.id ?? ''),
-        username: String(o.username ?? ''),
-        email: o.email ? String(o.email) : undefined,
-      };
-    });
+  async listUsers(domain = ''): Promise<
+    Array<{ id: string; username: string; email?: string; domain: string }>
+  > {
+    const params = new URLSearchParams({ domain });
+    return (await req(
+      'GET',
+      `/api/v1/users?${params.toString()}`,
+    )) as Array<{ id: string; username: string; email?: string; domain: string }>;
   },
+
+  // Addressable chat domains: local plus direct friends (new-message picker).
+  async chatDomains(): Promise<Array<{ domain: string; label: string }>> {
+    const res = (await req('GET', '/api/v1/chat/domains')) as {
+      domains: Array<{ domain: string; label: string }>;
+    };
+    return res.domains;
+  },
+
   async logout(): Promise<void> {
     await req('POST', '/api/v1/auth/logout');
   },

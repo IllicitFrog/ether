@@ -2428,11 +2428,14 @@ list_conversations(db::pool& pool, const auth::user& actor,
             list += (i > 0 ? "," : "") + ids[i];
         }
         list += "}";
+        // Display names: federation shadows render as user@domain.
         auto member_rows =
-            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.username, "
+            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, "
+                                "CASE WHEN u.domain = '' THEN u.username::text ELSE "
+                                "(u.username || '@' || u.domain)::text END AS shown, "
                                 "COALESCE(cm.last_read_at::text, '') "
                                 "FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
-                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY u.username",
+                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY shown",
                                 params_of(list));
         for (const auto& row : member_rows.rows) {
             members[*row.cells[0]].push_back(conversation_member_summary{
@@ -2626,11 +2629,14 @@ net::awaitable<void> require_member(db::pool& pool, const auth::user& actor, std
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid) {
     co_await require_member(pool, actor, cid);
-    auto rows = co_await pool.query(
-        "SELECT m.id::text, m.sender_id::text, u.username, m.body, m.iv, m.created_at::text "
-        "FROM messages m JOIN users u ON u.id = m.sender_id "
-        "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
-        params_of(std::string{cid}));
+    auto rows =
+        co_await pool.query("SELECT m.id::text, m.sender_id::text, "
+                            "CASE WHEN u.domain = '' THEN u.username::text ELSE "
+                            "(u.username || '@' || u.domain)::text END AS shown, "
+                            "m.body, m.iv, m.created_at::text "
+                            "FROM messages m JOIN users u ON u.id = m.sender_id "
+                            "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
+                            params_of(std::string{cid}));
     std::vector<message_row> out;
     for (const auto& row : rows.rows) {
         out.push_back(message_row{.id = *row.cells[0],
@@ -2707,7 +2713,7 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                 {"body", blob_text},
                 {"iv", iv_text},
                 {"created_at", *rows.rows[0].cells[1]},
-                {"title", actor.username + " sent you a message"},
+                {"title", fed_principal(actor.username, "", my_domain) + " sent you a message"},
                 {"preview", ""},
             };
             for (const auto& domain : co_await fed_destinations(pool, *convo, my_domain)) {

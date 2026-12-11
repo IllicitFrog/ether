@@ -66,82 +66,170 @@ function timeShort(iso: string): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-// New-message picker. The search field doubles as a federation entry: typing
-// user@friend resolves the handle through this server, which creates the
-// shadow principal and returns a normal member id to pick.
+// New-message picker. Build a fresh conversation: a domain dropdown (local
+// by default, then direct friends) with a people list per domain, a group
+// dropdown (sharing groups) that pre-fills its members, and name@host for
+// someone not added yet. Returns the member ids and optional group name.
 function newConversationDialog(
+  meId: string,
   resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
 ): Promise<{ memberIds: string[]; title: string } | null> {
   return new Promise((resolve) => {
     void (async () => {
-      let users: Array<{ id: string; username: string }> = [];
+      let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
       try {
-        users = await api.listUsers();
-      } catch (err) {
-        toast(`Could not load users: ${(err as Error).message}`, 'error');
-        resolve(null);
-        return;
+        domains = await api.chatDomains();
+      } catch {
+        // federation off: local-only is still fully usable
       }
       const errorBox = h('div', { class: 'form-error' });
-      const done = (value: { memberIds: string[]; title: string } | null) => {
+      const done = (
+        value: { memberIds: string[]; title: string } | null,
+      ) => {
         backdrop.remove();
         resolve(value);
       };
       const backdrop = h('div', { class: 'modal-backdrop' });
       const picks = new Set<string>();
-      const remoteInput = h('input', {
-        type: 'text',
-        placeholder: 'Add someone on a friend server: name@host',
-      }) as HTMLInputElement;
-      const remoteNote = h('div', { class: 'form-error' });
-      const pickRemote = async () => {
-        const handle = remoteInput.value.trim();
-        if (!handle) return;
-        remoteNote.textContent = '';
-        remoteInput.setAttribute('disabled', 'true');
+      const pickedNames = new Map<string, string>();
+
+      // --- group door: sharing groups pre-fill the member list -----------
+      const groupField = h('div', { class: 'field hidden' },
+        h('label', null, 'Group'),
+        h('select', { disabled: 'true' },
+          h('option', { value: '' }, 'Loading groups…')));
+      const groupSelect = groupField.querySelector('select') as HTMLSelectElement;
+      void (async () => {
         try {
-          const user = await resolveHandle(handle);
-          picks.add(user.id);
-          if (!users.some((existing) => existing.id === user.id)) {
-            users = [...users, user];
+          const groups = await api.listGroups();
+          if (groups.length === 0) return; // no membership groups: hide the door
+          groupField.classList.remove('hidden');
+          groupSelect.replaceChildren(h('option', { value: '' },
+            'Pick a group to add its members…'),
+            ...groups.map((group) => h('option', { value: group.id }, group.name)));
+          groupSelect.removeAttribute('disabled');
+          groupSelect.addEventListener('change', async () => {
+            const gid = groupSelect.value;
+            if (!gid) return;
+            groupSelect.value = '';
+            errorBox.textContent = '';
+            try {
+              const members = await api.listGroupMembers(gid);
+              for (const member of members) {
+                if (member.user_id !== meId && !picks.has(member.user_id)) {
+                  await pickUser(member.user_id, member.username);
+                }
+              }
+            } catch (err) {
+              errorBox.textContent = (err as Error).message;
+            }
+          });
+        } catch {
+          // groups are optional for messaging; hide the door on failure too
+        }
+      })();
+
+      // --- user door: domain dropdown + people dropdown ------------------
+      const domainSelect = h('select', {},
+        ...domains.map((d) => h('option', { value: d.domain }, d.label))) as HTMLSelectElement;
+      const peopleSelect = h('select', {},
+        h('option', { value: '' }, 'Select a person…')) as HTMLSelectElement;
+      const peopleNote = h('div', { class: 'form-error' });
+
+      const loadPeople = async () => {
+        const domain = domainSelect.value;
+        peopleNote.textContent = '';
+        peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
+        try {
+          const users = await api.listUsers(domain);
+          const options = [h('option', { value: '' }, 'Select a person…')];
+          for (const user of users) {
+            const shown =
+              user.domain ? `${user.username}@${user.domain}` : user.username;
+            options.push(h('option', { value: user.id }, shown));
           }
-          remoteInput.value = '';
-          renderList();
+          if (domain !== '') {
+            options.push(h('option', { value: '__handle__' },
+              'Add someone new by name@domain…'));
+          }
+          peopleSelect.replaceChildren(...options);
         } catch (err) {
-          remoteNote.textContent = (err as Error).message;
-        } finally {
-          remoteInput.removeAttribute('disabled');
+          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load people'));
+          peopleNote.textContent = (err as Error).message;
         }
       };
-      remoteInput.addEventListener('keydown', (event) => {
-        if ((event as KeyboardEvent).key === 'Enter') {
-          event.preventDefault();
-          void pickRemote();
+      domainSelect.addEventListener('change', () => void loadPeople());
+
+      const pickUser = async (userId: string, username: string) => {
+        picks.add(userId);
+        pickedNames.set(userId, username);
+        renderPicks();
+      };
+
+      peopleSelect.addEventListener('change', () => {
+        const value = peopleSelect.value;
+        if (!value) return;
+        if (value === '__handle__') {
+          handleInput.classList.remove('hidden');
+          handleInput.focus();
+          return;
         }
+        const label =
+          peopleSelect.selectedOptions[0]?.textContent ?? value;
+        void pickUser(value, label);
+        peopleSelect.value = '';
       });
+
+      // --- the picks -----------------------------------------------------
       const list = h('div', { class: 'dm-user-list' });
-      const renderList = () => {
+      const renderPicks = () => {
         clear(list);
-        for (const user of users) {
-          const picked = picks.has(user.id);
+        for (const [id, name] of pickedNames) {
           const row = h('button', {
             type: 'button',
-            class: `dm-user-pick${picked ? ' picked' : ''}`,
+            class: 'dm-user-pick picked',
+            title: 'Click to remove',
             onClick: () => {
-              if (picked) picks.delete(user.id);
-              else picks.add(user.id);
-              renderList();
+              picks.delete(id);
+              pickedNames.delete(id);
+              renderPicks();
             },
-          }, h('span', { class: 'avatar' }, convoInitials(user.username)),
-            h('span', null, user.username),
-            picked ? icon('check') : null);
+          }, h('span', { class: 'avatar' }, convoInitials(name)),
+            h('span', null, name), icon('check'));
           list.append(row);
         }
       };
-      renderList();
-      const title = h('input', {
-        type: 'text', placeholder: 'Group name (leave empty for a direct message)',
+
+      // --- handle entry for someone new on a friend domain ---------------
+      const handleInput = h('input', {
+        type: 'text',
+        class: 'hidden',
+        placeholder: `name@${domainSelect.value || 'friend-domain'}`,
       }) as HTMLInputElement;
+      const remoteNote = h('div', { class: 'form-error' });
+      const pickHandle = async () => {
+        const handle = handleInput.value.trim();
+        if (!handle) return;
+        remoteNote.textContent = '';
+        handleInput.setAttribute('disabled', 'true');
+        try {
+          const user = await resolveHandle(handle);
+          await pickUser(user.id, handle);
+          handleInput.value = '';
+          handleInput.classList.add('hidden');
+        } catch (err) {
+          remoteNote.textContent = (err as Error).message;
+        } finally {
+          handleInput.removeAttribute('disabled');
+        }
+      };
+      handleInput.addEventListener('keydown', (event) => {
+        if ((event as KeyboardEvent).key === 'Enter') {
+          event.preventDefault();
+          void pickHandle();
+        }
+      });
+
       const form = h('form', {
         onSubmit: (event: Event) => {
           event.preventDefault();
@@ -149,17 +237,14 @@ function newConversationDialog(
             errorBox.textContent = 'Pick at least one person.';
             return;
           }
-          if (title.value.trim() && picks.size < 2) {
-            errorBox.textContent = 'A group name needs at least two people.';
-            return;
-          }
-          done({ memberIds: [...picks], title: title.value.trim() });
+          done({ memberIds: [...picks], title: '' });
         },
       },
-        h('div', { class: 'field' }, h('label', null, 'Or add a friend-server user'),
-          remoteInput, remoteNote),
-        h('div', { class: 'field' }, h('label', null, 'To'), list),
-        h('div', { class: 'field' }, h('label', null, 'Group name'), title),
+        groupField,
+        h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect),
+        h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
+          remoteNote),
+        h('div', { class: 'field' }, h('label', null, 'Added'), list),
         errorBox,
         h('div', { class: 'row-between' },
           h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
@@ -170,9 +255,11 @@ function newConversationDialog(
         if (event.target === backdrop) done(null);
       });
       document.body.append(backdrop);
+      void loadPeople();
     })();
   });
 }
+
 
 export async function messagesView(main: HTMLElement): Promise<void> {
   const me = state.user?.id ?? '';
@@ -355,7 +442,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       send();
     }
   });
-  const sendBtn = h('button', { class: 'btn primary dm-send', title: 'Send' }, icon('upload'));
+  const sendBtn = h('button', { class: 'btn primary dm-send', title: 'Send' }, icon('send'));
   sendBtn.addEventListener('click', send);
 
   const emojiBtn = h('button', { class: 'btn ghost dm-emoji-btn', type: 'button', title: 'Emoji' }, '☺');
@@ -374,9 +461,18 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     emojiPicker.classList.toggle('open', emojiOpen);
   });
 
-  const renderChat = () => {
+  // The pane skeleton (head + composer) persists across poll refreshes;
+  // only the .dm-scroll region is repainted, so the composer never detaches
+  // and focus cannot be stolen by a rebuild.
+  let paneEl: HTMLElement = h('div', { class: 'dm-pane empty' });
+  let paneFor: string | null = null;
+  let paneLocked = false;
+  let scrollEl: HTMLElement | null = null;
+
+  const paintMessages = () => {
+    if (scrollEl == null) return;
     const convo = conversations.find((c) => c.id === active);
-    if (!convo) return null;
+    if (convo == null) return;
     const isGroup = convo.kind === 'group';
     // Seen: every other member read at or after the message's creation.
     const seen = (createdAt: string): boolean => {
@@ -400,6 +496,22 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         message.sender_id === me && seen(message.created_at)
           ? h('span', { class: 'dm-seen', title: 'Seen' }, icon('check'))
           : null));
+    // Autoscroll only pins the view when the reader is already at (or near)
+    // the bottom — yanking to the end on every tick fought anyone reading
+    // history. Typing always counts as being at the bottom.
+    const typing = document.activeElement === input;
+    const nearBottom =
+      typing || scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
+    const rows = messages.map(messageRow);
+    if (messages.length === 0) {
+      rows.push(h('div', { class: 'dm-empty p-muted' }, 'No messages yet — say hi 👋'));
+    }
+    scrollEl.replaceChildren(...rows);
+    if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
+  };
+
+  const buildPane = (convo: Conversation) => {
+    const isGroup = convo.kind === 'group';
     const leave = h('button', {
       class: 'icon-btn danger',
       title: convo.kind === 'group' ? 'Leave group' : 'Delete conversation',
@@ -428,7 +540,10 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           'Create a vault and a chat key, or load an existing key — messages ',
           'become readable as soon as a member who holds them re-wraps for it.')
       : h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
-    return h('div', { class: 'dm-pane' },
+    scrollEl = h('div', { class: 'dm-scroll' });
+    paneFor = convo.id;
+    paneLocked = lockedOut;
+    const pane = h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
         h('div', { class: 'dm-head-info' },
@@ -436,19 +551,37 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           h('span', { class: 'p-muted' },
             isGroup ? `${convo.members.length} members` : '')),
         leave),
-      h('div', { class: 'dm-scroll' },
-        ...messages.map(messageRow),
-        messages.length === 0
-          ? h('div', { class: 'dm-empty p-muted' }, 'No messages yet — say hi 👋')
-          : null),
+      scrollEl,
       composer);
+    paintMessages();
+    return pane;
   };
 
+  const emptyPane = () => {
+    paneFor = null;
+    paneLocked = lockedOut;
+    scrollEl = null;
+    return h('div', { class: 'dm-pane empty' },
+      h('div', { class: 'dm-empty' }, icon('ether'),
+        h('p', null, 'Pick a conversation',
+          h('span', { class: 'p-muted' }, ' or start a new one.'))));
+  };
+
+  const listEl = h('div', { class: 'dm-list' });
+  // The split wrapper persists for the view's lifetime: a full-page refresh
+  // re-runs render() before mount, and rebuilding it bare here would strip
+  // the wrapper the layout CSS is keyed on.
+  const splitEl = h('div', { class: 'msgs-split' });
+
   const render = () => {
-    const list = h('div', { class: 'dm-list' });
+    const list = listEl;
+    list.replaceChildren();
     const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New message');
     newBtn.addEventListener('click', async () => {
-      const picked = await newConversationDialog(async (handle) => api.chatResolve(handle));
+      const picked = await newConversationDialog(
+        me,
+        async (handle) => api.chatResolve(handle),
+      );
       if (!picked || identity == null) return;
       try {
         const convo = await api.createConversation(picked.memberIds, picked.title);
@@ -467,7 +600,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       }
     });
     list.append(h('div', { class: 'dm-list-head' },
-      h('h1', { class: 'page-title' }, 'Messages'), newBtn));
+      h('h1', { class: 'page-title' }, 'Messages'), identity != null ? newBtn : null));
     if (identity == null) {
       const loadKey = h('button', { class: 'btn primary' }, 'Load chat key');
       loadKey.addEventListener('click', async () => {
@@ -489,7 +622,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         h('strong', null, 'No conversations yet'),
         h('span', { class: 'drop-hint' }, 'Start a direct message or a group chat.')));
     }
-    const snippets = readSnippets();
+    const snippets = identity != null ? readSnippets() : {};
+    // Without a chat key the list stops here: the guidance above replaces it.
+    if (identity == null) {
+      splitEl.replaceChildren(list, emptyPane());
+      return;
+    }
     for (const convo of conversations) {
       const row = h('div', {
         class: `dm-item${convo.id === active ? ' active' : ''}`,
@@ -514,19 +652,24 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           : h('span', { class: 'p-muted dm-item-time' }, timeShort(convo.last_at)));
       list.append(row);
     }
-    const chat = renderChat();
-    body.replaceChildren(h('div', { class: 'msgs-split' }, list,
-      chat ?? h('div', { class: 'dm-pane empty' },
-        h('div', { class: 'dm-empty' }, icon('ether'),
-          h('p', null, 'Pick a conversation',
-            h('span', { class: 'p-muted' }, ' or start a new one.'))))));
-    const scroll = body.querySelector('.dm-scroll');
-    if (scroll != null) scroll.scrollTop = scroll.scrollHeight;
-    // Only grab focus on a real conversation switch — the old unconditional
-    // focus yanked the caret out of open dialogs every poll tick.
-    if (active != null && active !== focusedFor && !lockedOut) {
-      focusedFor = active;
-      input.focus();
+    // The pane is rebuilt only when the conversation (or lock state) changes;
+    // a poll repaints the messages region in place, so the composer element
+    // never detaches and typing focus survives every tick.
+    const wantPaneFor = identity != null && !lockedOut && active != null ? active : null;
+    if (paneFor !== wantPaneFor || paneLocked !== lockedOut || paneEl == null) {
+      const convo = wantPaneFor != null
+        ? conversations.find((c) => c.id === wantPaneFor)
+        : null;
+      paneEl = convo != null ? buildPane(convo) : emptyPane();
+      splitEl.replaceChildren(list, paneEl);
+      // Grab focus only on a real conversation switch — unconditional focus
+      // yanked the caret out of open dialogs every poll tick.
+      if (convo != null && !lockedOut && active !== focusedFor) {
+        focusedFor = active;
+        input.focus();
+      }
+    } else {
+      paintMessages();
     }
   };
 
@@ -600,6 +743,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     vaultPresent = await api.getVault().catch(() => null) != null;
   }
   await refresh(true);
+  body.replaceChildren(splitEl);
   clear(main);
   main.append(body);
 }

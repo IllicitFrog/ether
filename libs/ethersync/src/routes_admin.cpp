@@ -60,19 +60,23 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                });
 
     // Directory of active accounts on this instance (for sharing & group dropdowns).
+    // Directory for pickers. ?domain= filters (absent/empty = local only);
+    // federation shadows carry their domain so chat can list per-domain.
     routes.add(http::verb::get, "/api/v1/users",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
+                   const std::string domain = query_param(req, "domain").value_or("");
                    auto rows = co_await pool.query(
-                       "SELECT id::text, username::text, email::text FROM users "
+                       "SELECT id::text, username::text, email::text, domain::text FROM users "
                        "WHERE NOT disabled AND approved AND deleted_at IS NULL "
-                       "AND id <> $1::uuid ORDER BY username",
-                       {actor.id});
+                       "AND domain = $2 AND id <> $1::uuid ORDER BY username",
+                       std::vector<std::optional<std::string>>{actor.id, domain});
                    json::array out;
                    for (const auto& r : rows.rows) {
                        out.push_back(json::object{{"id", *r.cells[0]},
                                                   {"username", *r.cells[1]},
-                                                  {"email", r.cells[2].value_or("")}});
+                                                  {"email", r.cells[2].value_or("")},
+                                                  {"domain", *r.cells[3]}});
                    }
                    co_return http::make_json(http::status::ok, out);
                });

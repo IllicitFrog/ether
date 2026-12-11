@@ -49,6 +49,15 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             const auto entry = co_await fed::call(executor, *fed, *friend_, "GET",
                                                   "/federation/v1/directory/" + username);
             const std::string public_key{entry.as_object().at("public_key").as_string()};
+            // A key the browser cannot base64-decode turns into a cryptic
+            // client-side InvalidCharacterError minutes later — reject it here.
+            if (public_key.empty() || public_key.size() > 512 ||
+                public_key.find_first_not_of(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") !=
+                    std::string::npos) {
+                throw http::http_error{http::status::bad_gateway, "Bad remote key",
+                                       "the friend returned an unusable public key for " + handle};
+            }
             // Upsert the shadow principal + its chat identity.
             auto shadow = co_await pool.query(
                 "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, "
@@ -183,6 +192,23 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_await add_conversation_member(pool, actor, p.at("cid"),
                                                     http::require_string(body, "user_id"));
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // Domains the caller can address: local plus direct friends. Feeds the
+    // new-message picker's domain dropdown.
+    routes.add(http::verb::get, "/api/v1/chat/domains",
+               [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   (void)co_await auth::require_user(pool, req);
+                   json::array domains;
+                   domains.push_back(json::object{{"domain", ""}, {"label", "Local"}});
+                   if (fed != nullptr) {
+                       for (const auto& friend_ : fed->friends()) {
+                           domains.push_back(
+                               json::object{{"domain", friend_.domain}, {"label", friend_.domain}});
+                       }
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"domains", std::move(domains)}});
                });
 
     // ---- chat end-to-end encryption (blobs only, like the vault) -----------------
