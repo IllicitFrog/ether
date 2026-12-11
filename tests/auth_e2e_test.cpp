@@ -7,6 +7,8 @@
 #include <thread>
 
 #include <ether/api/api.hpp>
+#include <ether/auth/password.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/client/api.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/metrics.hpp>
@@ -397,5 +399,31 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(
             tls_request(api_host, stack.api_port(), make_request(http::verb::get, "/healthz")),
             404);
+    }
+
+    SECTION("default admin seeds once on an empty instance") {
+        const auto seeded = ether::test::run(ether::auth::ensure_default_admin(
+            pool, ether::auth::hash_password("admin123", ether::auth::password_params{})));
+        REQUIRE(seeded.has_value());
+        CHECK(seeded->email == "admin@ether.local");
+        CHECK(seeded->role == "admin");
+        CHECK(seeded->must_change_password);
+
+        const auto login =
+            tls_request(api_host, stack.api_port(),
+                        make_request(http::verb::post, "/api/v1/auth/login",
+                                     json::serialize(json::object{{"email", "admin@ether.local"},
+                                                                  {"password", "admin123"}})));
+        REQUIRE(login.result_int() == 200);
+        const auto token = std::string{body_json(login).at("token").as_string()};
+        expect_problem(tls_request(api_host, stack.api_port(),
+                                   authorized(http::verb::get, "/api/v1/spaces", token)),
+                       403);
+
+        // Non-empty table: the seeder must be a no-op.
+        CHECK_FALSE(ether::test::run(ether::auth::ensure_default_admin(
+                                         pool, ether::auth::hash_password(
+                                                   "admin123", ether::auth::password_params{})))
+                        .has_value());
     }
 }

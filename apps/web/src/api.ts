@@ -26,7 +26,7 @@ export function setAuth(token: string, user: unknown): void {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
-export function cachedUser(): { id: string; email: string; role: string } | null {
+export function cachedUser(): { id: string; email: string; role: string; must_change_password?: boolean } | null {
   try {
     const raw = localStorage.getItem(USER_KEY);
     return raw ? (JSON.parse(raw) as { id: string; email: string; role: string }) : null;
@@ -294,6 +294,16 @@ export interface DeletedSpaceRow {
   days_left: number;
 }
 
+// Server-built DocsAPI config for the office editor. token is the HS256
+// browser JWT over config (payload claim embeds it) when the server has an
+// [office].jwt_secret; absent when the editor runs with JWT checks disabled.
+export interface OfficeEditorConfig {
+  urlsrc: string;
+  wopi_url: string;
+  config: Record<string, unknown>;
+  token?: string;
+}
+
 interface PhotoMeta {
   taken_at: string;
   lat: number | null;
@@ -551,9 +561,14 @@ export const api = {
     const out = asObj(await req('POST', '/api/v1/auth/login', { email, password }));
     return { token: String(out.token ?? ''), user: out.user };
   },
-  async me(): Promise<{ id: string; email: string; role: string }> {
+  async me(): Promise<{ id: string; email: string; role: string; must_change_password: boolean }> {
     const o = asObj(await req('GET', '/api/v1/me'));
-    return { id: String(o.id), email: String(o.email), role: String(o.role) };
+    return {
+      id: String(o.id),
+      email: String(o.email),
+      role: String(o.role),
+      must_change_password: Boolean(o.must_change_password),
+    };
   },
   async adminGet<T>(path: string): Promise<T> {
     return (await req('GET', path)) as T;
@@ -1118,6 +1133,29 @@ export const api = {
     return (await req('GET', `/api/v1/nodes/${nodeId}/content`)) as Blob;
   },
 
+  // ---- account backup ---------------------------------------------------------
+  async downloadBackup(): Promise<Blob> {
+    return (await req('GET', '/api/v1/me/backup')) as Blob;
+  },
+  async restoreBackup(
+    file: File,
+    onProgress?: (sent: number, total: number) => void,
+  ): Promise<{ created: Array<{ name: string; kind: string; files: number }>; notes: string[] }> {
+    const chunks: Array<{ hash: string; size: number; offset: number }> = [];
+    let offset = 0;
+    while (offset < file.size || (offset === 0 && file.size === 0)) {
+      const slice = file.slice(offset, offset + CHUNK_SIZE);
+      const hash = await api.uploadChunk(new Uint8Array(await slice.arrayBuffer()));
+      chunks.push({ hash, size: slice.size, offset });
+      offset += slice.size;
+      onProgress?.(Math.min(offset, file.size), file.size);
+      if (file.size === 0) break;
+    }
+    return (await req('POST', '/api/v1/me/backup/restore', { size: file.size, chunks })) as {
+      created: Array<{ name: string; kind: string; files: number }>; notes: string[];
+    };
+  },
+
   // ---- office (WOPI editor) ------------------------------------------------------
   // Short-lived token the editor service presents back to /wopi/files/...
   async officeToken(nodeId: string): Promise<string> {
@@ -1131,6 +1169,20 @@ export const api = {
       await req('GET', `/api/v1/office/editor-info?ext=${encodeURIComponent(ext)}`),
     );
     return { url: String(out.url ?? ''), wopi_url: String(out.wopi_url ?? '') };
+  },
+  // The full DocsAPI config for one document, built (and signed, when
+  // [office].jwt_secret is set) by the server. 503 when [office] is unset,
+  // 404 for formats the editor cannot open.
+  async officeEditorConfig(nodeId: string): Promise<OfficeEditorConfig> {
+    const out = asObj(
+      await req('GET', `/api/v1/office/editor-config?node=${encodeURIComponent(nodeId)}`),
+    );
+    return {
+      urlsrc: String(out.urlsrc ?? ''),
+      wopi_url: String(out.wopi_url ?? ''),
+      config: asObj(out.config),
+      ...(out.token == null ? {} : { token: String(out.token) }),
+    };
   },
 
   // ---- search -----------------------------------------------------------------

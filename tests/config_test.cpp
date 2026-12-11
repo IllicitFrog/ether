@@ -158,3 +158,62 @@ TEST_CASE("office keys default to empty and reject half-set pairs") {
     CHECK_FALSE(ether::core::parse_config("[office]\nurl = 7\n").has_value());
     CHECK_FALSE(ether::core::parse_config("[office]\nwopi_url = []\n").has_value());
 }
+
+TEST_CASE("parses [[friends]] entries with pair roles") {
+    const auto result = ether::core::parse_config(
+        "[[friends]]\ndomain = \"thefamilyq\"\nkeys = \"keys\"\npair = \"server\"\n\n"
+        "[[friends]]\ndomain = \"199.126.116.9\"\npair = \"client\"\n");
+    REQUIRE(result.has_value());
+    REQUIRE(result->friends.size() == 2);
+    CHECK(result->friends[0].domain == "thefamilyq");
+    CHECK(result->friends[0].keys == "keys");
+    CHECK(result->friends[0].pair == "server");
+    CHECK(result->friends[1].domain == "199.126.116.9");
+    CHECK(result->friends[1].keys.empty());
+    CHECK(result->friends[1].pair == "client");
+}
+
+TEST_CASE("friends default to empty and reject bad entries") {
+    const auto result = ether::core::parse_config("[storage]\nroot = \"/tmp/ether\"\n");
+    REQUIRE(result.has_value());
+    CHECK(result->friends.empty());
+
+    CHECK_FALSE(ether::core::parse_config("friends = 3\n").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("[[friends]]\ndomain = \"x\"\npair = \"both\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[[friends]]\npair = \"client\"\n").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("[[friends]]\ndomain = \"x\"\n\n[[friends]]\ndomain = \"x\"\n")
+            .has_value());
+}
+
+TEST_CASE("server.tls requires cert material") {
+    const auto ok = ether::core::parse_config(
+        "[server]\ntls = true\n[tls]\ncert = \"/x.pem\"\nkey = \"/y.pem\"\n");
+    REQUIRE(ok.has_value());
+    CHECK(ok->server_tls);
+
+    CHECK_FALSE(ether::core::parse_config("[server]\ntls = true\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\ntls = \"yes\"\n").has_value());
+
+    const auto off = ether::core::parse_config("[server]\ntls = false\n");
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->server_tls);
+}
+
+TEST_CASE("office.jwt_secret parses and enforces length") {
+    const auto result =
+        ether::core::parse_config("[office]\njwt_secret = \"family-secret-0123456789\"\n");
+    REQUIRE(result.has_value());
+    CHECK(result->office_jwt_secret == "family-secret-0123456789");
+
+    CHECK_FALSE(ether::core::parse_config("[office]\njwt_secret = \"short\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[office]\njwt_secret = 42\n").has_value());
+}
+
+TEST_CASE("friends pair defaults to client") {
+    const auto result = ether::core::parse_config("[[friends]]\ndomain = \"box.lan\"\n");
+    REQUIRE(result.has_value());
+    REQUIRE(result->friends.size() == 1);
+    CHECK(result->friends[0].pair == "client");
+}

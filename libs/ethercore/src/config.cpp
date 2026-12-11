@@ -57,6 +57,54 @@ std::expected<std::optional<bool>, config_error> opt_bool(const toml::table& tbl
     return std::unexpected(config_error{std::format("{} must be a boolean", path)});
 }
 
+// `[[friends]]` array of tables: domain + keys + pair ("client" dials out,
+// "server" listens). Validated now; federation traffic comes later.
+std::expected<std::optional<std::vector<friend_server>>, config_error>
+parse_friends(const toml::table& tbl) {
+    const toml::node_view<const toml::node> node = tbl.at_path("friends");
+    if (!node) {
+        return std::optional<std::vector<friend_server>>{};
+    }
+    const auto* arr = node.as_array();
+    if (arr == nullptr) {
+        return std::unexpected(config_error{"friends must be an array of tables"});
+    }
+    std::vector<friend_server> out;
+    for (const auto& entry : *arr) {
+        const auto* table = entry.as_table();
+        if (table == nullptr) {
+            return std::unexpected(config_error{"friends entries must be tables"});
+        }
+        friend_server friend_;
+        if (auto domain = table->at_path("domain").value<std::string>()) {
+            friend_.domain = *domain;
+        }
+        if (friend_.domain.empty()) {
+            return std::unexpected(config_error{"friends[].domain must be a non-empty string"});
+        }
+        if (auto keys = table->at_path("keys").value<std::string>()) {
+            friend_.keys = *keys;
+        }
+        if (auto pair = table->at_path("pair").value<std::string>()) {
+            friend_.pair = *pair;
+        }
+        if (friend_.pair != "client" && friend_.pair != "server") {
+            return std::unexpected(config_error{
+                std::format("friends[{}].pair must be \"client\" or \"server\"", out.size())});
+        }
+        out.push_back(std::move(friend_));
+    }
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        for (std::size_t j = i + 1; j < out.size(); ++j) {
+            if (out[i].domain == out[j].domain) {
+                return std::unexpected(
+                    config_error{std::format("friends domain {} listed twice", out[i].domain)});
+            }
+        }
+    }
+    return out;
+}
+
 std::expected<config, config_error> validate(config cfg) {
     if (cfg.port == 0) {
         return std::unexpected(config_error{"server.port must be between 1 and 65535"});
@@ -81,6 +129,9 @@ std::expected<config, config_error> validate(config cfg) {
     }
     if (cfg.tls_cert.empty() != cfg.tls_key.empty()) {
         return std::unexpected(config_error{"tls.cert and tls.key must be set together"});
+    }
+    if (cfg.server_tls && cfg.tls_cert.empty()) {
+        return std::unexpected(config_error{"server.tls = true requires tls.cert and tls.key"});
     }
     if (cfg.office_url.empty() && !cfg.office_wopi_url.empty()) {
         return std::unexpected(
@@ -135,6 +186,18 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
                 config_error{"server.health_port must be 0 (disabled) or between 1 and 65535"});
         }
         cfg.health_port = static_cast<std::uint16_t>(**v);
+    }
+
+    if (auto v = opt_bool(tbl, "server.tls"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.server_tls = **v;
+    }
+
+    if (auto v = parse_friends(tbl); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.friends = std::move(**v);
     }
 
     if (auto v = opt_string(tbl, "log.level"); !v) {
@@ -242,6 +305,16 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.office_wopi_url = **v;
+    }
+
+    if (auto v = opt_string(tbl, "office.jwt_secret"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        if ((*v)->size() < 16) {
+            return std::unexpected(config_error{
+                "office.jwt_secret must be at least 16 characters (or absent = editor JWT off)"});
+        }
+        cfg.office_jwt_secret = **v;
     }
 
     return validate(std::move(cfg));

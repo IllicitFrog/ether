@@ -12,6 +12,7 @@
 
 #include <ether/api/api.hpp>
 #include <ether/auth/password.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/core/config.hpp>
 #include <ether/core/log.hpp>
 #include <ether/db/migrations.hpp>
@@ -111,6 +112,14 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     co_await pool.migrate(ether::db::embedded_migrations());
     spdlog::info("database schema up to date");
 
+    // Fresh installs get a default admin (admin@ether.local / admin) whose
+    // first login forces a password change.
+    if (auto seeded = co_await ether::auth::ensure_default_admin(
+            pool, ether::auth::hash_password("admin123", ether::auth::password_params{}));
+        seeded.has_value()) {
+        spdlog::info("seeded default admin {} — change its password on first login", seeded->email);
+    }
+
     co_await storage.open();
     spdlog::info("storage ready (encryption {}, chunks {}-{} KiB, {})",
                  storage.encrypted() ? "on" : "off", cfg.chunk_min_kib, cfg.chunk_max_kib,
@@ -119,7 +128,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
     ether::sync::wire_sync_routes(api_routes, pool, storage);
-    ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url);
+    ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
+                                  cfg.office_jwt_secret);
     if (!cfg.office_url.empty()) {
         spdlog::info("office editing via {} (wopi {})", cfg.office_url, cfg.office_wopi_url);
     }

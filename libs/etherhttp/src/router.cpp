@@ -63,12 +63,22 @@ void router::add(http::verb method, std::string pattern, handler handle) {
     routes_.push_back(route{method, pattern, split_segments(pattern), std::move(handle)});
 }
 
+void router::use(guard gate) {
+    guards_.push_back(std::move(gate));
+}
+
 net::awaitable<response> router::dispatch(const request& req, std::string* matched_route) const {
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {
         co_return make_problem(http::status::bad_request, "Invalid request target");
     }
     const std::string path{parsed->path()};
+
+    for (const auto& gate : guards_) {
+        if (auto blocked = co_await gate(req)) {
+            co_return std::move(*blocked);
+        }
+    }
 
     params route_params;
     if (const route* found = match(req.method(), path, &route_params)) {

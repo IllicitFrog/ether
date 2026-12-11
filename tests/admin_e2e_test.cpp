@@ -288,4 +288,59 @@ TEST_CASE("admin api manages users, gc and audit log") {
     CHECK(audit.body().find("admin.user.create") != std::string::npos);
     CHECK(audit.body().find("admin.gc") != std::string::npos);
     CHECK(audit.body().find("admin.user.vault_reset") != std::string::npos);
+
+    // Admin-initiated password recovery: temporary password, sessions revoked,
+    // rotation forced at next login.
+    const auto carol = send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                            json::serialize(json::object{{"email", "carol@example.com"},
+                                                         {"password", "carol pass 123"}}));
+    REQUIRE(carol.result_int() == 201);
+    const std::string carol_id =
+        std::string{json::parse(carol.body()).as_object().at("id").as_string()};
+    const auto carol_login = send(s.port, http::verb::post, "/api/v1/auth/login", "",
+                                  json::serialize(json::object{{"email", "carol@example.com"},
+                                                               {"password", "carol pass 123"}}));
+    const std::string carol_token =
+        std::string{json::parse(carol_login.body()).as_object().at("token").as_string()};
+    REQUIRE(send(s.port, http::verb::get, "/api/v1/spaces", carol_token).result_int() == 200);
+
+    const auto reset = send(s.port, http::verb::patch, "/api/v1/admin/users/" + carol_id,
+                            boss_token, json::serialize(json::object{{"password", "temp pass 1"}}));
+    REQUIRE(reset.result_int() == 200);
+    CHECK(json::parse(reset.body()).as_object().at("must_change_password").as_bool());
+    // Every session died with the reset.
+    CHECK(send(s.port, http::verb::get, "/api/v1/me", carol_token).result_int() == 401);
+
+    const auto relogin = send(
+        s.port, http::verb::post, "/api/v1/auth/login", "",
+        json::serialize(json::object{{"email", "carol@example.com"}, {"password", "temp pass 1"}}));
+    REQUIRE(relogin.result_int() == 200);
+    const std::string carol_new =
+        std::string{json::parse(relogin.body()).as_object().at("token").as_string()};
+    CHECK(json::parse(relogin.body())
+              .as_object()
+              .at("user")
+              .as_object()
+              .at("must_change_password")
+              .as_bool());
+    // The flagged account is locked out of everything but rotation (and /me).
+    const auto blocked = send(s.port, http::verb::get, "/api/v1/spaces", carol_new);
+    REQUIRE(blocked.result_int() == 403);
+    CHECK(json::parse(blocked.body()).as_object().at("title").as_string() ==
+          "Password change required");
+    REQUIRE(send(s.port, http::verb::get, "/api/v1/me", carol_new).result_int() == 200);
+    CHECK(send(s.port, http::verb::get, "/api/v1/admin/audit?limit=200", boss_token)
+              .body()
+              .find("admin.user.reset_password") != std::string::npos);
+
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/password", carol_new,
+                 json::serialize(
+                     json::object{{"current", "temp pass 1"}, {"next", "carol brand new pass"}}))
+                .result_int() == 204);
+    // Same session survives the rotation and is unrestricted afterwards.
+    REQUIRE(send(s.port, http::verb::get, "/api/v1/spaces", carol_new).result_int() == 200);
+    CHECK_FALSE(json::parse(send(s.port, http::verb::get, "/api/v1/me", carol_new).body())
+                    .as_object()
+                    .at("must_change_password")
+                    .as_bool());
 }

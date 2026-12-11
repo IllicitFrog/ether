@@ -16,10 +16,22 @@ No docker required; the editor is a plain native daemon next to etherd.
 url = "http://127.0.0.1:8888"
 # How the editor service reaches etherd's WOPI endpoints (must be absolute).
 wopi_url = "http://127.0.0.1:8443/wopi"
+# Shared JWT secret with the editor service, at least 16 characters. Empty
+# (the default) = the editor runs with JWT checks disabled.
+jwt_secret = "change-me-to-a-long-random-string"
 ```
 
-Both keys or neither: with both empty, office spaces still list and download
-documents, and the editor routes answer 503.
+`url` and `wopi_url` go together: with both empty, office spaces still list
+and download documents, and the editor routes answer 503.
+
+When `jwt_secret` is set, etherd signs the editor config it hands the
+browser (`GET /api/v1/office/editor-config` returns the DocsAPI config plus
+`token`, an HS256 JWT whose `payload` claim embeds the config and an `exp`
+one hour out). The same secret must be configured on the editor service —
+see the OnlyOffice section below — otherwise the editor rejects signed
+sessions; with the secret empty nothing is signed and the editor must have
+JWT checks off. The WOPI access tokens the editor exchanges with etherd
+remain separate (they are opaque server-side records, not JWTs).
 
 Two network facts decide the values:
 
@@ -39,7 +51,8 @@ with the vendor's native packages:
 1. The document server's own config lives in
    `/etc/webapps/onlyoffice/documentserver/local.json` (Arch) or
    `/etc/onlyoffice/documentserver/local.json` elsewhere. Give its Node
-   service a free port and disable JWT (WOPI access tokens replace it):
+   service a free port, and keep JWT off unless you configured an etherd
+   `jwt_secret`:
 
    ```json
    {
@@ -51,6 +64,31 @@ with the vendor's native packages:
      }
    }
    ```
+
+   To enable JWT, switch all three token checks on and set the shared
+   secret under `secret.inbox` / `secret.outbox` / `secret.session` — the
+   value must match etherd's `[office] jwt_secret` exactly, and etherd
+   signs (only because that config key is set):
+
+   ```json
+   {
+     "services": {
+       "CoAuthoring": {
+         "token": {
+           "enable": { "browser": true, "request": { "inbox": true, "outbox": true } }
+         },
+         "secret": {
+           "inbox": { "string": "change-me-to-a-long-random-string" },
+           "outbox": { "string": "change-me-to-a-long-random-string" },
+           "session": { "string": "change-me-to-a-long-random-string" }
+         }
+       }
+     }
+   }
+   ```
+
+   After editing local.json restart the document server
+   (`systemctl restart onlyoffice-docservice`).
 
 2. Start it (`systemctl enable --now onlyoffice-docservice`) and verify
    `http://127.0.0.1:8888/hosting/discovery` returns the WOPI discovery XML.

@@ -28,8 +28,13 @@ std::array<std::uint8_t, 32> random_bytes() {
     return buffer;
 }
 
+// Columns 0..3 are always: id, email, role, must_change_password ("0"/"1");
+// callers may append more columns after that.
 user parse_user(const db::row& row) {
-    return user{.id = *row.cells.at(0), .email = *row.cells.at(1), .role = *row.cells.at(2)};
+    return user{.id = *row.cells.at(0),
+                .email = *row.cells.at(1),
+                .role = *row.cells.at(2),
+                .must_change_password = row.cells.at(3).value_or("0") == "1"};
 }
 
 } // namespace
@@ -48,11 +53,13 @@ std::string sha256_hex(std::string_view data) {
 }
 
 net::awaitable<user> create_user(db::pool& pool, std::string_view email, std::string_view pass_hash,
-                                 bool approved) {
+                                 bool approved, bool must_change_password) {
     const auto res = co_await pool.query(
-        "INSERT INTO users (email, pass_hash, approved) VALUES ($1, $2, $3) "
-        "RETURNING id::text, email::text, role::text",
-        {std::string{email}, std::string{pass_hash}, approved ? "true" : "false"});
+        "INSERT INTO users (email, pass_hash, approved, must_change_password) "
+        "VALUES ($1, $2, $3, $4) "
+        "RETURNING id::text, email::text, role::text, must_change_password::int::text",
+        {std::string{email}, std::string{pass_hash}, approved ? "true" : "false",
+         must_change_password ? "true" : "false"});
     if (res.rows.size() != 1) {
         throw std::runtime_error{"create_user: unexpected result set"};
     }
@@ -62,16 +69,17 @@ net::awaitable<user> create_user(db::pool& pool, std::string_view email, std::st
 net::awaitable<std::optional<user_record>> find_user_by_email(db::pool& pool,
                                                               std::string_view email) {
     const auto res = co_await pool.query(
-        "SELECT id::text, email::text, role::text, pass_hash, approved::int::text "
+        "SELECT id::text, email::text, role::text, must_change_password::int::text, "
+        "pass_hash, approved::int::text "
         "FROM users WHERE email = $1 AND NOT disabled AND deleted_at IS NULL",
         {std::string{email}});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
     auto found = parse_user(res.rows[0]);
-    const bool approved = res.rows[0].cells.size() < 5 || res.rows[0].cells[4].value_or("1") == "1";
+    const bool approved = res.rows[0].cells.size() < 6 || res.rows[0].cells[5].value_or("1") == "1";
     co_return user_record{
-        .u = std::move(found), .pass_hash = *res.rows[0].cells.at(3), .approved = approved};
+        .u = std::move(found), .pass_hash = *res.rows[0].cells.at(4), .approved = approved};
 }
 
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,
@@ -84,12 +92,12 @@ net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_
 }
 
 net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_view token) {
-    const auto res =
-        co_await pool.query("SELECT u.id::text, u.email::text, u.role::text "
-                            "FROM sessions s JOIN users u ON u.id = s.user_id "
-                            "WHERE s.token_hash = $1 AND s.expires_at > now() "
-                            "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
-                            {sha256_hex(token)});
+    const auto res = co_await pool.query(
+        "SELECT u.id::text, u.email::text, u.role::text, u.must_change_password::int::text "
+        "FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE s.token_hash = $1 AND s.expires_at > now() "
+        "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
+        {sha256_hex(token)});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
@@ -104,14 +112,27 @@ net::awaitable<bool> revoke_session(db::pool& pool, std::string_view token) {
 
 net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
                                       std::string_view new_pass_hash, std::string_view keep_token) {
-    co_await pool.query("UPDATE users SET pass_hash = $2 WHERE id = $1::uuid",
-                        {std::string{user_id}, std::string{new_pass_hash}});
+    co_await pool.query(
+        "UPDATE users SET pass_hash = $2, must_change_password = false WHERE id = $1::uuid",
+        {std::string{user_id}, std::string{new_pass_hash}});
     // Drop other sessions; the caller keeps the token it presented.
     co_await pool.query("DELETE FROM sessions WHERE user_id = $1::uuid AND token_hash <> $2",
                         {std::string{user_id}, sha256_hex(keep_token)});
     auto left =
         co_await pool.query("SELECT 1 FROM users WHERE id = $1::uuid", {std::string{user_id}});
     co_return !left.rows.empty();
+}
+
+net::awaitable<std::optional<user>> ensure_default_admin(db::pool& pool,
+                                                         std::string_view pass_hash) {
+    const auto existing = co_await pool.query("SELECT 1 FROM users LIMIT 1");
+    if (!existing.rows.empty()) {
+        co_return std::nullopt;
+    }
+    auto admin = co_await create_user(pool, "admin@ether.local", pass_hash, true, true);
+    co_await pool.query("UPDATE users SET role = 'admin' WHERE id = $1::uuid", {admin.id});
+    admin.role = "admin";
+    co_return admin;
 }
 
 } // namespace ether::auth

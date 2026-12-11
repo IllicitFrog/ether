@@ -1,6 +1,7 @@
 #include "ether/api/api.hpp"
 
 #include <boost/json.hpp>
+#include <boost/url.hpp>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -28,7 +29,10 @@ using response = http::response;
 constexpr auto kSessionTtl = std::chrono::hours{7 * 24};
 
 json::value user_json(const auth::user& user) {
-    return json::object{{"id", user.id}, {"email", user.email}, {"role", user.role}};
+    return json::object{{"id", user.id},
+                        {"email", user.email},
+                        {"role", user.role},
+                        {"must_change_password", user.must_change_password}};
 }
 
 std::optional<std::string> bearer_token(const request& req) {
@@ -75,6 +79,31 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
         const std::size_t budget = what == "login" ? limits.login_per_min : limits.register_per_min;
         return !limiter->allow(std::string{what} + ":" + email, budget, kWindow);
     };
+
+    // Accounts flagged must_change_password (boot-seeded admin, admin resets)
+    // may do nothing but rotate their password. Enforced centrally so no
+    // route can forget the check.
+    routes.use([&pool](const request& req) -> http::net::awaitable<std::optional<response>> {
+        const auto parsed = boost::urls::parse_origin_form(req.target());
+        if (!parsed.has_value() || !parsed->path().starts_with("/api/v1/")) {
+            co_return std::nullopt;
+        }
+        const std::string path{parsed->path()};
+        if (path == "/api/v1/auth/password" || path == "/api/v1/auth/logout" ||
+            path == "/api/v1/me") {
+            co_return std::nullopt;
+        }
+        const auto token = bearer_token(req);
+        if (!token.has_value()) {
+            co_return std::nullopt;
+        }
+        const auto user = co_await auth::resolve_session(pool, *token);
+        if (!user.has_value() || !user->must_change_password) {
+            co_return std::nullopt;
+        }
+        co_return http::make_problem(http::status::forbidden, "Password change required",
+                                     "set a new password before continuing");
+    });
 
     routes.add(http::verb::post, "/api/v1/auth/register",
                [&pool, pw_params, throttled](

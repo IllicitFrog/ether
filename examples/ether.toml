@@ -25,7 +25,14 @@ root = "apps/web/dist"
 #   storage.zstd_level (1..19), storage.encryption
 #   storage.chunk_min_kib / chunk_avg_kib / chunk_max_kib
 #   tls.cert + tls.key (both required) enable the TLS listener.
+#     server.tls = true demands them at boot (fail-fast cross-check).
 #   office.url + office.wopi_url enable in-browser document editing
-#     (see docs/deploy/office.md).
+#     (see docs/deploy/office.md). office.jwt_secret (>= 16 chars) signs the
+#     editor config when the editor service runs with JWT checks enabled.
+#   [[friends]] paired etherd instances — validated today, federation later:
+#     [[friends]]
+#     domain = "thefamilyq"   # hostname or IP of the peer
+#     keys = "keys"           # key material location (optional)
+#     pair = "client"         # who initiates: "client" dials out, "server" listens
 # Omit web.root to serve the API without the web UI; the path resolves
 # relative to the etherd working directory.

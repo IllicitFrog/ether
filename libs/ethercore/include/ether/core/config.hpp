@@ -5,8 +5,18 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ether::core {
+
+// A paired etherd instance (`[[friends]]`). Parsed and validated today;
+// federation traffic comes later. `pair` is who initiates the connection:
+// "client" dials out (for boxes behind firewalls), "server" listens.
+struct friend_server {
+    std::string domain;
+    std::string keys;           // key material location; empty = default
+    std::string pair{"client"}; // "client" or "server"
+};
 
 // Runtime configuration, loaded from a TOML file (`ether.toml`).
 // Absent fields keep their defaults; bad configs fail fast.
@@ -15,6 +25,11 @@ struct config {
     std::string host{"127.0.0.1"};
     std::uint16_t port{8443};
     unsigned workers{0}; // 0 = one worker per hardware thread
+    // [server] explicit TLS request; true without cert/key fails validation
+    bool server_tls{false};
+
+    // [[friends]] paired instances (validated, not yet acted upon)
+    std::vector<friend_server> friends;
 
     // [log]
     std::string log_level{"info"};
@@ -48,6 +63,9 @@ struct config {
     // `wopi_url` is where the editor reaches etherd's /wopi endpoints.
     std::string office_url;
     std::string office_wopi_url;
+    // [office] JWT secret shared with the editor service; empty = the editor
+    // runs with JWT checks disabled (current default)
+    std::string office_jwt_secret;
 };
 
 struct config_error {

@@ -404,13 +404,14 @@ export async function officeDocView(main: HTMLElement, spaceId: string, nodeId: 
   };
 
   try {
-    const ext = extension(node.name);
-    const info = await api.officeEditorInfo(ext || 'docx');
+    const info = await api.officeEditorConfig(node.id);
     const token = await api.officeToken(node.id);
     const wopiSrc = `${info.wopi_url.replace(/\/$/, '')}/files/${node.id}`;
     // The editor page is a form POST target: wopisrc rides in the action
     // query, the access token in the body (how OnlyOffice's page reads
-    // them; the spec's WOPI-host bootstrap).
+    // them; the spec's WOPI-host bootstrap). The DocsAPI config is built
+    // and signed server-side — when the server has a jwt_secret the browser
+    // JWT rides inside the config as token.
     const frame = h('iframe', {
       class: 'office-editor',
       name: 'office-editor-frame',
@@ -428,18 +429,20 @@ export async function officeDocView(main: HTMLElement, spaceId: string, nodeId: 
         }
       },
     }, icon('maximize'), 'Fullscreen');
+    const docsConfig = { ...info.config };
+    if (info.token) docsConfig.token = info.token;
     const form = h('form', {
       method: 'post',
-      action: `${info.url}?wopisrc=${encodeURIComponent(wopiSrc)}`,
+      action: `${info.urlsrc}?wopisrc=${encodeURIComponent(wopiSrc)}`,
       target: 'office-editor-frame',
     },
       h('input', { type: 'hidden', name: 'access_token', value: token }),
-      // OnlyOffice merges this into the editor config: forcesave makes the
-      // Save button / Ctrl+S PutFile immediately instead of on session exit.
+      // forcesave comes from the server config: Ctrl+S / Save PUTs now
+      // instead of on session exit.
       h('input', {
         type: 'hidden',
         name: 'docs_api_config',
-        value: JSON.stringify({ editorConfig: { customization: { forcesave: true } } }),
+        value: JSON.stringify(docsConfig),
       })) as HTMLFormElement;
     form.style.display = 'none';
     body.replaceChildren(

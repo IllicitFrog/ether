@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,9 +17,15 @@ class router {
   public:
     using params = std::map<std::string, std::string>;
     using handler = std::function<net::awaitable<response>(const request&, const params&)>;
+    // Runs before any matched handler; returning a response short-circuits
+    // the request (middleware-style gate).
+    using guard = std::function<net::awaitable<std::optional<response>>(const request&)>;
 
     // Example: add(verb::get, "/api/v1/spaces/{sid}/nodes", handler);
     void add(http::verb method, std::string pattern, handler handle);
+
+    // Registered guards run in registration order before dispatch.
+    void use(guard gate);
 
     // 404/405 problem responses when nothing matches. If matched_route is given
     // it receives the pattern that served the request ("unmatched" is the
@@ -39,6 +46,7 @@ class router {
     const route* match(http::verb method, std::string_view path, params* out) const;
 
     std::vector<route> routes_;
+    std::vector<guard> guards_;
 };
 
 } // namespace ether::http

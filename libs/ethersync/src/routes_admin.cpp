@@ -10,6 +10,7 @@
 
 #include <ether/auth/http.hpp>
 #include <ether/auth/password.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
@@ -87,7 +88,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 "EXISTS (SELECT 1 FROM vaults v WHERE v.user_id = u.id)::int::text, "
                 "CASE WHEN u.deleted_at IS NULL THEN NULL ELSE "
                 "GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
-                "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END "
+                "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END, "
+                "u.must_change_password::int::text "
                 "FROM users u ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
                 {std::to_string(grace)});
             json::array out;
@@ -105,6 +107,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 item["has_vault"] = *r.cells[9] == "1";
                 item["days_left"] =
                     r.cells[10].has_value() ? json::value{std::stoi(*r.cells[10])} : json::value{};
+                item["must_change_password"] = *r.cells[11] == "1";
                 out.push_back(std::move(item));
             }
             co_return http::make_json(http::status::ok, out);
@@ -158,66 +161,87 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                                    {"created_at", *r[6]}});
         });
 
-    routes.add(http::verb::patch, "/api/v1/admin/users/{uid}",
-               [&pool, require_admin, record_audit](
-                   const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await require_admin(req);
-                   const std::string uid = p.at("uid");
-                   const auto body = http::require_object(req);
-                   auto cur = co_await pool.query(
-                       "SELECT email::text, role::text, disabled::int::text, quota_bytes::text, "
-                       "approved::int::text FROM users WHERE id = $1::uuid",
-                       {uid});
-                   if (cur.rows.empty()) {
-                       co_return http::make_problem(http::status::not_found, "User not found");
-                   }
-                   std::string role = *cur.rows[0].cells[1];
-                   bool disabled = *cur.rows[0].cells[2] == "1";
-                   std::int64_t quota = std::stoll(*cur.rows[0].cells[3]);
-                   bool approved = *cur.rows[0].cells[4] == "1";
-                   if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
-                       role = std::string{r->as_string()};
-                       if (role != "user" && role != "admin") {
-                           co_return http::make_problem(http::status::bad_request, "Invalid role");
-                       }
-                   }
-                   if (const auto* d = body.if_contains("disabled"); d != nullptr && d->is_bool()) {
-                       disabled = d->as_bool();
-                       if (disabled && uid == actor.id) {
-                           co_return http::make_problem(http::status::bad_request,
-                                                        "Cannot disable yourself");
-                       }
-                   }
-                   if (const auto* q = body.if_contains("quota_bytes");
-                       q != nullptr && q->is_int64()) {
-                       quota = q->as_int64();
-                   }
-                   if (const auto* a = body.if_contains("approved"); a != nullptr && a->is_bool()) {
-                       approved = a->as_bool();
-                   }
-                   auto updated = co_await pool.query(
-                       "UPDATE users SET role = $2, disabled = $3, quota_bytes = $4, approved = $5 "
-                       "WHERE id = $1::uuid "
-                       "RETURNING id::text, email::text, role::text, disabled::int::text, "
-                       "quota_bytes::text, used_bytes::text, created_at::text, approved::int::text",
-                       {uid, role, disabled ? "true" : "false", std::to_string(quota),
-                        approved ? "true" : "false"});
-                   const auto& r = updated.rows[0].cells;
-                   co_await record_audit(actor, "admin.user.update", *r[1],
-                                         json::object{{"role", role},
-                                                      {"disabled", disabled},
-                                                      {"quota_bytes", quota},
-                                                      {"approved", approved}});
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"id", *r[0]},
-                                                          {"email", *r[1]},
-                                                          {"role", *r[2]},
-                                                          {"disabled", *r[3] == "1"},
-                                                          {"quota_bytes", std::stoll(*r[4])},
-                                                          {"used_bytes", std::stoll(*r[5])},
-                                                          {"created_at", *r[6]},
-                                                          {"approved", *r[7] == "1"}});
-               });
+    routes.add(
+        http::verb::patch, "/api/v1/admin/users/{uid}",
+        [&pool, require_admin, record_audit](const request& req,
+                                             const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await require_admin(req);
+            const std::string uid = p.at("uid");
+            const auto body = http::require_object(req);
+            auto cur = co_await pool.query(
+                "SELECT email::text, role::text, disabled::int::text, quota_bytes::text, "
+                "approved::int::text FROM users WHERE id = $1::uuid",
+                {uid});
+            if (cur.rows.empty()) {
+                co_return http::make_problem(http::status::not_found, "User not found");
+            }
+            std::string role = *cur.rows[0].cells[1];
+            bool disabled = *cur.rows[0].cells[2] == "1";
+            std::int64_t quota = std::stoll(*cur.rows[0].cells[3]);
+            bool approved = *cur.rows[0].cells[4] == "1";
+            if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
+                role = std::string{r->as_string()};
+                if (role != "user" && role != "admin") {
+                    co_return http::make_problem(http::status::bad_request, "Invalid role");
+                }
+            }
+            if (const auto* d = body.if_contains("disabled"); d != nullptr && d->is_bool()) {
+                disabled = d->as_bool();
+                if (disabled && uid == actor.id) {
+                    co_return http::make_problem(http::status::bad_request,
+                                                 "Cannot disable yourself");
+                }
+            }
+            if (const auto* q = body.if_contains("quota_bytes"); q != nullptr && q->is_int64()) {
+                quota = q->as_int64();
+            }
+            if (const auto* a = body.if_contains("approved"); a != nullptr && a->is_bool()) {
+                approved = a->as_bool();
+            }
+            // Admin-initiated recovery: set a temporary password, revoke
+            // every session, and force rotation at next login.
+            bool password_reset = false;
+            if (const auto* pw = body.if_contains("password"); pw != nullptr) {
+                if (!pw->is_string()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid password");
+                }
+                const std::string next{pw->as_string()};
+                if (next.size() < 8 || next.size() > 1024) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid password",
+                                                 "password must be 8..1024 characters");
+                }
+                co_await auth::replace_password(
+                    pool, uid, auth::hash_password(next, auth::password_params{}), "");
+                co_await pool.query(
+                    "UPDATE users SET must_change_password = true WHERE id = $1::uuid", {uid});
+                password_reset = true;
+            }
+            auto updated = co_await pool.query(
+                "UPDATE users SET role = $2, disabled = $3, quota_bytes = $4, approved = $5 "
+                "WHERE id = $1::uuid "
+                "RETURNING id::text, email::text, role::text, disabled::int::text, "
+                "quota_bytes::text, used_bytes::text, created_at::text, approved::int::text",
+                {uid, role, disabled ? "true" : "false", std::to_string(quota),
+                 approved ? "true" : "false"});
+            const auto& r = updated.rows[0].cells;
+            co_await record_audit(
+                actor, password_reset ? "admin.user.reset_password" : "admin.user.update", *r[1],
+                json::object{{"role", role},
+                             {"disabled", disabled},
+                             {"quota_bytes", quota},
+                             {"approved", approved},
+                             {"password_reset", password_reset}});
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"id", *r[0]},
+                                                   {"email", *r[1]},
+                                                   {"role", *r[2]},
+                                                   {"disabled", *r[3] == "1"},
+                                                   {"quota_bytes", std::stoll(*r[4])},
+                                                   {"used_bytes", std::stoll(*r[5])},
+                                                   {"created_at", *r[6]},
+                                                   {"approved", *r[7] == "1"},
+                                                   {"must_change_password", password_reset}});
+        });
 
     routes.add(
         http::verb::delete_, "/api/v1/admin/users/{uid}",

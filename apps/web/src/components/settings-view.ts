@@ -345,6 +345,83 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     return card;
   };
 
+  // Download a single-file zip of this account (originals + sealed vault and
+  // chat blobs); restoring recreates "Restored ..." spaces, never merges.
+  const renderBackup = () => {
+    const status = h('span', { class: 'p-muted' }, '');
+    const download = h('button', {
+      class: 'btn primary', type: 'button',
+      onClick: async () => {
+        status.textContent = 'Building backup…';
+        try {
+          const blob = await api.downloadBackup();
+          const url = URL.createObjectURL(blob);
+          const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+          const link = h('a', { href: url, download: `ether-backup-${date}.zip` });
+          link.click();
+          URL.revokeObjectURL(url);
+          status.textContent = `Backup downloaded (${blob.size} bytes).`;
+        } catch (err) {
+          status.textContent = '';
+          toast((err as Error).message, 'error');
+        }
+      },
+    }, 'Download backup');
+    const file = h('input', {
+      type: 'file', accept: '.zip,application/zip', class: 'hidden',
+    }) as HTMLInputElement;
+    let picked: File | null = null;
+    const chosen = h('span', { class: 'p-muted' }, 'No backup chosen');
+    const browse = h('button', {
+      class: 'btn', type: 'button',
+      onClick: () => file.click(),
+    }, 'Choose backup…');
+    file.addEventListener('change', () => {
+      picked = file.files?.[0] ?? null;
+      chosen.textContent = picked ? `${picked.name} (${picked.size} bytes)` : 'No backup chosen';
+    });
+    const restore = h('button', {
+      class: 'btn primary', type: 'button',
+      onClick: async () => {
+        if (!picked) {
+          toast('Choose a backup .zip first', 'error');
+          return;
+        }
+        restore.disabled = true;
+        browse.disabled = true;
+        try {
+          const summary = await api.restoreBackup(picked, (sent, total) => {
+            status.textContent = `Uploading backup… ${Math.round((sent / total) * 100)}%`;
+          });
+          const names = summary.created.map((sp) => sp.name).join(', ');
+          status.textContent = `Restored: ${names || 'nothing'}.`;
+          if (summary.notes.length > 0) toast(summary.notes[0], 'info');
+          emit('spaces-changed');
+        } catch (err) {
+          status.textContent = '';
+          toast((err as Error).message, 'error');
+        } finally {
+          restore.disabled = false;
+          browse.disabled = false;
+        }
+      },
+    }, 'Restore');
+    const actions = h('div', { class: 'settings-row-actions' },
+      download, browse, file, restore);
+    const chosenRow = h('div', null, chosen);
+    return h('div', { class: 'card settings-card' },
+      h('div', { class: 'admin-table-head' }, h('h2', null, 'Backup'),
+        h('span', { class: 'drop-hint' }, 'single file · any Ether server')),
+      h('div', { class: 'settings-card-body' },
+        h('p', { class: 'p-muted' },
+          'A zip of everything this account owns: files in their folder trees, board, ',
+          'calendar and recipes as documents, and vault and chat only as sealed blobs.',
+          ' Restoring always creates new spaces; live data is never touched.'),
+        actions,
+        chosenRow,
+        status));
+  };
+
   async function render(): Promise<void> {
     const [spaces, deleted, blocks] = await Promise.all([
       api.listSpaces(), api.deletedSpaces(), api.listBlocks(),
@@ -352,6 +429,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     body.replaceChildren(
       h('h1', { class: 'page-title' }, 'Settings'),
       renderPassword(),
+      renderBackup(),
       renderChatIdentity(),
       renderBlocks(blocks),
       renderSpaces(spaces),

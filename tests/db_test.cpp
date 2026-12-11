@@ -22,7 +22,7 @@ TEST_CASE("migrations are idempotent") {
     const auto res = ether::test::run(pool.query("SELECT count(*) FROM schema_migrations"));
     REQUIRE(res.rows.size() == 1);
     REQUIRE(res.rows[0].cells.at(0).has_value());
-    CHECK(*res.rows[0].cells.at(0) == "29");
+    CHECK(*res.rows[0].cells.at(0) == "30");
 }
 
 TEST_CASE("duplicate emails are rejected with a unique violation") {

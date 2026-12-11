@@ -16,6 +16,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_chat_routes(routes, pool);
     wire_vault_routes(routes, pool, storage);
     wire_admin_routes(routes, pool, storage);
+    wire_backup_routes(routes, pool, storage);
 }
 
 http::ws_config make_ws_config(db::pool& pool) {

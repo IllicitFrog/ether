@@ -26,6 +26,7 @@
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/sync/jwt.hpp>
 #include <ether/sync/repo.hpp>
 
 namespace ether::sync {
@@ -149,6 +150,18 @@ std::string file_extension(std::string_view name) {
     std::ranges::transform(ext, ext.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return ext;
+}
+
+// DocsAPI documentType from the file extension (word/cell/slide; unknown
+// text-like formats open as documents).
+std::string_view document_type(std::string_view ext) {
+    if (ext == "ods" || ext == "xls" || ext == "xlsx" || ext == "csv") {
+        return "cell";
+    }
+    if (ext == "odp" || ext == "ppt" || ext == "pptx") {
+        return "slide";
+    }
+    return "word";
 }
 
 // ---- editor discovery -----------------------------------------------------------
@@ -375,7 +388,8 @@ net::awaitable<void> refresh_discovery(const std::string& office_url) {
 } // namespace
 
 void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storage,
-                      std::string office_url, std::string office_wopi_url) {
+                      std::string office_url, std::string office_wopi_url,
+                      std::string office_jwt_secret) {
     // CheckFileInfo: capabilities and identity for the editor session. The
     // write bit is recomputed from the live grant, not remembered from mint.
     routes.add(http::verb::get, "/wopi/files/{nid}",
@@ -513,8 +527,8 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
 
     routes.add(
         http::verb::get, "/api/v1/office/editor-info",
-        [&pool, office_url = std::move(office_url), office_wopi_url = std::move(office_wopi_url)](
-            const request& req, const params&) -> http::net::awaitable<response> {
+        [&pool, office_url, office_wopi_url](const request& req,
+                                             const params&) -> http::net::awaitable<response> {
             (void)co_await auth::require_user(pool, req);
             if (office_url.empty()) {
                 throw http::http_error{http::status::service_unavailable,
@@ -542,6 +556,68 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
             }
             co_return http::make_json(http::status::ok,
                                       json::object{{"url", urlsrc}, {"wopi_url", office_wopi_url}});
+        });
+
+    // Full DocsAPI config for one document, built server-side so it can be
+    // signed when [office] jwt_secret is set (browser JWT: the token's
+    // payload claim embeds the config). The WOPI access token stays out of
+    // it — the SPA keeps posting it as the editor page's access_token field,
+    // wopisrc rides the action URL, and the config rides docs_api_config.
+    routes.add(
+        http::verb::get, "/api/v1/office/editor-config",
+        [&pool, office_url, office_wopi_url, jwt_secret = std::move(office_jwt_secret)](
+            const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            if (office_url.empty()) {
+                throw http::http_error{http::status::service_unavailable,
+                                       "Office editing is not configured",
+                                       "set [office] url and wopi_url in ether.toml"};
+            }
+            const auto nid = query_param(req, "node");
+            if (!nid.has_value() || nid->empty()) {
+                throw http::http_error{http::status::bad_request, "Missing node parameter"};
+            }
+            // Same grant checks as token minting: visibility first, write
+            // bit from the live role (revoked members get no fresh config).
+            const node_info node = co_await get_node(pool, actor, *nid);
+            const bool can_write =
+                (co_await role_on_node(pool, actor, node)) >= access_role::editor;
+            const std::string ext = file_extension(node.name);
+            co_await refresh_discovery(office_url);
+            std::string urlsrc;
+            {
+                const discovery_cache& cache = discovery();
+                const std::lock_guard lock{cache.mu};
+                if (const auto it = cache.edit.find(ext); it != cache.edit.end()) {
+                    urlsrc = it->second;
+                } else if (const auto view = cache.view.find(ext); view != cache.view.end()) {
+                    urlsrc = view->second;
+                }
+            }
+            if (urlsrc.empty()) {
+                throw http::http_error{http::status::not_found, "Unsupported extension",
+                                       "the editor cannot open ." + ext + " files"};
+            }
+            json::object config{
+                {"documentType", document_type(ext)},
+                {"document", json::object{{"fileType", ext},
+                                          {"key", node.current_version_id.value_or("0")},
+                                          {"title", node.name}}},
+                {"editorConfig",
+                 json::object{{"mode", can_write ? "edit" : "view"},
+                              {"lang", "en"},
+                              {"user", json::object{{"id", actor.id}, {"name", actor.email}}},
+                              {"customization", json::object{{"forcesave", true}}}}}};
+            json::object out{{"urlsrc", urlsrc}, {"wopi_url", office_wopi_url}};
+            if (!jwt_secret.empty()) {
+                const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+                const json::object payload{{"payload", config}, {"exp", now + 3600}};
+                out["token"] = make_hs256_jwt(jwt_secret, json::serialize(payload));
+            }
+            out["config"] = std::move(config);
+            co_return http::make_json(http::status::ok, out);
         });
 }
 

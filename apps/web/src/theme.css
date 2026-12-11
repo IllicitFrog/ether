@@ -3722,3 +3722,8 @@ button {
   align-items: center;
   text-align: center;
 }
+
+.p-badge.warn {
+  background: var(--c-danger);
+  color: #fff;
+}

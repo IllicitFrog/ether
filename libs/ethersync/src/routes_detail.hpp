@@ -35,6 +35,7 @@ void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_chat_routes(http::router& routes, db::pool& pool);
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage);
+void wire_backup_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_admin_routes(http::router& routes, db::pool& pool, store::store& storage);
 
 // ---- shared helpers (routes_detail.cpp) --------------------------------------

@@ -11,6 +11,7 @@ add_executable(ether_tests
   db_test.cpp
   hash_test.cpp
   image_test.cpp
+  jwt_test.cpp
   spaces_native_e2e_test.cpp
   object_store_test.cpp
   password_test.cpp
@@ -22,7 +23,8 @@ add_executable(ether_tests
   store_test.cpp
   sync_agent_test.cpp
   sync_e2e_test.cpp
-  web_e2e_test.cpp)
+  web_e2e_test.cpp
+  zip_test.cpp)
 target_link_libraries(ether_tests
   PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync
           ether::client ether::image Catch2::Catch2WithMain)

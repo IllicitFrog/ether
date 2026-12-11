@@ -15,7 +15,7 @@
 //   #/settings                       user settings (password, spaces)
 
 import './theme.css';
-import { api, cachedUser, clearAuth, getToken } from './api';
+import { api, cachedUser, clearAuth, getToken, setAuth } from './api';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
 import { adminView } from './components/admin-view';
@@ -105,6 +105,58 @@ function parseHash(): Route {
   return { view: 'auth' };
 }
 
+// Accounts flagged by the server (default admin, admin resets) may do nothing
+// until they rotate their password: the app renders this card instead of the
+// shell, mirroring the API-side guard.
+function passwordGate(root: HTMLElement): void {
+  const current = h('input', { class: 'input', type: 'password', placeholder: 'Current password' });
+  const next = h('input', {
+    class: 'input', type: 'password', placeholder: 'New password (8+ characters)',
+  });
+  const confirm = h('input', { class: 'input', type: 'password', placeholder: 'Repeat new password' });
+  const form = h('form', { class: 'p-form' },
+    h('div', { class: 'p-field' }, h('span', { class: 'p-label' }, 'Current password'), current),
+    h('div', { class: 'p-field' }, h('span', { class: 'p-label' }, 'New password'), next),
+    h('div', { class: 'p-field' }, h('span', { class: 'p-label' }, 'Repeat new password'), confirm),
+    h('div', { class: 'p-form-actions' },
+      h('button', { class: 'btn primary', type: 'submit' }, 'Set new password'),
+      h('button', {
+        class: 'btn', type: 'button', onClick: async () => {
+          await api.logout().catch(() => undefined);
+          clearAuth();
+          location.hash = '#/login';
+        },
+      }, 'Sign out')),
+  ) as HTMLFormElement;
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (next.value !== confirm.value) {
+      toast('New passwords do not match', 'error');
+      return;
+    }
+    try {
+      await api.changePassword(current.value, next.value);
+      toast('Password updated', 'success');
+      if (state.user) {
+        state.user.must_change_password = false;
+        setAuth(getToken(), state.user);
+      }
+      void render();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  });
+  clear(root);
+  root.append(
+    h('div', { class: 'auth-wrap' },
+      h('div', { class: 'auth-card' },
+        h('h1', null, 'Set a new password'),
+        h('p', { class: 'p-muted' },
+          'This account must change its password before continuing. Other sessions stay signed in.'),
+        form)),
+  );
+}
+
 async function render(): Promise<void> {
   emit('nav-away');
   const route = parseHash();
@@ -127,6 +179,11 @@ async function render(): Promise<void> {
     if (!state.user) state.user = cachedUser() ?? (await api.me());
   } catch {
     authView(appRoot);
+    return;
+  }
+  if (state.user.must_change_password) {
+    disconnect();
+    passwordGate(appRoot);
     return;
   }
 

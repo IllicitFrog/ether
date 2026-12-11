@@ -4,7 +4,7 @@
 import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
-import { confirmDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
 
@@ -14,6 +14,7 @@ interface AdminUser {
   role: string;
   disabled: boolean;
   approved: boolean;
+  must_change_password: boolean;
   deleted_at: string | null;
   days_left: number | null;
   quota_bytes: number;
@@ -370,7 +371,24 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       } else {
         vaultCell.append(h('span', { class: 'p-muted' }, '—'));
       }
-      const actions: Array<HTMLElement | null> = [promote, toggle];
+      const resetPw = h('button', {
+        class: 'btn soft',
+        title: 'Set a temporary password',
+        'aria-label': `Reset password for ${u.email}`,
+      }, icon('key'), ' Reset pw');
+      resetPw.addEventListener('click', async () => {
+        const temp = await promptDialog('Reset password',
+          `Temporary password for ${u.email} (8+ characters)`);
+        if (temp == null || temp === '') return;
+        try {
+          await api.adminPatch(`/api/v1/admin/users/${u.id}`, { password: temp });
+          toast(`Password reset for ${u.email}; they must change it at next login`, 'success');
+          render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      const actions: Array<HTMLElement | null> = [promote, toggle, resetPw];
       if (u.id !== me.id) {
         const del = h('button', {
           class: 'btn soft danger-hover',
@@ -394,7 +412,9 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         actions.push(del);
       }
       const row = h('tr', { class: u.disabled ? 'admin-row-disabled' : '' },
-        h('td', null, u.email + (u.id === me.id ? ' (you)' : '')),
+        h('td', null, u.email + (u.id === me.id ? ' (you)' : ''),
+          u.must_change_password ? ' ' : null,
+          u.must_change_password ? h('span', { class: 'p-badge warn' }, 'must change') : null),
         h('td', null, h('span', { class: 'p-badge' }, u.role)),
         h('td', null, quotaInput, ' GiB'),
         h('td', null, bytes(u.used_bytes)),

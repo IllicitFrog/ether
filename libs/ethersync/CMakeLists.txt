@@ -9,6 +9,7 @@ add_library(ether_sync STATIC
   src/repo.cpp
   src/routes.cpp
   src/routes_admin.cpp
+  src/routes_backup.cpp
   src/routes_board.cpp
   src/routes_calendar.cpp
   src/routes_chat.cpp
@@ -18,7 +19,10 @@ add_library(ether_sync STATIC
   src/routes_recipes.cpp
   src/routes_vault.cpp
   src/scraper.cpp
-  src/wopi.cpp)
+  src/backup.cpp
+  src/wopi.cpp
+  src/jwt.cpp
+  src/zip.cpp)
 add_library(ether::sync ALIAS ether_sync)
 
 target_include_directories(ether_sync PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -27,6 +31,6 @@ target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
   PUBLIC ether::http ether::db ether::store ether::auth ether::image
-  PRIVATE ${PQ_LIBRARY})
+  PRIVATE OpenSSL::Crypto ${PQ_LIBRARY})
 
 ether_enable_warnings(ether_sync)

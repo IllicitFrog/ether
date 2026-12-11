@@ -19,10 +19,13 @@ http::net::awaitable<http::response> streamed_content(db::pool& pool, store::sto
                                                       const node_info& node, std::string_view mime);
 
 // Registers the WOPI host endpoints (/wopi/files/...) plus the SPA's office
-// helper routes. Empty `office_url` keeps editing disabled (editor-info
-// answers 503) while the protocol endpoints stay mounted.
+// helper routes. Empty `office_url` keeps editing disabled (editor-info and
+// editor-config answer 503) while the protocol endpoints stay mounted.
+// Empty `office_jwt_secret` leaves the editor-config's DocsAPI config
+// unsigned; otherwise it carries an HS256 browser JWT.
 void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storage,
-                      std::string office_url, std::string office_wopi_url);
+                      std::string office_url, std::string office_wopi_url,
+                      std::string office_jwt_secret);
 
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.
