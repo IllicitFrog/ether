@@ -236,3 +236,20 @@ TEST_CASE("server.domain parses as a bare host and rejects junk") {
     REQUIRE(unset.has_value());
     CHECK(unset->server_domain.empty());
 }
+
+TEST_CASE("office.proxy gates on a plain-http upstream") {
+    const auto ok = ether::core::parse_config("[office]\nurl = \"http://127.0.0.1:6080\"\nwopi_url "
+                                              "= \"http://x:8443/wopi\"\nproxy = true\n");
+    REQUIRE(ok.has_value());
+    CHECK(ok->office_proxy);
+
+    CHECK_FALSE(ether::core::parse_config("[office]\nproxy = true\n").has_value());
+    CHECK_FALSE(
+        ether::core::parse_config("[office]\nurl = \"https://127.0.0.1:6080\"\nproxy = true\n")
+            .has_value());
+    CHECK_FALSE(ether::core::parse_config("[office]\nproxy = \"yes\"\n").has_value());
+
+    const auto unset = ether::core::parse_config("[storage]\nroot = \"/tmp/e\"\n");
+    REQUIRE(unset.has_value());
+    CHECK_FALSE(unset->office_proxy);
+}

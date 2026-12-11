@@ -43,6 +43,15 @@ Two network facts decide the values:
    https, the editor must be too (browsers block mixed-content iframes);
    over plain HTTP on a LAN both can be http.
 
+`office.proxy = true` sidesteps fact 2 mostly: etherd fronts the editor
+same-origin under `/office/` (url, assets, converted documents, and the
+editor's websockets all ride etherd's own TLS — one port, one cert, no
+external reverse proxy), and the editor-info/editor-config endpoints hand
+out `/office/...` paths instead of the upstream `url`. The document server
+keeps talking to `wopi_url` directly (cert-trust step below), and its
+storage layer needs `storage.externalHost` pointing at the proxied origin
+(see the OnlyOffice section).
+
 ## Editor service: OnlyOffice Docs (reference)
 
 Arch (`onlyoffice-documentserver-bin` from the AUR) or any distribution
@@ -51,19 +60,45 @@ with the vendor's native packages:
 1. The document server's own config lives in
    `/etc/webapps/onlyoffice/documentserver/local.json` (Arch) or
    `/etc/onlyoffice/documentserver/local.json` elsewhere. Give its Node
-   service a free port, and keep JWT off unless you configured an etherd
-   `jwt_secret`:
+   service a free port, keep JWT off unless you configured an etherd
+   `jwt_secret`, allow the private-address `wopi_url` (OnlyOffice's
+   egress filter answers WOPI checks to LAN/loopback hosts with "Access
+   forbidden" before ever contacting etherd), and — when
+   `office.proxy = true` — tell its storage layer the browser-facing
+   origin, otherwise the editor fetches the converted document from the
+   document server's own address and dies with "Download failed":
 
    ```json
    {
+     "storage": { "externalHost": "https://<this-host-as-clients-see-it>:8443/office" },
      "services": {
        "CoAuthoring": {
          "server": { "port": 8888 },
+         "ipfilter": {
+           "rules": [
+             { "address": "127.0.0.1", "allowed": true },
+             { "address": "::1", "allowed": true },
+             { "address": "192.168.0.0/24", "allowed": true },
+             { "address": "*", "allowed": true }
+           ],
+           "useforrequest": false,
+           "errorcode": 403
+         },
          "token": { "enable": { "browser": false, "request": { "inbox": false, "outbox": false } } }
        }
      }
    }
    ```
+
+   `storage.externalHost` must include the `/office` path (the proxy
+   prefix) and the address clients actually use — a self-signed etherd
+   TLS cert must therefore be trusted by every client machine too, since
+   the editor fetches documents from that origin in the background (XHR
+   failures on untrusted certs are silent, unlike normal browsing).
+   etherd's proxy sends `X-Forwarded-Host` / `X-Forwarded-Proto` /
+   `X-Forwarded-Prefix` on every forwarded request, so request-level URL
+   building follows the browser's origin automatically; only the
+   storage/converter layer needs the explicit `externalHost`.
 
    To enable JWT, switch all three token checks on and set the shared
    secret under `secret.inbox` / `secret.outbox` / `secret.session` — the

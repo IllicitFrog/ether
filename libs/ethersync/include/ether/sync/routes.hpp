@@ -22,10 +22,12 @@ http::net::awaitable<http::response> streamed_content(db::pool& pool, store::sto
 // helper routes. Empty `office_url` keeps editing disabled (editor-info and
 // editor-config answer 503) while the protocol endpoints stay mounted.
 // Empty `office_jwt_secret` leaves the editor-config's DocsAPI config
-// unsigned; otherwise it carries an HS256 browser JWT.
+// unsigned; otherwise it carries an HS256 browser JWT. `same_origin_proxy`
+// rewrites the editor urlsrc to a relative /office/... path for the http
+// server's reverse proxy (editor served from this origin).
 void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storage,
                       std::string office_url, std::string office_wopi_url,
-                      std::string office_jwt_secret);
+                      std::string office_jwt_secret, bool same_origin_proxy = false);
 
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.

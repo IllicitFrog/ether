@@ -30,6 +30,7 @@ struct session_ctx {
     registry& metrics;
     ws_hub* hub;
     const ws_config* ws;
+    const proxy::target* proxy;
     std::size_t max_body_bytes;
 };
 
@@ -99,6 +100,10 @@ net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, con
 }
 
 template <typename Stream> net::awaitable<void> serve(Stream& stream, const session_ctx& ctx) {
+    // The scheme the CLIENT used — proxied upstreams bake it into the URLs
+    // they hand back (X-Forwarded-Proto).
+    static constexpr std::string_view client_scheme =
+        std::is_same_v<Stream, beast::tcp_stream> ? "http" : "https";
     try {
         beast::flat_buffer buffer;
         for (;;) {
@@ -122,13 +127,40 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             response res;
             std::string route_label{"unmatched"};
             const auto started = std::chrono::steady_clock::now();
-            try {
-                res = co_await ctx.routes.dispatch(req, &route_label);
-            } catch (const http_error& err) {
-                res = make_problem(err);
-            } catch (const std::exception& err) {
-                spdlog::warn("handler failed: {}", err.what());
-                res = make_problem(http::status::internal_server_error, "Internal Server Error");
+
+            // Same-origin reverse proxy (e.g. the office editor behind this
+            // server's TLS): plain requests forward, upgrades tunnel raw.
+            bool proxied = false;
+            if (ctx.proxy != nullptr) {
+                const auto parsed = boost::urls::parse_origin_form(req.target());
+                // The prefix carries its trailing slash, so starts_with
+                // cannot match a sibling like "/officefoo". encoded_path()
+                // is the verbatim view; path() would allocate a decoded
+                // temporary (Boost.URLs string-token API).
+                if (parsed.has_value() && parsed->encoded_path().starts_with(ctx.proxy->prefix)) {
+                    if (websocket::is_upgrade(req)) {
+                        // The 30s idle deadline set before reading the request
+                        // still arms every raw read below — an editor that sits
+                        // still for half a minute would get its tunnel killed.
+                        disable_idle_timeout(stream);
+                        co_await proxy::tunnel(stream, req, *ctx.proxy, client_scheme);
+                        co_return;
+                    }
+                    res = co_await proxy::forward(req, *ctx.proxy, client_scheme);
+                    route_label = "proxy";
+                    proxied = true;
+                }
+            }
+            if (!proxied) {
+                try {
+                    res = co_await ctx.routes.dispatch(req, &route_label);
+                } catch (const http_error& err) {
+                    res = make_problem(err);
+                } catch (const std::exception& err) {
+                    spdlog::warn("handler failed: {}", err.what());
+                    res =
+                        make_problem(http::status::internal_server_error, "Internal Server Error");
+                }
             }
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - started)
@@ -202,8 +234,8 @@ net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session
 
 server::server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
                std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls, ws_hub* hub,
-               const ws_config* ws, std::size_t max_body_bytes)
-    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub),
+               const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy)
+    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy),
       max_body_bytes_(max_body_bytes) {
     if (ws != nullptr) {
         ws_ = *ws;
@@ -248,8 +280,9 @@ net::awaitable<void> server::accept_loop() {
             }
             continue;
         }
-        const session_ctx ctx{std::cref(routes_), std::ref(metrics_), hub_,
-                              ws_.has_value() ? &*ws_ : nullptr, max_body_bytes_};
+        const session_ctx ctx{
+            std::cref(routes_), std::ref(metrics_), hub_, ws_.has_value() ? &*ws_ : nullptr, proxy_,
+            max_body_bytes_};
         if (tls_.has_value()) {
             auto stream = std::make_shared<tls_stream>(std::move(socket), tls_->get());
             net::co_spawn(io_, tls_session(std::move(stream), ctx), net::detached);

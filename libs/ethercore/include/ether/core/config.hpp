@@ -69,6 +69,10 @@ struct config {
     // [office] JWT secret shared with the editor service; empty = the editor
     // runs with JWT checks disabled (current default)
     std::string office_jwt_secret;
+    // [office] serve the editor same-origin under this server's listener at
+    // /office/ by reverse-proxying office.url (a plain-HTTP upstream) —
+    // TLS-fronts it with zero external moving parts
+    bool office_proxy{false};
 };
 
 struct config_error {

@@ -148,6 +148,16 @@ std::expected<config, config_error> validate(config cfg) {
         return std::unexpected(
             config_error{"office.wopi_url requires office.url (set both or neither)"});
     }
+    if (cfg.office_proxy) {
+        if (cfg.office_url.empty()) {
+            return std::unexpected(config_error{"office.proxy requires office.url"});
+        }
+        if (!cfg.office_url.starts_with("http://")) {
+            return std::unexpected(
+                config_error{"office.proxy forwards to a plain-HTTP upstream; office.url must "
+                             "start with http://"});
+        }
+    }
     return cfg;
 }
 
@@ -322,6 +332,12 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.office_wopi_url = **v;
+    }
+
+    if (auto v = opt_bool(tbl, "office.proxy"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.office_proxy = **v;
     }
 
     if (auto v = opt_string(tbl, "office.jwt_secret"); !v) {

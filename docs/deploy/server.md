@@ -58,6 +58,7 @@ root = "/opt/ether/dist"
 
 [office]                  # omit the whole table to disable editing
 url = "http://127.0.0.1:6080"
+proxy = true              # editor at /office/ on this server's port + TLS
 wopi_url = "http://<this-host>:8443/wopi"
 ```
 
@@ -96,9 +97,10 @@ WantedBy=multi-user.target
 
 Plain HTTP is fine for a LAN test. For anything exposed: set `[tls]` cert/key
 (plus `server.tls = true` to fail fast if they are missing). Two office
-caveats: an https SPA cannot embed an http documentserver (mixed content), and
-the documentserver must be able to verify the cert etherd presents on WOPI
-callbacks — see the TLS notes in `office.md`.
+caveats: an https SPA cannot embed an http documentserver (mixed content —
+avoided by `office.proxy = true`, which serves the editor same-origin at
+`/office/`), and the documentserver must be able to verify the cert etherd
+presents on WOPI callbacks — see the TLS notes in `office.md`.
 
 ## Backups
 

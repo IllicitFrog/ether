@@ -24,6 +24,7 @@ add_executable(ether_tests
   sync_agent_test.cpp
   sync_e2e_test.cpp
   web_e2e_test.cpp
+  proxy_test.cpp
   zip_test.cpp)
 target_link_libraries(ether_tests
   PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync

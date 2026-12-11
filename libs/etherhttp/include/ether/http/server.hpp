@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <ether/http/metrics.hpp>
+#include <ether/http/proxy.hpp>
 #include <ether/http/router.hpp>
 #include <ether/http/ws_hub.hpp>
 
@@ -43,7 +44,7 @@ class server {
     server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
            std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls = std::nullopt,
            ws_hub* hub = nullptr, const ws_config* ws = nullptr,
-           std::size_t max_body_bytes = 1024 * 1024);
+           std::size_t max_body_bytes = 1024 * 1024, const proxy::target* proxy = nullptr);
     ~server();
 
     server(const server&) = delete;
@@ -62,6 +63,7 @@ class server {
     std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls_;
     ws_hub* hub_;
     std::optional<ws_config> ws_;
+    const proxy::target* proxy_ = nullptr;
     std::size_t max_body_bytes_;
     std::shared_ptr<boost::asio::ip::tcp::acceptor> acceptor_;
     std::uint16_t port_{0};

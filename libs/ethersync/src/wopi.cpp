@@ -387,9 +387,25 @@ net::awaitable<void> refresh_discovery(const std::string& office_url) {
 
 } // namespace
 
+// http://host:port/path?q -> /office/path?q (empty on a parse failure).
+std::string to_same_origin(std::string_view absolute) {
+    const auto parsed = boost::urls::parse_uri(absolute);
+    if (!parsed.has_value()) {
+        return std::string{absolute};
+    }
+    // encoded_* keeps the urlsrc verbatim (path()/query() would decode).
+    std::string out = "/office";
+    out.append(parsed->encoded_path());
+    if (!parsed->encoded_query().empty()) {
+        out += "?";
+        out.append(parsed->encoded_query());
+    }
+    return out;
+}
+
 void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storage,
                       std::string office_url, std::string office_wopi_url,
-                      std::string office_jwt_secret) {
+                      std::string office_jwt_secret, bool same_origin_proxy) {
     // CheckFileInfo: capabilities and identity for the editor session. The
     // write bit is recomputed from the live grant, not remembered from mint.
     routes.add(http::verb::get, "/wopi/files/{nid}",
@@ -525,38 +541,40 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                                            pool, actor, http::require_string(body, "node_id"))}});
         });
 
-    routes.add(
-        http::verb::get, "/api/v1/office/editor-info",
-        [&pool, office_url, office_wopi_url](const request& req,
-                                             const params&) -> http::net::awaitable<response> {
-            (void)co_await auth::require_user(pool, req);
-            if (office_url.empty()) {
-                throw http::http_error{http::status::service_unavailable,
-                                       "Office editing is not configured",
-                                       "set [office] url and wopi_url in ether.toml"};
-            }
-            const auto ext = query_param(req, "ext");
-            if (!ext.has_value() || ext->empty()) {
-                throw http::http_error{http::status::bad_request, "Missing ext parameter"};
-            }
-            co_await refresh_discovery(office_url);
-            std::string urlsrc;
-            {
-                const discovery_cache& cache = discovery();
-                const std::lock_guard lock{cache.mu};
-                if (const auto it = cache.edit.find(*ext); it != cache.edit.end()) {
-                    urlsrc = it->second;
-                } else if (const auto view = cache.view.find(*ext); view != cache.view.end()) {
-                    urlsrc = view->second;
-                }
-            }
-            if (urlsrc.empty()) {
-                throw http::http_error{http::status::not_found, "Unsupported extension",
-                                       "the editor cannot open ." + *ext + " files"};
-            }
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"url", urlsrc}, {"wopi_url", office_wopi_url}});
-        });
+    routes.add(http::verb::get, "/api/v1/office/editor-info",
+               [&pool, office_url, office_wopi_url, same_origin = same_origin_proxy](
+                   const request& req, const params&) -> http::net::awaitable<response> {
+                   (void)co_await auth::require_user(pool, req);
+                   if (office_url.empty()) {
+                       throw http::http_error{http::status::service_unavailable,
+                                              "Office editing is not configured",
+                                              "set [office] url and wopi_url in ether.toml"};
+                   }
+                   const auto ext = query_param(req, "ext");
+                   if (!ext.has_value() || ext->empty()) {
+                       throw http::http_error{http::status::bad_request, "Missing ext parameter"};
+                   }
+                   co_await refresh_discovery(office_url);
+                   std::string urlsrc;
+                   {
+                       const discovery_cache& cache = discovery();
+                       const std::lock_guard lock{cache.mu};
+                       if (const auto it = cache.edit.find(*ext); it != cache.edit.end()) {
+                           urlsrc = it->second;
+                       } else if (const auto view = cache.view.find(*ext);
+                                  view != cache.view.end()) {
+                           urlsrc = view->second;
+                       }
+                   }
+                   if (urlsrc.empty()) {
+                       throw http::http_error{http::status::not_found, "Unsupported extension",
+                                              "the editor cannot open ." + *ext + " files"};
+                   }
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"url", same_origin ? to_same_origin(urlsrc) : urlsrc},
+                                    {"wopi_url", office_wopi_url}});
+               });
 
     // Full DocsAPI config for one document, built server-side so it can be
     // signed when [office] jwt_secret is set (browser JWT: the token's
@@ -565,8 +583,9 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
     // wopisrc rides the action URL, and the config rides docs_api_config.
     routes.add(
         http::verb::get, "/api/v1/office/editor-config",
-        [&pool, office_url, office_wopi_url, jwt_secret = std::move(office_jwt_secret)](
-            const request& req, const params&) -> http::net::awaitable<response> {
+        [&pool, office_url, office_wopi_url, jwt_secret = std::move(office_jwt_secret),
+         same_origin = same_origin_proxy](const request& req,
+                                          const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             if (office_url.empty()) {
                 throw http::http_error{http::status::service_unavailable,
@@ -608,7 +627,8 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                               {"lang", "en"},
                               {"user", json::object{{"id", actor.id}, {"name", actor.username}}},
                               {"customization", json::object{{"forcesave", true}}}}}};
-            json::object out{{"urlsrc", urlsrc}, {"wopi_url", office_wopi_url}};
+            json::object out{{"urlsrc", same_origin ? to_same_origin(urlsrc) : urlsrc},
+                             {"wopi_url", office_wopi_url}};
             if (!jwt_secret.empty()) {
                 const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                                      std::chrono::system_clock::now().time_since_epoch())
