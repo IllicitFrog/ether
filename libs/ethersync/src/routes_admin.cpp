@@ -216,6 +216,12 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 if (role != "user" && role != "admin") {
                     co_return http::make_problem(http::status::bad_request, "Invalid role");
                 }
+                // The acting admin can never strip their own role — whoever is
+                // acting always remains, so one admin is guaranteed to survive.
+                if (role != "admin" && uid == actor.id) {
+                    co_return http::make_problem(http::status::bad_request,
+                                                 "Cannot demote yourself");
+                }
             }
             if (const auto* d = body.if_contains("disabled"); d != nullptr && d->is_bool()) {
                 disabled = d->as_bool();

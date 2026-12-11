@@ -161,6 +161,12 @@ std::string create_file(web_stack& s, const std::string& name, const std::string
     return std::string{body_json(created).at("node").as_object().at("id").as_string()};
 }
 
+std::string user_id_of(web_stack& s, const std::string& token) {
+    return std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", token)))
+                           .at("id")
+                           .as_string()};
+}
+
 std::string register_and_login(web_stack& s, const std::string& username) {
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
@@ -684,6 +690,34 @@ TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
             request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
                                        alice, json::serialize(json::object{{"username", member}})));
         REQUIRE(added.result_int() == 201);
+    }
+
+    SECTION("the last admin cannot demote, disable or delete themselves") {
+        // alice is made the only admin: every self-stripping action is refused
+        ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
+        const auto demote = request(
+            s.port, authorized(http::verb::patch, "/api/v1/admin/users/" + user_id_of(s, alice),
+                               alice, json::serialize(json::object{{"role", "user"}})));
+        CHECK(demote.result_int() == 400);
+        const auto disable = request(
+            s.port, authorized(http::verb::patch, "/api/v1/admin/users/" + user_id_of(s, alice),
+                               alice, json::serialize(json::object{{"disabled", true}})));
+        CHECK(disable.result_int() == 400);
+        const auto del =
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/admin/users/" + user_id_of(s, alice), alice));
+        CHECK(del.result_int() == 400);
+        // ...and a second admin CAN still be demoted by the first
+        const auto dave = register_and_login(s, "dave");
+        s.token = alice;
+        const auto promoted = request(
+            s.port, authorized(http::verb::patch, "/api/v1/admin/users/" + user_id_of(s, dave),
+                               alice, json::serialize(json::object{{"role", "admin"}})));
+        REQUIRE(promoted.result_int() == 200);
+        const auto demoted = request(
+            s.port, authorized(http::verb::patch, "/api/v1/admin/users/" + user_id_of(s, dave),
+                               alice, json::serialize(json::object{{"role", "user"}})));
+        CHECK(demoted.result_int() == 200);
     }
 
     SECTION("group transfer: owner only, members only, direct") {

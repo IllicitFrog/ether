@@ -320,9 +320,14 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           toast((err as Error).message, 'error');
         }
       });
-      const toggle = h('button', { class: 'btn soft' },
-        u.disabled ? 'Enable' : 'Disable');
-      toggle.addEventListener('click', async () => {
+      const isSelf = u.id === me.id;
+      // Self-actions are withheld server-side too: the acting admin can
+      // never demote, disable or delete themselves, so one admin always
+      // remains.
+      const toggle: HTMLElement | null = isSelf
+        ? null
+        : h('button', { class: 'btn soft' }, u.disabled ? 'Enable' : 'Disable');
+      toggle?.addEventListener('click', async () => {
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`, { disabled: !u.disabled });
           toast(u.disabled ? `Enabled ${u.username}` : `Disabled ${u.username}`, 'success');
@@ -331,9 +336,10 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           toast((err as Error).message, 'error');
         }
       });
-      const promote = h('button', { class: 'btn soft' },
-        u.role === 'admin' ? 'Demote' : 'Promote');
-      promote.addEventListener('click', async () => {
+      const promote: HTMLElement | null = isSelf
+        ? null
+        : h('button', { class: 'btn soft' }, u.role === 'admin' ? 'Demote' : 'Promote');
+      promote?.addEventListener('click', async () => {
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`,
             { role: u.role === 'admin' ? 'user' : 'admin' });
