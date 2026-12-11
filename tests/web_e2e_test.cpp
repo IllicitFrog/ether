@@ -652,3 +652,219 @@ TEST_CASE("grants let groups and friends share spaces") {
                   .empty());
     }
 }
+
+TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, "
+                               "space_transfer_offers, notifications, audit_log CASCADE"));
+    temp_dir web{"ether-transfer-"};
+    temp_dir store{"ether-transfer-store-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    const std::string carol = register_and_login(s, "carol");
+    s.token = alice;
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                                                  json::serialize(json::object{{"name", "team"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+    const auto group = request(s.port, authorized(http::verb::post, "/api/v1/groups", alice,
+                                                  json::serialize(json::object{{"name", "crew"}})));
+    REQUIRE(group.result_int() == 201);
+    const std::string group_id = std::string{body_json(group).at("id").as_string()};
+    for (const auto* member : {"bob", "carol"}) {
+        const auto added =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", member}})));
+        REQUIRE(added.result_int() == 201);
+    }
+
+    SECTION("group transfer: owner only, members only, direct") {
+        const auto not_owner =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/transfer",
+                                       bob, json::serialize(json::object{{"user_id", carol}})));
+        CHECK(not_owner.result_int() == 403);
+
+        const auto bob_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", bob)))
+                            .at("id")
+                            .as_string()};
+        const auto ok =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/transfer",
+                                       alice, json::serialize(json::object{{"user_id", bob_id}})));
+        CHECK(ok.result_int() == 200);
+
+        auto owner = ether::test::run(
+            pool.query("SELECT u.username FROM groups g JOIN users u ON u.id = g.owner_id "
+                       "WHERE g.id = $1::uuid",
+                       {group_id}));
+        REQUIRE(owner.rows.size() == 1);
+        CHECK(*owner.rows[0].cells[0] == "bob");
+        const auto old_owner =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/transfer",
+                                       alice, json::serialize(json::object{{"user_id", carol}})));
+        CHECK(old_owner.result_int() == 403);
+
+        // the old owner stays in the group as a plain member, and can leave
+        // on their own afterwards
+        const auto alice_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", alice)))
+                            .at("id")
+                            .as_string()};
+        auto still_member = ether::test::run(
+            pool.query("SELECT 1 FROM group_members m JOIN groups g ON g.id = m.group_id "
+                       "JOIN users u ON u.id = m.user_id WHERE g.name = 'crew' AND "
+                       "u.username = 'alice'"));
+        CHECK(still_member.rows.size() == 1);
+        const auto left = request(
+            s.port, authorized(http::verb::delete_,
+                               "/api/v1/groups/" + group_id + "/members/" + alice_id, alice));
+        CHECK(left.result_int() == 204);
+
+        auto audit = ether::test::run(
+            pool.query("SELECT count(*) FROM audit_log WHERE action = 'group.transferred'"));
+        CHECK(std::stoi(*audit.rows[0].cells[0]) == 1);
+        auto note = ether::test::run(
+            pool.query("SELECT count(*) FROM notifications n JOIN users u ON u.id = n.user_id "
+                       "WHERE u.username = 'bob' AND n.kind = 'transfer'"));
+        CHECK(std::stoi(*note.rows[0].cells[0]) == 1);
+    }
+
+    SECTION("space transfer: offer, accept, byte rebalance") {
+        const auto data = make_random(64 * 1024, 11);
+        const std::string hash = upload_plain(s, data);
+        create_file(s, "heavy.bin", hash, data.size());
+        auto bytes_of = [&](const std::string& username) {
+            auto rows = ether::test::run(
+                pool.query("SELECT used_bytes::text FROM users WHERE username = $1", {username}));
+            return std::stoll(*rows.rows[0].cells[0]);
+        };
+        CHECK(bytes_of("alice") == 64 * 1024);
+
+        const auto bob_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", bob)))
+                            .at("id")
+                            .as_string()};
+
+        const auto offer_by_bob = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer", bob,
+                               json::serialize(json::object{{"user_id", bob_id}})));
+        CHECK(offer_by_bob.result_int() == 403);
+
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "bob"},
+                                                                    {"role", "editor"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        const auto carol_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", carol)))
+                            .at("id")
+                            .as_string()};
+
+        // a malformed id is a 400, not a 500
+        const auto malformed = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer",
+                               alice, json::serialize(json::object{{"user_id", carol}})));
+        CHECK(malformed.result_int() == 400);
+
+        const auto outsider = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer",
+                               alice, json::serialize(json::object{{"user_id", carol_id}})));
+        CHECK(outsider.result_int() == 400);
+
+        const auto offer = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer",
+                               alice, json::serialize(json::object{{"user_id", bob_id}})));
+        CHECK(offer.result_int() == 200);
+        const auto listed =
+            request(s.port, authorized(http::verb::get, "/api/v1/ownership/transfers", bob));
+        REQUIRE(listed.result_int() == 200);
+        const auto incoming = json::parse(listed.body()).as_object().at("incoming").as_array();
+        REQUIRE(incoming.size() == 1);
+        CHECK(json::value_to<std::string>(incoming[0].at("from")) == "alice");
+
+        const auto wrong_acceptor =
+            request(s.port, authorized(http::verb::post,
+                                       "/api/v1/spaces/" + s.space_id + "/transfer/accept", carol));
+        CHECK(wrong_acceptor.result_int() == 404);
+
+        const auto accept =
+            request(s.port, authorized(http::verb::post,
+                                       "/api/v1/spaces/" + s.space_id + "/transfer/accept", bob));
+        REQUIRE(accept.result_int() == 200);
+
+        auto owner = ether::test::run(
+            pool.query("SELECT u.username FROM spaces s JOIN users u ON u.id = s.owner_id "
+                       "WHERE s.id = $1::uuid",
+                       {s.space_id}));
+        REQUIRE(owner.rows.size() == 1);
+        CHECK(*owner.rows[0].cells[0] == "bob");
+        CHECK(bytes_of("alice") == 0);
+        CHECK(bytes_of("bob") == 64 * 1024);
+
+        auto grant = ether::test::run(
+            pool.query("SELECT role FROM grants WHERE space_id = $1::uuid AND node_id IS NULL AND "
+                       "principal_id = (SELECT id FROM users WHERE username = 'alice')",
+                       {s.space_id}));
+        REQUIRE(grant.rows.size() == 1);
+        CHECK(*grant.rows[0].cells[0] == "editor");
+
+        // the new owner's own share row is gone: they hold the space outright
+        auto own_share = ether::test::run(
+            pool.query("SELECT count(*) FROM grants WHERE space_id = $1::uuid AND "
+                       "node_id IS NULL AND "
+                       "principal_id = (SELECT id FROM users WHERE username = 'bob')",
+                       {s.space_id}));
+        CHECK(std::stoi(*own_share.rows[0].cells[0]) == 0);
+
+        const auto after =
+            request(s.port, authorized(http::verb::get, "/api/v1/ownership/transfers", bob));
+        CHECK(json::parse(after.body()).as_object().at("incoming").as_array().empty());
+    }
+
+    SECTION("decline and cancel") {
+        const auto carol_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", carol)))
+                            .at("id")
+                            .as_string()};
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "carol"},
+                                                                    {"role", "viewer"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        const auto offer = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer",
+                               alice, json::serialize(json::object{{"user_id", carol_id}})));
+        CHECK(offer.result_int() == 200);
+        const auto decline = request(
+            s.port, authorized(http::verb::post,
+                               "/api/v1/spaces/" + s.space_id + "/transfer/decline", carol));
+        CHECK(decline.result_int() == 200);
+        auto owner = ether::test::run(
+            pool.query("SELECT u.username FROM spaces s JOIN users u ON u.id = s.owner_id "
+                       "WHERE s.id = $1::uuid",
+                       {s.space_id}));
+        CHECK(*owner.rows[0].cells[0] == "alice");
+
+        const auto second = request(
+            s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/transfer",
+                               alice, json::serialize(json::object{{"user_id", carol_id}})));
+        CHECK(second.result_int() == 200);
+        const auto cancelled =
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/transfer", alice));
+        CHECK(cancelled.result_int() == 204);
+        const auto gone =
+            request(s.port, authorized(http::verb::post,
+                                       "/api/v1/spaces/" + s.space_id + "/transfer/accept", carol));
+        CHECK(gone.result_int() == 404);
+    }
+}

@@ -399,6 +399,7 @@ export interface GroupInfo {
   name: string;
   owned: boolean;
   members: number;
+  owner: string;
   created_at: string;
 }
 
@@ -440,6 +441,7 @@ function group(value: unknown): GroupInfo {
     name: String(o.name ?? ''),
     owned: o.owned === true,
     members: Number(o.members ?? 0),
+    owner: String(o.owner ?? ''),
     created_at: String(o.created_at ?? ''),
   };
 }
@@ -1322,6 +1324,34 @@ export const api = {
       return { user_id: String(o.user_id ?? ''), username: String(o.username ?? '') };
     });
   },
+  async transferGroup(groupId: string, userId: string): Promise<void> {
+    await req('POST', `/api/v1/groups/${groupId}/transfer`, { user_id: userId });
+  },
+
+  // Space ownership offers: two-phase — the owner offers, the recipient
+  // accepts (storage billing follows ownership, so consent is required).
+  async offerSpace(spaceId: string, userId: string): Promise<void> {
+    await req('POST', `/api/v1/spaces/${spaceId}/transfer`, { user_id: userId });
+  },
+  async acceptSpaceTransfer(spaceId: string): Promise<void> {
+    await req('POST', `/api/v1/spaces/${spaceId}/transfer/accept`, {});
+  },
+  async declineSpaceTransfer(spaceId: string): Promise<void> {
+    await req('POST', `/api/v1/spaces/${spaceId}/transfer/decline`, {});
+  },
+  async cancelSpaceTransfer(spaceId: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${spaceId}/transfer`);
+  },
+  async listSpaceTransfers(): Promise<{
+    incoming: Array<{ space_id: string; space_name: string; from: string; created_at: string }>;
+    outgoing: Array<{ space_id: string; space_name: string; to: string; created_at: string }>;
+  }> {
+    return req('GET', '/api/v1/ownership/transfers') as Promise<{
+      incoming: Array<{ space_id: string; space_name: string; from: string; created_at: string }>;
+      outgoing: Array<{ space_id: string; space_name: string; to: string; created_at: string }>;
+    }>;
+  },
+
   async addGroupMember(groupId: string, username: string): Promise<void> {
     await req('POST', `/api/v1/groups/${groupId}/members`, { username });
   },

@@ -5,7 +5,7 @@ import { clear, h } from '../dom';
 import { fmtWhen } from '../format';
 import { icon } from '../icons';
 import { emit, state } from '../state';
-import { promptDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
 export async function sharingView(root: HTMLElement): Promise<void> {
@@ -13,11 +13,50 @@ export async function sharingView(root: HTMLElement): Promise<void> {
   const groupsBox = h('div', { class: 'sharing-section' });
 
   async function renderSpaces(): Promise<void> {
-    const [spaces, groups, users] = await Promise.all([
-      api.listSpaces(), api.listGroups(), api.listUsers(),
+    const [spaces, groups, users, transfers] = await Promise.all([
+      api.listSpaces(), api.listGroups(), api.listUsers(), api.listSpaceTransfers(),
     ]);
     const myGroups = groups.filter((group: GroupInfo) => group.owned);
     clear(spacesBox);
+
+    // Offers I received: accept moves the space (and its byte accounting)
+    // onto my quota; decline hands nothing.
+    if (transfers.incoming.length > 0) {
+      const offerCard = h('div', { class: 'card sharing-card transfer-offer' },
+        h('h2', null, 'Ownership offers'));
+      for (const offer of transfers.incoming) {
+        offerCard.append(h('div', { class: 'sharing-list' },
+          h('span', null,
+            `${offer.from} offers you ownership of “${offer.space_name}” — its storage `,
+            'will count against your quota.'),
+          h('div', { class: 'row-between' },
+            h('button', {
+              class: 'btn primary',
+              onClick: async () => {
+                try {
+                  await api.acceptSpaceTransfer(offer.space_id);
+                  toast(`You now own “${offer.space_name}”`, 'success');
+                  await renderSpaces();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Accept'),
+            h('button', {
+              class: 'btn ghost',
+              onClick: async () => {
+                try {
+                  await api.declineSpaceTransfer(offer.space_id);
+                  await renderSpaces();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Decline'))));
+      }
+      spacesBox.append(offerCard);
+    }
+
     spacesBox.append(h('h2', { class: 'page-title' }, 'Shared spaces'));
     if (spaces.length === 0) {
       spacesBox.append(h('div', { class: 'empty-state' }, icon('ether'),
@@ -74,9 +113,52 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         }
       };
 
+      const pending = transfers.outgoing.find((offer) => offer.space_id === space.id);
+      const pendingChip = pending
+        ? h('span', { class: 'badge soft' }, `ownership offered to ${pending.to}`)
+        : null;
+      const transferSelect = h('select', null,
+        h('option', { value: '' }, users.length > 0 ? '— pick a user —' : '— no other users —'),
+        ...users.filter((u) => u.username !== state.user?.username)
+          .map((u) => h('option', { value: u.id }, u.username)),
+      ) as HTMLSelectElement;
+      const transferBtn = h('button', {
+        class: 'btn soft', type: 'button',
+        title: 'Offer ownership: storage will count against their quota once accepted',
+        onClick: async () => {
+          if (!transferSelect.value) return;
+          const ok = await confirmDialog(
+            'Transfer ownership',
+            `“${space.name}” and its storage billing move to the chosen user once they ` +
+              'accept. You keep editor access.',
+            'Offer ownership');
+          if (!ok) return;
+          try {
+            await api.offerSpace(space.id, transferSelect.value);
+            toast(`Ownership of “${space.name}” offered`, 'success');
+            await renderSpaces();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        },
+      }, 'Transfer ownership');
+      const cancelPending = pending
+        ? h('button', {
+            class: 'btn ghost', type: 'button',
+            onClick: async () => {
+              try {
+                await api.cancelSpaceTransfer(space.id);
+                await renderSpaces();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, 'Cancel offer')
+        : null;
       spacesBox.append(h('div', { class: 'card sharing-card' },
         h('div', { class: 'modal-head' },
-          icon('ether'), h('h2', null, space.name)),
+          icon('ether'), h('h2', null, space.name),
+          pendingChip),
         h('form', {
           onSubmit: async (event: Event) => {
             event.preventDefault();
@@ -102,6 +184,12 @@ export async function sharingView(root: HTMLElement): Promise<void> {
             ? h('div', { class: 'field' }, h('label', null, 'Or pick one of your groups'), groupSelect)
             : null,
           h('button', { class: 'btn soft', type: 'submit' }, icon('plus'), 'Share space')),
+        h('div', { class: 'grid-2' },
+          h('div', { class: 'field' }, h('label', null, 'Transfer ownership'),
+            transferSelect),
+          h('div', { class: 'field' },
+            h('label', null, pending ? 'Offer pending' : '\u00a0'),
+            transferBtn, cancelPending)),
         rows));
       await renderGrants();
     }
@@ -139,7 +227,8 @@ export async function sharingView(root: HTMLElement): Promise<void> {
       const card = h('div', { class: 'card sharing-card' },
         h('div', { class: 'modal-head' },
           icon('share'), h('h2', null, group.name),
-          h('span', { class: 'badge soft' }, group.owned ? 'owner' : 'member'),
+          h('span', { class: 'badge soft' },
+          group.owned ? 'owner: you' : `owner: ${group.owner}`),
           group.owned ? h('button', {
             class: 'icon-btn danger',
             title: 'Delete group',
@@ -153,7 +242,24 @@ export async function sharingView(root: HTMLElement): Promise<void> {
                 toast((err as Error).message, 'error');
               }
             },
-          }, icon('trash')) : null),
+          }, icon('trash')) : null,
+          !group.owned
+            ? h('button', {
+                class: 'icon-btn danger',
+                title: 'Leave group',
+                onClick: async () => {
+                  try {
+                    await api.removeGroupMember(group.id, state.user?.id ?? '');
+                    toast(`Left “${group.name}”`);
+                    await renderGroups();
+                    await renderSpaces();
+                    emit('spaces-changed');
+                  } catch (err) {
+                    toast((err as Error).message, 'error');
+                  }
+                },
+              }, icon('close'))
+            : null),
         membersBox);
       groupsBox.append(card);
 
@@ -210,7 +316,25 @@ export async function sharingView(root: HTMLElement): Promise<void> {
                   toast((err as Error).message, 'error');
                 }
               },
-            }, icon('close')) : null));
+            }, icon('close')) : null,
+            group.owned && !isSelf ? h('button', {
+              class: 'icon-btn',
+              title: 'Transfer ownership to ' + member.username,
+              onClick: async () => {
+                const ok = await confirmDialog(
+                  'Transfer group',
+                  `“${group.name}” becomes owned by ${member.username}. You stay a member.`,
+                  'Transfer');
+                if (!ok) return;
+                try {
+                  await api.transferGroup(group.id, member.user_id);
+                  toast(`“${group.name}” transferred to ${member.username}`, 'success');
+                  await renderGroups();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, icon('share')) : null));
         }
         if (members.length === 0 && !group.owned) {
           membersBox.append(h('div', { class: 'share-row' }, 'No members'));

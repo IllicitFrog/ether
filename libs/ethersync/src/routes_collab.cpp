@@ -102,6 +102,7 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                                                      {"name", group.name},
                                                      {"owned", group.owned},
                                                      {"members", group.members},
+                                                     {"owner", group.owner_name},
                                                      {"created_at", group.created_at}});
                    }
                    co_return http::make_json(http::status::ok, groups);
@@ -114,6 +115,73 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    response res{http::status::no_content, 11};
                    res.prepare_payload();
                    co_return res;
+               });
+
+    // Ownership handover: groups direct (owner -> current member).
+    routes.add(http::verb::post, "/api/v1/groups/{gid}/transfer",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await transfer_group(
+                       pool, actor, p.at("gid"),
+                       http::require_string(http::require_object(req), "user_id"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // Spaces: two-phase. The owner offers, the recipient accepts — storage
+    // billing follows ownership, so the swap is consent-gated.
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/transfer",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await offer_space_ownership(
+                       pool, actor, p.at("sid"),
+                       http::require_string(http::require_object(req), "user_id"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/transfer/accept",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await accept_space_ownership(pool, actor, p.at("sid"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/transfer/decline",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await decline_space_ownership(pool, actor, p.at("sid"));
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/transfer",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await cancel_space_ownership(pool, actor, p.at("sid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(http::verb::get, "/api/v1/ownership/transfers",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto transfers = co_await list_space_transfers(pool, actor);
+                   json::array incoming;
+                   for (const auto& offer : transfers.incoming) {
+                       incoming.push_back(json::object{{"space_id", offer.space_id},
+                                                       {"space_name", offer.space_name},
+                                                       {"from", offer.from_username},
+                                                       {"created_at", offer.created_at}});
+                   }
+                   json::array outgoing;
+                   for (const auto& offer : transfers.outgoing) {
+                       outgoing.push_back(json::object{{"space_id", offer.space_id},
+                                                       {"space_name", offer.space_name},
+                                                       {"to", offer.to_username},
+                                                       {"created_at", offer.created_at}});
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"incoming", std::move(incoming)},
+                                                          {"outgoing", std::move(outgoing)}});
                });
 
     routes.add(http::verb::get, "/api/v1/groups/{gid}/members",

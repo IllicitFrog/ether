@@ -1640,7 +1640,9 @@ net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::
     auto rows = co_await pool.query(
         "SELECT g.id::text, g.name, (g.owner_id = $1::uuid)::int, "
         "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id)::text, "
-        "g.created_at::text FROM groups g "
+        "CASE WHEN ou.domain = '' THEN ou.username::text ELSE "
+        "(ou.username || '@' || ou.domain)::text END AS owner_name, "
+        "g.created_at::text FROM groups g JOIN users ou ON ou.id = g.owner_id "
         "WHERE g.owner_id = $1::uuid OR EXISTS "
         "(SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = $1::uuid) "
         "ORDER BY g.name",
@@ -1651,7 +1653,8 @@ net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::
                                  .name = *row.cells[1],
                                  .owned = *row.cells[2] == "1",
                                  .members = std::stoll(*row.cells[3]),
-                                 .created_at = *row.cells[4]});
+                                 .owner_name = *row.cells[4],
+                                 .created_at = *row.cells[5]});
     }
     co_return out;
 }
@@ -1697,14 +1700,234 @@ net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid) {
     co_await require_group_access(pool, actor, gid, false);
+    // The owner is displayed next to the group name, not as a member row.
     auto rows = co_await pool.query(
         "SELECT m.user_id::text, u.username, m.added_at::text FROM group_members m "
-        "JOIN users u ON u.id = m.user_id WHERE m.group_id = $1::uuid ORDER BY u.username",
+        "JOIN users u ON u.id = m.user_id JOIN groups g ON g.id = m.group_id "
+        "WHERE m.group_id = $1::uuid AND m.user_id <> g.owner_id ORDER BY u.username",
         {std::string{gid}});
     std::vector<group_member_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(group_member_info{
             .user_id = *row.cells[0], .username = *row.cells[1], .added_at = *row.cells[2]});
+    }
+    co_return out;
+}
+
+// ---- ownership transfer -------------------------------------------------------
+//
+// Groups: direct handover (no accounting attached). Spaces: two-phase —
+// storage billing follows spaces.owner_id, so the recipient must accept
+// before the byte accounting moves onto their quota.
+
+bool looks_like_uuid(std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdefABCDEF";
+    if (text.size() != 36)
+        return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (text[i] != '-')
+                return false;
+        } else if (std::strchr(kHex, text[i]) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+net::awaitable<void> audit_event(db::pool& pool, const auth::user& actor, std::string_view action,
+                                 std::string_view target, const std::string& detail_json) {
+    co_await pool.query(
+        "INSERT INTO audit_log (actor_id, actor, action, target, detail) "
+        "VALUES ($1::uuid, $2, $3, $4, $5::jsonb)",
+        params_of(actor.id, actor.username, std::string{action}, std::string{target}, detail_json));
+}
+
+net::awaitable<void> transfer_group(db::pool& pool, const auth::user& actor, std::string_view gid,
+                                    std::string_view to_user_id) {
+    auto group = co_await pool.query("SELECT owner_id::text, name FROM groups WHERE id = $1::uuid",
+                                     {std::string{gid}});
+    if (group.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Group not found"};
+    }
+    if (*group.rows[0].cells[0] != actor.id) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "only the owner can transfer"};
+    }
+    if (!looks_like_uuid(to_user_id) || to_user_id == actor.id) {
+        throw http::http_error{http::status::bad_request, "Invalid recipient",
+                               "user_id must be another user's id"};
+    }
+    auto target = co_await pool.query(
+        "SELECT u.username FROM group_members m JOIN users u ON u.id = m.user_id "
+        "WHERE m.group_id = $1::uuid AND m.user_id = $2::uuid "
+        "AND NOT u.disabled AND u.deleted_at IS NULL",
+        params_of(std::string{gid}, std::string{to_user_id}));
+    if (target.rows.empty()) {
+        throw http::http_error{http::status::bad_request, "Invalid recipient",
+                               "ownership passes to current members only"};
+    }
+    const std::string name{*group.rows[0].cells[1]};
+    co_await pool.query("UPDATE groups SET owner_id = $1::uuid WHERE id = $2::uuid",
+                        params_of(std::string{to_user_id}, std::string{gid}));
+    // Ownership was implicit access: keep the old owner in the group as a
+    // plain member — leaving is their own separate action.
+    co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid) "
+                        "ON CONFLICT DO NOTHING",
+                        params_of(std::string{gid}, actor.id));
+    co_await audit_event(pool, actor, "group.transferred", name,
+                         json::serialize(json::object{{"to", *target.rows[0].cells[0]}}));
+    co_await notify_users(pool, {std::string{to_user_id}}, "transfer",
+                          "You now own the group " + name, "", "#/sharing", std::string{gid});
+}
+
+net::awaitable<void> offer_space_ownership(db::pool& pool, const auth::user& actor,
+                                           std::string_view sid, std::string_view to_user_id) {
+    auto space = co_await pool.query("SELECT owner_id::text, name FROM spaces WHERE id = $1::uuid "
+                                     "AND deleted_at IS NULL",
+                                     {std::string{sid}});
+    if (space.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
+    if (*space.rows[0].cells[0] != actor.id) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "only the owner can transfer"};
+    }
+    if (!looks_like_uuid(to_user_id) || to_user_id == actor.id) {
+        throw http::http_error{http::status::bad_request, "Invalid recipient",
+                               "user_id must be another user's id"};
+    }
+    // The recipient must already see the space, and be alive.
+    if ((co_await role_on_space(pool, auth::user{.id = std::string{to_user_id}}, sid)) <
+        access_role::viewer) {
+        throw http::http_error{http::status::bad_request, "Invalid recipient",
+                               "ownership passes to people who already have access"};
+    }
+    auto alive = co_await pool.query(
+        "SELECT 1 FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
+        {std::string{to_user_id}});
+    if (alive.rows.empty()) {
+        throw http::http_error{http::status::bad_request, "Invalid recipient", "no such user"};
+    }
+    const std::string name{*space.rows[0].cells[1]};
+    co_await pool.query(
+        "INSERT INTO space_transfer_offers (space_id, from_id, to_id) VALUES ($1::uuid, $2::uuid, "
+        "$3::uuid) ON CONFLICT (space_id) DO UPDATE SET from_id = $2::uuid, to_id = $3::uuid, "
+        "created_at = now()",
+        params_of(std::string{sid}, actor.id, std::string{to_user_id}));
+    co_await audit_event(pool, actor, "space.transfer_offered", name,
+                         json::serialize(json::object{{"to", std::string{to_user_id}}}));
+    co_await notify_users(pool, {std::string{to_user_id}}, "transfer",
+                          actor.username + " offers you ownership of " + name, "", "#/sharing",
+                          std::string{sid});
+}
+
+net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& actor,
+                                            std::string_view sid) {
+    auto offer = co_await pool.query(
+        "SELECT o.from_id::text, s.name FROM space_transfer_offers o JOIN spaces s ON "
+        "s.id = o.space_id WHERE o.space_id = $1::uuid AND o.to_id = $2::uuid",
+        params_of(std::string{sid}, actor.id));
+    if (offer.rows.empty()) {
+        throw http::http_error{http::status::not_found, "No pending offer"};
+    }
+    const std::string from_id{*offer.rows[0].cells[0]};
+    const std::string name{*offer.rows[0].cells[1]};
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        // The bill moves: recompute the space's live usage once, in-transaction,
+        // rather than trusting anything recorded at offer time.
+        auto usage = co_await tx.query(
+            "SELECT COALESCE(SUM(v.size), 0)::text FROM nodes n JOIN versions v ON "
+            "v.id = n.current_version_id WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL",
+            params_of(std::string{sid}));
+        const std::string bytes{*usage.rows[0].cells[0]};
+        co_await tx.query("UPDATE spaces SET owner_id = $1::uuid WHERE id = $2::uuid",
+                          params_of(actor.id, std::string{sid}));
+        co_await tx.query("UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid",
+                          params_of(bytes, actor.id));
+        co_await tx.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = $2::uuid",
+                          params_of(bytes, from_id));
+        // The new owner holds the space outright: their direct share row is
+        // redundant and disappears (group-based access stays — it covers the
+        // other members too). The old owner keeps editor access; the new
+        // owner can revoke it like any editor grant.
+        co_await tx.query("DELETE FROM grants WHERE space_id = $1::uuid AND node_id IS NULL AND "
+                          "principal_type = 'user' AND principal_id = $2::uuid",
+                          params_of(std::string{sid}, actor.id));
+        co_await tx.query(
+            "INSERT INTO grants (space_id, principal_type, principal_id, role, granted_by) "
+            "SELECT $1::uuid, 'user', $2::uuid, 'editor', $3::uuid WHERE NOT EXISTS "
+            "(SELECT 1 FROM grants WHERE space_id = $1::uuid AND node_id IS NULL AND "
+            "principal_type = 'user' AND principal_id = $2::uuid)",
+            params_of(std::string{sid}, from_id, actor.id));
+        co_await tx.query("DELETE FROM space_transfer_offers WHERE space_id = $1::uuid",
+                          params_of(std::string{sid}));
+        co_await tx.query("DELETE FROM notifications WHERE user_id = $1::uuid AND subject_id = $2",
+                          params_of(actor.id, std::string{sid}));
+        co_return;
+    });
+    co_await audit_event(pool, actor, "space.transferred", name,
+                         json::serialize(json::object{{"from", from_id}}));
+    co_await notify_users(pool, {from_id}, "transfer",
+                          "Ownership of " + name + " transferred to " + actor.username +
+                              " — you keep editor access",
+                          "", "#/sharing", std::string{sid});
+}
+
+net::awaitable<void> decline_space_ownership(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid) {
+    auto offer = co_await pool.query(
+        "DELETE FROM space_transfer_offers WHERE space_id = $1::uuid AND to_id = $2::uuid "
+        "RETURNING from_id::text",
+        params_of(std::string{sid}, actor.id));
+    if (offer.rows.empty()) {
+        throw http::http_error{http::status::not_found, "No pending offer"};
+    }
+    auto name_rows =
+        co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid", {std::string{sid}});
+    const std::string name =
+        name_rows.rows.empty() ? "a space" : std::string{*name_rows.rows[0].cells[0]};
+    co_await pool.query("DELETE FROM notifications WHERE user_id = $1::uuid AND subject_id = $2",
+                        params_of(actor.id, std::string{sid}));
+    co_await notify_users(pool, {std::string{*offer.rows[0].cells[0]}}, "transfer",
+                          actor.username + " declined ownership of " + name, "", "#/sharing",
+                          std::string{sid});
+}
+
+net::awaitable<void> cancel_space_ownership(db::pool& pool, const auth::user& actor,
+                                            std::string_view sid) {
+    auto rows = co_await pool.query(
+        "DELETE FROM space_transfer_offers o USING spaces s WHERE o.space_id = s.id AND "
+        "o.space_id = $1::uuid AND s.owner_id = $2::uuid RETURNING 1",
+        params_of(std::string{sid}, actor.id));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "No pending offer"};
+    }
+    co_await pool.query("DELETE FROM notifications WHERE kind = 'transfer' AND subject_id = $1",
+                        params_of(std::string{sid}));
+}
+
+net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth::user& actor) {
+    space_transfers out;
+    auto incoming = co_await pool.query(
+        "SELECT o.space_id::text, s.name, u.username, o.created_at::text "
+        "FROM space_transfer_offers o JOIN spaces s ON s.id = o.space_id "
+        "JOIN users u ON u.id = o.from_id WHERE o.to_id = $1::uuid ORDER BY o.created_at",
+        {actor.id});
+    for (const auto& row : incoming.rows) {
+        out.incoming.push_back(space_transfer_in{.space_id = *row.cells[0],
+                                                 .space_name = *row.cells[1],
+                                                 .from_username = *row.cells[2],
+                                                 .created_at = *row.cells[3]});
+    }
+    auto outgoing = co_await pool.query(
+        "SELECT o.space_id::text, s.name, u.username, o.created_at::text "
+        "FROM space_transfer_offers o JOIN spaces s ON s.id = o.space_id "
+        "JOIN users u ON u.id = o.to_id WHERE o.from_id = $1::uuid ORDER BY o.created_at",
+        {actor.id});
+    for (const auto& row : outgoing.rows) {
+        out.outgoing.push_back(space_transfer_out{.space_id = *row.cells[0],
+                                                  .space_name = *row.cells[1],
+                                                  .to_username = *row.cells[2],
+                                                  .created_at = *row.cells[3]});
     }
     co_return out;
 }

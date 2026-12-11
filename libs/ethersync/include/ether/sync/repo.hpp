@@ -627,6 +627,7 @@ struct group_info {
     std::string name;
     bool owned{false};
     std::int64_t members{0};
+    std::string owner_name; // display name of the owner (user@domain if federated)
     std::string created_at;
 };
 
@@ -660,6 +661,44 @@ net::awaitable<group_info> create_group(db::pool& pool, const auth::user& actor,
                                         std::string_view name);
 net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::user& actor);
 net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::string_view gid);
+// Hands group ownership to a current member (owner only; direct — groups
+// carry no storage accounting).
+net::awaitable<void> transfer_group(db::pool& pool, const auth::user& actor, std::string_view gid,
+                                    std::string_view to_user_id);
+
+// ---- space ownership transfer (two-phase: offer, then accept) -----------------
+
+struct space_transfer_in {
+    std::string space_id;
+    std::string space_name;
+    std::string from_username;
+    std::string created_at;
+};
+
+struct space_transfer_out {
+    std::string space_id;
+    std::string space_name;
+    std::string to_username;
+    std::string created_at;
+};
+
+struct space_transfers {
+    std::vector<space_transfer_in> incoming;
+    std::vector<space_transfer_out> outgoing;
+};
+
+// Owner offers ownership to a member who can already see the space. Storage
+// billing follows the owner, so the recipient must accept before anything
+// moves; one pending offer per space (re-offering replaces it).
+net::awaitable<void> offer_space_ownership(db::pool& pool, const auth::user& actor,
+                                           std::string_view sid, std::string_view to_user_id);
+net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& actor,
+                                            std::string_view sid);
+net::awaitable<void> decline_space_ownership(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid);
+net::awaitable<void> cancel_space_ownership(db::pool& pool, const auth::user& actor,
+                                            std::string_view sid);
+net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth::user& actor);
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
