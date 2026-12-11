@@ -15,7 +15,7 @@
 //   #/settings                       user settings (password, spaces)
 
 import './theme.css';
-import { api, cachedUser, clearAuth, getToken, setAuth } from './api';
+import { api, clearAuth, getToken, setAuth } from './api';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
 import { adminView } from './components/admin-view';
@@ -176,7 +176,9 @@ async function render(): Promise<void> {
   }
 
   try {
-    if (!state.user) state.user = cachedUser() ?? (await api.me());
+    // Always re-validate: a stale cached user (schema drift, revoked session)
+    // must never drive rendering — the server is the only truth.
+    state.user = await api.me();
   } catch {
     authView(appRoot);
     return;

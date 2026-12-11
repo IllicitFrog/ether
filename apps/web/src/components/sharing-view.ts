@@ -28,7 +28,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
       const rows = h('div', { class: 'sharing-list' });
       const userSelect = h('select', null,
         h('option', { value: '' }, users.length > 0 ? '— pick a user —' : '— no other users —'),
-        ...users.map((u) => h('option', { value: u.email }, u.email)),
+        ...users.map((u) => h('option', { value: u.username }, u.username)),
       ) as HTMLSelectElement;
       const role = h('select', null,
         h('option', { value: 'viewer' }, 'Viewer — read only'),
@@ -166,7 +166,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
           const userPick = h('select', null,
             h('option', { value: '' },
               available.length > 0 ? '— pick a user —' : '— no users to add —'),
-            ...available.map((u) => h('option', { value: u.email }, u.email)),
+            ...available.map((u) => h('option', { value: u.username }, u.username)),
           ) as HTMLSelectElement;
           membersBox.append(h('form', {
             onSubmit: async (event: Event) => {
@@ -191,7 +191,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
           const canRemove = group.owned || isSelf;
           membersBox.append(h('div', { class: 'share-row' },
             icon('ether'),
-            h('span', { class: 'share-meta' }, member.email),
+            h('span', { class: 'share-meta' }, member.username),
             canRemove ? h('button', {
               class: 'icon-btn danger',
               title: isSelf && !group.owned ? 'Leave group' : 'Remove',

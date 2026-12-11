@@ -89,8 +89,9 @@ http_response api_client::send(std::string_view method, std::string_view target,
     return http_.request(method, target, body, content_type, headers);
 }
 
-void api_client::register_account(std::string_view email, std::string_view password) {
-    const json::object body{{"email", std::string{email}}, {"password", std::string{password}}};
+void api_client::register_account(std::string_view username, std::string_view password) {
+    const json::object body{{"username", std::string{username}},
+                            {"password", std::string{password}}};
     const auto res = send_json("/api/v1/auth/register", json::serialize(body));
     if (res.status == 409) {
         return; // already registered: sign in instead
@@ -98,15 +99,16 @@ void api_client::register_account(std::string_view email, std::string_view passw
     check(res);
 }
 
-void api_client::login(std::string_view email, std::string_view password) {
-    const json::object body{{"email", std::string{email}}, {"password", std::string{password}}};
+void api_client::login(std::string_view username, std::string_view password) {
+    const json::object body{{"username", std::string{username}},
+                            {"password", std::string{password}}};
     const auto res = send_json("/api/v1/auth/login", json::serialize(body));
     check(res);
     const auto out = json::parse(res.body).as_object();
     token_ = opt_string(out, "token");
     const auto* user = out.find("user");
     if (user != out.end() && user->value().is_object()) {
-        email_ = opt_string(user->value().as_object(), "email");
+        username_ = opt_string(user->value().as_object(), "username");
     }
     if (token_.empty()) {
         throw client_error(500, "Malformed login response");

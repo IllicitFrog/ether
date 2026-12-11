@@ -25,8 +25,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
     const auto convo_json = [](const conversation_summary& c) {
         json::array members;
         for (const auto& member : c.members) {
-            members.push_back(json::object{
-                {"id", member.user_id}, {"email", member.email}, {"read_at", member.read_at}});
+            members.push_back(json::object{{"id", member.user_id},
+                                           {"username", member.username},
+                                           {"read_at", member.read_at}});
         }
         return json::object{{"id", c.id},
                             {"kind", c.kind},
@@ -85,7 +86,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
                    for (const auto& message : co_await list_messages(pool, actor, p.at("cid"))) {
                        out.push_back(json::object{{"id", message.id},
                                                   {"sender_id", message.sender_id},
-                                                  {"sender_email", message.sender_email},
+                                                  {"sender_username", message.sender_username},
                                                   {"body", message.body},
                                                   {"iv", message.iv},
                                                   {"created_at", message.created_at}});
@@ -93,21 +94,22 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
                    co_return http::make_json(http::status::ok, out);
                });
 
-    routes.add(http::verb::post, "/api/v1/messages/{cid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   const auto message = co_await send_message(pool, actor, p.at("cid"),
-                                                              http::require_string(body, "body"),
-                                                              http::require_string(body, "iv"));
-                   co_return http::make_json(http::status::created,
-                                             json::object{{"id", message.id},
-                                                          {"sender_id", message.sender_id},
-                                                          {"sender_email", message.sender_email},
-                                                          {"body", message.body},
-                                                          {"iv", message.iv},
-                                                          {"created_at", message.created_at}});
-               });
+    routes.add(
+        http::verb::post, "/api/v1/messages/{cid}",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto message =
+                co_await send_message(pool, actor, p.at("cid"), http::require_string(body, "body"),
+                                      http::require_string(body, "iv"));
+            co_return http::make_json(http::status::created,
+                                      json::object{{"id", message.id},
+                                                   {"sender_id", message.sender_id},
+                                                   {"sender_username", message.sender_username},
+                                                   {"body", message.body},
+                                                   {"iv", message.iv},
+                                                   {"created_at", message.created_at}});
+        });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/read",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -184,7 +186,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
                    for (const auto& key :
                         co_await list_conversation_member_keys(pool, actor, p.at("cid"))) {
                        out.push_back(json::object{{"user_id", key.user_id},
-                                                  {"email", key.email},
+                                                  {"username", key.username},
                                                   {"public_key", key.public_key}});
                    }
                    co_return http::make_json(http::status::ok, out);
@@ -258,7 +260,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
                         co_await list_conversation_legacy(pool, actor, p.at("cid"))) {
                        out.push_back(json::object{{"id", message.id},
                                                   {"sender_id", message.sender_id},
-                                                  {"sender_email", message.sender_email},
+                                                  {"sender_username", message.sender_username},
                                                   {"body", message.body},
                                                   {"created_at", message.created_at}});
                    }
@@ -286,7 +288,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool) {
                 parsed_messages.push_back(
                     message_row{.id = std::string{obj.at("id").as_string()},
                                 .sender_id = {},
-                                .sender_email = {},
+                                .sender_username = {},
                                 .body = std::string{obj.at("body").as_string()},
                                 .iv = std::string{obj.at("iv").as_string()},
                                 .created_at = {}});

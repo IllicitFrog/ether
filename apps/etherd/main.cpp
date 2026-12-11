@@ -112,12 +112,13 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     co_await pool.migrate(ether::db::embedded_migrations());
     spdlog::info("database schema up to date");
 
-    // Fresh installs get a default admin (admin@ether.local / admin) whose
-    // first login forces a password change.
+    // Fresh installs get a default admin (username "admin", password
+    // "admin123") whose first login forces a password change.
     if (auto seeded = co_await ether::auth::ensure_default_admin(
             pool, ether::auth::hash_password("admin123", ether::auth::password_params{}));
         seeded.has_value()) {
-        spdlog::info("seeded default admin {} — change its password on first login", seeded->email);
+        spdlog::info("seeded default admin {} — change its password on first login",
+                     seeded->username);
     }
 
     co_await storage.open();

@@ -196,12 +196,12 @@ TEST_CASE("two clients converge through journal pulls and ws push") {
     // "client A" registers and creates a space
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
-                             json::serialize(json::object{{"email", "sync@example.com"},
+                             json::serialize(json::object{{"username", "sync"},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(registered.result_int() == 201);
     const auto login = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "sync@example.com"},
+                             json::serialize(json::object{{"username", "sync"},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(login.result_int() == 200);
     s.token = std::string{body_json(login).at("token").as_string()};

@@ -49,7 +49,7 @@ function convoName(convo: Conversation, me: string): string {
     return convo.title || 'Group chat';
   }
   const other = convo.members.find((m) => m.id !== me);
-  return other?.email ?? 'Direct message';
+  return other?.username ?? 'Direct message';
 }
 
 function convoInitials(name: string): string {
@@ -69,7 +69,7 @@ function timeShort(iso: string): string {
 function newConversationDialog(): Promise<{ memberIds: string[]; title: string } | null> {
   return new Promise((resolve) => {
     void (async () => {
-      let users: Array<{ id: string; email: string }> = [];
+      let users: Array<{ id: string; username: string }> = [];
       try {
         users = await api.listUsers();
       } catch (err) {
@@ -97,8 +97,8 @@ function newConversationDialog(): Promise<{ memberIds: string[]; title: string }
               else picks.add(user.id);
               renderList();
             },
-          }, h('span', { class: 'avatar' }, convoInitials(user.email)),
-            h('span', null, user.email),
+          }, h('span', { class: 'avatar' }, convoInitials(user.username)),
+            h('span', null, user.username),
             picked ? icon('check') : null);
           list.append(row);
         }
@@ -356,7 +356,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     },
       h('div', { class: 'dm-bubble' },
         isGroup && message.sender_id !== me
-          ? h('span', { class: 'dm-sender' }, message.sender_email.split('@')[0])
+          ? h('span', { class: 'dm-sender' }, message.sender_username ?? '')
           : null,
         h('span', { class: 'dm-text' }, texts.get(message.id) ?? '••••••'),
         h('span', { class: 'dm-time' }, timeShort(message.created_at)),

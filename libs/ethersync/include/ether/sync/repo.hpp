@@ -242,7 +242,7 @@ bool known_space_kind(std::string_view kind);
 struct board_post {
     std::string id;
     std::optional<std::string> parent_id;
-    std::string author_email;
+    std::string author;
     std::string title;
     std::string body;
     std::optional<std::string> cover_node_id;
@@ -269,7 +269,7 @@ struct calendar_event {
     std::string starts_at;
     std::optional<std::string> ends_at;
     bool all_day{false};
-    std::string author_email;
+    std::string author;
     std::string created_at;
     bool can_delete{false};
 };
@@ -283,7 +283,7 @@ struct calendar_poll_option {
 struct calendar_poll {
     std::string id;
     std::string question;
-    std::string author_email;
+    std::string author;
     std::string created_at;
     bool closed{false};
     bool can_delete{false};
@@ -327,7 +327,7 @@ struct recipe {
     std::string source_url;
     std::vector<std::string> image_urls; // first is the thumbnail
     std::vector<std::pair<std::string, std::string>> nutrition;
-    std::string author_email;
+    std::string author;
     std::string created_at;
     bool can_delete{false};
     bool can_edit{false};
@@ -412,7 +412,7 @@ net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user&
 
 struct conversation_member_summary {
     std::string user_id;
-    std::string email;
+    std::string username;
     std::string read_at; // '' when the member never read
 };
 
@@ -429,7 +429,7 @@ struct conversation_summary {
 struct message_row {
     std::string id;
     std::string sender_id;
-    std::string sender_email;
+    std::string sender_username;
     std::string body; // opaque ciphertext once encrypted; iv=="" marks legacy
     std::string iv;
     std::string created_at;
@@ -445,7 +445,7 @@ struct chat_identity {
 
 struct member_key {
     std::string user_id;
-    std::string email;
+    std::string username;
     std::string public_key;
 };
 
@@ -458,7 +458,7 @@ struct key_bag {
 
 struct block_entry {
     std::string user_id;
-    std::string email;
+    std::string username;
     std::string created_at;
 };
 
@@ -547,7 +547,7 @@ net::awaitable<void> clear_wopi_lock(db::pool& pool, std::string_view nid);
 
 net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor);
 net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
-                                       std::string_view email);
+                                       std::string_view username);
 net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
                                   std::string_view user_id);
 
@@ -590,7 +590,7 @@ struct grant_info {
     std::optional<std::string> node_id; // nullopt = whole space
     std::string principal_type;         // "user" | "group"
     std::string principal_id;
-    std::string principal_name; // email or group name
+    std::string principal_name; // username or group name
     std::string role;           // "viewer" | "editor"
     std::string created_at;
 };
@@ -606,7 +606,7 @@ struct shared_entry {
     bool is_dir{true};
     std::int64_t size{0};
     std::string role;
-    std::string owner_email;
+    std::string owner_username;
 };
 
 struct group_info {
@@ -619,7 +619,7 @@ struct group_info {
 
 struct group_member_info {
     std::string user_id;
-    std::string email;
+    std::string username;
     std::string added_at;
 };
 
@@ -631,7 +631,7 @@ net::awaitable<access_role> role_on_space(db::pool& pool, const auth::user& acto
                                           std::string_view sid);
 
 // Grants are managed by the space owner only. User principals are addressed
-// by email; group principals by group id (must be owned by the actor).
+// by username; group principals by group id (must be owned by the actor).
 net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
                                         const std::optional<std::string>& node_id,
                                         std::string_view sid, std::string_view principal_type,
@@ -650,7 +650,7 @@ net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
-                                                   std::string_view gid, std::string_view email);
+                                                   std::string_view gid, std::string_view username);
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
                                          std::string_view gid, std::string_view uid);
 

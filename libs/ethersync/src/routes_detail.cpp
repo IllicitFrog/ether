@@ -86,7 +86,7 @@ json::value shared_json(const shared_entry& entry) {
                      {"is_dir", entry.is_dir},
                      {"size", entry.size},
                      {"role", entry.role},
-                     {"owner_email", entry.owner_email}};
+                     {"owner_username", entry.owner_username}};
     out["group_name"] =
         entry.group_name.has_value() ? json::value{*entry.group_name} : json::value{};
     out["node_id"] = entry.node_id.has_value() ? json::value{*entry.node_id} : json::value{};
@@ -173,8 +173,8 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
 
 json::value post_json(const board_post& post) {
     json::object out{
-        {"id", post.id},     {"author_email", post.author_email}, {"title", post.title},
-        {"body", post.body}, {"created_at", post.created_at},     {"can_delete", post.can_delete}};
+        {"id", post.id},     {"author", post.author},         {"title", post.title},
+        {"body", post.body}, {"created_at", post.created_at}, {"can_delete", post.can_delete}};
     out["cover_node_id"] =
         post.cover_node_id.has_value() ? json::value{*post.cover_node_id} : json::value{};
     out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};

@@ -321,7 +321,7 @@ net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
         grantee_ids.push_back(*row.cells[0]);
     }
     co_await notify_users(pool, grantee_ids, "space",
-                          actor.email + " deleted the shared " + space_name,
+                          actor.username + " deleted the shared " + space_name,
                           "it is no longer shared with you", "", std::string{sid});
     co_return;
 }
@@ -1400,7 +1400,7 @@ std::string kGrantSelect =
     "SELECT g.id::text, g.space_id::text, g.node_id::text, g.principal_type, "
     "g.principal_id::text, "
     "CASE WHEN g.principal_type = 'user' THEN"
-    "  (SELECT email FROM users WHERE id = g.principal_id)"
+    "  (SELECT username FROM users WHERE id = g.principal_id)"
     "ELSE (SELECT name FROM groups WHERE id = g.principal_id) END, "
     "g.role, g.created_at::text FROM grants g ";
 
@@ -1452,10 +1452,10 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
     std::string principal_id;
     std::string principal_name;
     if (principal_type == "user") {
-        const auto record = co_await auth::find_user_by_email(pool, principal);
+        const auto record = co_await auth::find_user_by_username(pool, principal);
         if (!record.has_value()) {
             throw http::http_error{http::status::not_found, "Unknown user",
-                                   "no account with that email exists on this instance"};
+                                   "no account with that username exists on this instance"};
         }
         if (record->u.id == actor.id) {
             throw http::http_error{http::status::bad_request, "Redundant grant",
@@ -1465,7 +1465,7 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
             throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
         }
         principal_id = record->u.id;
-        principal_name = record->u.email;
+        principal_name = record->u.username;
     } else if (principal_type == "group") {
         auto group = co_await pool.query(
             "SELECT name, (owner_id = $2::uuid)::int FROM groups WHERE id = $1::uuid",
@@ -1517,7 +1517,7 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         const std::string link = "#/s/" + space_id;
         if (grant.principal_type == "user") {
             co_await notify_user(pool, principal_id, "space",
-                                 actor.email + " shared " + space_name + " with you",
+                                 actor.username + " shared " + space_name + " with you",
                                  "role: " + std::string{role}, link, space_id);
         } else {
             auto members = co_await pool.query(
@@ -1529,7 +1529,7 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
                 member_ids.push_back(*row.cells[0]);
             }
             co_await notify_users(pool, member_ids, "space",
-                                  actor.email + " shared " + space_name + " with your group",
+                                  actor.username + " shared " + space_name + " with your group",
                                   "role: " + std::string{role}, link, space_id);
         }
     }
@@ -1588,7 +1588,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, g.node_id::text, COALESCE(n.name, ''), "
         "COALESCE(n.is_dir::int, 1)::int, COALESCE((SELECT size FROM versions WHERE id = "
-        "n.current_version_id), 0)::text, g.role, u.email, s.kind, g.id::text, gr.name "
+        "n.current_version_id), 0)::text, g.role, u.username, s.kind, g.id::text, gr.name "
         "FROM grants g "
         "JOIN spaces s ON s.id = g.space_id "
         "JOIN users u ON u.id = s.owner_id "
@@ -1610,7 +1610,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         entry.is_dir = *row.cells[4] == "1";
         entry.size = std::stoll(*row.cells[5]);
         entry.role = *row.cells[6];
-        entry.owner_email = *row.cells[7];
+        entry.owner_username = *row.cells[7];
         entry.space_kind = row.cells.size() > 8 ? row.cells[8].value_or("files") : "files";
         entry.grant_id = row.cells.size() > 9 ? row.cells[9].value_or("") : "";
         entry.group_name = row.cells.size() > 10 ? row.cells[10] : std::nullopt;
@@ -1696,24 +1696,25 @@ net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid) {
     co_await require_group_access(pool, actor, gid, false);
     auto rows = co_await pool.query(
-        "SELECT m.user_id::text, u.email, m.added_at::text FROM group_members m "
-        "JOIN users u ON u.id = m.user_id WHERE m.group_id = $1::uuid ORDER BY u.email",
+        "SELECT m.user_id::text, u.username, m.added_at::text FROM group_members m "
+        "JOIN users u ON u.id = m.user_id WHERE m.group_id = $1::uuid ORDER BY u.username",
         {std::string{gid}});
     std::vector<group_member_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(group_member_info{
-            .user_id = *row.cells[0], .email = *row.cells[1], .added_at = *row.cells[2]});
+            .user_id = *row.cells[0], .username = *row.cells[1], .added_at = *row.cells[2]});
     }
     co_return out;
 }
 
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
-                                                   std::string_view gid, std::string_view email) {
+                                                   std::string_view gid,
+                                                   std::string_view username) {
     co_await require_group_access(pool, actor, gid, true);
-    const auto record = co_await auth::find_user_by_email(pool, email);
+    const auto record = co_await auth::find_user_by_username(pool, username);
     if (!record.has_value()) {
         throw http::http_error{http::status::not_found, "Unknown user",
-                               "no account with that email exists on this instance"};
+                               "no account with that username exists on this instance"};
     }
     // Adding to a group grants space access: respect the invitee's blocks.
     if (co_await is_blocked(pool, record->u.id, actor.id)) {
@@ -1733,7 +1734,7 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
         throw;
     }
     co_return group_member_info{
-        .user_id = record->u.id, .email = record->u.email, .added_at = added_at};
+        .user_id = record->u.id, .username = record->u.username, .added_at = added_at};
 }
 
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
@@ -1850,7 +1851,7 @@ board_post parse_post(const db::row& row) {
     post.id = *row.cells[0];
     post.parent_id =
         row.cells[1].has_value() ? std::optional<std::string>{*row.cells[1]} : std::nullopt;
-    post.author_email = *row.cells[2];
+    post.author = *row.cells[2];
     post.title = *row.cells[3];
     post.body = *row.cells[4];
     post.created_at = *row.cells[5];
@@ -1860,7 +1861,7 @@ board_post parse_post(const db::row& row) {
     return post;
 }
 
-constexpr auto kPostSelect = "SELECT id::text, parent_id::text, author_email, title, body, "
+constexpr auto kPostSelect = "SELECT id::text, parent_id::text, author, title, body, "
                              "created_at::text, cover_node_id::text FROM board_posts ";
 
 } // namespace
@@ -1878,7 +1879,7 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
     std::vector<board_post> out;
     for (const auto& row : rows.rows) {
         auto post = parse_post(row);
-        post.can_delete = space_owner || post.author_email == actor.email;
+        post.can_delete = space_owner || post.author == actor.username;
         out.push_back(std::move(post));
     }
     co_return out;
@@ -1925,11 +1926,12 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
         }
     }
     auto rows = co_await pool.query(
-        "INSERT INTO board_posts (space_id, parent_id, author_email, title, body, cover_node_id) "
+        "INSERT INTO board_posts (space_id, parent_id, author, title, body, cover_node_id) "
         "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
-        "RETURNING id::text, parent_id::text, author_email, title, body, created_at::text, "
+        "RETURNING id::text, parent_id::text, author, title, body, created_at::text, "
         "cover_node_id::text",
-        {std::string{sid}, parent_id, actor.email, title_text, std::string{body}, cover_node_id});
+        {std::string{sid}, parent_id, actor.username, title_text, std::string{body},
+         cover_node_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     // Notify everyone with access to the space except the author.
@@ -1971,9 +1973,9 @@ net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::s
     // Author, space owner or admin; a thread deletion cascades to its replies.
     auto rows = co_await pool.query(
         "DELETE FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
-        "AND ($3 OR author_email = $4 OR $5) RETURNING 1",
+        "AND ($3 OR author = $4 OR $5) RETURNING 1",
         {std::string{pid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
-         actor.email, actor.role == "admin" ? "true" : "false"});
+         actor.username, actor.role == "admin" ? "true" : "false"});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Post not found"};
     }
@@ -1993,7 +1995,7 @@ calendar_event parse_event(const db::row& row, bool can_delete) {
     ev.ends_at =
         row.cells[4].has_value() ? std::optional<std::string>{*row.cells[4]} : std::nullopt;
     ev.all_day = row.cells.size() > 5 && row.cells[5].value_or("0") == "1";
-    ev.author_email = *row.cells[6];
+    ev.author = *row.cells[6];
     ev.created_at = *row.cells[7];
     ev.can_delete = can_delete;
     return ev;
@@ -2001,7 +2003,7 @@ calendar_event parse_event(const db::row& row, bool can_delete) {
 
 constexpr auto kEventSelect =
     "SELECT id::text, title, description, starts_at::text, ends_at::text, all_day::int::text, "
-    "author_email, created_at::text FROM calendar_events ";
+    "author, created_at::text FROM calendar_events ";
 
 // Postgres rejects malformed timestamps/dates with 22-class sqlstates; map
 // those to 400s so bad input does not surface as a 500.
@@ -2058,11 +2060,11 @@ create_event(db::pool& pool, const auth::user& actor, std::string_view sid, std:
     try {
         rows = co_await pool.query(
             "INSERT INTO calendar_events (space_id, title, description, starts_at, ends_at, "
-            "all_day, author_email) VALUES ($1::uuid, $2, $3, $4::timestamptz, $5::timestamptz, "
+            "all_day, author) VALUES ($1::uuid, $2, $3, $4::timestamptz, $5::timestamptz, "
             "$6, $7) RETURNING id::text, title, description, starts_at::text, ends_at::text, "
-            "all_day::int::text, author_email, created_at::text",
+            "all_day::int::text, author, created_at::text",
             {sid_text, title_text, description_text, starts_text, ends_at,
-             all_day ? "true" : "false", actor.email});
+             all_day ? "true" : "false", actor.username});
     } catch (const db::error& err) {
         throw bad_date(err);
     }
@@ -2077,9 +2079,9 @@ net::awaitable<void> delete_event(db::pool& pool, const auth::user& actor, std::
     }
     auto rows = co_await pool.query(
         "DELETE FROM calendar_events WHERE id = $1::uuid AND space_id = $2::uuid "
-        "AND ($3 OR author_email = $4 OR $5) RETURNING 1",
+        "AND ($3 OR author = $4 OR $5) RETURNING 1",
         {std::string{eid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
-         actor.email, actor.role == "admin" ? "true" : "false"});
+         actor.username, actor.role == "admin" ? "true" : "false"});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Event not found"};
     }
@@ -2094,25 +2096,24 @@ net::awaitable<std::vector<calendar_poll>> list_polls(db::pool& pool, const auth
     }
     const bool can_delete_any = role >= access_role::owner || actor.role == "admin";
     auto polls = co_await pool.query(
-        "SELECT id::text, question, author_email, created_at::text, closed::int::text "
+        "SELECT id::text, question, author, created_at::text, closed::int::text "
         "FROM calendar_polls WHERE space_id = $1::uuid ORDER BY created_at DESC LIMIT 200",
         {std::string{sid}});
-    auto opts =
-        co_await pool.query("SELECT o.poll_id::text, o.id::text, o.date::text, v.voter_email "
-                            "FROM calendar_poll_options o "
-                            "LEFT JOIN calendar_poll_votes v ON v.option_id = o.id "
-                            "JOIN calendar_polls p ON p.id = o.poll_id "
-                            "WHERE p.space_id = $1::uuid ORDER BY o.date, v.voter_email",
-                            {std::string{sid}});
+    auto opts = co_await pool.query("SELECT o.poll_id::text, o.id::text, o.date::text, v.voter "
+                                    "FROM calendar_poll_options o "
+                                    "LEFT JOIN calendar_poll_votes v ON v.option_id = o.id "
+                                    "JOIN calendar_polls p ON p.id = o.poll_id "
+                                    "WHERE p.space_id = $1::uuid ORDER BY o.date, v.voter",
+                                    {std::string{sid}});
     std::map<std::string, calendar_poll> by_id;
     for (const auto& row : polls.rows) {
         calendar_poll poll;
         poll.id = *row.cells[0];
         poll.question = *row.cells[1];
-        poll.author_email = *row.cells[2];
+        poll.author = *row.cells[2];
         poll.created_at = *row.cells[3];
         poll.closed = *row.cells[4] == "1";
-        poll.can_delete = can_delete_any || poll.author_email == actor.email;
+        poll.can_delete = can_delete_any || poll.author == actor.username;
         by_id[poll.id] = std::move(poll);
     }
     for (const auto& row : opts.rows) {
@@ -2164,17 +2165,17 @@ net::awaitable<calendar_poll> create_poll(db::pool& pool, const auth::user& acto
         db::result created;
         try {
             created = co_await tx.query(
-                "INSERT INTO calendar_polls (space_id, question, author_email) "
+                "INSERT INTO calendar_polls (space_id, question, author) "
                 "VALUES ($1::uuid, $2, $3) "
-                "RETURNING id::text, question, author_email, created_at::text, closed::int::text",
-                {std::string{sid}, std::string{question}, actor.email});
+                "RETURNING id::text, question, author, created_at::text, closed::int::text",
+                {std::string{sid}, std::string{question}, actor.username});
         } catch (const db::error& err) {
             throw bad_date(err);
         }
         const auto& r = created.rows[0].cells;
         poll.id = *r[0];
         poll.question = *r[1];
-        poll.author_email = *r[2];
+        poll.author = *r[2];
         poll.created_at = *r[3];
         poll.closed = false;
         poll.can_delete = true;
@@ -2203,9 +2204,9 @@ net::awaitable<void> delete_poll(db::pool& pool, const auth::user& actor, std::s
     }
     auto rows = co_await pool.query(
         "DELETE FROM calendar_polls WHERE id = $1::uuid AND space_id = $2::uuid "
-        "AND ($3 OR author_email = $4 OR $5) RETURNING 1",
+        "AND ($3 OR author = $4 OR $5) RETURNING 1",
         {std::string{pid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
-         actor.email, actor.role == "admin" ? "true" : "false"});
+         actor.username, actor.role == "admin" ? "true" : "false"});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Poll not found"};
     }
@@ -2234,17 +2235,16 @@ net::awaitable<void> set_poll_votes(db::pool& pool, const auth::user& actor, std
                                    "this poll no longer accepts votes"};
         }
         // Voting replaces the caller's previous selection wholesale.
-        co_await tx.query(
-            "DELETE FROM calendar_poll_votes v USING calendar_poll_options o "
-            "WHERE v.option_id = o.id AND o.poll_id = $1::uuid AND v.voter_email = $2",
-            {std::string{pid}, actor.email});
+        co_await tx.query("DELETE FROM calendar_poll_votes v USING calendar_poll_options o "
+                          "WHERE v.option_id = o.id AND o.poll_id = $1::uuid AND v.voter = $2",
+                          {std::string{pid}, actor.username});
         std::set<std::string> unique(option_ids.begin(), option_ids.end());
         for (const auto& option : unique) {
-            co_await tx.query("INSERT INTO calendar_poll_votes (option_id, voter_email) "
+            co_await tx.query("INSERT INTO calendar_poll_votes (option_id, voter) "
                               "SELECT id, $2 FROM calendar_poll_options WHERE id = $1::uuid AND "
                               "poll_id = $3::uuid "
                               "ON CONFLICT DO NOTHING",
-                              {option, actor.email, std::string{pid}});
+                              {option, actor.username, std::string{pid}});
         }
         co_return;
     });
@@ -2259,9 +2259,9 @@ net::awaitable<void> set_poll_closed(db::pool& pool, const auth::user& actor, st
     }
     auto rows = co_await pool.query(
         "UPDATE calendar_polls SET closed = $3 WHERE id = $1::uuid AND space_id = $2::uuid "
-        "AND ($4 OR author_email = $5 OR $6) RETURNING 1",
+        "AND ($4 OR author = $5 OR $6) RETURNING 1",
         {std::string{pid}, std::string{sid}, closed ? "true" : "false",
-         role >= access_role::owner ? "true" : "false", actor.email,
+         role >= access_role::owner ? "true" : "false", actor.username,
          actor.role == "admin" ? "true" : "false"});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Poll not found"};
@@ -2394,14 +2394,14 @@ list_conversations(db::pool& pool, const auth::user& actor,
         }
         list += "}";
         auto member_rows =
-            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.email, "
+            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, u.username, "
                                 "COALESCE(cm.last_read_at::text, '') "
                                 "FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
-                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY u.email",
+                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY u.username",
                                 params_of(list));
         for (const auto& row : member_rows.rows) {
             members[*row.cells[0]].push_back(conversation_member_summary{
-                .user_id = *row.cells[1], .email = *row.cells[2], .read_at = *row.cells[3]});
+                .user_id = *row.cells[1], .username = *row.cells[2], .read_at = *row.cells[3]});
         }
     }
     std::vector<conversation_summary> out;
@@ -2477,12 +2477,12 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
     if (existing != nullptr) {
         *existing = false;
     }
-    convo.members.push_back(
-        conversation_member_summary{.user_id = actor.id, .email = actor.email, .read_at = ""});
+    convo.members.push_back(conversation_member_summary{
+        .user_id = actor.id, .username = actor.username, .read_at = ""});
     for (const auto& member : member_ids) {
         if (member != actor.id) {
             convo.members.push_back(
-                conversation_member_summary{.user_id = member, .email = "", .read_at = ""});
+                conversation_member_summary{.user_id = member, .username = "", .read_at = ""});
         }
     }
     co_return convo;
@@ -2506,7 +2506,7 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                                        std::string_view cid) {
     co_await require_member(pool, actor, cid);
     auto rows = co_await pool.query(
-        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.iv, m.created_at::text "
+        "SELECT m.id::text, m.sender_id::text, u.username, m.body, m.iv, m.created_at::text "
         "FROM messages m JOIN users u ON u.id = m.sender_id "
         "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
         params_of(std::string{cid}));
@@ -2514,7 +2514,7 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
     for (const auto& row : rows.rows) {
         out.push_back(message_row{.id = *row.cells[0],
                                   .sender_id = *row.cells[1],
-                                  .sender_email = *row.cells[2],
+                                  .sender_username = *row.cells[2],
                                   .body = *row.cells[3],
                                   .iv = *row.cells[4],
                                   .created_at = *row.cells[5]});
@@ -2573,12 +2573,13 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                 recipient_ids.push_back(*row.cells[0]);
             }
         }
-        co_await notify_users(pool, recipient_ids, "message", actor.email + " sent you a message",
-                              "", "#/messages", std::string{cid});
+        co_await notify_users(pool, recipient_ids, "message",
+                              actor.username + " sent you a message", "", "#/messages",
+                              std::string{cid});
     }
     co_return message_row{.id = *rows.rows[0].cells[0],
                           .sender_id = actor.id,
-                          .sender_email = actor.email,
+                          .sender_username = actor.username,
                           .body = blob_text,
                           .iv = iv_text,
                           .created_at = *rows.rows[0].cells[1]};
@@ -2688,15 +2689,15 @@ net::awaitable<std::vector<member_key>>
 list_conversation_member_keys(db::pool& pool, const auth::user& actor, std::string_view cid) {
     co_await require_member(pool, actor, cid);
     auto rows = co_await pool.query(
-        "SELECT u.id::text, u.email, ci.public_key FROM conversation_members cm "
+        "SELECT u.id::text, u.username, ci.public_key FROM conversation_members cm "
         "JOIN users u ON u.id = cm.user_id "
         "JOIN chat_identities ci ON ci.user_id = cm.user_id "
-        "WHERE cm.conversation_id = $1::uuid ORDER BY u.email",
+        "WHERE cm.conversation_id = $1::uuid ORDER BY u.username",
         params_of(std::string{cid}));
     std::vector<member_key> out;
     for (const auto& row : rows.rows) {
         out.push_back(member_key{
-            .user_id = *row.cells[0], .email = *row.cells[1], .public_key = *row.cells[2]});
+            .user_id = *row.cells[0], .username = *row.cells[1], .public_key = *row.cells[2]});
     }
     co_return out;
 }
@@ -2782,7 +2783,7 @@ list_conversation_legacy(db::pool& pool, const auth::user& actor, std::string_vi
         throw http::http_error{http::status::conflict, "Already encrypted"};
     }
     auto rows = co_await pool.query(
-        "SELECT m.id::text, m.sender_id::text, u.email, m.body, m.created_at::text "
+        "SELECT m.id::text, m.sender_id::text, u.username, m.body, m.created_at::text "
         "FROM messages m JOIN users u ON u.id = m.sender_id "
         "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at",
         params_of(std::string{cid}));
@@ -2790,7 +2791,7 @@ list_conversation_legacy(db::pool& pool, const auth::user& actor, std::string_vi
     for (const auto& row : rows.rows) {
         out.push_back(message_row{.id = *row.cells[0],
                                   .sender_id = *row.cells[1],
-                                  .sender_email = *row.cells[2],
+                                  .sender_username = *row.cells[2],
                                   .body = *row.cells[3],
                                   .iv = {},
                                   .created_at = *row.cells[4]});
@@ -2871,7 +2872,7 @@ net::awaitable<std::string> mint_wopi_token(db::pool& pool, const auth::user& ac
 net::awaitable<std::optional<wopi_grant>> resolve_wopi_token(db::pool& pool,
                                                              std::string_view raw_token) {
     auto rows = co_await pool.query(
-        "SELECT w.node_id::text, w.can_write::int::text, u.id::text, u.email, u.role "
+        "SELECT w.node_id::text, w.can_write::int::text, u.id::text, u.username, u.role "
         "FROM wopi_tokens w JOIN users u ON u.id = w.user_id "
         "WHERE w.token_hash = $1 AND w.expires_at > now() "
         "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
@@ -2880,7 +2881,8 @@ net::awaitable<std::optional<wopi_grant>> resolve_wopi_token(db::pool& pool,
         co_return std::nullopt;
     }
     const auto& c = rows.rows[0].cells;
-    co_return wopi_grant{.user = auth::user{.id = *c[2], .email = *c[3], .role = *c[4]},
+    co_return wopi_grant{.user =
+                             auth::user{.id = *c[2], .username = *c[3], .email = {}, .role = *c[4]},
                          .node_id = *c[0],
                          .can_write = *c[1] == "1"};
 }
@@ -2911,23 +2913,23 @@ net::awaitable<void> clear_wopi_lock(db::pool& pool, std::string_view nid) {
 
 net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
-        "SELECT b.blocked::text, u.email, b.created_at::text FROM user_blocks b "
+        "SELECT b.blocked::text, u.username, b.created_at::text FROM user_blocks b "
         "JOIN users u ON u.id = b.blocked WHERE b.blocker = $1::uuid ORDER BY b.created_at DESC",
         params_of(actor.id));
     std::vector<block_entry> out;
     for (const auto& row : rows.rows) {
         out.push_back(block_entry{
-            .user_id = *row.cells[0], .email = *row.cells[1], .created_at = *row.cells[2]});
+            .user_id = *row.cells[0], .username = *row.cells[1], .created_at = *row.cells[2]});
     }
     co_return out;
 }
 
 net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
-                                       std::string_view email) {
-    const auto record = co_await auth::find_user_by_email(pool, email);
+                                       std::string_view username) {
+    const auto record = co_await auth::find_user_by_username(pool, username);
     if (!record.has_value()) {
         throw http::http_error{http::status::not_found, "Unknown user",
-                               "no account with that email exists on this instance"};
+                               "no account with that username exists on this instance"};
     }
     if (record->u.id == actor.id) {
         throw http::http_error{http::status::bad_request, "Cannot block yourself"};
@@ -2958,7 +2960,7 @@ net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
         co_return;
     });
     co_return block_entry{
-        .user_id = blocked_id, .email = record->u.email, .created_at = created_at};
+        .user_id = blocked_id, .username = record->u.username, .created_at = created_at};
 }
 
 net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
@@ -3114,7 +3116,7 @@ recipe parse_recipe(const db::row& row) {
         }
     }
     r.nutrition = parse_nutrition(*row.cells[14]);
-    r.author_email = *row.cells[12];
+    r.author = *row.cells[12];
     r.created_at = *row.cells[13];
     return r;
 }
@@ -3125,7 +3127,7 @@ constexpr auto kRecipeSelect =
     "WHERE m.recipe_id = r.id), ''), "
     "r.title, r.description, r.ingredients::text, r.steps::text, "
     "array_to_string(r.tags, ','), r.servings, r.prep_minutes::text, r.cook_minutes::text, "
-    "r.source_url, array_to_string(r.image_urls, chr(10)), r.author_email, "
+    "r.source_url, array_to_string(r.image_urls, chr(10)), r.author, "
     "r.created_at::text, r.nutrition::text FROM recipes r ";
 
 constexpr std::size_t kMaxIngredients = 100;
@@ -3293,8 +3295,8 @@ net::awaitable<void> validate_book_ids(db::pool& pool, std::string_view sid,
 
 void apply_recipe_rights(recipe& r, access_role role, const auth::user& actor) {
     const bool elevated = role >= access_role::owner || actor.role == "admin";
-    r.can_delete = elevated || r.author_email == actor.email;
-    r.can_edit = role >= access_role::editor || elevated || r.author_email == actor.email;
+    r.can_delete = elevated || r.author == actor.username;
+    r.can_edit = role >= access_role::editor || elevated || r.author == actor.username;
 }
 
 // Drops the uploaded picture an internal image_url points at and releases its
@@ -3382,7 +3384,7 @@ net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, st
         auto rows = co_await tx.query(
             "INSERT INTO recipes (space_id, title, description, ingredients, steps, tags, "
             "servings, prep_minutes, cook_minutes, source_url, image_urls, nutrition, "
-            "author_email) "
+            "author) "
             "VALUES ($1::uuid, $2, $3, $4::jsonb, $5::jsonb, $6::text[], $7, $8, $9, $10, "
             "$11::text[], $12::jsonb, $13) RETURNING id::text",
             {[&] {
@@ -3406,7 +3408,7 @@ net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, st
                 params.emplace_back(input.source_url);
                 params.emplace_back(tags_array_literal(input.image_urls));
                 params.emplace_back(nutrition_json(input.nutrition));
-                params.emplace_back(actor.email);
+                params.emplace_back(actor.username);
                 return params;
             }()});
         rid = *rows.rows[0].cells[0];
@@ -3447,16 +3449,16 @@ net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, cons
     input.tags = canonical_tags(std::move(input.tags));
     validate_recipe(input);
     co_await validate_book_ids(pool, sid, input.book_ids);
-    auto existing = co_await pool.query(
-        "SELECT author_email, array_to_string(image_urls, chr(10)) FROM recipes "
-        "WHERE id = $1::uuid AND space_id = $2::uuid",
-        {std::string{rid}, std::string{sid}});
+    auto existing =
+        co_await pool.query("SELECT author, array_to_string(image_urls, chr(10)) FROM recipes "
+                            "WHERE id = $1::uuid AND space_id = $2::uuid",
+                            {std::string{rid}, std::string{sid}});
     if (existing.rows.empty()) {
         throw http::http_error{http::status::not_found, "Recipe not found"};
     }
     const std::vector<std::string> old_images = split_lines(*existing.rows[0].cells[1]);
     recipe probe;
-    probe.author_email = *existing.rows[0].cells[0];
+    probe.author = *existing.rows[0].cells[0];
     apply_recipe_rights(probe, role, actor);
     if (!probe.can_edit) {
         throw http::http_error{http::status::forbidden, "Forbidden",
@@ -3522,10 +3524,10 @@ net::awaitable<void> delete_recipe(db::pool& pool, store::store& storage, const 
     }
     auto rows = co_await pool.query(
         "DELETE FROM recipes WHERE id = $1::uuid AND space_id = $2::uuid "
-        "AND ($3 OR author_email = $4 OR $5) "
+        "AND ($3 OR author = $4 OR $5) "
         "RETURNING array_to_string(image_urls, chr(10))",
         {std::string{rid}, std::string{sid}, role >= access_role::owner ? "true" : "false",
-         actor.email, actor.role == "admin" ? "true" : "false"});
+         actor.username, actor.role == "admin" ? "true" : "false"});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Recipe not found"};
     }
@@ -3606,7 +3608,7 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
         "INSERT INTO recipe_images (space_id, mime, size, chunk_hash, uploaded_by) "
         "VALUES ($1::uuid, $2, $3, decode($4, 'hex'), $5) "
         "RETURNING id::text, mime, size::text",
-        {std::string{sid}, std::string{mime}, std::to_string(bytes.size()), hash, actor.email});
+        {std::string{sid}, std::string{mime}, std::to_string(bytes.size()), hash, actor.username});
     const auto& r = rows.rows[0].cells;
     co_return recipe_image{.id = *r[0], .mime = *r[1], .size = std::stoll(*r[2])};
 }

@@ -65,8 +65,8 @@ class api_client {
     [[nodiscard]] const std::string& token() const noexcept { return token_; }
     void set_token(std::string token) { token_ = std::move(token); }
 
-    void register_account(std::string_view email, std::string_view password);
-    void login(std::string_view email, std::string_view password);
+    void register_account(std::string_view username, std::string_view password);
+    void login(std::string_view username, std::string_view password);
     void logout();
     bool token_valid();
 
@@ -103,7 +103,7 @@ class api_client {
     std::string admin_send(std::string_view method, std::string_view path,
                            std::string_view body_json);
 
-    [[nodiscard]] const std::string& email() const noexcept { return email_; }
+    [[nodiscard]] const std::string& username() const noexcept { return username_; }
 
   private:
     http_response send_json(std::string_view target, std::string_view body_text);
@@ -112,7 +112,7 @@ class api_client {
 
     http_transport http_;
     std::string token_;
-    std::string email_;
+    std::string username_;
 };
 
 } // namespace ether::client

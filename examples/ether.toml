@@ -29,6 +29,8 @@ root = "apps/web/dist"
 #   office.url + office.wopi_url enable in-browser document editing
 #     (see docs/deploy/office.md). office.jwt_secret (>= 16 chars) signs the
 #     editor config when the editor service runs with JWT checks enabled.
+#   server.domain — this instance's federated identity; users render as
+#     name@domain (empty = local-only instance).
 #   [[friends]] paired etherd instances — validated today, federation later:
 #     [[friends]]
 #     domain = "thefamilyq"   # hostname or IP of the peer

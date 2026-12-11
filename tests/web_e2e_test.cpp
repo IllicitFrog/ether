@@ -156,15 +156,15 @@ std::string create_file(web_stack& s, const std::string& name, const std::string
     return std::string{body_json(created).at("node").as_object().at("id").as_string()};
 }
 
-std::string register_and_login(web_stack& s, const std::string& email) {
+std::string register_and_login(web_stack& s, const std::string& username) {
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
-                             json::serialize(json::object{{"email", email},
+                             json::serialize(json::object{{"username", username},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(registered.result_int() == 201);
     const auto login = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", email},
+                             json::serialize(json::object{{"username", username},
                                                           {"password", "correct horse battery"}})));
     return std::string{body_json(login).at("token").as_string()};
 }
@@ -236,12 +236,12 @@ TEST_CASE("share links with password and expiry") {
 
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
-                             json::serialize(json::object{{"email", "share@example.com"},
+                             json::serialize(json::object{{"username", "share"},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(registered.result_int() == 201);
     const auto login = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "share@example.com"},
+                             json::serialize(json::object{{"username", "share"},
                                                           {"password", "correct horse battery"}})));
     s.token = std::string{body_json(login).at("token").as_string()};
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
@@ -353,12 +353,12 @@ TEST_CASE("trigram search finds files by fuzzy name") {
 
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
-                             json::serialize(json::object{{"email", "search@example.com"},
+                             json::serialize(json::object{{"username", "search"},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(registered.result_int() == 201);
     const auto login = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "search@example.com"},
+                             json::serialize(json::object{{"username", "search"},
                                                           {"password", "correct horse battery"}})));
     s.token = std::string{body_json(login).at("token").as_string()};
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
@@ -395,12 +395,12 @@ TEST_CASE("browser-path upload through plain chunks round-trips") {
 
     const auto registered = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/register",
-                             json::serialize(json::object{{"email", "up@example.com"},
+                             json::serialize(json::object{{"username", "upload"},
                                                           {"password", "correct horse battery"}})));
     REQUIRE(registered.result_int() == 201);
     const auto login = request(
         s.port, make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "up@example.com"},
+                             json::serialize(json::object{{"username", "upload"},
                                                           {"password", "correct horse battery"}})));
     s.token = std::string{body_json(login).at("token").as_string()};
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
@@ -429,9 +429,9 @@ TEST_CASE("grants let groups and friends share spaces") {
     temp_dir store{"ether-webstore-"};
     web_stack s{pool, web.path, store.path};
 
-    const std::string alice = register_and_login(s, "alice@example.com");
-    const std::string bob = register_and_login(s, "bob@example.com");
-    const std::string carol = register_and_login(s, "carol@example.com");
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    const std::string carol = register_and_login(s, "carol");
     s.token = alice;
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
                                                   json::serialize(json::object{{"name", "team"}})));
@@ -453,9 +453,9 @@ TEST_CASE("grants let groups and friends share spaces") {
         REQUIRE(group.result_int() == 201);
         const std::string group_id = std::string{body_json(group).at("id").as_string()};
 
-        const auto added = request(
-            s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members", alice,
-                               json::serialize(json::object{{"email", "bob@example.com"}})));
+        const auto added =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "bob"}})));
         REQUIRE(added.result_int() == 201);
 
         // bob cannot see the space before the grant
@@ -479,7 +479,7 @@ TEST_CASE("grants let groups and friends share spaces") {
         const auto entries = json::parse(mine.body()).as_array();
         REQUIRE(entries.size() == 1);
         CHECK(entries.at(0).as_object().at("role").as_string() == "editor");
-        CHECK(entries.at(0).as_object().at("owner_email").as_string() == "alice@example.com");
+        CHECK(entries.at(0).as_object().at("owner_username").as_string() == "alice");
 
         // bob browses and writes inside alice's space
         const auto listed = request(
@@ -493,12 +493,12 @@ TEST_CASE("grants let groups and friends share spaces") {
         s.token = alice;
 
         // bob cannot manage grants even though he is an editor
-        const auto escalate = request(
-            s.port, authorized(http::verb::post, "/api/v1/grants", bob,
-                               json::serialize(json::object{{"space_id", s.space_id},
-                                                            {"principal_type", "user"},
-                                                            {"principal", "carol@example.com"},
-                                                            {"role", "editor"}})));
+        const auto escalate =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", bob,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "carol"},
+                                                                    {"role", "editor"}})));
         CHECK(escalate.result_int() == 403);
         (void)bob_file;
 
@@ -525,13 +525,13 @@ TEST_CASE("grants let groups and friends share spaces") {
         REQUIRE(folder.result_int() == 201);
         const std::string folder_id = std::string{body_json(folder).at("id").as_string()};
 
-        const auto granted = request(
-            s.port, authorized(http::verb::post, "/api/v1/grants", alice,
-                               json::serialize(json::object{{"space_id", s.space_id},
-                                                            {"node_id", folder_id},
-                                                            {"principal_type", "user"},
-                                                            {"principal", "carol@example.com"},
-                                                            {"role", "viewer"}})));
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"node_id", folder_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "carol"},
+                                                                    {"role", "viewer"}})));
         REQUIRE(granted.result_int() == 201);
 
         // carol can list the granted folder and read nodes inside it

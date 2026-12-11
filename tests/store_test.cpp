@@ -171,7 +171,7 @@ TEST_CASE("reference tables drive garbage collection") {
     // A chunk_refs row (as commit() writes) is what protects a chunk; the
     // refcount column is a cache that gc() reconciles against the tables.
     ether::test::run(pool.exec(
-        "INSERT INTO users (email, pass_hash) VALUES ('gc@test', 'x');"
+        "INSERT INTO users (username, pass_hash) VALUES ('gcuser', 'x');"
         "INSERT INTO spaces (owner_id, name) SELECT id, 'gc' FROM users;"
         "INSERT INTO nodes (space_id, name, is_dir) SELECT id, 'f.bin', false FROM spaces;"
         "INSERT INTO versions (node_id, size) SELECT id, 1024 FROM nodes;"

@@ -133,6 +133,17 @@ std::expected<config, config_error> validate(config cfg) {
     if (cfg.server_tls && cfg.tls_cert.empty()) {
         return std::unexpected(config_error{"server.tls = true requires tls.cert and tls.key"});
     }
+    if (!cfg.server_domain.empty()) {
+        const std::string& d = cfg.server_domain;
+        const bool domain_ok = d.size() <= 253 && d.find("://") == std::string::npos &&
+                               d.find('/') == std::string::npos &&
+                               d.find(' ') == std::string::npos && d.front() != '.' &&
+                               d.back() != '.';
+        if (!domain_ok) {
+            return std::unexpected(config_error{
+                "server.domain must be a bare hostname or IP (no scheme, path, spaces)"});
+        }
+    }
     if (cfg.office_url.empty() && !cfg.office_wopi_url.empty()) {
         return std::unexpected(
             config_error{"office.wopi_url requires office.url (set both or neither)"});
@@ -192,6 +203,12 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.server_tls = **v;
+    }
+
+    if (auto v = opt_string(tbl, "server.domain"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.server_domain = **v;
     }
 
     if (auto v = parse_friends(tbl); !v) {

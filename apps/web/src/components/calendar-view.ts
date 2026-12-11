@@ -162,7 +162,7 @@ function eventDetailsDialog(ev: CalendarEvent, onDelete: () => void): void {
   const done = () => backdrop.remove();
   const box = h('div', { class: 'modal' },
     h('div', { class: 'modal-head' }, h('h2', null, ev.title)),
-    h('p', { class: 'p-muted' }, `${eventWhen(ev)} · by ${ev.author_email}`),
+    h('p', { class: 'p-muted' }, `${eventWhen(ev)} · by ${ev.author}`),
     ev.description ? h('p', { class: 'cal-event-desc' }, ev.description) : null,
     h('div', { class: 'row-between' },
       h('button', { class: 'btn ghost', type: 'button', onClick: done }, 'Close'),
@@ -276,7 +276,7 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
       h('div', { class: 'cal-poll-head' },
         h('h3', { class: 'cal-poll-question' }, poll.question),
         h('span', { class: 'p-badge' }, poll.closed ? 'closed' : `${totalVoters} voting`),
-        h('span', { class: 'p-muted cal-poll-author' }, `by ${poll.author_email}`)),
+        h('span', { class: 'p-muted cal-poll-author' }, `by ${poll.author}`)),
       rows,
       actions);
   };

@@ -69,10 +69,11 @@ struct settings_stack {
     }
 };
 
-std::string login_token(const std::string& port, const std::string& email,
+std::string login_token(const std::string& port, const std::string& username,
                         const std::string& password) {
-    const auto res = send(port, http::verb::post, "/api/v1/auth/login", "",
-                          json::serialize(json::object{{"email", email}, {"password", password}}));
+    const auto res =
+        send(port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", username}, {"password", password}}));
     if (res.result_int() != 200) {
         return {};
     }
@@ -94,14 +95,13 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
     settings_stack s{pool, store.path};
 
     REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                 json::serialize(
-                     json::object{{"email", "sam@example.com"}, {"password", "first password"}}))
+                 json::serialize(json::object{{"username", "sam"}, {"password", "first password"}}))
                 .result_int() == 201);
-    std::string token = login_token(s.port, "sam@example.com", "first password");
+    std::string token = login_token(s.port, "sam", "first password");
     REQUIRE(!token.empty());
 
     // A second session that must die when the password changes.
-    const std::string other_token = login_token(s.port, "sam@example.com", "first password");
+    const std::string other_token = login_token(s.port, "sam", "first password");
     REQUIRE(!other_token.empty());
 
     SECTION("password change: gates on the current password, revokes other sessions") {
@@ -124,8 +124,8 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
         CHECK(send(s.port, http::verb::get, "/api/v1/me", token).result_int() == 200);
         CHECK(send(s.port, http::verb::get, "/api/v1/me", other_token).result_int() == 401);
         // Old password no longer logs in; the new one does.
-        CHECK(login_token(s.port, "sam@example.com", "first password").empty());
-        token = login_token(s.port, "sam@example.com", "second password");
+        CHECK(login_token(s.port, "sam", "first password").empty());
+        token = login_token(s.port, "sam", "second password");
         REQUIRE(!token.empty());
     }
 
@@ -203,8 +203,7 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
                 204);
 
         // Promote to admin; read + narrow the grace window.
-        ether::test::run(
-            pool.exec("UPDATE users SET role = 'admin' WHERE email = 'sam@example.com'"));
+        ether::test::run(pool.exec("UPDATE users SET role = 'admin' WHERE username = 'sam'"));
         const auto settings = send(s.port, http::verb::get, "/api/v1/admin/settings", token);
         REQUIRE(settings.result_int() == 200);
         CHECK(json::parse(settings.body()).as_object().at("space_grace_days").as_int64() == 30);
@@ -245,8 +244,7 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
                 204);
 
         // Promote to admin; defaults expose the trash retention setting.
-        ether::test::run(
-            pool.exec("UPDATE users SET role = 'admin' WHERE email = 'sam@example.com'"));
+        ether::test::run(pool.exec("UPDATE users SET role = 'admin' WHERE username = 'sam'"));
         const auto settings = send(s.port, http::verb::get, "/api/v1/admin/settings", token);
         REQUIRE(settings.result_int() == 200);
         CHECK(json::parse(settings.body()).as_object().at("trash_grace_days").as_int64() == 30);

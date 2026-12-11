@@ -27,6 +27,9 @@ struct config {
     unsigned workers{0}; // 0 = one worker per hardware thread
     // [server] explicit TLS request; true without cert/key fails validation
     bool server_tls{false};
+    // [server] this instance's federated domain (hostname or IP). Empty =
+    // local-only instance; users render as name@domain once set.
+    std::string server_domain;
 
     // [[friends]] paired instances (validated, not yet acted upon)
     std::vector<friend_server> friends;

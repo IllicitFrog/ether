@@ -14,8 +14,8 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 
   public:
-    MainWindow(const QUrl& server, const QString& email, const QString& token, SyncWorker* worker,
-               QWidget* parent = nullptr);
+    MainWindow(const QUrl& server, const QString& username, const QString& token,
+               SyncWorker* worker, QWidget* parent = nullptr);
 
     void open_sync_dialog();
 
@@ -27,7 +27,7 @@ class MainWindow : public QMainWindow {
 
   private:
     QUrl server_;
-    QString email_;
+    QString username_;
     QString token_;
     SyncWorker* worker_;
     QWebEngineView* view_{nullptr};

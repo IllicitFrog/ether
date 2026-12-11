@@ -21,17 +21,17 @@ void accept_self_signed(const QWebEngineCertificateError& error) {
 
 } // namespace
 
-MainWindow::MainWindow(const QUrl& server, const QString& email, const QString& token,
+MainWindow::MainWindow(const QUrl& server, const QString& username, const QString& token,
                        SyncWorker* worker, QWidget* parent)
-    : QMainWindow{parent}, server_{server}, email_{email}, token_{token}, worker_{worker} {
-    setWindowTitle(tr("Ether — %1").arg(email_));
+    : QMainWindow{parent}, server_{server}, username_{username}, token_{token}, worker_{worker} {
+    setWindowTitle(tr("Ether — %1").arg(username_));
     resize(1180, 760);
 
     view_ = new QWebEngineView{this};
     connect(view_->page(), &QWebEnginePage::certificateError, this,
             [](const QWebEngineCertificateError& error) { accept_self_signed(error); });
     connect(view_, &QWebEngineView::titleChanged, this, [this](const QString& title) {
-        setWindowTitle(title.isEmpty() ? tr("Ether — %1").arg(email_) : title);
+        setWindowTitle(title.isEmpty() ? tr("Ether — %1").arg(username_) : title);
     });
     setCentralWidget(view_);
     view_->load(server_);

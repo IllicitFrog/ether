@@ -1,12 +1,12 @@
 // etherctl — headless admin CLI for a running etherd instance.
 //
-//   etherctl [--host H] [--port P] [--token T | --email E --password P] CMD ...
+//   etherctl [--host H] [--port P] [--token T | --username U --password P] CMD ...
 //
 // Commands:
 //   health                          GET /healthz summary
 //   stats                           users/spaces/nodes/chunks/storage
 //   users [list]                    list users (role, disabled, quota, usage)
-//   users create EMAIL PASSWORD [--role admin|user] [--quota BYTES]
+//   users create USERNAME PASSWORD [--role admin|user] [--quota BYTES]
 //   users patch ID [--role R] [--disable|--enable] [--quota BYTES]
 //   gc                              run chunk GC + retention prune
 //   settings [get | grace N]        read/set the deleted-space grace days
@@ -31,12 +31,12 @@ struct settings {
     bool tls = true;     // https everywhere; --plain opts out for dev servers
     bool verify = false; // accept self-signed LAN certificates by default
     std::string token;
-    std::string email;
+    std::string username;
     std::string password;
 };
 
 void usage() {
-    std::cerr << "usage: etherctl [--host H] [--port P] [--token T | --email E --password P] "
+    std::cerr << "usage: etherctl [--host H] [--port P] [--token T | --username U --password P] "
                  "health | stats | users [list|create|patch] | settings [get | grace N]"
                  " | gc | audit [--limit N]\n";
 }
@@ -59,14 +59,14 @@ bool auth(settings& s) {
         api_client api{s.host, s.port, s.tls, s.verify};
         if (!s.token.empty()) {
             api.set_token(s.token);
-        } else if (!s.email.empty() && !s.password.empty()) {
-            api.login(s.email, s.password);
+        } else if (!s.username.empty() && !s.password.empty()) {
+            api.login(s.username, s.password);
         } else {
             const char* env = std::getenv("ETHER_TOKEN");
             if (env != nullptr && *env != '\0') {
                 api.set_token(env);
             } else {
-                std::cerr << "etherctl: no credentials (--token, --email/--password or "
+                std::cerr << "etherctl: no credentials (--token, --username/--password or "
                              "ETHER_TOKEN)\n";
                 return false;
             }
@@ -106,7 +106,7 @@ int cmd_users_list(api_client& api) {
     const json::array users = json::parse(api.admin_get("/api/v1/admin/users")).as_array();
     for (const auto& value : users) {
         const auto& u = value.as_object();
-        std::cout << u.at("id").as_string() << "  " << u.at("email").as_string() << "  ["
+        std::cout << u.at("id").as_string() << "  " << u.at("username").as_string() << "  ["
                   << u.at("role").as_string() << "]";
         if (u.at("disabled").as_bool()) {
             std::cout << "  DISABLED";
@@ -123,7 +123,7 @@ int cmd_audit(api_client& api, std::int64_t limit) {
     for (const auto& value : rows) {
         const auto& r = value.as_object();
         std::cout << r.at("id") << "  " << r.at("created_at").as_string() << "  "
-                  << r.at("actor_email").as_string() << "  " << r.at("action").as_string();
+                  << r.at("actor").as_string() << "  " << r.at("action").as_string();
         const auto& target = r.at("target").as_string();
         if (!target.empty()) {
             std::cout << "  " << target;
@@ -148,8 +148,8 @@ int run(int argc, char** argv) {
             s.port = argv[++i];
         } else if (arg == "--token" && i + 1 < argc) {
             s.token = argv[++i];
-        } else if (arg == "--email" && i + 1 < argc) {
-            s.email = argv[++i];
+        } else if (arg == "--username" && i + 1 < argc) {
+            s.username = argv[++i];
         } else if (arg == "--password" && i + 1 < argc) {
             s.password = argv[++i];
         } else if (arg == "--plain") {
@@ -184,7 +184,7 @@ int run(int argc, char** argv) {
         return cmd_users_list(api);
     }
     if (cmd == "users" && args.size() >= 4 && args[1] == "create") {
-        json::object body{{"email", args[2]}, {"password", args[3]}};
+        json::object body{{"username", args[2]}, {"password", args[3]}};
         for (std::size_t i = 4; i + 1 < args.size() + 1 && i < args.size(); i += 2) {
             if (args[i] == "--role" && i + 1 < args.size()) {
                 body["role"] = args[i + 1];

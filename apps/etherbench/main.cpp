@@ -162,9 +162,9 @@ int main(int argc, char** argv) {
             .get();
         ether::client::api_client api{"127.0.0.1", port};
         const auto stamp = std::to_string(now_ms());
-        const std::string email = "bench-" + stamp + "@example.com";
-        api.register_account(email, "bench pass 123");
-        api.login(email, "bench pass 123");
+        const std::string username = "bench-" + stamp;
+        api.register_account(username, "bench pass 123");
+        api.login(username, "bench pass 123");
         const auto space = api.create_space("bench-" + stamp);
 
         // --- small API ops: p95 < 50 ms ------------------------------------
@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
         timing_run mkdir_run{.samples_ms = {}, .label = "mkdir"};
         for (std::size_t i = 0; i < ops; ++i) {
             double t0 = now_ms();
-            api.login(email, "bench pass 123");
+            api.login(username, "bench pass 123");
             login_run.add(now_ms() - t0);
 
             t0 = now_ms();

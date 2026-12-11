@@ -10,6 +10,7 @@ import { toast } from './toast';
 
 interface AdminUser {
   id: string;
+  username: string;
   email: string;
   role: string;
   disabled: boolean;
@@ -32,7 +33,7 @@ interface AdminSettings {
 
 interface AuditRow {
   id: number;
-  actor_email: string;
+  actor: string;
   action: string;
   target: string;
   detail: Record<string, unknown>;
@@ -59,21 +60,21 @@ function bytes(n: number): string {
 }
 
 // Red force-delete: only shown for users already inside the grace window.
-function forceDeleteBtn(u: { id: string; email: string }, rerender: () => void): HTMLElement {
+function forceDeleteBtn(u: { id: string; username: string }, rerender: () => void): HTMLElement {
   const btn = h('button', {
     class: 'btn danger',
     title: 'Force delete — skip the grace period',
-    'aria-label': `Force delete ${u.email}`,
+    'aria-label': `Force delete ${u.username}`,
   }, icon('trash'), 'Force delete');
   btn.addEventListener('click', async () => {
     const ok = await confirmDialog('Force delete',
-      `Delete “${u.email}” and wipe all their spaces and content right now? ` +
+      `Delete “${u.username}” and wipe all their spaces and content right now? ` +
       'The grace period is skipped and this cannot be undone.',
       'Force delete');
     if (!ok) return;
     try {
       await api.adminDelete(`/api/v1/admin/users/${u.id}?purge=1`);
-      toast(`Permanently deleted ${u.email}`, 'success');
+      toast(`Permanently deleted ${u.username}`, 'success');
       rerender();
     } catch (err) {
       toast((err as Error).message, 'error');
@@ -231,7 +232,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       approve.addEventListener('click', async () => {
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`, { approved: true });
-          toast(`Approved ${u.email}`, 'success');
+          toast(`Approved ${u.username}`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
@@ -240,19 +241,19 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       const decline = h('button', { class: 'btn danger' }, icon('close'), 'Decline');
       decline.addEventListener('click', async () => {
         const ok = await confirmDialog('Decline registration',
-          `Decline “${u.email}”? The account is removed immediately; they can register again later.`,
+          `Decline “${u.username}”? The account is removed immediately; they can register again later.`,
           'Decline');
         if (!ok) return;
         try {
           await api.adminDelete(`/api/v1/admin/users/${u.id}?purge=1`);
-          toast(`Declined ${u.email}`, 'success');
+          toast(`Declined ${u.username}`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
         }
       });
       pendingBody.append(h('div', { class: 'settings-row' },
-        h('span', { class: 'settings-row-name' }, icon('key'), h('span', null, u.email)),
+        h('span', { class: 'settings-row-name' }, icon('key'), h('span', null, u.username)),
         h('div', { class: 'settings-row-actions' }, approve, decline)));
     }
     pendingCard.append(pendingBody);
@@ -270,14 +271,14 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       restore.addEventListener('click', async () => {
         try {
           await api.adminPost(`/api/v1/admin/users/${u.id}/restore`, {});
-          toast(`Restored ${u.email}`, 'success');
+          toast(`Restored ${u.username}`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
         }
       });
       deletedBody.append(h('div', { class: 'settings-row' },
-        h('span', { class: 'settings-row-name' }, icon('logout'), h('span', null, u.email),
+        h('span', { class: 'settings-row-name' }, icon('logout'), h('span', null, u.username),
           h('span', { class: 'p-badge' }, `${u.days_left ?? 0} day${(u.days_left ?? 0) === 1 ? '' : 's'} left`)),
         h('div', { class: 'settings-row-actions' }, restore, forceDeleteBtn(u, render))));
     }
@@ -290,7 +291,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
 
     const table = h('table', { class: 'admin-table' });
     table.append(
-      h('tr', null, h('th', null, 'Email'), h('th', null, 'Role'), h('th', null, 'Quota'),
+      h('tr', null, h('th', null, 'User'), h('th', null, 'Role'), h('th', null, 'Quota'),
         h('th', null, 'Used'), h('th', null, 'Vault'), h('th', null, '')),
     );
     for (const u of active) {
@@ -314,7 +315,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           await api.adminPatch(`/api/v1/admin/users/${u.id}`, {
             quota_bytes: Math.round(gib * 1024 * 1024 * 1024),
           });
-          toast(`Quota saved for ${u.email}`, 'success');
+          toast(`Quota saved for ${u.username}`, 'success');
         } catch (err) {
           toast((err as Error).message, 'error');
         }
@@ -324,7 +325,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       toggle.addEventListener('click', async () => {
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`, { disabled: !u.disabled });
-          toast(u.disabled ? `Enabled ${u.email}` : `Disabled ${u.email}`, 'success');
+          toast(u.disabled ? `Enabled ${u.username}` : `Disabled ${u.username}`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
@@ -336,7 +337,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`,
             { role: u.role === 'admin' ? 'user' : 'admin' });
-          toast(`Role updated for ${u.email}`, 'success');
+          toast(`Role updated for ${u.username}`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
@@ -349,11 +350,11 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         const resetVault = h('button', {
           class: 'btn soft danger-hover',
           title: 'Reset vault — delete all vault entries',
-          'aria-label': `Reset vault for ${u.email}`,
+          'aria-label': `Reset vault for ${u.username}`,
         }, icon('key'), ' Reset');
         resetVault.addEventListener('click', async () => {
           const ok = await confirmDialog('Reset vault',
-            `Delete “${u.email}”'s password vault and all its entries? ` +
+            `Delete “${u.username}”'s password vault and all its entries? ` +
             'This is the last resort when they lost both the vault password and the recovery ' +
             'code — the entries cannot be decrypted by anyone. They can set up a new vault ' +
             'afterwards.',
@@ -361,7 +362,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           if (!ok) return;
           try {
             await api.adminDelete(`/api/v1/admin/users/${u.id}/vault`);
-            toast(`Vault deleted for ${u.email}`, 'success');
+            toast(`Vault deleted for ${u.username}`, 'success');
             render();
           } catch (err) {
             toast((err as Error).message, 'error');
@@ -374,15 +375,15 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       const resetPw = h('button', {
         class: 'btn soft',
         title: 'Set a temporary password',
-        'aria-label': `Reset password for ${u.email}`,
+        'aria-label': `Reset password for ${u.username}`,
       }, icon('key'), ' Reset pw');
       resetPw.addEventListener('click', async () => {
         const temp = await promptDialog('Reset password',
-          `Temporary password for ${u.email} (8+ characters)`);
+          `Temporary password for ${u.username} (8+ characters)`);
         if (temp == null || temp === '') return;
         try {
           await api.adminPatch(`/api/v1/admin/users/${u.id}`, { password: temp });
-          toast(`Password reset for ${u.email}; they must change it at next login`, 'success');
+          toast(`Password reset for ${u.username}; they must change it at next login`, 'success');
           render();
         } catch (err) {
           toast((err as Error).message, 'error');
@@ -393,17 +394,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         const del = h('button', {
           class: 'btn soft danger-hover',
           title: 'Delete user',
-          'aria-label': `Delete ${u.email}`,
+          'aria-label': `Delete ${u.username}`,
         }, icon('trash'));
         del.addEventListener('click', async () => {
           const detail = currentSettings.user_grace_days === 0
-            ? `Permanently delete “${u.email}” and wipe all their spaces and content immediately?`
-            : `Delete “${u.email}”? Their sessions will be revoked and all spaces and content will be permanently wiped after ${currentSettings.user_grace_days} day(s).`;
+            ? `Permanently delete “${u.username}” and wipe all their spaces and content immediately?`
+            : `Delete “${u.username}”? Their sessions will be revoked and all spaces and content will be permanently wiped after ${currentSettings.user_grace_days} day(s).`;
           const ok = await confirmDialog('Delete user', detail, 'Delete user');
           if (!ok) return;
           try {
             await api.adminDelete(`/api/v1/admin/users/${u.id}`);
-            toast(`Deleted ${u.email}`, 'success');
+            toast(`Deleted ${u.username}`, 'success');
             render();
           } catch (err) {
             toast((err as Error).message, 'error');
@@ -412,9 +413,11 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         actions.push(del);
       }
       const row = h('tr', { class: u.disabled ? 'admin-row-disabled' : '' },
-        h('td', null, u.email + (u.id === me.id ? ' (you)' : ''),
-          u.must_change_password ? ' ' : null,
-          u.must_change_password ? h('span', { class: 'p-badge warn' }, 'must change') : null),
+        h('td', null,
+          h('span', null, u.username + (u.id === me.id ? ' (you)' : ''),
+            u.must_change_password ? ' ' : null,
+            u.must_change_password ? h('span', { class: 'p-badge warn' }, 'must change') : null),
+          u.email ? h('div', { class: 'p-muted' }, u.email) : null),
         h('td', null, h('span', { class: 'p-badge' }, u.role)),
         h('td', null, quotaInput, ' GiB'),
         h('td', null, bytes(u.used_bytes)),
@@ -439,7 +442,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       table.append(
         h('tr', null,
           h('td', { class: 'admin-mono' }, r.created_at.replace('T', ' ').slice(0, 19)),
-          h('td', null, r.actor_email),
+          h('td', null, r.actor),
           h('td', null, h('code', null, r.action)),
           h('td', null, r.target)),
       );

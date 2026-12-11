@@ -242,13 +242,13 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
             `${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`),
           unread ? h('span', { class: 'thread-new-label' }, 'new') : null),
         h('div', { class: 'board-thread-meta' },
-          h('span', { class: 'thread-avatar' }, initialOf(thread.author_email)),
-          h('span', { class: 'p-muted' }, thread.author_email),
+          h('span', { class: 'thread-avatar' }, initialOf(thread.author)),
+          h('span', { class: 'p-muted' }, thread.author),
           h('span', { class: 'crumb-sep' }, '·'),
           h('span', { class: 'p-muted' }, when(thread.created_at)),
           latest != null
             ? h('span', { class: 'thread-last-reply' },
-                `last reply ${when(latest.created_at)} by ${latest.author_email}`)
+                `last reply ${when(latest.created_at)} by ${latest.author}`)
             : null),
         h('div', { class: 'board-thread-preview' }, renderBody(thread.body)));
       const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
@@ -289,8 +289,8 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
             })
           : null,
         h('div', { class: 'board-thread-meta' },
-          h('span', { class: 'thread-avatar' }, initialOf(thread.author_email)),
-          h('strong', null, thread.author_email),
+          h('span', { class: 'thread-avatar' }, initialOf(thread.author)),
+          h('strong', null, thread.author),
           h('span', { class: 'crumb-sep' }, '·'),
           h('span', { class: 'p-muted' }, when(thread.created_at))),
         h('h1', { class: 'board-thread-title' }, thread.title),
@@ -302,8 +302,8 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         list.append(h('article', { class: 'card board-reply' },
           deleteButton(reply, false),
           h('div', { class: 'board-thread-meta' },
-            h('span', { class: 'thread-avatar' }, initialOf(reply.author_email)),
-            h('strong', null, reply.author_email),
+            h('span', { class: 'thread-avatar' }, initialOf(reply.author)),
+            h('strong', null, reply.author),
             h('span', { class: 'crumb-sep' }, '·'),
             h('span', { class: 'p-muted' }, when(reply.created_at))),
           renderBody(reply.body)));

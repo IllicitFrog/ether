@@ -28,7 +28,7 @@ void wire_calendar_routes(http::router& routes, db::pool& pool) {
                          {"description", ev.description},
                          {"starts_at", ev.starts_at},
                          {"all_day", ev.all_day},
-                         {"author_email", ev.author_email},
+                         {"author", ev.author},
                          {"created_at", ev.created_at},
                          {"can_delete", ev.can_delete}};
         out["ends_at"] = ev.ends_at.has_value() ? json::value{*ev.ends_at} : json::value{};
@@ -47,7 +47,7 @@ void wire_calendar_routes(http::router& routes, db::pool& pool) {
         }
         return json::object{{"id", poll.id},
                             {"question", poll.question},
-                            {"author_email", poll.author_email},
+                            {"author", poll.author},
                             {"created_at", poll.created_at},
                             {"closed", poll.closed},
                             {"can_delete", poll.can_delete},

@@ -50,7 +50,7 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
                          {"source_url", r.source_url},
                          {"image_urls", json_list(r.image_urls)},
                          {"nutrition", nutrition_json(r.nutrition)},
-                         {"author_email", r.author_email},
+                         {"author", r.author},
                          {"created_at", r.created_at},
                          {"can_delete", r.can_delete},
                          {"can_edit", r.can_edit}};

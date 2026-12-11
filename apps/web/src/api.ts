@@ -26,13 +26,12 @@ export function setAuth(token: string, user: unknown): void {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
-export function cachedUser(): { id: string; email: string; role: string; must_change_password?: boolean } | null {
-  try {
-    const raw = localStorage.getItem(USER_KEY);
-    return raw ? (JSON.parse(raw) as { id: string; email: string; role: string }) : null;
-  } catch {
-    return null;
-  }
+export interface UserAccount {
+  id: string;
+  username: string;
+  email: string;
+  role: string;
+  must_change_password?: boolean;
 }
 
 export function clearAuth(): void {
@@ -130,7 +129,7 @@ export interface CalendarEvent {
   starts_at: string;
   ends_at: string | null;
   all_day: boolean;
-  author_email: string;
+  author: string;
   created_at: string;
   can_delete: boolean;
 }
@@ -144,7 +143,7 @@ export interface CalendarPollOption {
 export interface CalendarPoll {
   id: string;
   question: string;
-  author_email: string;
+  author: string;
   created_at: string;
   closed: boolean;
   can_delete: boolean;
@@ -171,7 +170,7 @@ export interface Recipe {
   // Slideshow pictures; the first one is the thumbnail everywhere.
   image_urls: string[];
   nutrition: NutritionRow[];
-  author_email: string;
+  author: string;
   created_at: string;
   can_delete: boolean;
   can_edit: boolean;
@@ -197,7 +196,7 @@ export function mediaSrc(url: string): string {
 
 export interface ConversationMember {
   id: string;
-  email: string;
+  username: string;
   read_at: string; // '' when the member never read
 }
 
@@ -214,7 +213,7 @@ export interface Conversation {
 export interface ChatMessage {
   id: string;
   sender_id: string;
-  sender_email: string;
+  sender_username: string;
   body: string; // opaque ciphertext; iv=='' marks a legacy plaintext row
   iv: string;
   created_at: string;
@@ -228,7 +227,7 @@ export interface ChatIdentityRow {
 
 export interface MemberKeyRow {
   user_id: string;
-  email: string;
+  username: string;
   public_key: string;
 }
 
@@ -241,7 +240,7 @@ export interface KeyBagRow {
 
 export interface BlockEntry {
   user_id: string;
-  email: string;
+  username: string;
   created_at: string;
 }
 
@@ -278,7 +277,7 @@ export interface NotificationRow {
 export interface BoardPost {
   id: string;
   parent_id: string | null;
-  author_email: string;
+  author: string;
   title: string;
   body: string;
   cover_node_id: string | null;
@@ -381,7 +380,7 @@ export interface SharedEntry {
   is_dir: boolean;
   size: number;
   role: 'viewer' | 'editor';
-  owner_email: string;
+  owner_username: string;
 }
 
 export interface GrantInfo {
@@ -416,7 +415,7 @@ function sharedEntry(value: unknown): SharedEntry {
     is_dir: o.is_dir === true,
     size: Number(o.size ?? 0),
     role: o.role === 'editor' ? 'editor' : 'viewer',
-    owner_email: String(o.owner_email ?? ''),
+    owner_username: String(o.owner_username ?? o.owner_email ?? ''),
   };
 }
 
@@ -467,7 +466,7 @@ function calendarEvent(value: unknown): CalendarEvent {
     starts_at: String(o.starts_at ?? ''),
     ends_at: o.ends_at == null || o.ends_at === '' ? null : String(o.ends_at),
     all_day: o.all_day === true,
-    author_email: String(o.author_email ?? ''),
+    author: String(o.author ?? ''),
     created_at: String(o.created_at ?? ''),
     can_delete: Boolean(o.can_delete),
   };
@@ -492,7 +491,7 @@ function recipe(value: unknown): Recipe {
       const row = asObj(v);
       return { label: String(row.label ?? ''), value: String(row.value ?? '') };
     }),
-    author_email: String(o.author_email ?? ''),
+    author: String(o.author ?? ''),
     created_at: String(o.created_at ?? ''),
     can_delete: Boolean(o.can_delete),
     can_edit: Boolean(o.can_edit),
@@ -522,7 +521,7 @@ function calendarPoll(value: unknown): CalendarPoll {
   return {
     id: String(o.id ?? ''),
     question: String(o.question ?? ''),
-    author_email: String(o.author_email ?? ''),
+    author: String(o.author ?? ''),
     created_at: String(o.created_at ?? ''),
     closed: o.closed === true,
     can_delete: Boolean(o.can_delete),
@@ -542,7 +541,7 @@ function boardPost(value: unknown): BoardPost {
   return {
     id: String(o.id ?? ''),
     parent_id: o.parent_id == null ? null : String(o.parent_id),
-    author_email: String(o.author_email ?? ''),
+    author: String(o.author ?? ''),
     title: String(o.title ?? ''),
     body: String(o.body ?? ''),
     cover_node_id: o.cover_node_id == null || o.cover_node_id === '' ? null : String(o.cover_node_id),
@@ -554,18 +553,21 @@ function boardPost(value: unknown): BoardPost {
 // ---- auth -------------------------------------------------------------------
 
 export const api = {
-  async register(email: string, password: string) {
-    return asObj(await req('POST', '/api/v1/auth/register', { email, password }));
+  async register(username: string, email: string, password: string) {
+    const body: Record<string, unknown> = { username, password };
+    if (email !== '') body.email = email;
+    return asObj(await req('POST', '/api/v1/auth/register', body));
   },
-  async login(email: string, password: string): Promise<{ token: string; user: unknown }> {
-    const out = asObj(await req('POST', '/api/v1/auth/login', { email, password }));
+  async login(username: string, password: string): Promise<{ token: string; user: unknown }> {
+    const out = asObj(await req('POST', '/api/v1/auth/login', { username, password }));
     return { token: String(out.token ?? ''), user: out.user };
   },
-  async me(): Promise<{ id: string; email: string; role: string; must_change_password: boolean }> {
+  async me(): Promise<UserAccount> {
     const o = asObj(await req('GET', '/api/v1/me'));
     return {
       id: String(o.id),
-      email: String(o.email),
+      username: String(o.username),
+      email: String(o.email ?? ''),
       role: String(o.role),
       must_change_password: Boolean(o.must_change_password),
     };
@@ -582,10 +584,14 @@ export const api = {
   async adminDelete(path: string): Promise<void> {
     await req('DELETE', path);
   },
-  async listUsers(): Promise<Array<{ id: string; email: string }>> {
+  async listUsers(): Promise<Array<{ id: string; username: string; email?: string }>> {
     return asArr(await req('GET', '/api/v1/users')).map((v) => {
       const o = asObj(v);
-      return { id: String(o.id ?? ''), email: String(o.email ?? '') };
+      return {
+        id: String(o.id ?? ''),
+        username: String(o.username ?? ''),
+        email: o.email ? String(o.email) : undefined,
+      };
     });
   },
   async logout(): Promise<void> {
@@ -781,7 +787,7 @@ export const api = {
           const mo = asObj(m);
           return {
             id: String(mo.id ?? ''),
-            email: String(mo.email ?? ''),
+            username: String(mo.username ?? ''),
             read_at: String(mo.read_at ?? ''),
           };
         }),
@@ -801,7 +807,7 @@ export const api = {
         const mo = asObj(m);
         return {
           id: String(mo.id ?? ''),
-          email: String(mo.email ?? ''),
+          username: String(mo.username ?? ''),
           read_at: String(mo.read_at ?? ''),
         };
       }),
@@ -813,7 +819,7 @@ export const api = {
       return {
         id: String(o.id ?? ''),
         sender_id: String(o.sender_id ?? ''),
-        sender_email: String(o.sender_email ?? ''),
+        sender_username: String(o.sender_username ?? ''),
         body: String(o.body ?? ''),
         iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
@@ -825,7 +831,7 @@ export const api = {
     return {
       id: String(o.id ?? ''),
       sender_id: String(o.sender_id ?? ''),
-      sender_email: String(o.sender_email ?? ''),
+      sender_username: String(o.sender_username ?? ''),
       body: String(o.body ?? ''),
       iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
@@ -861,7 +867,7 @@ export const api = {
       const o = asObj(v);
       return {
         user_id: String(o.user_id ?? ''),
-        email: String(o.email ?? ''),
+        username: String(o.username ?? ''),
         public_key: String(o.public_key ?? ''),
       };
     });
@@ -889,7 +895,7 @@ export const api = {
       return {
         id: String(o.id ?? ''),
         sender_id: String(o.sender_id ?? ''),
-        sender_email: String(o.sender_email ?? ''),
+        sender_username: String(o.sender_username ?? ''),
         body: String(o.body ?? ''),
         iv: '',
         created_at: String(o.created_at ?? ''),
@@ -933,16 +939,16 @@ export const api = {
       const o = asObj(v);
       return {
         user_id: String(o.user_id ?? ''),
-        email: String(o.email ?? ''),
+        username: String(o.username ?? ''),
         created_at: String(o.created_at ?? ''),
       };
     });
   },
-  async blockUser(email: string): Promise<BlockEntry> {
-    const o = asObj(await req('POST', '/api/v1/blocks', { email }));
+  async blockUser(username: string): Promise<BlockEntry> {
+    const o = asObj(await req('POST', '/api/v1/blocks', { username }));
     return {
       user_id: String(o.user_id ?? ''),
-      email: String(o.email ?? ''),
+      username: String(o.username ?? ''),
       created_at: String(o.created_at ?? ''),
     };
   },
@@ -1283,14 +1289,14 @@ export const api = {
   async deleteGroup(groupId: string): Promise<void> {
     await req('DELETE', `/api/v1/groups/${groupId}`);
   },
-  async listGroupMembers(groupId: string): Promise<{ user_id: string; email: string }[]> {
+  async listGroupMembers(groupId: string): Promise<{ user_id: string; username: string }[]> {
     return asArr(await req('GET', `/api/v1/groups/${groupId}/members`)).map((value) => {
       const o = asObj(value);
-      return { user_id: String(o.user_id ?? ''), email: String(o.email ?? '') };
+      return { user_id: String(o.user_id ?? ''), username: String(o.username ?? '') };
     });
   },
-  async addGroupMember(groupId: string, email: string): Promise<void> {
-    await req('POST', `/api/v1/groups/${groupId}/members`, { email });
+  async addGroupMember(groupId: string, username: string): Promise<void> {
+    await req('POST', `/api/v1/groups/${groupId}/members`, { username });
   },
   async removeGroupMember(groupId: string, userId: string): Promise<void> {
     await req('DELETE', `/api/v1/groups/${groupId}/members/${userId}`);

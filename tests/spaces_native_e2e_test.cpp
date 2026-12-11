@@ -121,10 +121,11 @@ body_response send_with_headers(const std::string& port, http::verb method, std:
     return res;
 }
 
-std::string login_token(const std::string& port, const std::string& email,
+std::string login_token(const std::string& port, const std::string& username,
                         const std::string& password) {
-    const auto res = send(port, http::verb::post, "/api/v1/auth/login", "",
-                          json::serialize(json::object{{"email", email}, {"password", password}}));
+    const auto res =
+        send(port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", username}, {"password", password}}));
     if (res.result_int() != 200) {
         return {};
     }
@@ -181,18 +182,17 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     native_stack s{pool, store.path};
 
     REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                 json::serialize(
-                     json::object{{"email", "ana@example.com"}, {"password", "native pass 1"}}))
+                 json::serialize(json::object{{"username", "ana"}, {"password", "native pass 1"}}))
                 .result_int() == 201);
-    std::string token = login_token(s.port, "ana@example.com", "native pass 1");
+    std::string token = login_token(s.port, "ana", "native pass 1");
     REQUIRE(!token.empty());
 
     SECTION("deleting a group drops its grants, not the spaces") {
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "gil@example.com"}, {"password", "native pass 3"}}))
-                    .result_int() == 201);
-        const std::string gil = login_token(s.port, "gil@example.com", "native pass 3");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "gil"}, {"password", "native pass 3"}}))
+                .result_int() == 201);
+        const std::string gil = login_token(s.port, "gil", "native pass 3");
         REQUIRE(!gil.empty());
         const std::string gid =
             std::string{json::parse(send(s.port, http::verb::post, "/api/v1/groups", token,
@@ -202,7 +202,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                             .at("id")
                             .as_string()};
         REQUIRE(send(s.port, http::verb::post, "/api/v1/groups/" + gid + "/members", token,
-                     json::serialize(json::object{{"email", "gil@example.com"}}))
+                     json::serialize(json::object{{"username", "gil"}}))
                     .result_int() == 201);
         const std::string sid = std::string{
             json::parse(send(s.port, http::verb::post, "/api/v1/spaces", token,
@@ -325,16 +325,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         const std::string tid = std::string{thread_obj.at("id").as_string()};
 
         // A second user with a viewer grant can read but not post.
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "ivy@example.com"}, {"password", "native pass 2"}}))
-                    .result_int() == 201);
-        const std::string ivy = login_token(s.port, "ivy@example.com", "native pass 2");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "ivy"}, {"password", "native pass 2"}}))
+                .result_int() == 201);
+        const std::string ivy = login_token(s.port, "ivy", "native pass 2");
         REQUIRE(!ivy.empty());
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", token,
                      json::serialize(json::object{{"space_id", sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "ivy@example.com"},
+                                                  {"principal", "ivy"},
                                                   {"role", "viewer"}}))
                     .result_int() == 201);
         CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy).result_int() ==
@@ -345,7 +345,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
 
         // Promoted to editor: replies attach to threads, not to replies.
         ether::test::run(pool.exec("UPDATE grants SET role = 'editor' WHERE principal_id = "
-                                   "(SELECT id FROM users WHERE email = 'ivy@example.com')"));
+                                   "(SELECT id FROM users WHERE username = 'ivy')"));
         REQUIRE(
             send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
                  json::serialize(json::object{
@@ -366,7 +366,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             CHECK(row.as_object().at("can_delete").as_bool());
             if (row.as_object().at("parent_id").is_string()) {
                 ++replies;
-                CHECK(row.as_object().at("author_email").as_string() == "ivy@example.com");
+                CHECK(row.as_object().at("author").as_string() == "ivy");
             }
         }
         CHECK(replies == 1);
@@ -376,8 +376,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(ivy_listed.result_int() == 200);
         for (const auto& row : json::parse(ivy_listed.body()).as_array()) {
             const auto& obj = row.as_object();
-            CHECK(obj.at("can_delete").as_bool() ==
-                  (obj.at("author_email").as_string() == "ivy@example.com"));
+            CHECK(obj.at("can_delete").as_bool() == (obj.at("author").as_string() == "ivy"));
         }
 
         // Authors may delete their own posts; non-authors may not. The space
@@ -438,16 +437,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(json::parse(listed.body()).as_array().size() == 1);
 
         // A second user with a viewer grant can see events but not create them.
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "pat@example.com"}, {"password", "native pass 3"}}))
-                    .result_int() == 201);
-        const std::string pat = login_token(s.port, "pat@example.com", "native pass 3");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "pat"}, {"password", "native pass 3"}}))
+                .result_int() == 201);
+        const std::string pat = login_token(s.port, "pat", "native pass 3");
         REQUIRE(!pat.empty());
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", token,
                      json::serialize(json::object{{"space_id", sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "pat@example.com"},
+                                                  {"principal", "pat"},
                                                   {"role", "viewer"}}))
                     .result_int() == 201);
         CHECK(send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/calendar/events", pat)
@@ -839,16 +838,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     }
 
     SECTION("messages, notifications and blocks") {
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "msg-a@example.com"}, {"password", "msg pass 1"}}))
-                    .result_int() == 201);
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "msg-b@example.com"}, {"password", "msg pass 2"}}))
-                    .result_int() == 201);
-        const std::string alice = login_token(s.port, "msg-a@example.com", "msg pass 1");
-        const std::string bob = login_token(s.port, "msg-b@example.com", "msg pass 2");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "msg-a"}, {"password", "msg pass 1"}}))
+                .result_int() == 201);
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "msg-b"}, {"password", "msg pass 2"}}))
+                .result_int() == 201);
+        const std::string alice = login_token(s.port, "msg-a", "msg pass 1");
+        const std::string bob = login_token(s.port, "msg-b", "msg pass 2");
         REQUIRE(!alice.empty());
         REQUIRE(!bob.empty());
         const std::string alice_id =
@@ -929,7 +928,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
 
         // Blocking cuts everything off: DM replies, new DMs, reshares.
         REQUIRE(send(s.port, http::verb::post, "/api/v1/blocks", bob,
-                     json::serialize(json::object{{"email", "msg-a@example.com"}}))
+                     json::serialize(json::object{{"username", "msg-a"}}))
                     .result_int() == 201);
         CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
                    json::serialize(json::object{{"body", "eW91IHRoZXJlPw=="}, {"iv", "aXZ2"}}))
@@ -948,7 +947,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(send(s.port, http::verb::post, "/api/v1/grants", alice,
                    json::serialize(json::object{{"space_id", sid},
                                                 {"principal_type", "user"},
-                                                {"principal", "msg-b@example.com"},
+                                                {"principal", "msg-b"},
                                                 {"role", "viewer"}}))
                   .result_int() == 403);
         // Unblock restores sharing…
@@ -957,7 +956,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(send(s.port, http::verb::post, "/api/v1/grants", alice,
                    json::serialize(json::object{{"space_id", sid},
                                                 {"principal_type", "user"},
-                                                {"principal", "msg-b@example.com"},
+                                                {"principal", "msg-b"},
                                                 {"role", "viewer"}}))
                   .result_int() == 201);
         // …and the share notification arrived with it.
@@ -1000,7 +999,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
                      json::serialize(json::object{{"space_id", probe_sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "msg-b@example.com"},
+                                                  {"principal", "msg-b"},
                                                   {"role", "viewer"}}))
                     .result_int() == 201);
         const auto remaining =
@@ -1021,16 +1020,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     }
 
     SECTION("deleting a shared space clears it from shares") {
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "del-a@example.com"}, {"password", "del pass 1"}}))
-                    .result_int() == 201);
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(
-                         json::object{{"email", "del-b@example.com"}, {"password", "del pass 2"}}))
-                    .result_int() == 201);
-        const std::string alice = login_token(s.port, "del-a@example.com", "del pass 1");
-        const std::string bob = login_token(s.port, "del-b@example.com", "del pass 2");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "del-a"}, {"password", "del pass 1"}}))
+                .result_int() == 201);
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "del-b"}, {"password", "del pass 2"}}))
+                .result_int() == 201);
+        const std::string alice = login_token(s.port, "del-a", "del pass 1");
+        const std::string bob = login_token(s.port, "del-b", "del pass 2");
         const std::string sid = std::string{
             json::parse(send(s.port, http::verb::post, "/api/v1/spaces", alice,
                              json::serialize(json::object{{"name", "Doomed"}, {"kind", "files"}}))
@@ -1041,7 +1040,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
                      json::serialize(json::object{{"space_id", sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "del-b@example.com"},
+                                                  {"principal", "del-b"},
                                                   {"role", "viewer"}}))
                     .result_int() == 201);
         const auto shared = [&] {
@@ -1069,17 +1068,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     }
 
     SECTION("office: wopi host serves the editor protocol") {
-        for (const auto& [email, password] :
-             std::array{std::pair{"wopi-a@example.com", "wopi pass 1"},
-                        std::pair{"wopi-b@example.com", "wopi pass 2"},
-                        std::pair{"wopi-c@example.com", "wopi pass 3"}}) {
+        for (const auto& [user, password] :
+             std::array{std::pair{"wopi-a", "wopi pass 1"}, std::pair{"wopi-b", "wopi pass 2"},
+                        std::pair{"wopi-c", "wopi pass 3"}}) {
             REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                         json::serialize(json::object{{"email", email}, {"password", password}}))
+                         json::serialize(json::object{{"username", user}, {"password", password}}))
                         .result_int() == 201);
         }
-        const std::string alice = login_token(s.port, "wopi-a@example.com", "wopi pass 1");
-        const std::string bob = login_token(s.port, "wopi-b@example.com", "wopi pass 2");
-        const std::string carol = login_token(s.port, "wopi-c@example.com", "wopi pass 3");
+        const std::string alice = login_token(s.port, "wopi-a", "wopi pass 1");
+        const std::string bob = login_token(s.port, "wopi-b", "wopi pass 2");
+        const std::string carol = login_token(s.port, "wopi-c", "wopi pass 3");
         REQUIRE(!alice.empty());
         REQUIRE(!bob.empty());
         REQUIRE(!carol.empty());
@@ -1094,13 +1092,13 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
                      json::serialize(json::object{{"space_id", sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "wopi-b@example.com"},
+                                                  {"principal", "wopi-b"},
                                                   {"role", "viewer"}}))
                     .result_int() == 201);
         REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", alice,
                      json::serialize(json::object{{"space_id", sid},
                                                   {"principal_type", "user"},
-                                                  {"principal", "wopi-c@example.com"},
+                                                  {"principal", "wopi-c"},
                                                   {"role", "editor"}}))
                     .result_int() == 201);
 
@@ -1217,17 +1215,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     }
 
     SECTION("chat e2ee: identities, key bags and legacy import") {
-        for (const auto& [email, password] :
-             std::array{std::pair{"e2ee-a@example.com", "e2ee pass 1"},
-                        std::pair{"e2ee-b@example.com", "e2ee pass 2"},
-                        std::pair{"e2ee-c@example.com", "e2ee pass 3"}}) {
+        for (const auto& [user, password] :
+             std::array{std::pair{"e2ee-a", "e2ee pass 1"}, std::pair{"e2ee-b", "e2ee pass 2"},
+                        std::pair{"e2ee-c", "e2ee pass 3"}}) {
             REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                         json::serialize(json::object{{"email", email}, {"password", password}}))
+                         json::serialize(json::object{{"username", user}, {"password", password}}))
                         .result_int() == 201);
         }
-        const std::string alice = login_token(s.port, "e2ee-a@example.com", "e2ee pass 1");
-        const std::string bob = login_token(s.port, "e2ee-b@example.com", "e2ee pass 2");
-        const std::string carol = login_token(s.port, "e2ee-c@example.com", "e2ee pass 3");
+        const std::string alice = login_token(s.port, "e2ee-a", "e2ee pass 1");
+        const std::string bob = login_token(s.port, "e2ee-b", "e2ee pass 2");
+        const std::string carol = login_token(s.port, "e2ee-c", "e2ee pass 3");
         REQUIRE(!alice.empty());
         REQUIRE(!bob.empty());
         REQUIRE(!carol.empty());
@@ -1349,7 +1346,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                 .as_string()};
         ether::test::run(pool.exec(
             "INSERT INTO messages (conversation_id, sender_id, body) VALUES ('" + old_cid +
-            "'::uuid, (SELECT id FROM users WHERE email = 'e2ee-b@example.com'), "
+            "'::uuid, (SELECT id FROM users WHERE username = 'e2ee-b'), "
             "'old plaintext')"));
         const auto legacy = json::parse(send(s.port, http::verb::get,
                                              "/api/v1/conversations/" + old_cid + "/legacy", bob)
@@ -1401,11 +1398,11 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
     }
 
     SECTION("password vault: zero-knowledge storage and master rules") {
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                     json::serialize(json::object{{"email", "vault@example.com"},
-                                                  {"password", "vault pass 1"}}))
-                    .result_int() == 201);
-        const std::string vid = login_token(s.port, "vault@example.com", "vault pass 1");
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "vault"}, {"password", "vault pass 1"}}))
+                .result_int() == 201);
+        const std::string vid = login_token(s.port, "vault", "vault pass 1");
         REQUIRE(!vid.empty());
 
         CHECK(send(s.port, http::verb::get, "/api/v1/vault", vid).result_int() == 404);
@@ -1625,11 +1622,11 @@ TEST_CASE("user backup archives and restores an account") {
     temp_dir store{"ether-native-backup-"};
     native_stack s{pool, store.path};
 
-    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                 json::serialize(
-                     json::object{{"email", "backup@example.com"}, {"password", "backup pass 1"}}))
-                .result_int() == 201);
-    const std::string token = login_token(s.port, "backup@example.com", "backup pass 1");
+    REQUIRE(
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "backup"}, {"password", "backup pass 1"}}))
+            .result_int() == 201);
+    const std::string token = login_token(s.port, "backup", "backup pass 1");
     REQUIRE(!token.empty());
 
     // A files space with nested content plus a vault (sealed export).

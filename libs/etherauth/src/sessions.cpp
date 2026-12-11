@@ -28,13 +28,14 @@ std::array<std::uint8_t, 32> random_bytes() {
     return buffer;
 }
 
-// Columns 0..3 are always: id, email, role, must_change_password ("0"/"1");
-// callers may append more columns after that.
+// Columns 0..4 are always: id, username, email, role, must_change_password
+// ("0"/"1"); callers may append more columns after that.
 user parse_user(const db::row& row) {
     return user{.id = *row.cells.at(0),
-                .email = *row.cells.at(1),
-                .role = *row.cells.at(2),
-                .must_change_password = row.cells.at(3).value_or("0") == "1"};
+                .username = *row.cells.at(1),
+                .email = row.cells.at(2).value_or(""),
+                .role = *row.cells.at(3),
+                .must_change_password = row.cells.at(4).value_or("0") == "1"};
 }
 
 } // namespace
@@ -52,34 +53,38 @@ std::string sha256_hex(std::string_view data) {
     return to_hex(md, len);
 }
 
-net::awaitable<user> create_user(db::pool& pool, std::string_view email, std::string_view pass_hash,
-                                 bool approved, bool must_change_password) {
+net::awaitable<user> create_user(db::pool& pool, std::string_view username, std::string_view email,
+                                 std::string_view pass_hash, bool approved,
+                                 bool must_change_password, std::string_view domain) {
     const auto res = co_await pool.query(
-        "INSERT INTO users (email, pass_hash, approved, must_change_password) "
-        "VALUES ($1, $2, $3, $4) "
-        "RETURNING id::text, email::text, role::text, must_change_password::int::text",
-        {std::string{email}, std::string{pass_hash}, approved ? "true" : "false",
-         must_change_password ? "true" : "false"});
+        "INSERT INTO users (username, email, pass_hash, approved, must_change_password, domain) "
+        "VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6) "
+        "RETURNING id::text, username::text, email::text, role::text, "
+        "must_change_password::int::text",
+        {std::string{username}, std::string{email}, std::string{pass_hash},
+         approved ? "true" : "false", must_change_password ? "true" : "false",
+         std::string{domain}});
     if (res.rows.size() != 1) {
         throw std::runtime_error{"create_user: unexpected result set"};
     }
     co_return parse_user(res.rows[0]);
 }
 
-net::awaitable<std::optional<user_record>> find_user_by_email(db::pool& pool,
-                                                              std::string_view email) {
-    const auto res = co_await pool.query(
-        "SELECT id::text, email::text, role::text, must_change_password::int::text, "
-        "pass_hash, approved::int::text "
-        "FROM users WHERE email = $1 AND NOT disabled AND deleted_at IS NULL",
-        {std::string{email}});
+net::awaitable<std::optional<user_record>> find_user_by_username(db::pool& pool,
+                                                                 std::string_view username) {
+    const auto res =
+        co_await pool.query("SELECT id::text, username::text, email::text, role::text, "
+                            "must_change_password::int::text, pass_hash, approved::int::text "
+                            "FROM users WHERE username = $1 AND domain = '' "
+                            "AND NOT disabled AND deleted_at IS NULL",
+                            {std::string{username}});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
     auto found = parse_user(res.rows[0]);
-    const bool approved = res.rows[0].cells.size() < 6 || res.rows[0].cells[5].value_or("1") == "1";
+    const bool approved = res.rows[0].cells.size() < 7 || res.rows[0].cells[6].value_or("1") == "1";
     co_return user_record{
-        .u = std::move(found), .pass_hash = *res.rows[0].cells.at(4), .approved = approved};
+        .u = std::move(found), .pass_hash = *res.rows[0].cells.at(5), .approved = approved};
 }
 
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,
@@ -92,12 +97,13 @@ net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_
 }
 
 net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_view token) {
-    const auto res = co_await pool.query(
-        "SELECT u.id::text, u.email::text, u.role::text, u.must_change_password::int::text "
-        "FROM sessions s JOIN users u ON u.id = s.user_id "
-        "WHERE s.token_hash = $1 AND s.expires_at > now() "
-        "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
-        {sha256_hex(token)});
+    const auto res =
+        co_await pool.query("SELECT u.id::text, u.username::text, u.email::text, u.role::text, "
+                            "u.must_change_password::int::text "
+                            "FROM sessions s JOIN users u ON u.id = s.user_id "
+                            "WHERE s.token_hash = $1 AND s.expires_at > now() "
+                            "AND NOT u.disabled AND u.approved AND u.deleted_at IS NULL",
+                            {sha256_hex(token)});
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
@@ -129,7 +135,7 @@ net::awaitable<std::optional<user>> ensure_default_admin(db::pool& pool,
     if (!existing.rows.empty()) {
         co_return std::nullopt;
     }
-    auto admin = co_await create_user(pool, "admin@ether.local", pass_hash, true, true);
+    auto admin = co_await create_user(pool, "admin", "admin@ether.local", pass_hash, true, true);
     co_await pool.query("UPDATE users SET role = 'admin' WHERE id = $1::uuid", {admin.id});
     admin.role = "admin";
     co_return admin;

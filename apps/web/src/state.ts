@@ -15,6 +15,7 @@ export function emit(event: string, data?: unknown): void {
 
 export interface UserInfo {
   id: string;
+  username: string;
   email: string;
   role: string;
   must_change_password?: boolean;

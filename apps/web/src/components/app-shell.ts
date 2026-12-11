@@ -71,7 +71,7 @@ export function appShell(
         ev.stopPropagation();
         const ok = await confirmDialog(
           'Remove shared item',
-          `You will lose access to “${label}” unless ${entry.owner_email} shares it again.`,
+          `You will lose access to “${label}” unless ${entry.owner_username} shares it again.`,
           'Remove',
         );
         if (!ok) return;
@@ -94,7 +94,7 @@ export function appShell(
         class: `space-item shared-item${entry.space_id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
         role: 'button',
         tabindex: '0',
-        title: `shared by ${entry.owner_email}`,
+        title: `shared by ${entry.owner_username}`,
         onClick: () =>
           go(entry.node_id ? `#/s/${entry.space_id}/n/${entry.node_id}` : `#/s/${entry.space_id}`),
       },
@@ -186,8 +186,8 @@ export function appShell(
           h(
             'div',
             { class: 'user-chip' },
-            h('span', { class: 'avatar' }, user ? user.email.slice(0, 2) : '?'),
-            h('span', null, user?.email ?? ''),
+            h('span', { class: 'avatar' }, user ? (user.username || user.email).slice(0, 2) : '?'),
+            h('span', null, user?.username || user?.email || ''),
           ),
           h('div', { class: 'user-actions' },
             notificationBell(),

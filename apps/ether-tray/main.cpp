@@ -84,7 +84,7 @@ struct Connection {
     QString port{"8080"};
     bool tls{true}; // https/wss; self-signed LAN certs are accepted
     QString token;
-    QString email;
+    QString username;
 };
 
 // "host:port" or a full URL -> url with a scheme (bare hosts default to https,
@@ -122,11 +122,11 @@ bool sign_in(QWidget* parent, Connection& conn) {
     auto* server = new QComboBox{&dialog};
     server->setEditable(true);
     server->addItems(servers);
-    auto* email = new QLineEdit{conn.email, &dialog};
+    auto* username = new QLineEdit{conn.username, &dialog};
     auto* password = new QLineEdit{&dialog};
     password->setEchoMode(QLineEdit::Password);
     form->addRow(QApplication::tr("Server"), server);
-    form->addRow(QApplication::tr("Email"), email);
+    form->addRow(QApplication::tr("Username"), username);
     form->addRow(QApplication::tr("Password"), password);
     auto* status = new QLabel{&dialog};
     form->addRow(status);
@@ -148,10 +148,10 @@ bool sign_in(QWidget* parent, Connection& conn) {
         auto api = std::make_unique<ether::client::api_client>(
             conn.host.toStdString(), conn.port.toStdString(), conn.tls, false);
         try {
-            api->register_account(email->text().toStdString(), password->text().toStdString());
-            api->login(email->text().toStdString(), password->text().toStdString());
+            api->register_account(username->text().toStdString(), password->text().toStdString());
+            api->login(username->text().toStdString(), password->text().toStdString());
             conn.token = QString::fromStdString(api->token());
-            conn.email = QString::fromStdString(api->email());
+            conn.username = QString::fromStdString(api->username());
             // Remember the server in the recents list (most recent first).
             const QString chosen = url.toString(QUrl::RemovePath | QUrl::RemoveQuery);
             servers.removeAll(chosen);
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
     conn.port = settings.value("port", "8080").toString();
     conn.tls = settings.value("tls", true).toBool();
     conn.token = settings.value("token").toString();
-    conn.email = settings.value("email").toString();
+    conn.username = settings.value("username").toString();
     if (!sign_in(nullptr, conn)) {
         return 0;
     }
@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
     settings.setValue("port", conn.port);
     settings.setValue("tls", conn.tls);
     settings.setValue("token", conn.token);
-    settings.setValue("email", conn.email);
+    settings.setValue("username", conn.username);
 
     // worker thread
     auto* thread = new QThread{&app};
@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
 
     const QUrl base = normalize_server(
         QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));
-    MainWindow window{base, conn.email, conn.token, worker};
+    MainWindow window{base, conn.username, conn.token, worker};
 
     QSystemTrayIcon tray{tray_icon()};
     QMenu menu;
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
     });
 
     tray.setContextMenu(&menu);
-    tray.setToolTip(QApplication::tr("Ether — %1").arg(conn.email));
+    tray.setToolTip(QApplication::tr("Ether — %1").arg(conn.username));
     tray.show();
 
     load_bindings();

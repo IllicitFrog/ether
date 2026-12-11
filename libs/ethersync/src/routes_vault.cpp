@@ -269,7 +269,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                    json::array out;
                    for (const auto& block : co_await list_blocks(pool, actor)) {
                        out.push_back(json::object{{"user_id", block.user_id},
-                                                  {"email", block.email},
+                                                  {"username", block.username},
                                                   {"created_at", block.created_at}});
                    }
                    co_return http::make_json(http::status::ok, out);
@@ -280,10 +280,10 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    const auto entry =
-                       co_await block_user(pool, actor, http::require_string(body, "email"));
+                       co_await block_user(pool, actor, http::require_string(body, "username"));
                    co_return http::make_json(http::status::created,
                                              json::object{{"user_id", entry.user_id},
-                                                          {"email", entry.email},
+                                                          {"username", entry.username},
                                                           {"created_at", entry.created_at}});
                });
 

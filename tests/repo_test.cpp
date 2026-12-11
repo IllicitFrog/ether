@@ -36,8 +36,8 @@ struct env {
         ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
                                    "chunk_refs CASCADE"));
         ether::test::run(storage.open());
-        actor = ether::test::run(
-            auth::create_user(pool, "actor" + std::to_string(seed) + "@example.com", "hash"));
+        actor =
+            ether::test::run(auth::create_user(pool, "actor" + std::to_string(seed), "", "hash"));
         space = ether::test::run(sync::create_space(pool, actor, "space-" + std::to_string(seed)));
     }
 
@@ -107,8 +107,7 @@ TEST_CASE("mkdir rejects duplicate names and cross-space access") {
         ether::test::run(sync::mkdir(e.pool, e.actor, e.space.id, std::nullopt, "twin")),
         http::http_error);
 
-    const auto outsider =
-        ether::test::run(auth::create_user(e.pool, "outsider@example.com", "hash"));
+    const auto outsider = ether::test::run(auth::create_user(e.pool, "outsider", "", "hash"));
     const auto other_space = ether::test::run(sync::create_space(e.pool, outsider, "other"));
     CHECK_THROWS_AS(
         ether::test::run(sync::list_children(e.pool, outsider, e.space.id, std::nullopt, false)),
@@ -256,11 +255,10 @@ TEST_CASE("purging a user with versions in other spaces survives") {
     // down with it). SET NULL (migration 029) plus the reconciling gc()
     // must clean it all up.
     env e{9};
-    const auto grantee =
-        ether::test::run(auth::create_user(e.pool, "grantee-purge@example.com", "hash"));
-    // create_grant resolves the grantee by email.
+    const auto grantee = ether::test::run(auth::create_user(e.pool, "grantee-purge", "", "hash"));
+    // create_grant resolves the grantee by username.
     ether::test::run(sync::create_grant(e.pool, e.actor, std::nullopt, e.space.id, "user",
-                                        "grantee-purge@example.com", "editor"));
+                                        "grantee-purge", "editor"));
     auto request = upload_and_manifest(e, make_random(64 * 1024, 90), 90);
     ether::test::run(sync::commit(e.pool, grantee, e.space.id, request));
 

@@ -435,7 +435,7 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
             stat('Prep', mins(r.prep_minutes)),
             stat('Cook', mins(r.cook_minutes)),
             stat('Servings', r.servings || null),
-            stat('By', r.author_email)),
+            stat('By', r.author)),
           bookNames.length > 0
             ? h('div', { class: 'recipe-tags' },
               ...bookNames.map((name) => h('span', { class: 'p-badge book' }, name)))

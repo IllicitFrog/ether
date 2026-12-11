@@ -422,7 +422,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                                     // WOPI spec: dot-prefixed; OnlyOffice strips the dot itself.
                                     {"FileExtension", "." + file_extension(node.name)},
                                     {"UserId", grant.user.id},
-                                    {"UserFriendlyName", grant.user.email},
+                                    {"UserFriendlyName", grant.user.username},
                                     {"UserCanWrite", can_write},
                                     {"ReadOnly", !can_write},
                                     {"SupportsUpdate", true},
@@ -606,7 +606,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 {"editorConfig",
                  json::object{{"mode", can_write ? "edit" : "view"},
                               {"lang", "en"},
-                              {"user", json::object{{"id", actor.id}, {"name", actor.email}}},
+                              {"user", json::object{{"id", actor.id}, {"name", actor.username}}},
                               {"customization", json::object{{"forcesave", true}}}}}};
             json::object out{{"urlsrc", urlsrc}, {"wopi_url", office_wopi_url}};
             if (!jwt_secret.empty()) {

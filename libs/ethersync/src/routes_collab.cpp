@@ -123,7 +123,7 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    for (const auto& member :
                         co_await list_group_members(pool, actor, p.at("gid"))) {
                        members.push_back(json::object{{"user_id", member.user_id},
-                                                      {"email", member.email},
+                                                      {"username", member.username},
                                                       {"added_at", member.added_at}});
                    }
                    co_return http::make_json(http::status::ok, members);
@@ -134,10 +134,10 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    const auto member = co_await add_group_member(
-                       pool, actor, p.at("gid"), http::require_string(body, "email"));
+                       pool, actor, p.at("gid"), http::require_string(body, "username"));
                    co_return http::make_json(
                        http::status::created,
-                       json::object{{"user_id", member.user_id}, {"email", member.email}});
+                       json::object{{"user_id", member.user_id}, {"username", member.username}});
                });
 
     routes.add(http::verb::delete_, "/api/v1/groups/{gid}/members/{uid}",

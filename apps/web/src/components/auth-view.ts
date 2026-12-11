@@ -7,12 +7,20 @@ import { toast } from './toast';
 export function authView(root: HTMLElement): void {
   let mode: 'login' | 'register' = 'login';
   const errorBox = h('div', { class: 'form-error' });
-  const email = h('input', { type: 'email', autocomplete: 'username', placeholder: 'you@example.com' });
-  const password = h('input', {
-    type: 'password',
-    autocomplete: 'current-password',
-    placeholder: '••••••••',
+  const username = h('input', {
+    type: 'text', autocomplete: 'username', placeholder: 'cory',
   });
+  const email = h('input', {
+    type: 'email', autocomplete: 'email', placeholder: 'you@example.com (optional)',
+  });
+  const password = h('input', {
+    type: 'password', autocomplete: 'current-password', placeholder: '••••••••',
+  });
+  const confirm = h('input', {
+    type: 'password', autocomplete: 'new-password', placeholder: '••••••••',
+  });
+  const emailField = h('div', { class: 'field hidden' }, h('label', null, 'Email'), email);
+  const confirmField = h('div', { class: 'field hidden' }, h('label', null, 'Repeat password'), confirm);
   const submit = h('button', { class: 'btn', type: 'submit' }, 'Sign in');
 
   const tabLogin = h('button', {
@@ -31,6 +39,8 @@ export function authView(root: HTMLElement): void {
     tabLogin.classList.toggle('active', mode === 'login');
     tabRegister.classList.toggle('active', mode === 'register');
     clear(errorBox);
+    emailField.classList.toggle('hidden', mode === 'login');
+    confirmField.classList.toggle('hidden', mode === 'login');
     submit.textContent = mode === 'login' ? 'Sign in' : 'Create account';
   }
 
@@ -44,13 +54,18 @@ export function authView(root: HTMLElement): void {
         try {
           if (mode === 'login') {
             const { token, user } = await api.login(
-              (email as HTMLInputElement).value.trim(),
+              (username as HTMLInputElement).value.trim(),
               (password as HTMLInputElement).value,
             );
             setAuth(token, user);
             state.user = await api.me();
           } else {
+            if (password.value !== confirm.value) {
+              errorBox.textContent = 'Passwords do not match';
+              return;
+            }
             const created = await api.register(
+              (username as HTMLInputElement).value.trim(),
               (email as HTMLInputElement).value.trim(),
               (password as HTMLInputElement).value,
             );
@@ -60,7 +75,7 @@ export function authView(root: HTMLElement): void {
               return;
             }
             const { token, user } = await api.login(
-              (email as HTMLInputElement).value.trim(),
+              (username as HTMLInputElement).value.trim(),
               (password as HTMLInputElement).value,
             );
             setAuth(token, user);
@@ -76,8 +91,10 @@ export function authView(root: HTMLElement): void {
         }
       },
     },
-    h('div', { class: 'field' }, h('label', null, 'Email'), email),
+    h('div', { class: 'field' }, h('label', null, 'Username'), username),
+    emailField,
     h('div', { class: 'field' }, h('label', null, 'Password'), password),
+    confirmField,
     errorBox,
     submit,
   );
@@ -97,5 +114,5 @@ export function authView(root: HTMLElement): void {
       ),
     ),
   );
-  (email as HTMLInputElement).focus();
+  (username as HTMLInputElement).focus();
 }

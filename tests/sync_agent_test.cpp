@@ -123,8 +123,8 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
     agent_stack stack{pool, store.path};
 
     auto api = make_client(stack);
-    api.register_account("agent@example.com", "correct horse battery");
-    api.login("agent@example.com", "correct horse battery");
+    api.register_account("agent", "correct horse battery");
+    api.login("agent", "correct horse battery");
     const auto spaces = api.list_spaces();
     REQUIRE(spaces.empty());
     // create a space through the plain client path used by the tray app
@@ -156,7 +156,7 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         write_file(dir_a.path / "sub" / "nested.bin", small);
 
         ether::client::api_client api_a = make_client(stack);
-        api_a.login("agent@example.com", "correct horse battery");
+        api_a.login("agent", "correct horse battery");
         ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
         const auto pushed = engine_a.sync_once();
         CHECK(pushed.pushed_files == 4);
@@ -164,7 +164,7 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
 
         // agent B converges from scratch
         ether::client::api_client api_b = make_client(stack);
-        api_b.login("agent@example.com", "correct horse battery");
+        api_b.login("agent", "correct horse battery");
         ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
         const auto pulled = engine_b.sync_once();
         CHECK(pulled.pulled_files == 4);

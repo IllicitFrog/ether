@@ -30,6 +30,7 @@ constexpr auto kSessionTtl = std::chrono::hours{7 * 24};
 
 json::value user_json(const auth::user& user) {
     return json::object{{"id", user.id},
+                        {"username", user.username},
                         {"email", user.email},
                         {"role", user.role},
                         {"must_change_password", user.must_change_password}};
@@ -47,14 +48,25 @@ std::optional<std::string> bearer_token(const request& req) {
     return std::string{value.substr(7)};
 }
 
-void validate_credentials(const std::string& email, const std::string& password) {
-    const auto at = email.find('@');
-    const bool email_ok = at != std::string::npos && email.find('.', at) != std::string::npos &&
-                          email.size() >= 3 && email.size() <= 254 &&
-                          email.find(' ') == std::string::npos;
-    if (!email_ok) {
-        throw http::http_error(http::status::bad_request, "Invalid email",
-                               "must be a plausible address (local@domain.tld)");
+void validate_signup(const std::string& username, const std::optional<std::string>& email,
+                     const std::string& password) {
+    const bool name_ok = username.size() >= 3 && username.size() <= 32 &&
+                         username.find_first_not_of(
+                             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                             std::string::npos;
+    if (!name_ok) {
+        throw http::http_error(http::status::bad_request, "Invalid username",
+                               "3..32 characters; letters, digits, dots, underscores, dashes");
+    }
+    if (email.has_value()) {
+        const auto at = email->find('@');
+        const bool email_ok = at != std::string::npos &&
+                              email->find('.', at) != std::string::npos && email->size() >= 3 &&
+                              email->size() <= 254 && email->find(' ') == std::string::npos;
+        if (!email_ok) {
+            throw http::http_error(http::status::bad_request, "Invalid email",
+                                   "must be a plausible address (local@domain.tld)");
+        }
     }
     if (password.size() < 8 || password.size() > 1024) {
         throw http::http_error(http::status::bad_request, "Invalid password",
@@ -105,80 +117,90 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                                      "set a new password before continuing");
     });
 
-    routes.add(http::verb::post, "/api/v1/auth/register",
-               [&pool, pw_params, throttled](
-                   const request& req,
-                   const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
-                   const auto body = http::require_object(req);
-                   std::string email = http::require_string(body, "email");
-                   std::string password = http::require_string(body, "password");
-                   validate_credentials(email, password);
-                   if (throttled("register", email)) {
-                       co_return http::make_problem(http::status::too_many_requests,
-                                                    "Too many attempts",
-                                                    "registration throttled; retry in a minute");
-                   }
-                   const std::string hash = auth::hash_password(password, pw_params);
-                   // In 'approval' mode new accounts wait for an admin before they can sign in.
-                   bool approved = true;
-                   auto mode_rows = co_await pool.query(
-                       "SELECT value #>> '{}' FROM settings WHERE key = 'registration_mode'");
-                   if (!mode_rows.rows.empty() && mode_rows.rows[0].cells[0].has_value() &&
-                       *mode_rows.rows[0].cells[0] == "approval") {
-                       approved = false;
-                   }
-                   auth::user user;
-                   try {
-                       user = co_await auth::create_user(pool, email, hash, approved);
-                   } catch (const db::error& err) {
-                       if (err.sqlstate() == "23505") {
-                           co_return http::make_problem(http::status::conflict,
-                                                        "Email already registered");
-                       }
-                       throw;
-                   }
-                   auto out = user_json(user);
-                   out.as_object()["approved"] = approved;
-                   co_return http::make_json(http::status::created, out);
-               });
+    routes.add(
+        http::verb::post, "/api/v1/auth/register",
+        [&pool, pw_params, throttled](const request& req, const std::map<std::string, std::string>&)
+            -> http::net::awaitable<response> {
+            const auto body = http::require_object(req);
+            std::string username = http::require_string(body, "username");
+            std::optional<std::string> email;
+            if (const auto* value = body.if_contains("email");
+                value != nullptr && value->is_string() && !value->get_string().empty()) {
+                email = std::string{value->get_string()};
+            }
+            std::string password = http::require_string(body, "password");
+            validate_signup(username, email, password);
+            if (throttled("register", username)) {
+                co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
+                                             "registration throttled; retry in a minute");
+            }
+            const std::string hash = auth::hash_password(password, pw_params);
+            // In 'approval' mode new accounts wait for an admin before they can sign in.
+            bool approved = true;
+            auto mode_rows = co_await pool.query(
+                "SELECT value #>> '{}' FROM settings WHERE key = 'registration_mode'");
+            if (!mode_rows.rows.empty() && mode_rows.rows[0].cells[0].has_value() &&
+                *mode_rows.rows[0].cells[0] == "approval") {
+                approved = false;
+            }
+            auth::user user;
+            try {
+                user =
+                    co_await auth::create_user(pool, username, email.value_or(""), hash, approved);
+            } catch (const db::error& err) {
+                if (err.sqlstate() == "23505") {
+                    co_return http::make_problem(
+                        http::status::conflict,
+                        email.has_value() && err.what() != nullptr &&
+                                std::string_view{err.what()}.find("users_local_email_idx") !=
+                                    std::string_view::npos
+                            ? "Email already registered"
+                            : "Username already taken");
+                }
+                throw;
+            }
+            auto out = user_json(user);
+            out.as_object()["approved"] = approved;
+            co_return http::make_json(http::status::created, out);
+        });
 
     routes.add(
         http::verb::post, "/api/v1/auth/login",
         [&pool, throttled](const request& req, const std::map<std::string, std::string>&)
             -> http::net::awaitable<response> {
             const auto body = http::require_object(req);
-            std::string email = http::require_string(body, "email");
+            std::string username = http::require_string(body, "username");
             std::string password = http::require_string(body, "password");
-            validate_credentials(email, password);
-            if (throttled("login", email)) {
+            if (throttled("login", username)) {
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "login throttled; retry in a minute");
             }
             // Lockout: 3 consecutive failures lock the email for 3 minutes.
             // The counter resets when the lock is set, so after it expires a
             // fresh run of 3 failures is needed to relock.
-            auto lock = co_await pool.query(
-                "SELECT (locked_until > now())::int::text FROM login_throttles WHERE email = $1",
-                {email});
+            auto lock =
+                co_await pool.query("SELECT (locked_until > now())::int::text FROM login_throttles "
+                                    "WHERE subject = $1",
+                                    {username});
             if (!lock.rows.empty() && lock.rows[0].cells[0].has_value() &&
                 *lock.rows[0].cells[0] == "1") {
                 co_return http::make_problem(http::status::too_many_requests, "Account locked",
                                              "too many failed logins; retry in a few minutes");
             }
-            const auto record = co_await auth::find_user_by_email(pool, email);
+            const auto record = co_await auth::find_user_by_username(pool, username);
             const std::string& hash = record.has_value() ? record->pass_hash : dummy_hash();
             const bool verified = auth::verify_password(password, hash);
             if (!record.has_value() || !verified) {
                 co_await pool.query(
-                    "INSERT INTO login_throttles (email, failed) VALUES ($1, 1) "
-                    "ON CONFLICT (email) DO UPDATE SET "
+                    "INSERT INTO login_throttles (subject, failed) VALUES ($1, 1) "
+                    "ON CONFLICT (subject) DO UPDATE SET "
                     "failed = CASE WHEN login_throttles.failed + 1 >= 3 THEN 0 "
                     "             ELSE login_throttles.failed + 1 END, "
                     "locked_until = CASE WHEN login_throttles.failed + 1 >= 3 "
                     "                        THEN now() + interval '3 minutes' "
                     "                        ELSE login_throttles.locked_until END, "
                     "updated_at = now()",
-                    {email});
+                    {username});
                 co_return http::make_problem(http::status::unauthorized, "Invalid credentials");
             }
             if (!record->approved) {
@@ -186,7 +208,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                     http::status::forbidden, "Account pending approval",
                     "Your account is waiting for an administrator to approve it.");
             }
-            co_await pool.query("DELETE FROM login_throttles WHERE email = $1", {email});
+            co_await pool.query("DELETE FROM login_throttles WHERE subject = $1", {username});
             const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
             co_return http::make_json(
                 http::status::ok, json::object{{"token", token}, {"user", user_json(record->u)}});
@@ -238,7 +260,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                        co_return http::make_problem(http::status::bad_request, "Invalid password",
                                                     "password must be 8..1024 characters");
                    }
-                   const auto record = co_await auth::find_user_by_email(pool, actor->email);
+                   const auto record = co_await auth::find_user_by_username(pool, actor->username);
                    if (!record.has_value() || !auth::verify_password(current, record->pass_hash)) {
                        co_return http::make_problem(http::status::unauthorized,
                                                     "Current password is wrong");

@@ -232,47 +232,92 @@ TEST_CASE("auth end-to-end over TLS") {
                                    make_request(http::verb::post, "/api/v1/auth/register",
                                                 json::serialize(json::object{{"email", "x@y.z"}}))),
                        400);
+        expect_problem(
+            tls_request(api_host, stack.api_port(),
+                        make_request(http::verb::post, "/api/v1/auth/register",
+                                     json::serialize(json::object{{"username", "ab"},
+                                                                  {"password", "long enough"}}))),
+            400);
     }
 
     SECTION("register, login, me, logout over TLS") {
-        const json::object credentials{{"email", "alice@example.com"},
+        const json::object credentials{{"username", "alice"},
+                                       {"email", "alice@example.com"},
                                        {"password", "correct horse battery"}};
         const auto registered = tls_request(
             api_host, stack.api_port(),
             make_request(http::verb::post, "/api/v1/auth/register", json::serialize(credentials)));
         REQUIRE(registered.result_int() == 201);
+        CHECK(body_json(registered).at("username").as_string() == "alice");
         CHECK(body_json(registered).at("email").as_string() == "alice@example.com");
 
-        expect_problem(tls_request(api_host, stack.api_port(),
-                                   make_request(http::verb::post, "/api/v1/auth/register",
-                                                json::serialize(credentials))),
-                       409);
+        // The username is the identity: a second account cannot take it even
+        // with a fresh email.
+        const auto dup_username = tls_request(
+            api_host, stack.api_port(),
+            make_request(http::verb::post, "/api/v1/auth/register",
+                         json::serialize(json::object{{"username", "alice"},
+                                                      {"email", "other@example.com"},
+                                                      {"password", "correct horse battery"}})));
+        REQUIRE(dup_username.result_int() == 409);
+        CHECK(body_json(dup_username).at("title").as_string() == "Username already taken");
+
+        // The optional email is a contact field: still unique when present.
+        const auto dup_email = tls_request(
+            api_host, stack.api_port(),
+            make_request(http::verb::post, "/api/v1/auth/register",
+                         json::serialize(json::object{{"username", "pat"},
+                                                      {"email", "alice@example.com"},
+                                                      {"password", "correct horse battery"}})));
+        REQUIRE(dup_email.result_int() == 409);
+        CHECK(body_json(dup_email).at("title").as_string() == "Email already registered");
+
+        // Email is optional: a bare username + password registers fine.
+        const auto bare = tls_request(
+            api_host, stack.api_port(),
+            make_request(http::verb::post, "/api/v1/auth/register",
+                         json::serialize(json::object{{"username", "noemail"},
+                                                      {"password", "correct horse battery"}})));
+        REQUIRE(bare.result_int() == 201);
+        CHECK(body_json(bare).at("email").as_string().empty());
 
         const auto wrong_pw = tls_request(
             api_host, stack.api_port(),
             make_request(http::verb::post, "/api/v1/auth/login",
-                         json::serialize(json::object{{"email", "alice@example.com"},
+                         json::serialize(json::object{{"username", "alice"},
                                                       {"password", "totally wrong pass"}})));
         expect_problem(wrong_pw, 401);
 
-        const auto unknown_email = tls_request(
+        const auto unknown_user = tls_request(
             api_host, stack.api_port(),
             make_request(http::verb::post, "/api/v1/auth/login",
-                         json::serialize(json::object{{"email", "nobody@example.com"},
+                         json::serialize(json::object{{"username", "nobody"},
                                                       {"password", "totally wrong pass"}})));
-        expect_problem(unknown_email, 401);
+        expect_problem(unknown_user, 401);
+
+        // The email is no longer a login name: only the username matches.
+        expect_problem(tls_request(api_host, stack.api_port(),
+                                   make_request(http::verb::post, "/api/v1/auth/login",
+                                                json::serialize(json::object{
+                                                    {"username", "alice@example.com"},
+                                                    {"password", "correct horse battery"}}))),
+                       401);
 
         const auto login = tls_request(
             api_host, stack.api_port(),
-            make_request(http::verb::post, "/api/v1/auth/login", json::serialize(credentials)));
+            make_request(http::verb::post, "/api/v1/auth/login",
+                         json::serialize(json::object{{"username", "alice"},
+                                                      {"password", "correct horse battery"}})));
         REQUIRE(login.result_int() == 200);
         const auto login_body = body_json(login);
         const auto token = std::string{login_body.at("token").as_string()};
         REQUIRE(token.size() == 64);
+        CHECK(login_body.at("user").as_object().at("username").as_string() == "alice");
 
         const auto me = tls_request(api_host, stack.api_port(),
                                     authorized(http::verb::get, "/api/v1/me", token));
         REQUIRE(me.result_int() == 200);
+        CHECK(body_json(me).at("username").as_string() == "alice");
         CHECK(body_json(me).at("email").as_string() == "alice@example.com");
         CHECK(body_json(me).at("role").as_string() == "user");
 
@@ -296,16 +341,16 @@ TEST_CASE("auth end-to-end over TLS") {
     SECTION("the typed client speaks TLS to the secure listener") {
         ether::client::api_client api{api_host, stack.api_port(), /*tls=*/true,
                                       /*verify=*/false};
-        api.register_account("typed@example.com", "correct horse battery");
-        api.login("typed@example.com", "correct horse battery");
+        api.register_account("typed", "correct horse battery");
+        api.login("typed", "correct horse battery");
         CHECK(api.token_valid());
-        CHECK(api.email() == "typed@example.com");
+        CHECK(api.username() == "typed");
         api.logout();
         CHECK_FALSE(api.token_valid());
     }
 
-    SECTION("login brute force is throttled per email") {
-        const json::object credentials{{"email", "brute@example.com"},
+    SECTION("login brute force is throttled per username") {
+        const json::object credentials{{"username", "brute"},
                                        {"password", "correct horse battery"}};
         REQUIRE(tls_request(api_host, stack.api_port(),
                             make_request(http::verb::post, "/api/v1/auth/register",
@@ -313,11 +358,10 @@ TEST_CASE("auth end-to-end over TLS") {
                     .result_int() == 201);
 
         const auto attempt = [&](const std::string& password) {
-            return tls_request(
-                api_host, stack.api_port(),
-                make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "brute@example.com"},
-                                                          {"password", password}})));
+            return tls_request(api_host, stack.api_port(),
+                               make_request(http::verb::post, "/api/v1/auth/login",
+                                            json::serialize(json::object{{"username", "brute"},
+                                                                         {"password", password}})));
         };
         // Budget is 3/min: three failures consume it, the fourth is a 429
         // even with the correct password.
@@ -326,8 +370,8 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(attempt("wrong pass three"), 401);
         expect_problem(attempt("correct horse battery"), 429);
 
-        // Buckets are per email: a different account is unaffected.
-        const json::object other{{"email", "free@example.com"}, {"password", "other pass 12"}};
+        // Buckets are per username: a different account is unaffected.
+        const json::object other{{"username", "free"}, {"password", "other pass 12"}};
         REQUIRE(tls_request(
                     api_host, stack.api_port(),
                     make_request(http::verb::post, "/api/v1/auth/register", json::serialize(other)))
@@ -342,18 +386,17 @@ TEST_CASE("auth end-to-end over TLS") {
         // Generous in-memory budget so the DB-backed lockout is what answers.
         server_stack generous{pool, {.login_per_min = 100, .register_per_min = 100}};
         const std::string port = generous.api_port();
-        const json::object credentials{{"email", "lockme@example.com"},
+        const json::object credentials{{"username", "lockme"},
                                        {"password", "correct horse battery"}};
         REQUIRE(tls_request(api_host, port,
                             make_request(http::verb::post, "/api/v1/auth/register",
                                          json::serialize(credentials)))
                     .result_int() == 201);
         const auto attempt = [&](const std::string& password) {
-            return tls_request(
-                api_host, port,
-                make_request(http::verb::post, "/api/v1/auth/login",
-                             json::serialize(json::object{{"email", "lockme@example.com"},
-                                                          {"password", password}})));
+            return tls_request(api_host, port,
+                               make_request(http::verb::post, "/api/v1/auth/login",
+                                            json::serialize(json::object{{"username", "lockme"},
+                                                                         {"password", password}})));
         };
 
         // Two failures are tolerated; a success clears the counter.
@@ -367,8 +410,8 @@ TEST_CASE("auth end-to-end over TLS") {
         // … even for the correct password, during the cooldown.
         expect_problem(attempt("correct horse battery"), 429);
 
-        // Locks are per email.
-        const json::object other{{"email", "unlocked@example.com"}, {"password", "other pass 12"}};
+        // Locks are per username.
+        const json::object other{{"username", "unlocked"}, {"password", "other pass 12"}};
         REQUIRE(tls_request(
                     api_host, port,
                     make_request(http::verb::post, "/api/v1/auth/register", json::serialize(other)))
@@ -381,7 +424,7 @@ TEST_CASE("auth end-to-end over TLS") {
         // After the cooldown the account logs in again (expiry simulated).
         ether::test::run(
             pool.exec("UPDATE login_throttles SET locked_until = now() - interval '1 second' "
-                      "WHERE email = 'lockme@example.com'"));
+                      "WHERE subject = 'lockme'"));
         REQUIRE(attempt("correct horse battery").result_int() == 200);
 
         // The lock lives in the DB: a fresh process still enforces it.
@@ -405,6 +448,7 @@ TEST_CASE("auth end-to-end over TLS") {
         const auto seeded = ether::test::run(ether::auth::ensure_default_admin(
             pool, ether::auth::hash_password("admin123", ether::auth::password_params{})));
         REQUIRE(seeded.has_value());
+        CHECK(seeded->username == "admin");
         CHECK(seeded->email == "admin@ether.local");
         CHECK(seeded->role == "admin");
         CHECK(seeded->must_change_password);
@@ -412,7 +456,7 @@ TEST_CASE("auth end-to-end over TLS") {
         const auto login =
             tls_request(api_host, stack.api_port(),
                         make_request(http::verb::post, "/api/v1/auth/login",
-                                     json::serialize(json::object{{"email", "admin@ether.local"},
+                                     json::serialize(json::object{{"username", "admin"},
                                                                   {"password", "admin123"}})));
         REQUIRE(login.result_int() == 200);
         const auto token = std::string{body_json(login).at("token").as_string()};

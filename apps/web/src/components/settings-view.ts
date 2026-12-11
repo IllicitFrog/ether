@@ -12,7 +12,7 @@ import {
 import { confirmDialog } from './dialog';
 import { toast } from './toast';
 
-export async function settingsView(main: HTMLElement, me: { id: string; email: string; role: string }): Promise<void> {
+export async function settingsView(main: HTMLElement, me: { id: string; username: string; email: string; role: string }): Promise<void> {
   const body = h('div', { class: 'settings' });
 
   const renderPassword = () => {
@@ -49,7 +49,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     });
     return h('div', { class: 'card settings-card' },
       h('div', { class: 'admin-table-head' }, h('h2', null, 'Account'),
-        h('span', { class: 'drop-hint' }, `${me.email} · ${me.role}`)),
+        h('span', { class: 'drop-hint' }, `${me.username}${me.email ? ` · ${me.email}` : ''} · ${me.role}`)),
       h('div', { class: 'settings-card-body' },
         h('p', { class: 'p-muted' },
           'Changing your password signs out every other session.'),
@@ -174,7 +174,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
       const userPick = h('select', { class: 'select-regmode' },
         h('option', { value: '' },
           available.length > 0 ? '— pick a user —' : '— no users to block —'),
-        ...available.map((u) => h('option', { value: u.email }, u.email)),
+        ...available.map((u) => h('option', { value: u.username }, u.username)),
       ) as HTMLSelectElement;
       const blockBtn = h('button', { class: 'btn primary' }, 'Block');
       blockBtn.addEventListener('click', async () => {
@@ -201,12 +201,12 @@ export async function settingsView(main: HTMLElement, me: { id: string; email: s
     for (const block of blocks) {
       const row = h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon('close'),
-          h('span', null, block.email)),
+          h('span', null, block.username)),
         h('button', { class: 'btn soft' }, 'Unblock'));
       row.querySelector('button')!.addEventListener('click', async () => {
         try {
           await api.unblockUser(block.user_id);
-          toast(`Unblocked ${block.email}`, 'success');
+          toast(`Unblocked ${block.username}`, 'success');
           await render();
         } catch (err) {
           toast((err as Error).message, 'error');

@@ -217,3 +217,22 @@ TEST_CASE("friends pair defaults to client") {
     REQUIRE(result->friends.size() == 1);
     CHECK(result->friends[0].pair == "client");
 }
+
+TEST_CASE("server.domain parses as a bare host and rejects junk") {
+    const auto ok = ether::core::parse_config("[server]\ndomain = \"thefamilyt.ca\"\n");
+    REQUIRE(ok.has_value());
+    CHECK(ok->server_domain == "thefamilyt.ca");
+
+    const auto ip = ether::core::parse_config("[server]\ndomain = \"199.126.116.9\"\n");
+    REQUIRE(ip.has_value());
+    CHECK(ip->server_domain == "199.126.116.9");
+
+    CHECK(ether::core::parse_config("[server]\ndomain = \"https://x.ca\"\n").has_value() == false);
+    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = \"a b\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = \".ca\"\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = 7\n").has_value());
+
+    const auto unset = ether::core::parse_config("[storage]\nroot = \"/tmp/e\"\n");
+    REQUIRE(unset.has_value());
+    CHECK(unset->server_domain.empty());
+}

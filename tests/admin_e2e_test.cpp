@@ -81,13 +81,13 @@ TEST_CASE("admin api manages users, gc and audit log") {
     admin_stack s{pool, store.path};
 
     // Register a regular user and promote to admin for the test.
-    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                 json::serialize(
-                     json::object{{"email", "boss@example.com"}, {"password", "admin pass 123"}}))
-                .result_int() == 201);
-    const auto boss_login = send(s.port, http::verb::post, "/api/v1/auth/login", "",
-                                 json::serialize(json::object{{"email", "boss@example.com"},
-                                                              {"password", "admin pass 123"}}));
+    REQUIRE(
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "boss"}, {"password", "admin pass 123"}}))
+            .result_int() == 201);
+    const auto boss_login =
+        send(s.port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", "boss"}, {"password", "admin pass 123"}}));
     const std::string boss_token =
         std::string{json::parse(boss_login.body()).as_object().at("token").as_string()};
 
@@ -95,7 +95,7 @@ TEST_CASE("admin api manages users, gc and audit log") {
     CHECK(send(s.port, http::verb::get, "/api/v1/admin/stats", boss_token).result_int() == 403);
 
     // Promote boss to admin.
-    ether::test::run(pool.exec("UPDATE users SET role = 'admin' WHERE email = 'boss@example.com'"));
+    ether::test::run(pool.exec("UPDATE users SET role = 'admin' WHERE username = 'boss'"));
 
     const auto stats = send(s.port, http::verb::get, "/api/v1/admin/stats", boss_token);
     REQUIRE(stats.result_int() == 200);
@@ -103,16 +103,17 @@ TEST_CASE("admin api manages users, gc and audit log") {
 
     // Create a second user, log them in, then disable them and verify lockout.
     const auto created = send(s.port, http::verb::post, "/api/v1/admin/users", boss_token,
-                              json::serialize(json::object{{"email", "bob@example.com"},
+                              json::serialize(json::object{{"username", "bob"},
+                                                           {"email", "bob@example.com"},
                                                            {"password", "bob pass 123"},
                                                            {"quota_bytes", 1024 * 1024}}));
     REQUIRE(created.result_int() == 201);
     const std::string bob_id =
         std::string{json::parse(created.body()).as_object().at("id").as_string()};
 
-    const auto bob_login = send(
-        s.port, http::verb::post, "/api/v1/auth/login", "",
-        json::serialize(json::object{{"email", "bob@example.com"}, {"password", "bob pass 123"}}));
+    const auto bob_login =
+        send(s.port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", "bob"}, {"password", "bob pass 123"}}));
     REQUIRE(bob_login.result_int() == 200);
     const std::string bob_token =
         std::string{json::parse(bob_login.body()).as_object().at("token").as_string()};
@@ -122,8 +123,7 @@ TEST_CASE("admin api manages users, gc and audit log") {
                 .result_int() == 200);
     CHECK(send(s.port, http::verb::get, "/api/v1/me", bob_token).result_int() == 401);
     CHECK(send(s.port, http::verb::post, "/api/v1/auth/login", "",
-               json::serialize(
-                   json::object{{"email", "bob@example.com"}, {"password", "bob pass 123"}}))
+               json::serialize(json::object{{"username", "bob"}, {"password", "bob pass 123"}}))
               .result_int() == 401);
 
     // Space kinds are a closed set now: unknown kinds are rejected.
@@ -138,46 +138,45 @@ TEST_CASE("admin api manages users, gc and audit log") {
     REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", boss_token,
                  json::serialize(json::object{{"registration_mode", "approval"}}))
                 .result_int() == 200);
-    const auto pending = send(
-        s.port, http::verb::post, "/api/v1/auth/register", "",
-        json::serialize(json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}));
+    const auto pending =
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "new"}, {"password", "new pass 123"}}));
     REQUIRE(pending.result_int() == 201);
     const auto pending_obj = json::parse(pending.body()).as_object();
     CHECK(!pending_obj.at("approved").as_bool());
     const std::string new_id = std::string{pending_obj.at("id").as_string()};
     CHECK(send(s.port, http::verb::post, "/api/v1/auth/login", "",
-               json::serialize(
-                   json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}))
+               json::serialize(json::object{{"username", "new"}, {"password", "new pass 123"}}))
               .result_int() == 403);
     REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/users/" + new_id, boss_token,
                  json::serialize(json::object{{"approved", true}}))
                 .result_int() == 200);
-    const auto new_login = send(
-        s.port, http::verb::post, "/api/v1/auth/login", "",
-        json::serialize(json::object{{"email", "new@example.com"}, {"password", "new pass 123"}}));
+    const auto new_login =
+        send(s.port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", "new"}, {"password", "new pass 123"}}));
     REQUIRE(new_login.result_int() == 200);
     const std::string new_token =
         std::string{json::parse(new_login.body()).as_object().at("token").as_string()};
 
     // Declining a pending registration removes the account outright.
-    const auto declined = send(
-        s.port, http::verb::post, "/api/v1/auth/register", "",
-        json::serialize(json::object{{"email", "nope@example.com"}, {"password", "no pass 123"}}));
+    const auto declined =
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "nope"}, {"password", "no pass 123"}}));
     REQUIRE(declined.result_int() == 201);
     const std::string nope_id =
         std::string{json::parse(declined.body()).as_object().at("id").as_string()};
     REQUIRE(
         send(s.port, http::verb::delete_, "/api/v1/admin/users/" + nope_id + "?purge=1", boss_token)
             .result_int() == 204);
-    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token)
-              .body()
-              .find("nope@example.com") == std::string::npos);
+    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token).body().find("\"nope\"") ==
+          std::string::npos);
 
-    // User directory lists active approved non-deleted users excluding self.
+    // User directory lists active approved non-deleted users excluding self,
+    // keyed by username with the optional email riding along.
     const auto dir = send(s.port, http::verb::get, "/api/v1/users", boss_token);
     REQUIRE(dir.result_int() == 200);
-    CHECK(dir.body().find("new@example.com") != std::string::npos);
-    CHECK(dir.body().find("bob@example.com") == std::string::npos); // disabled
+    CHECK(dir.body().find("\"new\"") != std::string::npos);
+    CHECK(dir.body().find("\"bob\"") == std::string::npos); // disabled
 
     // User soft-delete revokes sessions and blocks login; restore brings them back;
     // grace = 0 wipes the user and their spaces immediately.
@@ -204,9 +203,9 @@ TEST_CASE("admin api manages users, gc and audit log") {
 
     // purge=1 force-deletes a user already inside the grace window; a live
     // user must be deleted first.
-    const auto rushed = send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                             json::serialize(json::object{{"email", "rushed@example.com"},
-                                                          {"password", "rush pass 123"}}));
+    const auto rushed =
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "rushed"}, {"password", "rush pass 123"}}));
     REQUIRE(rushed.result_int() == 201);
     const std::string rushed_id =
         std::string{json::parse(rushed.body()).as_object().at("id").as_string()};
@@ -221,22 +220,21 @@ TEST_CASE("admin api manages users, gc and audit log") {
     CHECK(send(s.port, http::verb::post, "/api/v1/admin/users/" + rushed_id + "/restore",
                boss_token, "{}")
               .result_int() == 404);
-    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token)
-              .body()
-              .find("rushed@example.com") == std::string::npos);
+    CHECK(send(s.port, http::verb::get, "/api/v1/users", boss_token).body().find("\"rushed\"") ==
+          std::string::npos);
 
     // Vault reset: the admin escape hatch for a user who lost both the master
     // password and the recovery code — the vault and its items are deleted so
     // the account is not stuck with a dead vault.
-    const auto locked = send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                             json::serialize(json::object{{"email", "locked@example.com"},
-                                                          {"password", "locked pass 123"}}));
+    const auto locked = send(
+        s.port, http::verb::post, "/api/v1/auth/register", "",
+        json::serialize(json::object{{"username", "locked"}, {"password", "locked pass 123"}}));
     REQUIRE(locked.result_int() == 201);
     const std::string locked_id =
         std::string{json::parse(locked.body()).as_object().at("id").as_string()};
-    const auto locked_login = send(s.port, http::verb::post, "/api/v1/auth/login", "",
-                                   json::serialize(json::object{{"email", "locked@example.com"},
-                                                                {"password", "locked pass 123"}}));
+    const auto locked_login = send(
+        s.port, http::verb::post, "/api/v1/auth/login", "",
+        json::serialize(json::object{{"username", "locked"}, {"password", "locked pass 123"}}));
     const std::string locked_token =
         std::string{json::parse(locked_login.body()).as_object().at("token").as_string()};
     REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", locked_token,
@@ -291,15 +289,15 @@ TEST_CASE("admin api manages users, gc and audit log") {
 
     // Admin-initiated password recovery: temporary password, sessions revoked,
     // rotation forced at next login.
-    const auto carol = send(s.port, http::verb::post, "/api/v1/auth/register", "",
-                            json::serialize(json::object{{"email", "carol@example.com"},
-                                                         {"password", "carol pass 123"}}));
+    const auto carol =
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "carol"}, {"password", "carol pass 123"}}));
     REQUIRE(carol.result_int() == 201);
     const std::string carol_id =
         std::string{json::parse(carol.body()).as_object().at("id").as_string()};
-    const auto carol_login = send(s.port, http::verb::post, "/api/v1/auth/login", "",
-                                  json::serialize(json::object{{"email", "carol@example.com"},
-                                                               {"password", "carol pass 123"}}));
+    const auto carol_login =
+        send(s.port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", "carol"}, {"password", "carol pass 123"}}));
     const std::string carol_token =
         std::string{json::parse(carol_login.body()).as_object().at("token").as_string()};
     REQUIRE(send(s.port, http::verb::get, "/api/v1/spaces", carol_token).result_int() == 200);
@@ -311,9 +309,9 @@ TEST_CASE("admin api manages users, gc and audit log") {
     // Every session died with the reset.
     CHECK(send(s.port, http::verb::get, "/api/v1/me", carol_token).result_int() == 401);
 
-    const auto relogin = send(
-        s.port, http::verb::post, "/api/v1/auth/login", "",
-        json::serialize(json::object{{"email", "carol@example.com"}, {"password", "temp pass 1"}}));
+    const auto relogin =
+        send(s.port, http::verb::post, "/api/v1/auth/login", "",
+             json::serialize(json::object{{"username", "carol"}, {"password", "temp pass 1"}}));
     REQUIRE(relogin.result_int() == 200);
     const std::string carol_new =
         std::string{json::parse(relogin.body()).as_object().at("token").as_string()};

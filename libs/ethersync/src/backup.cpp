@@ -40,7 +40,7 @@ struct space_plan {
     std::string name;
     std::string kind;
     std::string zip_prefix;
-    json::array grants; // informational: [{"email","role"}]
+    json::array grants; // informational: [{"username","role"}]
     std::vector<plan_item> items;
 };
 
@@ -132,10 +132,10 @@ net::awaitable<std::vector<plan_item>> file_items(db::pool& pool, const std::str
 
 net::awaitable<std::string> board_markdown(db::pool& pool, const std::string& sid,
                                            const std::string& space_name) {
-    auto rows = co_await pool.query(
-        "SELECT title, author_email, created_at::text, body_md FROM board_posts "
-        "WHERE space_id = $1::uuid ORDER BY created_at",
-        {sid});
+    auto rows =
+        co_await pool.query("SELECT title, author, created_at::text, body_md FROM board_posts "
+                            "WHERE space_id = $1::uuid ORDER BY created_at",
+                            {sid});
     std::string out = std::format("# Board: {}\n\n", space_name);
     for (const auto& row : rows.rows) {
         const auto& c = row.cells;
@@ -246,8 +246,9 @@ net::awaitable<std::string> sealed_chat_json(db::pool& pool, const auth::user& a
     for (const auto& row : convos.rows) {
         const std::string cid = *row.cells[0];
         auto messages =
-            co_await pool.query("SELECT sender_id::text, body, iv, created_at::text FROM messages "
-                                "WHERE conversation_id = $1::uuid ORDER BY created_at",
+            co_await pool.query("SELECT u.username, m.body, m.iv, m.created_at::text FROM messages "
+                                "m JOIN users u ON u.id = m.sender_id "
+                                "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at",
                                 {cid});
         auto keys = co_await pool.query("SELECT wrapped_by::text, blob, iv FROM conversation_keys "
                                         "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
@@ -293,11 +294,11 @@ net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) 
         sp.kind = kind;
         sp.zip_prefix = std::format("spaces/{:02}-{}", index, zip::safe_name(name));
         auto grants = co_await pool.query(
-            "SELECT u.email::text, g.role FROM grants g JOIN users u ON u.id = g.principal_id "
+            "SELECT u.username::text, g.role FROM grants g JOIN users u ON u.id = g.principal_id "
             "WHERE g.space_id = $1::uuid AND g.principal_type = 'user' AND g.node_id IS NULL",
             {sid});
         for (const auto& g : grants.rows) {
-            sp.grants.push_back(json::object{{"email", g.cells[0].value_or("")},
+            sp.grants.push_back(json::object{{"username", g.cells[0].value_or("")},
                                              {"role", g.cells[1].value_or("")}});
         }
         if (kind == "files" || kind == "gallery" || kind == "office") {
@@ -333,10 +334,11 @@ net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) 
     if (const std::string chat_text = co_await sealed_chat_json(pool, actor); !chat_text.empty()) {
         plan.account.push_back(plan_item{.name = "sealed/chat.json", .text = std::move(chat_text)});
     }
-    json::object manifest{{"format", 1},
-                          {"created_at", date_compact()},
-                          {"account", json::object{{"email", actor.email}}},
-                          {"spaces", manifest_spaces}};
+    json::object manifest{
+        {"format", 1},
+        {"created_at", date_compact()},
+        {"account", json::object{{"username", actor.username}, {"email", actor.email}}},
+        {"spaces", manifest_spaces}};
     plan.manifest_text = json::serialize(manifest);
     co_return plan;
 }
@@ -410,7 +412,7 @@ net::awaitable<http::response> make_archive(db::pool& pool, store::store& storag
     head.set(http::field::content_type, "application/zip");
     head.set(http::field::content_disposition,
              std::format("attachment; filename=\"ether-backup-{}-{}.zip\"",
-                         zip::safe_name(actor.email), date_compact()));
+                         zip::safe_name(actor.username), date_compact()));
     co_return http::response::streamed(std::move(head),
                                        std::make_unique<archive_source>(std::move(plan), storage));
 }

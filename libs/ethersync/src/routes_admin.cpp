@@ -33,10 +33,10 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
 
     auto record_audit = [&pool](const auth::user& actor, std::string action, std::string target,
                                 const json::object& detail = {}) -> http::net::awaitable<void> {
-        co_await pool.query(
-            "INSERT INTO audit_log (actor_id, actor_email, action, target, detail) "
-            "VALUES ($1::uuid, $2, $3, $4, $5::jsonb)",
-            {actor.id, actor.email, std::move(action), std::move(target), json::serialize(detail)});
+        co_await pool.query("INSERT INTO audit_log (actor_id, actor, action, target, detail) "
+                            "VALUES ($1::uuid, $2, $3, $4, $5::jsonb)",
+                            {actor.id, actor.username, std::move(action), std::move(target),
+                             json::serialize(detail)});
         co_return;
     };
 
@@ -63,14 +63,16 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
     routes.add(http::verb::get, "/api/v1/users",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   auto rows =
-                       co_await pool.query("SELECT id::text, email::text FROM users "
-                                           "WHERE NOT disabled AND approved AND deleted_at IS NULL "
-                                           "AND id <> $1::uuid ORDER BY email",
-                                           {actor.id});
+                   auto rows = co_await pool.query(
+                       "SELECT id::text, username::text, email::text FROM users "
+                       "WHERE NOT disabled AND approved AND deleted_at IS NULL "
+                       "AND id <> $1::uuid ORDER BY username",
+                       {actor.id});
                    json::array out;
                    for (const auto& r : rows.rows) {
-                       out.push_back(json::object{{"id", *r.cells[0]}, {"email", *r.cells[1]}});
+                       out.push_back(json::object{{"id", *r.cells[0]},
+                                                  {"username", *r.cells[1]},
+                                                  {"email", r.cells[2].value_or("")}});
                    }
                    co_return http::make_json(http::status::ok, out);
                });
@@ -82,7 +84,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             (void)co_await require_admin(req);
             const int grace = (co_await read_settings(pool)).user_grace_days;
             auto rows = co_await pool.query(
-                "SELECT u.id::text, u.email::text, u.role::text, u.disabled::int::text, "
+                "SELECT u.id::text, u.username::text, u.email::text, u.role::text, "
+                "u.disabled::int::text, "
                 "u.quota_bytes::text, u.used_bytes::text, u.created_at::text, "
                 "u.approved::int::text, u.deleted_at::text, "
                 "EXISTS (SELECT 1 FROM vaults v WHERE v.user_id = u.id)::int::text, "
@@ -95,19 +98,20 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             json::array out;
             for (const auto& r : rows.rows) {
                 json::object item{{"id", *r.cells[0]},
-                                  {"email", *r.cells[1]},
-                                  {"role", *r.cells[2]},
-                                  {"disabled", *r.cells[3] == "1"},
-                                  {"quota_bytes", std::stoll(*r.cells[4])},
-                                  {"used_bytes", std::stoll(*r.cells[5])},
-                                  {"created_at", *r.cells[6]},
-                                  {"approved", *r.cells[7] == "1"}};
+                                  {"username", *r.cells[1]},
+                                  {"email", r.cells[2].value_or("")},
+                                  {"role", *r.cells[3]},
+                                  {"disabled", *r.cells[4] == "1"},
+                                  {"quota_bytes", std::stoll(*r.cells[5])},
+                                  {"used_bytes", std::stoll(*r.cells[6])},
+                                  {"created_at", *r.cells[7]},
+                                  {"approved", *r.cells[8] == "1"}};
                 item["deleted_at"] =
-                    r.cells[8].has_value() ? json::value{*r.cells[8]} : json::value{};
-                item["has_vault"] = *r.cells[9] == "1";
+                    r.cells[9].has_value() ? json::value{*r.cells[9]} : json::value{};
+                item["has_vault"] = *r.cells[10] == "1";
                 item["days_left"] =
-                    r.cells[10].has_value() ? json::value{std::stoi(*r.cells[10])} : json::value{};
-                item["must_change_password"] = *r.cells[11] == "1";
+                    r.cells[11].has_value() ? json::value{std::stoi(*r.cells[11])} : json::value{};
+                item["must_change_password"] = *r.cells[12] == "1";
                 out.push_back(std::move(item));
             }
             co_return http::make_json(http::status::ok, out);
@@ -119,7 +123,24 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                              const params&) -> http::net::awaitable<response> {
             const auto actor = co_await require_admin(req);
             const auto body = http::require_object(req);
-            const auto email = http::require_string(body, "email");
+            const auto username = http::require_string(body, "username");
+            // Same rules as self-registration so admin-created accounts can
+            // log in through the ordinary username path.
+            const bool name_ok =
+                username.size() >= 3 && username.size() <= 32 &&
+                username.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+                    std::string::npos;
+            if (!name_ok) {
+                co_return http::make_problem(
+                    http::status::bad_request, "Invalid username",
+                    "3..32 characters; letters, digits, dots, underscores, dashes");
+            }
+            std::optional<std::string> email;
+            if (const auto* value = body.if_contains("email");
+                value != nullptr && value->is_string() && !value->get_string().empty()) {
+                email = std::string{value->get_string()};
+            }
             const auto password = http::require_string(body, "password");
             std::string role = "user";
             if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
@@ -137,28 +158,35 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             db::result res;
             try {
                 res = co_await pool.query(
-                    "INSERT INTO users (email, pass_hash, role, quota_bytes) "
-                    "VALUES ($1, $2, $3, $4) "
-                    "RETURNING id::text, email::text, role::text, disabled::int::text, "
-                    "quota_bytes::text, used_bytes::text, created_at::text",
-                    {email, hash, role, std::to_string(quota)});
+                    "INSERT INTO users (username, email, pass_hash, role, quota_bytes) "
+                    "VALUES ($1, NULLIF($2, ''), $3, $4, $5) "
+                    "RETURNING id::text, username::text, email::text, role::text, "
+                    "disabled::int::text, quota_bytes::text, used_bytes::text, created_at::text",
+                    {username, email.value_or(""), hash, role, std::to_string(quota)});
             } catch (const db::error& err) {
                 if (err.sqlstate() == "23505") {
-                    co_return http::make_problem(http::status::conflict, "Email already exists");
+                    co_return http::make_problem(
+                        http::status::conflict,
+                        err.what() != nullptr &&
+                                std::string_view{err.what()}.find("users_local_email_idx") !=
+                                    std::string_view::npos
+                            ? "Email already exists"
+                            : "Username already exists");
                 }
                 throw;
             }
             const auto& r = res.rows[0].cells;
-            co_await record_audit(actor, "admin.user.create", email,
+            co_await record_audit(actor, "admin.user.create", username,
                                   json::object{{"role", role}, {"quota_bytes", quota}});
             co_return http::make_json(http::status::created,
                                       json::object{{"id", *r[0]},
-                                                   {"email", *r[1]},
-                                                   {"role", *r[2]},
-                                                   {"disabled", *r[3] == "1"},
-                                                   {"quota_bytes", std::stoll(*r[4])},
-                                                   {"used_bytes", std::stoll(*r[5])},
-                                                   {"created_at", *r[6]}});
+                                                   {"username", *r[1]},
+                                                   {"email", r[2].value_or("")},
+                                                   {"role", *r[3]},
+                                                   {"disabled", *r[4] == "1"},
+                                                   {"quota_bytes", std::stoll(*r[5])},
+                                                   {"used_bytes", std::stoll(*r[6])},
+                                                   {"created_at", *r[7]}});
         });
 
     routes.add(
@@ -169,7 +197,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             const std::string uid = p.at("uid");
             const auto body = http::require_object(req);
             auto cur = co_await pool.query(
-                "SELECT email::text, role::text, disabled::int::text, quota_bytes::text, "
+                "SELECT username::text, role::text, disabled::int::text, quota_bytes::text, "
                 "approved::int::text FROM users WHERE id = $1::uuid",
                 {uid});
             if (cur.rows.empty()) {
@@ -219,8 +247,9 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             auto updated = co_await pool.query(
                 "UPDATE users SET role = $2, disabled = $3, quota_bytes = $4, approved = $5 "
                 "WHERE id = $1::uuid "
-                "RETURNING id::text, email::text, role::text, disabled::int::text, "
-                "quota_bytes::text, used_bytes::text, created_at::text, approved::int::text",
+                "RETURNING id::text, username::text, email::text, role::text, "
+                "disabled::int::text, quota_bytes::text, used_bytes::text, created_at::text, "
+                "approved::int::text",
                 {uid, role, disabled ? "true" : "false", std::to_string(quota),
                  approved ? "true" : "false"});
             const auto& r = updated.rows[0].cells;
@@ -233,13 +262,14 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                              {"password_reset", password_reset}});
             co_return http::make_json(http::status::ok,
                                       json::object{{"id", *r[0]},
-                                                   {"email", *r[1]},
-                                                   {"role", *r[2]},
-                                                   {"disabled", *r[3] == "1"},
-                                                   {"quota_bytes", std::stoll(*r[4])},
-                                                   {"used_bytes", std::stoll(*r[5])},
-                                                   {"created_at", *r[6]},
-                                                   {"approved", *r[7] == "1"},
+                                                   {"username", *r[1]},
+                                                   {"email", r[2].value_or("")},
+                                                   {"role", *r[3]},
+                                                   {"disabled", *r[4] == "1"},
+                                                   {"quota_bytes", std::stoll(*r[5])},
+                                                   {"used_bytes", std::stoll(*r[6])},
+                                                   {"created_at", *r[7]},
+                                                   {"approved", *r[8] == "1"},
                                                    {"must_change_password", password_reset}});
         });
 
@@ -253,13 +283,13 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 co_return http::make_problem(http::status::bad_request, "Cannot delete yourself");
             }
             auto cur = co_await pool.query(
-                "SELECT email::text, (deleted_at IS NOT NULL)::int::text, approved::int::text "
+                "SELECT username::text, (deleted_at IS NOT NULL)::int::text, approved::int::text "
                 "FROM users WHERE id = $1::uuid",
                 {uid});
             if (cur.rows.empty()) {
                 co_return http::make_problem(http::status::not_found, "User not found");
             }
-            const std::string target_email = *cur.rows[0].cells[0];
+            const std::string target_username = *cur.rows[0].cells[0];
             const int grace = (co_await read_settings(pool)).user_grace_days;
             // purge=1 force-deletes, but only a user already inside the grace
             // window — or a pending registration being declined outright (a
@@ -281,7 +311,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                     {uid});
             }
             co_await record_audit(
-                actor, "admin.user.delete", target_email,
+                actor, "admin.user.delete", target_username,
                 json::object{{"grace_days", immediate ? 0 : grace}, {"immediate", immediate}});
             response res{http::status::no_content, 11};
             res.prepare_payload();
@@ -296,7 +326,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             const std::string uid = p.at("uid");
             auto restored = co_await pool.query(
                 "UPDATE users SET deleted_at = NULL WHERE id = $1::uuid AND deleted_at IS NOT NULL "
-                "RETURNING email::text",
+                "RETURNING username::text",
                 {uid});
             if (restored.rows.empty()) {
                 co_return http::make_problem(http::status::not_found, "Deleted user not found");
@@ -316,7 +346,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                    const std::string uid = p.at("uid");
                    auto rows = co_await pool.query(
                        "DELETE FROM vaults WHERE user_id = $1::uuid "
-                       "RETURNING (SELECT email::text FROM users WHERE id = $1::uuid)",
+                       "RETURNING (SELECT username::text FROM users WHERE id = $1::uuid)",
                        {uid});
                    if (rows.rows.empty()) {
                        co_return http::make_problem(http::status::not_found, "No vault");
@@ -419,27 +449,27 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                       settings_json(co_await read_settings(pool)));
         });
 
-    routes.add(
-        http::verb::get, "/api/v1/admin/audit",
-        [&pool, require_admin](const request& req,
-                               const params&) -> http::net::awaitable<response> {
-            (void)co_await require_admin(req);
-            const auto limit = std::min<std::int64_t>(query_int(req, "limit", 100), 500);
-            auto rows = co_await pool.query(
-                "SELECT id::text, actor_email, action, target, detail::text, created_at::text "
-                "FROM audit_log ORDER BY id DESC LIMIT $1",
-                {std::to_string(limit)});
-            json::array out;
-            for (const auto& r : rows.rows) {
-                out.push_back(json::object{{"id", std::stoll(*r.cells[0])},
-                                           {"actor_email", r.cells[1].value_or("")},
-                                           {"action", *r.cells[2]},
-                                           {"target", r.cells[3].value_or("")},
-                                           {"detail", json::parse(r.cells[4].value_or("{}"))},
-                                           {"created_at", *r.cells[5]}});
-            }
-            co_return http::make_json(http::status::ok, out);
-        });
+    routes.add(http::verb::get, "/api/v1/admin/audit",
+               [&pool, require_admin](const request& req,
+                                      const params&) -> http::net::awaitable<response> {
+                   (void)co_await require_admin(req);
+                   const auto limit = std::min<std::int64_t>(query_int(req, "limit", 100), 500);
+                   auto rows = co_await pool.query(
+                       "SELECT id::text, actor, action, target, detail::text, created_at::text "
+                       "FROM audit_log ORDER BY id DESC LIMIT $1",
+                       {std::to_string(limit)});
+                   json::array out;
+                   for (const auto& r : rows.rows) {
+                       out.push_back(
+                           json::object{{"id", std::stoll(*r.cells[0])},
+                                        {"actor", r.cells[1].value_or("")},
+                                        {"action", *r.cells[2]},
+                                        {"target", r.cells[3].value_or("")},
+                                        {"detail", json::parse(r.cells[4].value_or("{}"))},
+                                        {"created_at", *r.cells[5]}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
 } // wire_admin_routes
 
 } // namespace ether::sync
