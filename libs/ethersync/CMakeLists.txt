@@ -21,6 +21,7 @@ add_library(ether_sync STATIC
   src/scraper.cpp
   src/backup.cpp
   src/wopi.cpp
+  src/federation.cpp
   src/jwt.cpp
   src/zip.cpp)
 add_library(ether::sync ALIAS ether_sync)
@@ -30,7 +31,7 @@ target_compile_features(ether_sync PUBLIC cxx_std_23)
 target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
-  PUBLIC ether::http ether::db ether::store ether::auth ether::image
+  PUBLIC ether::core ether::http ether::db ether::store ether::auth ether::image
   PRIVATE OpenSSL::Crypto ${PQ_LIBRARY})
 
 ether_enable_warnings(ether_sync)

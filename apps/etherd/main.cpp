@@ -21,6 +21,7 @@
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/federation.hpp>
 #include <ether/sync/notifier.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/routes.hpp>
@@ -128,7 +129,21 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
 
     ether::http::router api_routes;
     etherd::wire_api_routes(api_routes, pool, ether::auth::password_params{});
-    ether::sync::wire_sync_routes(api_routes, pool, storage);
+    // Federation identity: only when a domain is configured. Friend key
+    // files must load, or boot fails — a half-pinned pair is worse than none.
+    std::optional<ether::fed::instance> fed;
+    if (!cfg.server_domain.empty() && !cfg.friends.empty()) {
+        fed.emplace(cfg.storage_root.string(), cfg.server_domain, cfg.friends);
+        ether::fed::wire_federation_routes(api_routes, pool, *fed);
+        ether::fed::wire_friend_status(api_routes, pool, *fed);
+        for (const auto& friend_ : fed->friends()) {
+            spdlog::info("friend {} ({} key {})", friend_.domain, friend_.pair,
+                         friend_.fingerprint);
+        }
+    } else if (!cfg.server_domain.empty()) {
+        fed.emplace(cfg.storage_root.string(), cfg.server_domain, cfg.friends);
+    }
+    ether::sync::wire_sync_routes(api_routes, pool, storage, fed.has_value() ? &*fed : nullptr);
     ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
                                   cfg.office_jwt_secret, cfg.office_proxy);
     if (!cfg.office_url.empty()) {
@@ -172,7 +187,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                                    &hub,
                                    &events_ws,
                                    (cfg.chunk_max_kib + 1024u) * 1024u,
-                                   office_proxy.has_value() ? &*office_proxy : nullptr};
+                                   office_proxy.has_value() ? &*office_proxy : nullptr,
+                                   fed.has_value() ? &*fed : nullptr};
     ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
     api_server.start();
     if (cfg.health_port != 0) {
@@ -180,6 +196,14 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
     auto retention_timer = std::make_shared<asio::steady_timer>(io);
     asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
+    if (fed.has_value()) {
+        for (const auto& friend_ : fed->friends()) {
+            if (friend_.pair == "client") {
+                asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool), asio::detached);
+                break; // one loop serves every client-role friend
+            }
+        }
+    }
 
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
                  tls.has_value() ? "tls" : "plain",

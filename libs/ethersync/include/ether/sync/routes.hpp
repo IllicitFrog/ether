@@ -8,10 +8,13 @@
 #include <ether/store/store.hpp>
 #include <ether/sync/repo.hpp>
 
+#include <ether/sync/federation.hpp>
+
 namespace ether::sync {
 
 // Registers the sync API routes (spaces, nodes, versions, chunks, changes).
-void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage);
+void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
+                      fed::instance* fed = nullptr);
 
 // Streams a node's bytes chunk-by-chunk: one chunk of memory per response
 // instead of the file's whole size (shared by node, share and WOPI routes).

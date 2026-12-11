@@ -1,0 +1,284 @@
+// Federation v1: instance-key crypto, the signed-request middleware on a
+// live server (ping handshake + replay rejection), and the applier's
+// shadow-principal resolution.
+
+#include <boost/asio.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <fstream>
+
+#include <boost/json.hpp>
+#include <ether/http/server.hpp>
+#include <ether/sync/federation.hpp>
+
+#include "support.hpp"
+
+namespace {
+
+namespace net = boost::asio;
+namespace beast = boost::beast;
+namespace http = boost::beast::http;
+using ether::test::body_request;
+using ether::test::body_response;
+
+body_response fetch(int port, const body_request& req) {
+    net::io_context io;
+    beast::tcp_stream stream{io};
+    stream.connect(net::ip::tcp::resolver{io}.resolve("127.0.0.1", std::to_string(port)));
+    http::write(stream, req);
+    beast::flat_buffer buffer;
+    body_response res;
+    http::read(stream, buffer, res);
+    boost::system::error_code ec;
+    stream.socket().shutdown(net::ip::tcp::socket::shutdown_both, ec);
+    return res;
+}
+
+// The operator flow: copy the friend's instance.pub over, list the file in
+// [[friends]].keys, boot. Here: pin b's pub into a's tree, return the new a.
+ether::fed::instance pin_friend(const ether::test::temp_dir& a_keys,
+                                const ether::test::temp_dir& b_keys) {
+    const std::string pin_path = (a_keys.path / "friend-b.pub").string();
+    {
+        std::ifstream in{(b_keys.path / "instance.pub").string()};
+        std::ofstream out{pin_path};
+        out << in.rdbuf();
+    }
+    return ether::fed::instance{
+        a_keys.path,
+        "a.ca",
+        {ether::core::friend_server{.domain = "b.ca", .keys = pin_path, .pair = "client"}}};
+}
+
+std::int64_t now_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+http::request<http::string_body> signed_request(const ether::fed::instance& b,
+                                                const std::string& body) {
+    const auto headers = b.sign_request("GET", "/federation/v1/ping", body);
+    http::request<http::string_body> req{http::verb::get, "/federation/v1/ping", 11};
+    req.set("X-Ether-Key", headers.key);
+    req.set("X-Ether-Timestamp", headers.timestamp);
+    req.set("X-Ether-Nonce", headers.nonce);
+    req.set("X-Ether-Signature", headers.signature);
+    req.body() = body;
+    req.prepare_payload();
+    return req;
+}
+
+} // namespace
+
+TEST_CASE("federation instance keys and signatures", "[fed]") {
+    ether::test::temp_dir a_keys{"ether-fed-a-"};
+    ether::test::temp_dir b_keys{"ether-fed-b-"};
+
+    SECTION("keys are generated once; fingerprints are stable; pub half exists") {
+        ether::fed::instance first{a_keys.path, "a.ca", {}};
+        ether::fed::instance second{a_keys.path, "a.ca", {}};
+        CHECK(second.fingerprint() == first.fingerprint());
+        CHECK(first.fingerprint().find(':') != std::string::npos);
+        std::ifstream pub{(a_keys.path / "instance.pub").string()};
+        CHECK(pub.good());
+    }
+
+    SECTION("pinned request verifies; tamper, replay, stale, unknown fail") {
+        ether::fed::instance a{a_keys.path, "a.ca", {}};
+        ether::fed::instance b{b_keys.path, "b.ca", {}};
+
+        const auto now = now_seconds();
+
+        // Unsigned: rejected outright.
+        http::request<http::string_body> bare{http::verb::get, "/federation/v1/ping", 11};
+        CHECK(a.verify_request(bare, now).has_value() == false);
+
+        // Before pinning, even a valid signature from b is an unknown key.
+        auto once = signed_request(b, "");
+        CHECK(a.verify_request(once, now).has_value() == false);
+
+        auto pinned = pin_friend(a_keys, b_keys);
+        const auto good = pinned.verify_request(once, now);
+        REQUIRE(good.has_value());
+        CHECK(good->domain == "b.ca");
+
+        // Replay: the exact same request again inside the window.
+        CHECK(pinned.verify_request(once, now).has_value() == false);
+
+        // Tampered body: the signature covers the body hash.
+        {
+            auto req = signed_request(b, "");
+            req.body() = "tampered";
+            CHECK(pinned.verify_request(req, now).has_value() == false);
+        }
+        // Stale timestamp: outside the ±30s window.
+        {
+            auto req = signed_request(b, "");
+            req.set("X-Ether-Timestamp", std::to_string(now - 300));
+            CHECK(pinned.verify_request(req, now).has_value() == false);
+        }
+    }
+
+    SECTION("responses sign and verify against the pin of the signer") {
+        // a exists first so b can pin a's public half: the response is
+        // signed by a, so the verifier needs A's key.
+        ether::fed::instance a{a_keys.path, "a.ca", {}};
+        const std::string pin_a = (b_keys.path / "friend-a.pub").string();
+        {
+            std::ifstream in{(a_keys.path / "instance.pub").string()};
+            std::ofstream out{pin_a};
+            out << in.rdbuf();
+        }
+        ether::fed::instance b{
+            b_keys.path,
+            "b.ca",
+            {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
+        auto pinned = pin_friend(a_keys, b_keys);
+
+        const auto* a_pin = b.friend_by_domain("a.ca");
+        REQUIRE(a_pin != nullptr);
+        CHECK(a_pin->fingerprint == pinned.fingerprint());
+
+        http::response<http::string_body> res{http::status::ok, 11};
+        res.body() = R"({"domain":"a.ca"})";
+        res.prepare_payload();
+        pinned.sign_response(res, "thenonce");
+        CHECK(b.verify_response(res, *a_pin, "thenonce"));
+
+        res.body() = R"({"domain":"a.ca.tampered"})";
+        res.prepare_payload();
+        CHECK(b.verify_response(res, *a_pin, "thenonce") == false);
+    }
+}
+
+TEST_CASE("federation middleware on a live server", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, spaces, conversations, conversation_members, "
+                               "messages, chat_identities, conversation_keys, notifications, "
+                               "federation_outbox, federation_state CASCADE"));
+    ether::test::temp_dir a_keys{"ether-fed-srv-"};
+    ether::test::temp_dir b_keys{"ether-fed-b-srv-"};
+    ether::fed::instance a{a_keys.path, "a.ca", {}};
+    const std::string pin_a = (b_keys.path / "friend-a.pub").string();
+    {
+        std::ifstream in{(a_keys.path / "instance.pub").string()};
+        std::ofstream out{pin_a};
+        out << in.rdbuf();
+    }
+    ether::fed::instance b{
+        b_keys.path,
+        "b.ca",
+        {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
+    auto pinned = pin_friend(a_keys, b_keys);
+    ether::fed::instance& a_server = pinned;
+
+    net::io_context io;
+    ether::http::router routes;
+    ether::http::registry metrics;
+    ether::fed::wire_federation_routes(routes, pool, pinned);
+    ether::http::server server{io,      {"127.0.0.1", 0}, routes,      metrics, std::nullopt,
+                               nullptr, nullptr,          1024 * 1024, nullptr, &pinned};
+    server.start();
+    const auto port = server.port();
+    auto guard = net::make_work_guard(io);
+    struct joiner {
+        std::thread t;
+        ~joiner() {
+            if (t.joinable())
+                t.join();
+        }
+    } runner{std::thread{[&] { io.run(); }}};
+
+    SECTION("unsigned requests are rejected with a signed 401") {
+        http::request<http::string_body> bare{http::verb::get, "/federation/v1/ping", 11};
+        bare.set(http::field::host, "127.0.0.1");
+        const auto res = fetch(port, bare);
+        CHECK(res.result_int() == 401);
+        // Even the rejection is signed, so the friend can authenticate it:
+        // the signature binds the STATUS, so parse it back as a 401.
+        const auto* a_pin = b.friend_by_domain("a.ca");
+        REQUIRE(a_pin != nullptr);
+        http::response<http::string_body> parsed{http::status::unauthorized, 11};
+        parsed.body() = res.body();
+        parsed.set("X-Ether-Signature", res["X-Ether-Signature"]);
+        CHECK(b.verify_response(parsed, *a_pin, ""));
+    }
+
+    SECTION("a signed ping handshakes; the response verifies; replay dies") {
+        auto req = signed_request(b, "");
+        req.set(http::field::host, "127.0.0.1");
+        const auto res = fetch(port, req);
+        REQUIRE(res.result_int() == 200);
+        CHECK(res.body().find("a.ca") != std::string::npos);
+        CHECK(res.find("X-Ether-Signature") != res.end());
+
+        // The replayed request (same nonce) is now rejected: the server's
+        // nonce cache holds it for the timestamp window.
+        const auto again = fetch(port, req);
+        CHECK(again.result_int() == 401);
+    }
+
+    guard.reset();
+    io.stop();
+}
+
+TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, conversations, conversation_members, "
+                               "messages, chat_identities, conversation_keys, notifications, "
+                               "federation_outbox, federation_state CASCADE"));
+
+    // The receiver is b.ca; events come from a.ca. bob is b.ca-local and
+    // must exist; alice@a.ca will resolve to a freshly created shadow.
+    ether::test::run(
+        pool.query("INSERT INTO users (username, domain, pass_hash) VALUES ('bob', '', 'x')"));
+    ether::test::run(pool.query(
+        "INSERT INTO chat_identities (user_id, public_key) "
+        "SELECT id, 'bob-ecdh-public' FROM users WHERE username = 'bob' AND domain = ''"));
+    const auto events = boost::json::parse(R"([
+      {"kind": "conversation",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "kind": "dm", "title": "",
+                   "created_by": "alice@a.ca",
+                   "members": [{"principal": "alice@a.ca"},
+                               {"principal": "bob@b.ca",
+                                "wrapped": {"blob": "bag-blob", "iv": "bag-iv"}}]}},
+      {"kind": "message",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "uuid": "22222222-2222-4222-8222-222222222222",
+                   "sender": "alice@a.ca", "body": "ciphertext", "iv": "iv",
+                   "created_at": "2026-12-11 10:00:00+00",
+                   "title": "alice sent you a message", "preview": ""}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", events));
+
+    // Shadow principal created for the remote user.
+    auto shadow = ether::test::run(
+        pool.query("SELECT id::text FROM users WHERE username = 'alice' AND domain = 'a.ca'"));
+    REQUIRE(shadow.rows.size() == 1);
+
+    // Mirror conversation tagged with the emitter's domain; bob is local.
+    auto convo = ether::test::run(
+        pool.query("SELECT c.id::text, c.origin_uuid::text, m.user_id::text "
+                   "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id "
+                   "WHERE c.origin_domain = 'a.ca'"));
+    REQUIRE(convo.rows.size() == 2); // alice shadow + local bob
+
+    // The wrapped key bag landed for bob; the message row replicated.
+    auto bag = ether::test::run(
+        pool.query("SELECT blob FROM conversation_keys WHERE conversation_id = "
+                   "(SELECT id FROM conversations WHERE origin_domain = 'a.ca') LIMIT 1"));
+    CHECK(bag.rows.size() == 1);
+    auto message = ether::test::run(pool.query("SELECT body FROM messages WHERE id = "
+                                               "'22222222-2222-4222-8222-222222222222'"));
+    REQUIRE(message.rows.size() == 1);
+    CHECK(*message.rows[0].cells[0] == "ciphertext");
+
+    // Applying the batch again is a no-op (uuid dedup).
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", events));
+    auto count = ether::test::run(pool.query("SELECT count(*) FROM messages"));
+    CHECK(std::stoi(*count.rows[0].cells[0]) == 1);
+}

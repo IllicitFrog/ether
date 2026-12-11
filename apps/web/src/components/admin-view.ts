@@ -451,10 +451,43 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   };
 
+  // Federation status: what this server is, and who it trusts. Reports the
+  // configured state; errors render as "not configured".
+  function refreshFriendsCard(): HTMLElement {
+    const card = h('div', { class: 'card' });
+    card.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Federation'),
+      h('span', { class: 'spacer' })));
+    const body2 = h('div', { class: 'settings-card-body' });
+    card.append(body2);
+    void (async () => {
+      try {
+        const fed = await api.adminGet<{
+          domain: string;
+          fingerprint: string;
+          friends: Array<{ domain: string; pair: string; fingerprint: string }>;
+        }>('/api/v1/admin/friends');
+        body2.append(h('p', { class: 'p-muted' },
+          `This server is @${fed.domain} (key ${fed.fingerprint})`));
+        if (fed.friends.length === 0) {
+          body2.append(h('p', { class: 'p-muted' }, 'No friends paired yet.'));
+        }
+        for (const friend of fed.friends) {
+          body2.append(h('p', null,
+            `${friend.domain} — ${friend.pair} — key ${friend.fingerprint}`));
+        }
+      } catch {
+        body2.append(h('p', { class: 'p-muted' },
+          'Federation is not configured (set server.domain and [[friends]]).'));
+      }
+    })();
+    return card;
+  }
+
   async function render(): Promise<void> {
     body.replaceChildren();
     body.append(h('h1', { class: 'page-title' }, 'Admin'));
     body.append(await refreshStats());
+    body.append(refreshFriendsCard());
     body.append(await renderInstance());
     body.append(await renderUsers());
     body.append(await renderAudit());

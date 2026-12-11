@@ -66,7 +66,12 @@ function timeShort(iso: string): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-function newConversationDialog(): Promise<{ memberIds: string[]; title: string } | null> {
+// New-message picker. The search field doubles as a federation entry: typing
+// user@friend resolves the handle through this server, which creates the
+// shadow principal and returns a normal member id to pick.
+function newConversationDialog(
+  resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
+): Promise<{ memberIds: string[]; title: string } | null> {
   return new Promise((resolve) => {
     void (async () => {
       let users: Array<{ id: string; username: string }> = [];
@@ -84,6 +89,36 @@ function newConversationDialog(): Promise<{ memberIds: string[]; title: string }
       };
       const backdrop = h('div', { class: 'modal-backdrop' });
       const picks = new Set<string>();
+      const remoteInput = h('input', {
+        type: 'text',
+        placeholder: 'Add someone on a friend server: name@host',
+      }) as HTMLInputElement;
+      const remoteNote = h('div', { class: 'form-error' });
+      const pickRemote = async () => {
+        const handle = remoteInput.value.trim();
+        if (!handle) return;
+        remoteNote.textContent = '';
+        remoteInput.setAttribute('disabled', 'true');
+        try {
+          const user = await resolveHandle(handle);
+          picks.add(user.id);
+          if (!users.some((existing) => existing.id === user.id)) {
+            users = [...users, user];
+          }
+          remoteInput.value = '';
+          renderList();
+        } catch (err) {
+          remoteNote.textContent = (err as Error).message;
+        } finally {
+          remoteInput.removeAttribute('disabled');
+        }
+      };
+      remoteInput.addEventListener('keydown', (event) => {
+        if ((event as KeyboardEvent).key === 'Enter') {
+          event.preventDefault();
+          void pickRemote();
+        }
+      });
       const list = h('div', { class: 'dm-user-list' });
       const renderList = () => {
         clear(list);
@@ -121,6 +156,8 @@ function newConversationDialog(): Promise<{ memberIds: string[]; title: string }
           done({ memberIds: [...picks], title: title.value.trim() });
         },
       },
+        h('div', { class: 'field' }, h('label', null, 'Or add a friend-server user'),
+          remoteInput, remoteNote),
         h('div', { class: 'field' }, h('label', null, 'To'), list),
         h('div', { class: 'field' }, h('label', null, 'Group name'), title),
         errorBox,
@@ -411,7 +448,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const list = h('div', { class: 'dm-list' });
     const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New message');
     newBtn.addEventListener('click', async () => {
-      const picked = await newConversationDialog();
+      const picked = await newConversationDialog(async (handle) => api.chatResolve(handle));
       if (!picked || identity == null) return;
       try {
         const convo = await api.createConversation(picked.memberIds, picked.title);

@@ -490,16 +490,17 @@ list_conversations(db::pool& pool, const auth::user& actor,
                    const std::optional<std::string>& only_id = std::nullopt);
 net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
                                                          const std::vector<std::string>& member_ids,
-                                                         std::string_view title, bool* existing);
+                                                         std::string_view title, bool* existing,
+                                                         std::string_view my_domain = "");
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid);
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
-                                         std::string_view iv);
+                                         std::string_view iv, std::string_view my_domain = "");
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
-                                            std::string_view cid);
+                                            std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
-                                        std::string_view cid);
+                                        std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
                                              std::string_view cid, std::string_view user_id);
 
@@ -519,7 +520,8 @@ net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, cons
 net::awaitable<void> put_conversation_keys(db::pool& pool, const auth::user& actor,
                                            std::string_view cid,
                                            const std::vector<std::pair<std::string, key_bag>>& bags,
-                                           const std::optional<std::vector<std::string>>& expected);
+                                           const std::optional<std::vector<std::string>>& expected,
+                                           std::string_view my_domain = "");
 // Legacy import: plaintext bodies (only while the conversation has no key
 // rows) and the one-shot reseed that flips it to encrypted.
 net::awaitable<std::vector<message_row>>

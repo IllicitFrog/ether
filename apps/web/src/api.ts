@@ -584,6 +584,16 @@ export const api = {
   async adminDelete(path: string): Promise<void> {
     await req('DELETE', path);
   },
+  // Resolves name@friend through this server: the server dials the friend's
+  // directory, creates the shadow principal, and returns a normal member id.
+  async chatResolve(
+    handle: string,
+  ): Promise<{ id: string; username: string; domain: string; handle: string }> {
+    return req('POST', '/api/v1/chat/resolve', { handle }) as Promise<
+      { id: string; username: string; domain: string; handle: string }
+    >;
+  },
+
   async listUsers(): Promise<Array<{ id: string; username: string; email?: string }>> {
     return asArr(await req('GET', '/api/v1/users')).map((v) => {
       const o = asObj(v);

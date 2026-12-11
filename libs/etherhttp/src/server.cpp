@@ -31,6 +31,7 @@ struct session_ctx {
     ws_hub* hub;
     const ws_config* ws;
     const proxy::target* proxy;
+    federation_hooks* fed;
     std::size_t max_body_bytes;
 };
 
@@ -116,6 +117,26 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             co_await http::async_read(stream, buffer, parser);
             const request req = parser.release();
 
+            // Federation endpoints authenticate by pinned-key signature, not
+            // by session; unsigned or failed requests get a signed 401.
+            const bool federated =
+                ctx.fed != nullptr && req.target().starts_with("/federation/v1/");
+            if (federated && !ctx.fed->verify_request(req).has_value()) {
+                // The friend had a key once; tell the operator which one died.
+                spdlog::warn("federation request rejected (key {} ts {} nonce {})",
+                             std::string_view{req["X-Ether-Key"]},
+                             std::string_view{req["X-Ether-Timestamp"]},
+                             std::string_view{req["X-Ether-Nonce"]});
+                response reject{http::status::unauthorized, 11};
+                reject.set(http::field::content_type, "application/problem+json");
+                reject.body() = R"({"type":"about:blank","title":"Unauthorized",)"
+                                R"("status":401,"detail":"signature verification failed"})";
+                reject.prepare_payload();
+                ctx.fed->sign_response(reject.plain(), req["X-Ether-Nonce"]);
+                co_await http::async_write(stream, reject.plain());
+                continue;
+            }
+
             if (ctx.hub != nullptr && ctx.ws != nullptr && websocket::is_upgrade(req)) {
                 const auto parsed = boost::urls::parse_origin_form(req.target());
                 if (parsed.has_value() && parsed->path() == ctx.ws->path) {
@@ -175,6 +196,9 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             res.set(http::field::server, "etherd");
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
+            if (federated) {
+                ctx.fed->sign_response(res.plain(), req["X-Ether-Nonce"]);
+            }
             if (res.streamed()) {
                 // Head first, then chunked frames pulled from the source:
                 // a large download costs one chunk of memory, not its size.
@@ -234,8 +258,9 @@ net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session
 
 server::server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
                std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls, ws_hub* hub,
-               const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy)
-    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy),
+               const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy,
+               federation_hooks* fed)
+    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy), fed_(fed),
       max_body_bytes_(max_body_bytes) {
     if (ws != nullptr) {
         ws_ = *ws;
@@ -280,9 +305,13 @@ net::awaitable<void> server::accept_loop() {
             }
             continue;
         }
-        const session_ctx ctx{
-            std::cref(routes_), std::ref(metrics_), hub_, ws_.has_value() ? &*ws_ : nullptr, proxy_,
-            max_body_bytes_};
+        const session_ctx ctx{std::cref(routes_),
+                              std::ref(metrics_),
+                              hub_,
+                              ws_.has_value() ? &*ws_ : nullptr,
+                              proxy_,
+                              fed_,
+                              max_body_bytes_};
         if (tls_.has_value()) {
             auto stream = std::make_shared<tls_stream>(std::move(socket), tls_->get());
             net::co_spawn(io_, tls_session(std::move(stream), ctx), net::detached);
