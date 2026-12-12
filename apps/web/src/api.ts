@@ -1300,20 +1300,23 @@ export const api = {
   async listSpaceGrants(spaceId: string): Promise<GrantInfo[]> {
     return asArr(await req('GET', `/api/v1/spaces/${spaceId}/grants`)).map(grant);
   },
+  // principal is a username for legacy local shares; pass userId instead to
+  // address a local user or a federation shadow by id.
   async createGrant(
     spaceId: string,
     nodeId: string | null,
     principalType: 'user' | 'group',
     principal: string,
     role: 'viewer' | 'editor',
+    userId?: string,
   ): Promise<GrantInfo> {
     return grant(
       await req('POST', '/api/v1/grants', {
         space_id: spaceId,
         ...(nodeId ? { node_id: nodeId } : {}),
         principal_type: principalType,
-        principal,
         role,
+        ...(userId ? { user_id: userId } : { principal }),
       }),
     );
   },

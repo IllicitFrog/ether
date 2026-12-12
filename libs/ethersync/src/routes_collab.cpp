@@ -31,9 +31,18 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                        node_id = std::string{value->get_string()};
                    }
                    const auto sid = http::require_string(body, "space_id");
+                   const auto role = http::require_string(body, "role");
+                   // user_id covers local users and federation shadows alike;
+                   // principal (username) remains for legacy callers (local only).
+                   if (const auto* id = body.if_contains("user_id");
+                       id != nullptr && id->is_string()) {
+                       co_return http::make_json(
+                           http::status::created,
+                           grant_json(co_await create_grant_for_user_id(
+                               pool, actor, node_id, sid, std::string{id->as_string()}, role)));
+                   }
                    const auto principal_type = http::require_string(body, "principal_type");
                    const auto principal = http::require_string(body, "principal");
-                   const auto role = http::require_string(body, "role");
                    co_return http::make_json(
                        http::status::created,
                        grant_json(co_await create_grant(pool, actor, node_id, sid, principal_type,

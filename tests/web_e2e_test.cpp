@@ -662,6 +662,50 @@ TEST_CASE("grants let groups and friends share spaces") {
                   .as_array()
                   .empty());
     }
+
+    SECTION("user grants accept an id: locals, federation shadows, and guards") {
+        const auto grant_with = [&s](const std::string& uid) {
+            return request(s.port,
+                           authorized(http::verb::post, "/api/v1/grants", s.token,
+                                      json::serialize(json::object{{"space_id", s.space_id},
+                                                                   {"principal_type", "user"},
+                                                                   {"user_id", uid},
+                                                                   {"role", "viewer"}})));
+        };
+        const std::string carol_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", carol)))
+                            .at("id")
+                            .as_string()};
+        const std::string alice_id =
+            std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", alice)))
+                            .at("id")
+                            .as_string()};
+
+        const auto granted = grant_with(carol_id);
+        REQUIRE(granted.result_int() == 201);
+        CHECK(body_json(granted).at("principal_id").as_string() == carol_id);
+        CHECK(body_json(granted).at("principal_name").as_string() == "carol");
+        CHECK(request(s.port,
+                      authorized(http::verb::get,
+                                 "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol))
+                  .result_int() == 200);
+
+        // self, malformed, and unknown ids are rejected; duplicates conflict
+        CHECK(grant_with(alice_id).result_int() == 400);
+        CHECK(grant_with("not-a-uuid").result_int() == 400);
+        CHECK(grant_with("11111111-1111-4111-8111-111111111111").result_int() == 404);
+        CHECK(grant_with(carol_id).result_int() == 409);
+
+        // a federation shadow is addressable by id and lists qualified
+        const auto shadow = ether::test::run(pool.query(
+            "INSERT INTO users (username, domain, pass_hash) VALUES ('remotesally', 'b.ca', "
+            "'!fed-shadow') RETURNING id::text"));
+        REQUIRE(shadow.rows.size() == 1);
+        const std::string shadow_id{*shadow.rows[0].cells[0]};
+        const auto shadow_grant = grant_with(shadow_id);
+        REQUIRE(shadow_grant.result_int() == 201);
+        CHECK(body_json(shadow_grant).at("principal_name").as_string() == "remotesally@b.ca");
+    }
 }
 
 TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {

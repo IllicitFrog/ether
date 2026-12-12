@@ -1402,7 +1402,8 @@ std::string kGrantSelect =
     "SELECT g.id::text, g.space_id::text, g.node_id::text, g.principal_type, "
     "g.principal_id::text, "
     "CASE WHEN g.principal_type = 'user' THEN"
-    "  (SELECT username FROM users WHERE id = g.principal_id)"
+    "  (SELECT CASE WHEN domain = '' THEN username ELSE username || '@' || domain END "
+    "   FROM users WHERE id = g.principal_id)"
     "ELSE (SELECT name FROM groups WHERE id = g.principal_id) END, "
     "g.role, g.created_at::text FROM grants g ";
 
@@ -1432,14 +1433,85 @@ net::awaitable<void> require_space_owner(db::pool& pool, const auth::user& actor
 
 } // namespace
 
-net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
-                                        const std::optional<std::string>& node_id,
-                                        std::string_view sid, std::string_view principal_type,
-                                        std::string_view principal, std::string_view role) {
-    if (role != "viewer" && role != "editor") {
-        throw http::http_error{http::status::bad_request, "Invalid role",
-                               "role must be 'viewer' or 'editor'"};
+bool looks_like_uuid(std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdefABCDEF";
+    if (text.size() != 36)
+        return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (text[i] != '-')
+                return false;
+        } else if (std::strchr(kHex, text[i]) == nullptr) {
+            return false;
+        }
     }
+    return true;
+}
+
+// Inserts the grant row and notifies the grantee(s) — the one landing spot
+// for every create_grant entry point once the target is resolved.
+net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
+                                        const std::optional<std::string>& node_id,
+                                        std::string_view space_id, std::string_view principal_type,
+                                        std::string_view principal_id,
+                                        std::string_view principal_name, std::string_view role) {
+    db::result inserted;
+    try {
+        inserted = co_await pool.query(
+            "INSERT INTO grants (space_id, node_id, principal_type, principal_id, role, "
+            "granted_by) VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5, $6::uuid) "
+            "RETURNING id::text, created_at::text",
+            {std::string{space_id}, node_id, std::string{principal_type}, std::string{principal_id},
+             std::string{role}, actor.id});
+    } catch (const db::error& err) {
+        if (err.sqlstate() == "23505") {
+            throw http::http_error{http::status::conflict, "Already shared",
+                                   "this principal already has a grant here"};
+        }
+        throw;
+    }
+    grant_info grant;
+    grant.id = *inserted.rows[0].cells[0];
+    grant.space_id = std::string{space_id};
+    grant.node_id = node_id;
+    grant.principal_type = std::string{principal_type};
+    grant.principal_id = std::string{principal_id};
+    grant.principal_name = std::string{principal_name};
+    grant.role = std::string{role};
+    grant.created_at = *inserted.rows[0].cells[1];
+    // Notify the grantee(s): "cory shared Pictures with you".
+    {
+        auto space_row = co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid",
+                                             {std::string{space_id}});
+        const std::string space_name =
+            space_row.rows.empty() ? std::string{"a space"} : *space_row.rows[0].cells[0];
+        const std::string link = "#/s/" + std::string{space_id};
+        if (grant.principal_type == "user") {
+            co_await notify_user(pool, std::string{principal_id}, "space",
+                                 actor.username + " shared " + space_name + " with you",
+                                 "role: " + std::string{role}, link, grant.space_id);
+        } else {
+            auto members = co_await pool.query(
+                "SELECT user_id::text FROM group_members WHERE group_id = $1::uuid",
+                {std::string{principal_id}});
+            std::vector<std::string> member_ids;
+            member_ids.reserve(members.rows.size());
+            for (const auto& row : members.rows) {
+                member_ids.push_back(*row.cells[0]);
+            }
+            co_await notify_users(pool, member_ids, "space",
+                                  actor.username + " shared " + space_name + " with your group",
+                                  "role: " + std::string{role}, link, grant.space_id);
+        }
+    }
+    co_return grant;
+}
+
+// Resolves the space (direct id or via a node) and checks ownership — the
+// shared prologue of the grant entry points.
+net::awaitable<std::string> grant_space_target(db::pool& pool, const auth::user& actor,
+                                               const std::optional<std::string>& node_id,
+                                               std::string_view sid) {
     std::string space_id{sid};
     if (node_id.has_value()) {
         const node_info node = co_await fetch_node(pool, *node_id);
@@ -1450,6 +1522,18 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         space_id = node.space_id;
     }
     co_await require_space_owner(pool, actor, space_id);
+    co_return space_id;
+}
+
+net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
+                                        const std::optional<std::string>& node_id,
+                                        std::string_view sid, std::string_view principal_type,
+                                        std::string_view principal, std::string_view role) {
+    if (role != "viewer" && role != "editor") {
+        throw http::http_error{http::status::bad_request, "Invalid role",
+                               "role must be 'viewer' or 'editor'"};
+    }
+    const std::string space_id = co_await grant_space_target(pool, actor, node_id, sid);
 
     std::string principal_id;
     std::string principal_name;
@@ -1485,57 +1569,37 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::bad_request, "Invalid principal",
                                "principal_type must be 'user' or 'group'"};
     }
+    co_return co_await insert_grant(pool, actor, node_id, space_id, principal_type, principal_id,
+                                    principal_name, role);
+}
 
-    db::result inserted;
-    try {
-        inserted = co_await pool.query(
-            "INSERT INTO grants (space_id, node_id, principal_type, principal_id, role, "
-            "granted_by) VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5, $6::uuid) "
-            "RETURNING id::text, created_at::text",
-            {space_id, node_id, std::string{principal_type}, principal_id, std::string{role},
-             actor.id});
-    } catch (const db::error& err) {
-        if (err.sqlstate() == "23505") {
-            throw http::http_error{http::status::conflict, "Already shared",
-                                   "this principal already has a grant here"};
-        }
-        throw;
+net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::user& actor,
+                                                    const std::optional<std::string>& node_id,
+                                                    std::string_view sid, std::string_view user_id,
+                                                    std::string_view role) {
+    if (role != "viewer" && role != "editor") {
+        throw http::http_error{http::status::bad_request, "Invalid role",
+                               "role must be 'viewer' or 'editor'"};
     }
-    grant_info grant;
-    grant.id = *inserted.rows[0].cells[0];
-    grant.space_id = space_id;
-    grant.node_id = node_id;
-    grant.principal_type = std::string{principal_type};
-    grant.principal_id = principal_id;
-    grant.principal_name = principal_name;
-    grant.role = std::string{role};
-    grant.created_at = *inserted.rows[0].cells[1];
-    // Notify the grantee(s): "cory shared Pictures with you".
-    {
-        auto space_row =
-            co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid", {space_id});
-        const std::string space_name =
-            space_row.rows.empty() ? std::string{"a space"} : *space_row.rows[0].cells[0];
-        const std::string link = "#/s/" + space_id;
-        if (grant.principal_type == "user") {
-            co_await notify_user(pool, principal_id, "space",
-                                 actor.username + " shared " + space_name + " with you",
-                                 "role: " + std::string{role}, link, space_id);
-        } else {
-            auto members = co_await pool.query(
-                "SELECT user_id::text FROM group_members WHERE group_id = $1::uuid",
-                {principal_id});
-            std::vector<std::string> member_ids;
-            member_ids.reserve(members.rows.size());
-            for (const auto& row : members.rows) {
-                member_ids.push_back(*row.cells[0]);
-            }
-            co_await notify_users(pool, member_ids, "space",
-                                  actor.username + " shared " + space_name + " with your group",
-                                  "role: " + std::string{role}, link, space_id);
-        }
+    const std::string space_id = co_await grant_space_target(pool, actor, node_id, sid);
+    if (!looks_like_uuid(user_id) || user_id == actor.id) {
+        throw http::http_error{http::status::bad_request, "Redundant grant",
+                               "user_id must be another user's id"};
     }
-    co_return grant;
+    // Locals and federation shadows alike; shadows display qualified.
+    auto record = co_await pool.query(
+        "SELECT CASE WHEN domain = '' THEN username::text ELSE (username || '@' || domain)::text "
+        "END FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
+        {std::string{user_id}});
+    if (record.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that id exists on this instance"};
+    }
+    if (co_await is_blocked(pool, std::string{user_id}, actor.id)) {
+        throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
+    }
+    co_return co_await insert_grant(pool, actor, node_id, space_id, "user", std::string{user_id},
+                                    *record.rows[0].cells[0], role);
 }
 
 net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const auth::user& actor,
@@ -1724,21 +1788,6 @@ list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid
 // Groups: direct handover (no accounting attached). Spaces: two-phase —
 // storage billing follows spaces.owner_id, so the recipient must accept
 // before the byte accounting moves onto their quota.
-
-bool looks_like_uuid(std::string_view text) {
-    static constexpr char kHex[] = "0123456789abcdefABCDEF";
-    if (text.size() != 36)
-        return false;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (text[i] != '-')
-                return false;
-        } else if (std::strchr(kHex, text[i]) == nullptr) {
-            return false;
-        }
-    }
-    return true;
-}
 
 net::awaitable<void> audit_event(db::pool& pool, const auth::user& actor, std::string_view action,
                                  std::string_view target, const std::string& detail_json) {

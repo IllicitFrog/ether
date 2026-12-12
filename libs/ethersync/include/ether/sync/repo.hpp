@@ -650,6 +650,12 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
                                         const std::optional<std::string>& node_id,
                                         std::string_view sid, std::string_view principal_type,
                                         std::string_view principal, std::string_view role);
+// Id-addressed user grant: works for federation shadows too (username
+// lookup cannot name them). Shadows display qualified in grant lists.
+net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::user& actor,
+                                                    const std::optional<std::string>& node_id,
+                                                    std::string_view sid, std::string_view user_id,
+                                                    std::string_view role);
 net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const auth::user& actor,
                                                          std::string_view nid);
 net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const auth::user& actor,

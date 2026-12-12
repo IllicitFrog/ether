@@ -229,8 +229,11 @@ function newConversationDialog(
           done({ memberIds: [...picks] });
         },
       },
+        // No friends in config: no domain box, just the local user list.
         h('div', { class: 'grid-2' },
-          h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect),
+          ...(domains.length > 1
+            ? [h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect)]
+            : []),
           h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
             remoteNote)),
         h('div', { class: 'field' }, h('label', null, 'Added'), list),
