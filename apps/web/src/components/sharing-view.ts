@@ -268,11 +268,19 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         clear(membersBox);
         if (group.owned) {
           const memberIds = new Set(members.map((m) => m.user_id));
-          const available = users.filter((u) => !memberIds.has(u.id));
+          // Everyone addressable: locals plus federation shadows (qualified).
+          let everyone: Array<{ id: string; username: string; domain: string }> = [];
+          try {
+            everyone = await api.listUsers('all');
+          } catch {
+            everyone = users;
+          }
+          const available = everyone.filter((u) => !memberIds.has(u.id));
           const userPick = h('select', null,
             h('option', { value: '' },
               available.length > 0 ? '— pick a user —' : '— no users to add —'),
-            ...available.map((u) => h('option', { value: u.username }, u.username)),
+            ...available.map((u) => h('option', { value: u.id },
+              u.domain ? `${u.username}@${u.domain}` : u.username)),
           ) as HTMLSelectElement;
           membersBox.append(h('form', {
             onSubmit: async (event: Event) => {

@@ -409,7 +409,8 @@ namespace {
 // (users.domain = ''); seen from anywhere else it resolves to (or creates)
 // a shadow row: no password, no email, never a login. Returns the uuid.
 net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view my_domain,
-                                              std::string_view principal) {
+                                              std::string_view principal,
+                                              std::string_view chat_public_key = {}) {
     const auto at = principal.find('@');
     const std::string username{principal.substr(0, at)};
     const std::string domain =
@@ -430,7 +431,14 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
         "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, '!fed-shadow') "
         "RETURNING id::text",
         params_of(username, domain));
-    co_return *created.rows[0].cells[0];
+    const std::string id{*created.rows[0].cells[0]};
+    if (!chat_public_key.empty()) {
+        co_await pool.query(
+            "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
+            "ON CONFLICT (user_id) DO NOTHING",
+            params_of(id, std::string{chat_public_key}));
+    }
+    co_return id;
 }
 
 std::string principal_part(const json::value& value) {
@@ -454,13 +462,18 @@ net::awaitable<std::optional<std::string>> conversation_by_origin(db::pool& pool
     co_return std::string{*rows.rows[0].cells[0]};
 }
 
+// Installs (or repairs) a replicated key bag. wrapped_by is the principal
+// that actually sealed it — writing the recipient here would make the SPA
+// unwrap against the wrong public key and lock the member out.
 net::awaitable<void> install_bag(db::pool& pool, const std::string& local_id,
-                                 const std::string& user_id, const json::object& bag) {
+                                 const std::string& user_id, const std::string& wrapped_by,
+                                 const json::object& bag) {
     co_await pool.query(
         "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
-        "VALUES ($1::uuid, $2::uuid, $2::uuid, $3, $4) "
-        "ON CONFLICT (conversation_id, user_id) DO UPDATE SET blob = $3, iv = $4",
-        params_of(local_id, user_id, std::string{bag.at("blob").as_string()},
+        "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5) "
+        "ON CONFLICT (conversation_id, user_id) DO UPDATE SET wrapped_by = $3::uuid, "
+        "blob = $4, iv = $5",
+        params_of(local_id, user_id, wrapped_by, std::string{bag.at("blob").as_string()},
                   std::string{bag.at("iv").as_string()}));
 }
 
@@ -493,23 +506,35 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
             if (existing.has_value()) {
                 continue;
             }
-            const auto inserted = co_await pool.query(
-                "INSERT INTO conversations (kind, title, origin_domain, origin_uuid) "
-                "VALUES ($1, $2, $3, $4::uuid) RETURNING id::text",
-                params_of(std::string{payload.at("kind").as_string()},
-                          std::string{payload.at("title").as_string()}, std::string{emitter_domain},
-                          origin));
-            const std::string local_id{*inserted.rows[0].cells[0]};
+            // The mirror keeps the home's uuid as its own id: the SPA salts
+            // the key wrap and message AAD with the conversation id, so a
+            // fresh local id would break every unwrap on this side.
+            co_await pool.query(
+                "INSERT INTO conversations (id, kind, title, origin_domain, origin_uuid) "
+                "VALUES ($1::uuid, $2, $3, $4, $1::uuid)",
+                params_of(origin, std::string{payload.at("kind").as_string()},
+                          std::string{payload.at("title").as_string()},
+                          std::string{emitter_domain}));
+            const std::string local_id{origin};
             for (const auto& member_value : payload.at("members").as_array()) {
                 const json::object& member = member_value.as_object();
+                const std::string member_key =
+                    member.contains("public_key") ? std::string{member.at("public_key").as_string()}
+                                                  : std::string{};
                 const std::string user_id = co_await resolve_principal(
-                    pool, my_domain, principal_part(member.at("principal")));
+                    pool, my_domain, principal_part(member.at("principal")), member_key);
                 co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                                     "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
                                     params_of(local_id, user_id));
                 if (auto* wrapped = member.if_contains("wrapped");
                     wrapped != nullptr && wrapped->is_object()) {
-                    co_await install_bag(pool, local_id, user_id, wrapped->as_object());
+                    const json::object& bag = wrapped->as_object();
+                    const std::string wrapper =
+                        bag.contains("wrapped_by")
+                            ? co_await resolve_principal(pool, my_domain,
+                                                         principal_part(bag.at("wrapped_by")))
+                            : user_id;
+                    co_await install_bag(pool, local_id, user_id, wrapper, bag);
                 }
             }
         } else if (kind == "membership") {
@@ -532,7 +557,9 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                 params_of(*local_id, user_id));
             if (auto* wrapped = payload.if_contains("wrapped");
                 wrapped != nullptr && wrapped->is_object()) {
-                co_await install_bag(pool, *local_id, user_id, wrapped->as_object());
+                const std::string wrapper = co_await resolve_principal(
+                    pool, my_domain, principal_part(wrapped->as_object().at("wrapped_by")));
+                co_await install_bag(pool, *local_id, user_id, wrapper, wrapped->as_object());
             }
         } else if (kind == "message") {
             const std::string origin{principal_part(payload.at("origin_uuid"))};
@@ -611,8 +638,24 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                             {"fingerprint", fed.fingerprint()}});
                });
 
-    // Directory: the chat public key of one of OUR local users, so the
-    // friend can wrap a conversation key for them. Public data.
+    // Directory listing: usernames of our local users who hold a chat
+    // identity, so the friend's picker can offer them. Public data.
+    routes.add(http::verb::get, "/federation/v1/directory",
+               [&pool](const request&, const params&) -> http::net::awaitable<response> {
+                   auto rows = co_await pool.query(
+                       "SELECT u.username FROM users u JOIN chat_identities i ON "
+                       "i.user_id = u.id WHERE u.domain = '' AND NOT u.disabled AND "
+                       "u.deleted_at IS NULL AND i.public_key <> '' ORDER BY u.username");
+                   json::array users;
+                   for (const auto& row : rows.rows) {
+                       users.push_back(json::string(*row.cells[0]));
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"users", std::move(users)}});
+               });
+
+    // Directory lookup: the chat public key of one of OUR local users, so
+    // the friend can wrap a conversation key for them. Public data.
     routes.add(
         http::verb::get, "/federation/v1/directory/{username}",
         [&pool, &fed](const request&, const params& p) -> http::net::awaitable<response> {
@@ -817,6 +860,10 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
                                   http::json::object{{"events", std::move(events)}});
                     push_cursor = highest;
                 }
+                // Ingest applied them durably; a server-pair friend never
+                // pulls our outbox, so prune delivered rows here every tick.
+                co_await pool.query("DELETE FROM federation_outbox WHERE domain = $1 AND seq <= $2",
+                                    params_of(friend_.domain, std::to_string(push_cursor)));
                 // 2. Pull the friend's outbox and apply it here.
                 const auto updates =
                     co_await call(io.get_executor(), fed, friend_, "GET",

@@ -69,11 +69,10 @@ function timeShort(iso: string): string {
 // New-message picker. Build a fresh conversation: a domain dropdown (local
 // by default, then direct friends) with a people list per domain, a group
 // dropdown (sharing groups) that pre-fills its members, and name@host for
-// someone not added yet. Returns the member ids and optional group name.
+// someone not added yet. Returns the member ids.
 function newConversationDialog(
-  meId: string,
   resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
-): Promise<{ memberIds: string[]; title: string } | null> {
+): Promise<{ memberIds: string[] } | null> {
   return new Promise((resolve) => {
     void (async () => {
       let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
@@ -84,7 +83,7 @@ function newConversationDialog(
       }
       const errorBox = h('div', { class: 'form-error' });
       const done = (
-        value: { memberIds: string[]; title: string } | null,
+        value: { memberIds: string[] } | null,
       ) => {
         backdrop.remove();
         resolve(value);
@@ -93,47 +92,14 @@ function newConversationDialog(
       const picks = new Set<string>();
       const pickedNames = new Map<string, string>();
 
-      // --- group door: sharing groups pre-fill the member list -----------
-      const groupField = h('div', { class: 'field hidden' },
-        h('label', null, 'Group'),
-        h('select', { disabled: 'true' },
-          h('option', { value: '' }, 'Loading groups…')));
-      const groupSelect = groupField.querySelector('select') as HTMLSelectElement;
-      void (async () => {
-        try {
-          const groups = await api.listGroups();
-          if (groups.length === 0) return; // no membership groups: hide the door
-          groupField.classList.remove('hidden');
-          groupSelect.replaceChildren(h('option', { value: '' },
-            'Pick a group to add its members…'),
-            ...groups.map((group) => h('option', { value: group.id }, group.name)));
-          groupSelect.removeAttribute('disabled');
-          groupSelect.addEventListener('change', async () => {
-            const gid = groupSelect.value;
-            if (!gid) return;
-            groupSelect.value = '';
-            errorBox.textContent = '';
-            try {
-              const members = await api.listGroupMembers(gid);
-              for (const member of members) {
-                if (member.user_id !== meId && !picks.has(member.user_id)) {
-                  await pickUser(member.user_id, member.username);
-                }
-              }
-            } catch (err) {
-              errorBox.textContent = (err as Error).message;
-            }
-          });
-        } catch {
-          // groups are optional for messaging; hide the door on failure too
-        }
-      })();
-
-      // --- user door: domain dropdown + people dropdown ------------------
+      // --- user door: domain dropdown, then the people of that domain -----
+      // Local domain: this server's users. A friend domain: that server's
+      // own user list, fetched live through the federation directory —
+      // picking one resolves them into a shadow and starts the chat.
       const domainSelect = h('select', {},
         ...domains.map((d) => h('option', { value: d.domain }, d.label))) as HTMLSelectElement;
       const peopleSelect = h('select', {},
-        h('option', { value: '' }, 'Select a person…')) as HTMLSelectElement;
+        h('option', { value: '' }, 'Loading…')) as HTMLSelectElement;
       const peopleNote = h('div', { class: 'form-error' });
 
       const loadPeople = async () => {
@@ -141,17 +107,21 @@ function newConversationDialog(
         peopleNote.textContent = '';
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
-          const users = await api.listUsers(domain);
+          if (domain === '') {
+            const users = await api.listUsers('');
+            const options = [h('option', { value: '' }, 'Select a person…')];
+            for (const user of users) {
+              options.push(h('option', { value: user.id }, user.username));
+            }
+            peopleSelect.replaceChildren(...options);
+            return;
+          }
+          const people = await api.chatPeople(domain);
           const options = [h('option', { value: '' }, 'Select a person…')];
-          for (const user of users) {
-            const shown =
-              user.domain ? `${user.username}@${user.domain}` : user.username;
-            options.push(h('option', { value: user.id }, shown));
+          for (const handle of people) {
+            options.push(h('option', { value: `__handle__:${handle}` }, handle));
           }
-          if (domain !== '') {
-            options.push(h('option', { value: '__handle__' },
-              'Add someone new by name@domain…'));
-          }
+          options.push(h('option', { value: '__handle__' }, 'Add someone new by name@domain…'));
           peopleSelect.replaceChildren(...options);
         } catch (err) {
           peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load people'));
@@ -172,6 +142,25 @@ function newConversationDialog(
         if (value === '__handle__') {
           handleInput.classList.remove('hidden');
           handleInput.focus();
+          return;
+        }
+        if (value.startsWith('__handle__:')) {
+          // A person from a friend server: resolving creates the shadow and
+          // returns a normal member id.
+          const handle = value.slice('__handle__:'.length);
+          void (async () => {
+            peopleSelect.setAttribute('disabled', 'true');
+            try {
+              const user = await resolveHandle(handle);
+              await pickUser(user.id, handle);
+              toast(`Added ${handle}`, 'success');
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            } finally {
+              peopleSelect.removeAttribute('disabled');
+              peopleSelect.value = '';
+            }
+          })();
           return;
         }
         const label =
@@ -204,7 +193,7 @@ function newConversationDialog(
       const handleInput = h('input', {
         type: 'text',
         class: 'hidden',
-        placeholder: `name@${domainSelect.value || 'friend-domain'}`,
+        placeholder: domains.length > 1 ? `name@${domains[1].domain}` : 'name@friend-domain',
       }) as HTMLInputElement;
       const remoteNote = h('div', { class: 'form-error' });
       const pickHandle = async () => {
@@ -237,13 +226,13 @@ function newConversationDialog(
             errorBox.textContent = 'Pick at least one person.';
             return;
           }
-          done({ memberIds: [...picks], title: '' });
+          done({ memberIds: [...picks] });
         },
       },
-        groupField,
-        h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect),
-        h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
-          remoteNote),
+        h('div', { class: 'grid-2' },
+          h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect),
+          h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
+            remoteNote)),
         h('div', { class: 'field' }, h('label', null, 'Added'), list),
         errorBox,
         h('div', { class: 'row-between' },
@@ -259,7 +248,6 @@ function newConversationDialog(
     })();
   });
 }
-
 
 export async function messagesView(main: HTMLElement): Promise<void> {
   const me = state.user?.id ?? '';
@@ -320,10 +308,22 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // for a fresh conversation, import a legacy plaintext one).
   async function acquireKey(cid: string): Promise<CryptoKey | null> {
     const cached = ckCache.get(cid);
-    if (cached != null) return cached;
     if (identity == null) return null;
     const bags = await api.listConversationKeys(cid);
     const seen = new Map(bags.map((bag) => [bag.user_id, bag.blob] as const));
+
+    // Cached-key fast path still runs the top-up: a member bag can go
+    // missing (a rotation posted a partial set, a remote member resolved
+    // late) — the key-holder re-wraps for them here.
+    if (cached != null) {
+      const memberKeys = await api.listMemberKeys(cid);
+      const missing = memberKeys.filter((key) => !seen.has(key.user_id));
+      if (missing.length > 0) {
+        await rotateBags(cid, cached, [...seen.keys()]);
+      }
+      bagState = seen;
+      return cached;
+    }
 
     if (bags.length === 0) {
       // No bags yet: either a brand-new conversation (seed) or a legacy
@@ -464,7 +464,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // The pane skeleton (head + composer) persists across poll refreshes;
   // only the .dm-scroll region is repainted, so the composer never detaches
   // and focus cannot be stolen by a rebuild.
-  let paneEl: HTMLElement = h('div', { class: 'dm-pane empty' });
+  // Initial content: a fresh account has no conversation to auto-select, so
+  // the pane must carry its placeholder from the start.
+  let paneEl: HTMLElement = h('div', { class: 'dm-pane empty' },
+    h('div', { class: 'dm-empty' }, icon('ether'),
+      h('p', null, 'Pick a conversation',
+        h('span', { class: 'p-muted' }, ' or start a new one.'))));
   let paneFor: string | null = null;
   let paneLocked = false;
   let scrollEl: HTMLElement | null = null;
@@ -534,11 +539,21 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         toast((err as Error).message, 'error');
       }
     });
+    const loadKeyBtn = lockedOut
+      ? h('button', {
+          class: 'btn primary', type: 'button',
+          onClick: async () => {
+            identity = await ensureChatIdentity(me).catch(() => null);
+            if (identity != null) await refresh();
+            else render();
+          },
+        }, 'Load chat key')
+      : null;
     const composer = lockedOut
       ? h('div', { class: 'dm-input-row dm-locked p-muted' },
           'This conversation is sealed under a key this device does not hold. ',
-          'Create a vault and a chat key, or load an existing key — messages ',
-          'become readable as soon as a member who holds them re-wraps for it.')
+          'Unlock your vault or load an existing key — messages become readable ',
+          'as soon as a member who holds them re-wraps for it. ', loadKeyBtn)
       : h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
     scrollEl = h('div', { class: 'dm-scroll' });
     paneFor = convo.id;
@@ -579,12 +594,11 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New message');
     newBtn.addEventListener('click', async () => {
       const picked = await newConversationDialog(
-        me,
         async (handle) => api.chatResolve(handle),
       );
       if (!picked || identity == null) return;
       try {
-        const convo = await api.createConversation(picked.memberIds, picked.title);
+        const convo = await api.createConversation(picked.memberIds, '');
         const ck = await makeConversationKey();
         // A 409 means the server deduped to an existing conversation with
         // its own key: do NOT cache the fresh one — messages sealed with it
@@ -655,7 +669,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     // The pane is rebuilt only when the conversation (or lock state) changes;
     // a poll repaints the messages region in place, so the composer element
     // never detaches and typing focus survives every tick.
-    const wantPaneFor = identity != null && !lockedOut && active != null ? active : null;
+    // A locked conversation still builds its pane: the composer explains
+    // what this device is missing, instead of collapsing to the placeholder.
+    const wantPaneFor = identity != null && active != null ? active : null;
     if (paneFor !== wantPaneFor || paneLocked !== lockedOut || paneEl == null) {
       const convo = wantPaneFor != null
         ? conversations.find((c) => c.id === wantPaneFor)
@@ -743,6 +759,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     vaultPresent = await api.getVault().catch(() => null) != null;
   }
   await refresh(true);
+  // Seed the wrapper once: later renders mutate listEl/paneEl in place, so
+  // a fresh account whose pane never "rebuilds" still shows the skeleton.
+  splitEl.replaceChildren(listEl, paneEl);
   body.replaceChildren(splitEl);
   clear(main);
   main.append(body);

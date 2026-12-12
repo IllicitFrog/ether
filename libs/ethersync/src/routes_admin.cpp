@@ -45,7 +45,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                       const params&) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    auto row = co_await pool.query(
-                       "SELECT (SELECT count(*) FROM users)::text, "
+                       "SELECT (SELECT count(*) FROM users WHERE domain = '')::text, "
                        "(SELECT count(*) FROM spaces)::text, "
                        "(SELECT count(*) FROM nodes WHERE deleted_at IS NULL)::text, "
                        "(SELECT count(*) FROM chunks)::text, "
@@ -66,11 +66,15 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const std::string domain = query_param(req, "domain").value_or("");
+                   // "all" = local users plus federation shadows (pickers list
+                   // everyone addressable; shadows carry their domain).
+                   const bool all_domains = domain == "all";
                    auto rows = co_await pool.query(
                        "SELECT id::text, username::text, email::text, domain::text FROM users "
                        "WHERE NOT disabled AND approved AND deleted_at IS NULL "
-                       "AND domain = $2 AND id <> $1::uuid ORDER BY username",
-                       std::vector<std::optional<std::string>>{actor.id, domain});
+                       "AND (domain = $2 OR $3) AND id <> $1::uuid ORDER BY username",
+                       std::vector<std::optional<std::string>>{actor.id, domain,
+                                                               all_domains ? "true" : "false"});
                    json::array out;
                    for (const auto& r : rows.rows) {
                        out.push_back(json::object{{"id", *r.cells[0]},
@@ -97,7 +101,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 "GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
                 "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END, "
                 "u.must_change_password::int::text "
-                "FROM users u ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
+                "FROM users u WHERE u.domain = '' "
+                "ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
                 {std::to_string(grace)});
             json::array out;
             for (const auto& r : rows.rows) {

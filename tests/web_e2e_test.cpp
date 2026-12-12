@@ -720,6 +720,47 @@ TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
         CHECK(demoted.result_int() == 200);
     }
 
+    SECTION("federation shadows are hidden from admin and pruned at boot") {
+        // admin listing requires the role
+        ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
+        // plant shadows for a current friend domain and a removed one
+        ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
+                                    "('remotebob', 'b.ca', '!shadow'), "
+                                    "('oldfriend', 'gone.ca', '!shadow')"));
+
+        // the admin console lists local accounts only
+        const auto admin_users =
+            request(s.port, authorized(http::verb::get, "/api/v1/admin/users", alice));
+        const auto listed = json::parse(admin_users.body()).as_array();
+        bool shadow_visible = false;
+        for (const auto& entry : listed) {
+            const auto name = json::value_to<std::string>(entry.at("username"));
+            if (name == "remotebob" || name == "oldfriend") {
+                shadow_visible = true;
+            }
+        }
+        CHECK(shadow_visible == false);
+
+        // boot prune: keeping b.ca removes gone.ca (and its grants), keeps
+        // remotebob
+        ether::test::run(pool.query(
+            "INSERT INTO grants (space_id, principal_type, principal_id, role, granted_by) "
+            "SELECT s.id, 'user', u.id, 'viewer', u.id FROM spaces s, users u WHERE "
+            "u.username = 'oldfriend'"));
+        const auto pruned = ether::test::run(ether::sync::prune_federation_shadows(pool, {"b.ca"}));
+        CHECK(pruned == 1);
+        auto kept = ether::test::run(pool.query(
+            "SELECT count(*) FROM users WHERE username = 'remotebob' AND domain = 'b.ca'"));
+        CHECK(std::stoi(*kept.rows[0].cells[0]) == 1);
+        auto gone_user =
+            ether::test::run(pool.query("SELECT count(*) FROM users WHERE username = 'oldfriend'"));
+        CHECK(std::stoi(*gone_user.rows[0].cells[0]) == 0);
+        auto gone_grant = ether::test::run(
+            pool.query("SELECT count(*) FROM grants g JOIN users u ON u.id = g.principal_id "
+                       "WHERE u.username = 'oldfriend'"));
+        CHECK(std::stoi(*gone_grant.rows[0].cells[0]) == 0);
+    }
+
     SECTION("group transfer: owner only, members only, direct") {
         const auto not_owner =
             request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/transfer",

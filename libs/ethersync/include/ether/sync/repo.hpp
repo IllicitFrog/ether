@@ -699,10 +699,23 @@ net::awaitable<void> decline_space_ownership(db::pool& pool, const auth::user& a
 net::awaitable<void> cancel_space_ownership(db::pool& pool, const auth::user& actor,
                                             std::string_view sid);
 net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth::user& actor);
+
+// Deletes federation shadows whose domain is no longer a current friend
+// (called at boot). Grants and mirrored conversations referencing removed
+// domains go with them; local users are never touched. Returns how many
+// shadows were pruned.
+net::awaitable<std::int64_t> prune_federation_shadows(db::pool& pool,
+                                                      const std::vector<std::string>& keep_domains);
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
                                                    std::string_view gid, std::string_view username);
+
+// Id-based variant: works for federation shadows too. Returns the display
+// name qualified for federated members.
+net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
+                                                         std::string_view gid,
+                                                         std::string_view user_id);
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
                                          std::string_view gid, std::string_view uid);
 

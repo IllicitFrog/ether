@@ -1702,14 +1702,19 @@ list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid
     co_await require_group_access(pool, actor, gid, false);
     // The owner is displayed next to the group name, not as a member row.
     auto rows = co_await pool.query(
-        "SELECT m.user_id::text, u.username, m.added_at::text FROM group_members m "
-        "JOIN users u ON u.id = m.user_id JOIN groups g ON g.id = m.group_id "
-        "WHERE m.group_id = $1::uuid AND m.user_id <> g.owner_id ORDER BY u.username",
+        "SELECT m.user_id::text, u.username, m.added_at::text, u.domain::text "
+        "FROM group_members m JOIN users u ON u.id = m.user_id JOIN groups g ON "
+        "g.id = m.group_id WHERE m.group_id = $1::uuid AND m.user_id <> g.owner_id "
+        "ORDER BY u.username",
         {std::string{gid}});
     std::vector<group_member_info> out;
     for (const auto& row : rows.rows) {
+        const std::string domain = row.cells[3].has_value() ? *row.cells[3] : "";
         out.push_back(group_member_info{
-            .user_id = *row.cells[0], .username = *row.cells[1], .added_at = *row.cells[2]});
+            .user_id = *row.cells[0],
+            .username = domain.empty() ? *row.cells[1]
+                                       : *row.cells[1] + "@" + domain, // shadows display qualified
+            .added_at = *row.cells[2]});
     }
     co_return out;
 }
@@ -1932,17 +1937,70 @@ net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth:
     co_return out;
 }
 
+net::awaitable<std::int64_t>
+prune_federation_shadows(db::pool& pool, const std::vector<std::string>& keep_domains) {
+    // Bind the kept domains as a text array ('' = local is always kept).
+    std::string kept = "{";
+    for (std::size_t i = 0; i < keep_domains.size(); ++i) {
+        if (i > 0) {
+            kept += ',';
+        }
+        kept += keep_domains[i];
+    }
+    kept += "}";
+    const std::string params_kept = kept;
+
+    auto count = co_await pool.query(
+        "SELECT count(*) FROM users WHERE domain <> '' AND NOT (domain = ANY($1::text[]))",
+        {params_kept});
+    const std::int64_t pruned = std::stoll(*count.rows[0].cells[0]);
+    if (pruned == 0) {
+        co_return 0;
+    }
+    // Grants are polymorphic (no FK to users): drop the ones pointing at
+    // shadows before the users go, or they linger as zombies.
+    co_await pool.query("DELETE FROM grants g WHERE g.principal_type = 'user' AND EXISTS "
+                        "(SELECT 1 FROM users u WHERE u.id = g.principal_id AND u.domain <> '' AND "
+                        "NOT (u.domain = ANY($1::text[])))",
+                        {params_kept});
+    // Mirror conversations homed on removed friends are dead replicas.
+    co_await pool.query("DELETE FROM conversations WHERE origin_domain <> '' AND "
+                        "NOT (origin_domain = ANY($1::text[]))",
+                        {params_kept});
+    // Users last: their membership, wrapped keys and notifications cascade.
+    co_await pool.query("DELETE FROM users WHERE domain <> '' AND NOT (domain = ANY($1::text[]))",
+                        {params_kept});
+    co_return pruned;
+}
+
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
                                                    std::string_view gid,
                                                    std::string_view username) {
-    co_await require_group_access(pool, actor, gid, true);
     const auto record = co_await auth::find_user_by_username(pool, username);
     if (!record.has_value()) {
         throw http::http_error{http::status::not_found, "Unknown user",
                                "no account with that username exists on this instance"};
     }
+    co_return co_await add_group_member_by_id(pool, actor, gid, record->u.id);
+}
+
+// Accepts local users and federation shadows alike (any users row). Returns
+// the display name qualified for federated members.
+net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
+                                                         std::string_view gid,
+                                                         std::string_view user_id) {
+    co_await require_group_access(pool, actor, gid, true);
+    auto record = co_await pool.query(
+        "SELECT username::text, domain::text, CASE WHEN domain = '' THEN username::text ELSE "
+        "(username || '@' || domain)::text END AS shown FROM users WHERE id = $1::uuid "
+        "AND NOT disabled AND deleted_at IS NULL",
+        {std::string{user_id}});
+    if (record.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that id exists on this instance"};
+    }
     // Adding to a group grants space access: respect the invitee's blocks.
-    if (co_await is_blocked(pool, record->u.id, actor.id)) {
+    if (co_await is_blocked(pool, user_id, actor.id)) {
         throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
     }
     std::string added_at;
@@ -1950,7 +2008,7 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
         auto inserted = co_await pool.query(
             "INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid) "
             "RETURNING added_at::text",
-            {std::string{gid}, record->u.id});
+            {std::string{gid}, std::string{user_id}});
         added_at = *inserted.rows[0].cells[0];
     } catch (const db::error& err) {
         if (err.sqlstate() == "23505") {
@@ -1958,8 +2016,9 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
         }
         throw;
     }
-    co_return group_member_info{
-        .user_id = record->u.id, .username = record->u.username, .added_at = added_at};
+    co_return group_member_info{.user_id = std::string{user_id},
+                                .username = *record.rows[0].cells[2],
+                                .added_at = added_at};
 }
 
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
@@ -2804,9 +2863,13 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
     // Federated members learn the conversation through the outbox; their
     // wrapped key bags ride the keys endpoint as 'membership' events.
     if (!my_domain.empty()) {
+        // Members carry their chat public keys: the friend's applier creates
+        // shadow identities with them, so the mirror-side member list can
+        // wrap for everyone.
         auto remote = co_await pool.query(
-            "SELECT u.username, u.domain FROM conversation_members m JOIN users u ON "
-            "u.id = m.user_id WHERE m.conversation_id = $1::uuid AND u.domain <> ''",
+            "SELECT u.username, u.domain, COALESCE(i.public_key, '') FROM conversation_members "
+            "m JOIN users u ON u.id = m.user_id LEFT JOIN chat_identities i ON "
+            "i.user_id = u.id WHERE m.conversation_id = $1::uuid AND u.domain <> ''",
             params_of(convo.id));
         std::vector<std::string> domains;
         for (const auto& row : remote.rows) {
@@ -2815,13 +2878,22 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
                 domains.push_back(domain);
             }
         }
+        auto my_key_rows = co_await pool.query(
+            "SELECT COALESCE(public_key, '') FROM chat_identities WHERE user_id = $1::uuid",
+            {actor.id});
+        const std::string my_key =
+            my_key_rows.rows.empty()
+                ? ""
+                : (my_key_rows.rows[0].cells[0].has_value() ? *my_key_rows.rows[0].cells[0] : "");
         for (const auto& domain : domains) {
             json::array members;
             members.push_back(
-                json::object{{"principal", fed_principal(actor.username, "", my_domain)}});
+                json::object{{"principal", fed_principal(actor.username, "", my_domain)},
+                             {"public_key", my_key}});
             for (const auto& row : remote.rows) {
                 members.push_back(json::object{
-                    {"principal", fed_principal(*row.cells[0], *row.cells[1], my_domain)}});
+                    {"principal", fed_principal(*row.cells[0], *row.cells[1], my_domain)},
+                    {"public_key", row.cells[2].has_value() ? *row.cells[2] : ""}});
             }
             co_await fed::outbox_append(
                 pool, domain, "conversation",
@@ -3177,17 +3249,25 @@ net::awaitable<void> put_conversation_keys(db::pool& pool, const auth::user& act
         if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
             for (const auto& [user_id, bag] : bags) {
                 auto target = co_await pool.query(
-                    "SELECT username, domain FROM users WHERE id = $1::uuid", params_of(user_id));
+                    "SELECT u.username, u.domain, COALESCE(i.public_key, '') FROM users u "
+                    "LEFT JOIN chat_identities i ON i.user_id = u.id WHERE u.id = $1::uuid",
+                    params_of(user_id));
                 if (target.rows.empty() || target.rows[0].cells[1]->empty()) {
                     continue; // local member: the bag lives here, nothing to ship
                 }
                 co_await fed::outbox_append(
                     pool, *target.rows[0].cells[1], "membership",
-                    json::object{{"origin_uuid", convo->origin_uuid},
-                                 {"principal", fed_principal(*target.rows[0].cells[0],
-                                                             *target.rows[0].cells[1], my_domain)},
-                                 {"action", "add"},
-                                 {"wrapped", json::object{{"blob", bag.blob}, {"iv", bag.iv}}}});
+                    json::object{
+                        {"origin_uuid", convo->origin_uuid},
+                        {"principal", fed_principal(*target.rows[0].cells[0],
+                                                    *target.rows[0].cells[1], my_domain)},
+                        {"action", "add"},
+                        {"public_key",
+                         target.rows[0].cells[2].has_value() ? *target.rows[0].cells[2] : ""},
+                        {"wrapped", json::object{{"blob", bag.blob},
+                                                 {"iv", bag.iv},
+                                                 {"wrapped_by",
+                                                  fed_principal(actor.username, "", my_domain)}}}});
             }
         }
     }

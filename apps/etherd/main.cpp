@@ -167,6 +167,21 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     ether::http::ws_config events_ws = ether::sync::make_ws_config(
         pool, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
                   const std::string& ticket) { return tickets->consume(ticket); });
+    // Unfriend at boot: shadows of domains no longer in [[friends]] are gone,
+    // along with the mirrors and grants that came with them. Only the instance
+    // that owns this database's federation identity (a configured domain)
+    // prunes — a plain viewer sharing the DB must not wipe shadows.
+    if (!cfg.server_domain.empty()) {
+        std::vector<std::string> keep_domains;
+        keep_domains.reserve(cfg.friends.size());
+        for (const auto& friend_ : cfg.friends) {
+            keep_domains.push_back(friend_.domain);
+        }
+        const auto pruned = co_await ether::sync::prune_federation_shadows(pool, keep_domains);
+        if (pruned > 0) {
+            spdlog::info("pruned {} federation shadow account(s) for removed friends", pruned);
+        }
+    }
     ether::http::router ops_routes;
     etherd::wire_ops_routes(ops_routes, pool, metrics);
 

@@ -194,6 +194,49 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
+    // People on a domain: our own keyed users for local, or the friend
+    // server's live directory listing (as name@domain handles) so the
+    // picker offers that server's actual users.
+    routes.add(
+        http::verb::get, "/api/v1/chat/people",
+        [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            if (fed == nullptr || fed->domain().empty()) {
+                throw http::http_error{http::status::service_unavailable, "Federation is off",
+                                       "set server.domain and [[friends]]"};
+            }
+            const std::string domain = query_param(req, "domain").value_or("");
+            if (domain.empty()) {
+                // Local domain: our own users.
+                auto rows = co_await pool.query(
+                    "SELECT u.username FROM users u WHERE u.domain = '' AND u.id <> $1::uuid "
+                    "AND NOT u.disabled AND u.deleted_at IS NULL AND EXISTS "
+                    "(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id) "
+                    "ORDER BY u.username",
+                    std::vector<std::optional<std::string>>{actor.id});
+                json::array people;
+                for (const auto& row : rows.rows) {
+                    people.push_back(json::string(*row.cells[0]));
+                }
+                co_return http::make_json(http::status::ok,
+                                          json::object{{"people", std::move(people)}});
+            }
+            const auto* friend_ = fed->friend_by_domain(domain);
+            if (friend_ == nullptr) {
+                throw http::http_error{http::status::forbidden, "Not a friend",
+                                       "no [[friends]] entry for " + domain};
+            }
+            auto executor = co_await net::this_coro::executor;
+            const auto listing =
+                co_await fed::call(executor, *fed, *friend_, "GET", "/federation/v1/directory");
+            json::array people;
+            for (const auto& name : listing.as_object().at("users").as_array()) {
+                people.push_back(json::string(std::string{name.as_string()} + "@" + domain));
+            }
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"people", std::move(people)}});
+        });
+
     // Domains the caller can address: local plus direct friends. Feeds the
     // new-message picker's domain dropdown.
     routes.add(http::verb::get, "/api/v1/chat/domains",

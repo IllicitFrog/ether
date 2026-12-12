@@ -606,6 +606,17 @@ export const api = {
     )) as Array<{ id: string; username: string; email?: string; domain: string }>;
   },
 
+  // People addressable on a domain: local users, or the friend server's
+  // own user list (fetched live, returned as name@domain handles).
+  async chatPeople(domain: string): Promise<string[]> {
+    const params = new URLSearchParams({ domain });
+    const res = (await req(
+      'GET',
+      `/api/v1/chat/people?${params.toString()}`,
+    )) as { people: string[] };
+    return res.people;
+  },
+
   // Addressable chat domains: local plus direct friends (new-message picker).
   async chatDomains(): Promise<Array<{ domain: string; label: string }>> {
     const res = (await req('GET', '/api/v1/chat/domains')) as {
@@ -1352,8 +1363,8 @@ export const api = {
     }>;
   },
 
-  async addGroupMember(groupId: string, username: string): Promise<void> {
-    await req('POST', `/api/v1/groups/${groupId}/members`, { username });
+  async addGroupMember(groupId: string, userId: string): Promise<void> {
+    await req('POST', `/api/v1/groups/${groupId}/members`, { user_id: userId });
   },
   async removeGroupMember(groupId: string, userId: string): Promise<void> {
     await req('DELETE', `/api/v1/groups/${groupId}/members/${userId}`);

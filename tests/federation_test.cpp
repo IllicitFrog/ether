@@ -266,6 +266,11 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
                    "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id "
                    "WHERE c.origin_domain = 'a.ca'"));
     REQUIRE(convo.rows.size() == 2); // alice shadow + local bob
+    // The mirror's local id IS the origin uuid: the SPA salts the ECDH key
+    // wrap and the message AAD with the conversation id, so a diverging
+    // mirror id locks every member on this side out of the conversation.
+    CHECK(*convo.rows[0].cells[0] == "11111111-1111-4111-8111-111111111111");
+    CHECK(*convo.rows[0].cells[1] == "11111111-1111-4111-8111-111111111111");
 
     // The wrapped key bag landed for bob; the message row replicated.
     auto bag = ether::test::run(
