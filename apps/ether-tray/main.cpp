@@ -10,10 +10,8 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QFileDialog>
 #include <QFileSystemWatcher>
 #include <QFormLayout>
-#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -23,13 +21,10 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QSettings>
-#include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
-#include <utility>
-#include <vector>
 
 #include <ether/client/api.hpp>
 
@@ -76,8 +71,10 @@ constexpr const char* kPalette =
     "QPushButton#ghost { background: #FFFFFF; color: #2D1C15; border: 1px solid #F0E2D6; }"
     "QPushButton#ghost:hover { border-color: #FF8340; color: #C74126; }"
     "QPushButton:disabled { background: #D8CCC2; }"
-    "QComboBox { background: #FFFFFF; border: 1px solid #F0E2D6; border-radius: 8px;"
-    "  padding: 7px 10px; }";
+    "QComboBox { background: #FFFFFF; color: #2D1C15; border: 1px solid #F0E2D6;"
+    "  border-radius: 8px; padding: 7px 10px; }"
+    "QComboBox:focus { border-color: #FF8340; }"
+    "QComboBox::drop-down { border: none; width: 26px; }";
 
 struct Connection {
     QString host{"127.0.0.1"};
@@ -231,14 +228,23 @@ int main(int argc, char** argv) {
 
     QSystemTrayIcon tray{tray_icon()};
     QMenu menu;
-    auto* open_action = menu.addAction(QApplication::tr("Open Ether…"));
-    QObject::connect(open_action, &QAction::triggered, [&]() {
+    // The window starts hidden; showEvent flips the label when --show or a
+    // first run opens it.
+    auto* show_action = menu.addAction(QApplication::tr("Show Ether"));
+    QObject::connect(show_action, &QAction::triggered, [&]() {
+        if (window.isVisible()) {
+            window.hide();
+            return;
+        }
         window.show();
         window.raise();
         window.activateWindow();
     });
-    auto* status_action = menu.addAction(QApplication::tr("Starting…"));
-    status_action->setEnabled(false);
+    QObject::connect(&window, &MainWindow::visibility_changed, show_action,
+                     [show_action](bool visible) {
+                         show_action->setText(visible ? QApplication::tr("Hide Ether")
+                                                      : QApplication::tr("Show Ether"));
+                     });
     auto* pause_action = menu.addAction(QApplication::tr("Pause syncing"));
     pause_action->setCheckable(true);
     menu.addSeparator();
@@ -274,54 +280,7 @@ int main(int argc, char** argv) {
         settings.endGroup();
     };
 
-    // spaces submenu, rebuilt from a cache the worker refreshes — a
-    // synchronous list_spaces() in aboutToShow froze the menu on a dead
-    // server for as long as the connect timeout allowed.
-    auto* spaces_menu = menu.addMenu(QApplication::tr("Spaces"));
-    std::vector<std::pair<QString, QString>> spaces_cache;
-    auto rebuild_spaces = [&]() {
-        spaces_menu->clear();
-        QMetaObject::invokeMethod(worker, "refresh_spaces");
-        try {
-            for (const auto& [id, name] : spaces_cache) {
-                auto* sub = spaces_menu->addMenu(name);
-                auto* pick = sub->addAction(QApplication::tr("Choose folder…"));
-                QObject::connect(pick, &QAction::triggered, [&, id, name]() {
-                    const QString folder = QFileDialog::getExistingDirectory(
-                        nullptr, QApplication::tr("Sync “%1” with folder").arg(name),
-                        QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
-                    if (folder.isEmpty()) {
-                        return;
-                    }
-                    save_binding(id, name, folder);
-                    QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
-                                              Q_ARG(QString, name), Q_ARG(QString, folder));
-                });
-                auto* remove = sub->addAction(QApplication::tr("Stop syncing this space"));
-                QObject::connect(remove, &QAction::triggered, [&, id]() {
-                    drop_binding(id);
-                    QMetaObject::invokeMethod(worker, "unbind_folder", Q_ARG(QString, id));
-                });
-            }
-            if (spaces_menu->isEmpty()) {
-                spaces_menu->addAction(QApplication::tr("No spaces yet"))->setEnabled(false);
-            }
-        } catch (const std::exception&) {
-            spaces_menu->addAction(QApplication::tr("Could not list spaces"))->setEnabled(false);
-        }
-    };
-    QObject::connect(worker, &SyncWorker::spaces_ready, [&](const QJsonArray& spaces) {
-        spaces_cache.clear();
-        for (const auto& value : spaces) {
-            const QJsonObject space = value.toObject();
-            spaces_cache.emplace_back(space["id"].toString(), space["name"].toString());
-        }
-    });
-    spaces_menu->connect(spaces_menu, &QMenu::aboutToShow, [&]() { rebuild_spaces(); });
-
-    auto* sync_now = menu.addAction(QApplication::tr("Sync now"));
-    QObject::connect(sync_now, &QAction::triggered,
-                     [&]() { QMetaObject::invokeMethod(worker, "sync_all"); });
+    // Spaces are bound through the sync folders dialog; the menu stays lean.
     auto* sync_dialog_action = menu.addAction(QApplication::tr("Sync folders…"));
     QObject::connect(sync_dialog_action, &QAction::triggered, [&]() { window.open_sync_dialog(); });
 
@@ -333,8 +292,6 @@ int main(int argc, char** argv) {
     auto* quit = menu.addAction(QApplication::tr("Quit"));
     QObject::connect(quit, &QAction::triggered, &QApplication::quit);
 
-    QObject::connect(worker, &SyncWorker::status,
-                     [&](const QString& line) { status_action->setText(line); });
     QObject::connect(worker, &SyncWorker::auth_failed, [&]() {
         settings.remove("token");
         QMessageBox::warning(nullptr, QApplication::tr("Ether"),

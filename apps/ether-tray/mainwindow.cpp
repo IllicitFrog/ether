@@ -54,3 +54,13 @@ void MainWindow::open_sync_dialog() {
     sync_dialog_->raise();
     sync_dialog_->activateWindow();
 }
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+    emit visibility_changed(true);
+}
+
+void MainWindow::hideEvent(QHideEvent* event) {
+    QMainWindow::hideEvent(event);
+    emit visibility_changed(false);
+}

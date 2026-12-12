@@ -24,6 +24,12 @@ class MainWindow : public QMainWindow {
     void unbind_requested(const QString& space_id);
     void sync_now_requested();
     void pause_toggled(bool paused);
+    // The tray menu renames Show/Hide as the window comes and goes.
+    void visibility_changed(bool visible);
+
+  protected:
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
   private:
     QUrl server_;

@@ -2,19 +2,69 @@
 
 #include <QBrush>
 #include <QColor>
+#include <QComboBox>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QLabel>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPalette>
 #include <QPushButton>
+#include <QStyledItemDelegate>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <ether/client/api.hpp>
+
+namespace {
+
+// Dropdown popups ignore stylesheet item rules under the desktop style, so
+// the highlight pills are painted here: white card, dark text, warm-orange
+// selection — nothing left for the system theme to swallow.
+class pill_delegate final : public QStyledItemDelegate {
+  public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const bool selected = (option.state & QStyle::State_Selected) != 0;
+        const bool hovered = (option.state & QStyle::State_MouseOver) != 0;
+        if (selected || hovered) {
+            QPainterPath pill;
+            pill.addRoundedRect(option.rect.adjusted(3, 1, -3, -1), 6, 6);
+            painter->fillPath(pill, QColor{selected ? "#F5B673" : "#FBE8D4"});
+        }
+        painter->setPen(QColor{"#2D1C15"});
+        const QRect text_rect = option.rect.adjusted(12, 0, -12, 0);
+        painter->drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft,
+                          option.fontMetrics.elidedText(index.data().toString(), Qt::ElideRight,
+                                                        text_rect.width()));
+        painter->restore();
+    }
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        return {qMax(option.rect.width(), 120), 32};
+    }
+};
+
+// Pin palette roles on an item view: Base/Text for the card, Highlight for
+// the selection — the parts the system palette otherwise decides.
+void pin_item_colors(QAbstractItemView* view) {
+    QPalette card = view->palette();
+    card.setColor(QPalette::Base, QColor{"#FFFFFF"});
+    card.setColor(QPalette::Text, QColor{"#2D1C15"});
+    card.setColor(QPalette::Highlight, QColor{"#F5B673"});
+    card.setColor(QPalette::HighlightedText, QColor{"#2D1C15"});
+    view->setPalette(card);
+}
+
+} // namespace
 
 SyncDialog::SyncDialog(const QString& host, const QString& port, const QString& token, bool tls,
                        QWidget* parent)
@@ -31,6 +81,9 @@ SyncDialog::SyncDialog(const QString& host, const QString& port, const QString& 
     tree_->header()->resizeSection(1, 220);
     tree_->header()->resizeSection(2, 150);
     tree_->header()->setSectionResizeMode(3, QHeaderView::Stretch);
+    // Selection color from the palette, not the system theme: clicking a
+    // space highlights orange with dark text, consistently.
+    pin_item_colors(tree_);
 
     auto* add = new QPushButton(tr("Add space folder…"), this);
     auto* remove = new QPushButton(tr("Unbind"), this);
@@ -132,12 +185,28 @@ void SyncDialog::add_binding() {
                                     "and office spaces."));
         return;
     }
-    bool ok = false;
-    const QString chosen =
-        QInputDialog::getItem(this, tr("Bind a space"), tr("Space"), names, 0, false, &ok);
-    if (!ok || chosen.isEmpty()) {
+    QDialog picker{this};
+    picker.setWindowTitle(tr("Bind a space"));
+    auto* box = new QVBoxLayout{&picker};
+    box->addWidget(new QLabel{tr("Space"), &picker});
+    auto* combo = new QComboBox{&picker};
+    combo->addItems(names);
+    // Delegate-painted pills + pinned palette: the popup is white with dark
+    // text and an orange selection on every theme (QSS item rules are
+    // ignored by the desktop style — verified with an offscreen grab).
+    auto* view = combo->view();
+    pin_item_colors(view);
+    view->setMouseTracking(true);
+    view->setItemDelegate(new pill_delegate{view});
+    auto* buttons = new QDialogButtonBox{QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &picker};
+    connect(buttons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
+    box->addWidget(combo);
+    box->addWidget(buttons);
+    if (picker.exec() != QDialog::Accepted || combo->currentText().isEmpty()) {
         return;
     }
+    const QString chosen = combo->currentText();
     const QString folder = QFileDialog::getExistingDirectory(this, tr("Folder to sync"));
     if (folder.isEmpty()) {
         return;
