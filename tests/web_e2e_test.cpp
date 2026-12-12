@@ -3,9 +3,11 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <sys/wait.h>
 #include <thread>
 
 #include <ether/api/api.hpp>
@@ -1112,5 +1114,104 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
         // one-time: consuming again fails (second ticket must be issued)
         auto again = request(s.port, authorized(http::verb::post, "/api/v1/ws-ticket", alice));
         REQUIRE(again.result_int() == 200);
+    }
+}
+
+TEST_CASE("etherctl speaks the live API", "[etherctl]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    // The CLI ships beside the test binary (<build>/apps/etherctl/etherctl);
+    // skip when the layout differs rather than failing a packaging variant.
+    const auto self = std::filesystem::canonical("/proc/self/exe");
+    const auto ctl = self.parent_path().parent_path() / "apps/etherctl/etherctl";
+    if (!std::filesystem::exists(ctl)) {
+        SKIP("etherctl binary not found at " << ctl.string());
+    }
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    const std::string bob_id = user_id_of(s, bob);
+    s.token = alice; // the CLI authenticates as the admin
+    ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
+
+    auto run_cli = [&s, &ctl](const std::string& args) {
+        const std::string line = ctl.string() + " --plain --port " + s.port + " --token " +
+                                 s.token + " " + args + " 2>&1";
+        FILE* pipe = popen(line.c_str(), "r");
+        REQUIRE(pipe != nullptr);
+        std::string out;
+        char buf[4096];
+        while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+            out += buf;
+        }
+        const int rc = pclose(pipe);
+        return std::pair{WIFEXITED(rc) ? WEXITSTATUS(rc) : -1, out};
+    };
+
+    // health is a real round trip (it used to print ok without any network
+    // I/O), riding the authed admin ping on the API listener.
+    {
+        const auto [code, out] = run_cli("health");
+        CHECK(code == 0);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+    }
+    {
+        const auto [code, out] = run_cli("--port 1 health");
+        CHECK(code == 1); // unreachable server tells the truth
+        CHECK(out.find("Connection refused") != std::string::npos);
+    }
+    {
+        const auto [code, out] = run_cli("stats");
+        CHECK(code == 0);
+        CHECK(out.find("users (local):") != std::string::npos);
+        CHECK(out.find("spaces:") != std::string::npos);
+    }
+    // The old pair-walk parser dropped trailing bare flags: `--disable`
+    // alone no-oped and `--disable --quota N` lost the quota.
+    {
+        const auto [code, out] = run_cli("users patch " + bob_id + " --disable");
+        CHECK(code == 0);
+        const auto [lcode, list] = run_cli("users list");
+        CHECK(lcode == 0);
+        CHECK(list.find(bob_id) != std::string::npos);
+        CHECK(list.find("DISABLED") != std::string::npos);
+    }
+    {
+        const auto [code, out] = run_cli("users patch " + bob_id + " --disable --quota 5");
+        CHECK(code == 0);
+        CHECK(out.find("\"quota_bytes\":5") != std::string::npos);
+        const auto [lcode, list] = run_cli("users list");
+        CHECK(lcode == 0);
+        CHECK(list.find("quota 5.0 B") != std::string::npos);
+    }
+    {
+        const auto [code, out] = run_cli("users patch " + bob_id);
+        CHECK(code == 2); // no flags: usage error, not a silent no-op PATCH
+        CHECK(out.find("at least one") != std::string::npos);
+    }
+    {
+        const auto [code, out] = run_cli("settings get");
+        CHECK(code == 0);
+        CHECK(out.find("space_grace_days:") != std::string::npos);
+        CHECK(out.find("user_grace_days:") != std::string::npos);
+        CHECK(out.find("trash_grace_days:") != std::string::npos);
+        CHECK(out.find("registration_mode:") != std::string::npos);
+    }
+    {
+        const auto [code, out] = run_cli("settings registration approval");
+        CHECK(code == 0);
+        CHECK(out.find("\"registration_mode\":\"approval\"") != std::string::npos);
+        (void)run_cli("settings registration public");
+    }
+    {
+        const auto [code, out] = run_cli("users patch " + bob_id + " --bogus");
+        CHECK(code == 2);
+        CHECK(out.find("unknown or truncated flag") != std::string::npos);
     }
 }

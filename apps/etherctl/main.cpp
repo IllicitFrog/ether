@@ -1,18 +1,20 @@
 // etherctl — headless admin CLI for a running etherd instance.
 //
-//   etherctl [--host H] [--port P] [--token T | --username U --password P] CMD ...
+//   etherctl [--host H] [--port P] [--plain] [--token T | --username U --password P] CMD ...
 //
-// Commands:
-//   health                          GET /healthz summary
-//   stats                           users/spaces/nodes/chunks/storage
-//   users [list]                    list users (role, disabled, quota, usage)
-//   users create USERNAME PASSWORD [--role admin|user] [--quota BYTES]
+// Commands (all but usage need admin credentials):
+//   health                          authed round trip (GET /api/v1/admin/ping;
+//                                   the /healthz route lives on the ops port)
+//   stats                           local users/spaces/nodes/chunks/storage
+//   users [list]                    list local users (role, state, quota, usage)
+//   users create U P [--role admin|user] [--quota BYTES] [--email E]
 //   users patch ID [--role R] [--disable|--enable] [--quota BYTES]
-//   gc                              run chunk GC + retention prune
-//   settings [get | grace N]        read/set the deleted-space grace days
+//   gc                              retention purge + chunk GC
+//   settings [get | grace N | user-grace N | trash N | registration public|approval]
 //   audit [--limit N]               tail the audit log (newest first)
 
 #include <boost/json.hpp>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -36,9 +38,11 @@ struct settings {
 };
 
 void usage() {
-    std::cerr << "usage: etherctl [--host H] [--port P] [--token T | --username U --password P] "
-                 "health | stats | users [list|create|patch] | settings [get | grace N]"
-                 " | gc | audit [--limit N]\n";
+    std::cerr
+        << "usage: etherctl [--host H] [--port P] [--plain] "
+           "[--token T | --username U --password P]\n"
+           "  health | stats | users [list|create|patch] | gc | audit [--limit N]\n"
+           "  settings [get | grace N | user-grace N | trash N | registration public|approval]\n";
 }
 
 std::string pretty(const std::string& raw) {
@@ -92,9 +96,39 @@ std::string human_bytes(std::int64_t n) {
     return buf;
 }
 
+// Walks `args` from `begin` into `body`. Value flags consume two entries,
+// bare flags one; anything unknown or truncated is a usage error. The old
+// strict pair-walk silently dropped trailing bare flags (`--disable` alone
+// no-oped; `--disable --quota N` lost the quota).
+int collect_flags(const std::vector<std::string>& args, std::size_t begin, json::object& body) {
+    for (std::size_t i = begin; i < args.size();) {
+        const std::string& flag = args[i];
+        if (flag == "--role" && i + 1 < args.size()) {
+            body["role"] = args[i + 1];
+            i += 2;
+        } else if (flag == "--quota" && i + 1 < args.size()) {
+            body["quota_bytes"] = std::stoll(args[i + 1]);
+            i += 2;
+        } else if (flag == "--email" && i + 1 < args.size()) {
+            body["email"] = args[i + 1];
+            i += 2;
+        } else if (flag == "--disable") {
+            body["disabled"] = true;
+            i += 1;
+        } else if (flag == "--enable") {
+            body["disabled"] = false;
+            i += 1;
+        } else {
+            std::cerr << "etherctl: unknown or truncated flag '" << flag << "'\n";
+            return 2;
+        }
+    }
+    return 0;
+}
+
 int cmd_stats(api_client& api) {
     const json::object stats = json::parse(api.admin_get("/api/v1/admin/stats")).as_object();
-    std::cout << "users:            " << stats.at("users") << "\n"
+    std::cout << "users (local):    " << stats.at("users") << "\n"
               << "spaces:           " << stats.at("spaces") << "\n"
               << "nodes (live):     " << stats.at("nodes") << "\n"
               << "chunks:           " << stats.at("chunks") << "\n"
@@ -110,6 +144,16 @@ int cmd_users_list(api_client& api) {
                   << u.at("role").as_string() << "]";
         if (u.at("disabled").as_bool()) {
             std::cout << "  DISABLED";
+        }
+        if (!u.at("approved").as_bool()) {
+            std::cout << "  PENDING";
+        }
+        if (!u.at("deleted_at").is_null()) {
+            std::cout << "  DELETED";
+            if (const auto* days = u.if_contains("days_left");
+                days != nullptr && days->is_int64()) {
+                std::cout << " (" << days->as_int64() << "d left)";
+            }
         }
         std::cout << "  quota " << human_bytes(u.at("quota_bytes").as_int64()) << "  used "
                   << human_bytes(u.at("used_bytes").as_int64()) << "\n";
@@ -167,7 +211,16 @@ int run(int argc, char** argv) {
     api_client api{s.host, s.port, s.tls, s.verify};
 
     if (args[0] == "health") {
-        std::cout << "ok (server at " << s.host << ":" << s.port << ")\n";
+        // A real round trip, not a local echo: the authed admin ping rides
+        // the API listener and resolves the session against the database.
+        // (/healthz lives on the ops port, which this CLI does not target.)
+        if (!auth(s)) {
+            return 1;
+        }
+        api.set_token(s.token);
+        const auto pong = json::parse(api.admin_get("/api/v1/admin/ping")).as_object();
+        std::cout << "ok (server at " << s.host << ':' << s.port << ", admin "
+                  << pong.at("user").as_string() << ")\n";
         return 0;
     }
 
@@ -185,12 +238,9 @@ int run(int argc, char** argv) {
     }
     if (cmd == "users" && args.size() >= 4 && args[1] == "create") {
         json::object body{{"username", args[2]}, {"password", args[3]}};
-        for (std::size_t i = 4; i + 1 < args.size() + 1 && i < args.size(); i += 2) {
-            if (args[i] == "--role" && i + 1 < args.size()) {
-                body["role"] = args[i + 1];
-            } else if (args[i] == "--quota" && i + 1 < args.size()) {
-                body["quota_bytes"] = std::stoll(args[i + 1]);
-            }
+        const int flags = collect_flags(args, 4, body);
+        if (flags != 0) {
+            return flags;
         }
         std::cout << pretty(api.admin_send("POST", "/api/v1/admin/users", json::serialize(body)))
                   << "\n";
@@ -198,16 +248,14 @@ int run(int argc, char** argv) {
     }
     if (cmd == "users" && args.size() >= 3 && args[1] == "patch") {
         json::object body;
-        for (std::size_t i = 3; i + 1 < args.size(); i += 2) {
-            if (args[i] == "--role") {
-                body["role"] = args[i + 1];
-            } else if (args[i] == "--quota") {
-                body["quota_bytes"] = std::stoll(args[i + 1]);
-            } else if (args[i] == "--disable") {
-                body["disabled"] = true;
-            } else if (args[i] == "--enable") {
-                body["disabled"] = false;
-            }
+        const int flags = collect_flags(args, 3, body);
+        if (flags != 0) {
+            return flags;
+        }
+        if (body.empty()) {
+            std::cerr << "etherctl: users patch needs at least one of --role --quota "
+                         "--disable --enable\n";
+            return 2;
         }
         std::cout << pretty(api.admin_send("PATCH", "/api/v1/admin/users/" + args[2],
                                            json::serialize(body)))
@@ -219,13 +267,26 @@ int run(int argc, char** argv) {
         return 0;
     }
     if (cmd == "settings" && (args.size() == 1 || args[1] == "get")) {
-        const json::object settings =
-            json::parse(api.admin_get("/api/v1/admin/settings")).as_object();
-        std::cout << "space_grace_days: " << settings.at("space_grace_days") << "\n";
+        const json::object v = json::parse(api.admin_get("/api/v1/admin/settings")).as_object();
+        std::cout << "space_grace_days: " << v.at("space_grace_days") << "\n"
+                  << "user_grace_days: " << v.at("user_grace_days") << "\n"
+                  << "trash_grace_days: " << v.at("trash_grace_days") << "\n"
+                  << "registration_mode: " << v.at("registration_mode").as_string() << "\n";
         return 0;
     }
-    if (cmd == "settings" && args.size() == 3 && args[1] == "grace") {
-        const json::object body{{"space_grace_days", std::stoll(args[2])}};
+    if (cmd == "settings" && args.size() == 3 &&
+        (args[1] == "grace" || args[1] == "user-grace" || args[1] == "trash")) {
+        const std::string key =
+            args[1] == "grace" ? "space_grace_days"
+                               : (args[1] == "user-grace" ? "user_grace_days" : "trash_grace_days");
+        const json::object body{{key, std::stoll(args[2])}};
+        std::cout << pretty(
+                         api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
+                  << "\n";
+        return 0;
+    }
+    if (cmd == "settings" && args.size() == 3 && args[1] == "registration") {
+        const json::object body{{"registration_mode", args[2]}};
         std::cout << pretty(
                          api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
                   << "\n";
