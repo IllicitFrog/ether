@@ -1451,6 +1451,17 @@ button {
   opacity: 1;
 }
 
+/* The edit pencil parks left of the delete button on the same card. */
+.board-del.board-edit {
+  right: 44px;
+}
+
+.board-del.board-edit:hover {
+  background: #fdeee6;
+  border-color: #f0c9a8;
+  color: #b45309;
+}
+
 .board-md {
   font-size: 14px;
   line-height: 1.55;

@@ -60,6 +60,16 @@ void wire_board_routes(http::router& routes, db::pool& pool) {
                                                http::require_string(body, "body"), parent, cover)));
         });
 
+    routes.add(http::verb::patch, "/api/v1/spaces/{sid}/posts/{pid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   co_return http::make_json(
+                       http::status::ok,
+                       post_json(co_await update_post(pool, actor, p.at("sid"), p.at("pid"),
+                                                      http::require_string(body, "body"))));
+               });
+
     routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/posts/{pid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

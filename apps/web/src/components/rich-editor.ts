@@ -83,7 +83,16 @@ export interface RichEditor {
   focus(): void;
   getBody(): string;
   clear(): void;
+  setBody(html: string): void;
 }
+
+// The restrictive allowlist for everything crossing the stored-body boundary.
+const RICH_SANITIZE = {
+  ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 's', 'code', 'pre', 'blockquote',
+                 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2', 'h3', 'table', 'thead',
+                 'tbody', 'tr', 'th', 'td', 'hr'],
+  ALLOWED_ATTR: ['href', 'src', 'alt', 'title'],
+};
 
 export function createRichEditor(spaceId: string, placeholder: string): RichEditor {
   const ed = h('div', {
@@ -113,13 +122,15 @@ export function createRichEditor(spaceId: string, placeholder: string): RichEdit
       // the stored body (Qt client, backups) then receives clean HTML too,
       // not just the web renderer.
       const box = document.createElement('div');
-      box.innerHTML = DOMPurify.sanitize(ed.innerHTML, {
-        ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 's', 'code', 'pre', 'blockquote',
-                       'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2', 'h3', 'table', 'thead',
-                       'tbody', 'tr', 'th', 'td', 'hr'],
-        ALLOWED_ATTR: ['href', 'src', 'alt', 'title'],
-      });
+      box.innerHTML = DOMPurify.sanitize(ed.innerHTML, RICH_SANITIZE);
       return box.innerHTML.trim();
+    },
+    setBody: (html: string) => {
+      // Prefill (editing): stored HTML was sanitized when written; the same
+      // allowlist again before it touches the editor.
+      const box = document.createElement('div');
+      box.innerHTML = DOMPurify.sanitize(html, RICH_SANITIZE);
+      ed.replaceChildren(...box.childNodes);
     },
     clear: () => {
       ed.replaceChildren();

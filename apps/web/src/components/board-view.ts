@@ -43,6 +43,16 @@ function when(created: string): string {
   return new Date(ts).toLocaleDateString();
 }
 
+// "· edited 5 min ago", shown to the right of the creation stamp when the
+// message was revised; the tooltip carries the exact time.
+function editedStamp(post: BoardPost): HTMLElement | null {
+  if (!post.edited_at) return null;
+  return h('span', {
+    class: 'p-muted board-edited',
+    title: new Date(post.edited_at).toLocaleString(),
+  }, h('span', { class: 'crumb-sep' }, '·'), `edited ${when(post.edited_at)}`);
+}
+
 // ---- read tracking (per device) ------------------------------------------------
 
 const READ_KEY = 'ether.board.read';
@@ -92,6 +102,56 @@ function initialOf(email: string): string {
 export async function boardView(main: HTMLElement, spaceId: string): Promise<void> {
   const body = h('div', { class: 'board' });
   let open: string | null = null; // open thread id, null = thread list
+
+  const editDialog = (post: BoardPost): void => {
+    const editor = createRichEditor(spaceId, 'Edit the message… (rich text, images)');
+    editor.setBody(post.body);
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const done = () => backdrop.remove();
+    const form = h('form', { class: 'board-compose' },
+      editor.el,
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: done }, 'Cancel'),
+        h('button', { class: 'btn primary', type: 'submit' }, icon('check'), 'Save')));
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const next = editor.getBody();
+      if (!next) {
+        toast('The message cannot be empty', 'error');
+        return;
+      }
+      try {
+        await api.editPost(spaceId, post.id, next);
+        toast('Message updated', 'success');
+        await refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+      backdrop.remove();
+    });
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, icon('pencil'), h('h2', null, 'Edit message')), form));
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) done();
+    });
+    document.body.append(backdrop);
+    editor.focus();
+  };
+
+  const editButton = (post: BoardPost): HTMLElement | null => {
+    if (!post.can_edit) return null;
+    const btn = h('button', {
+      type: 'button',
+      class: 'board-del board-edit',
+      title: 'Edit message',
+      'aria-label': 'Edit message',
+    }, icon('pencil'));
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      editDialog(post);
+    });
+    return btn;
+  };
 
   const deleteButton = (post: BoardPost, isThread: boolean): HTMLElement | null => {
     if (!post.can_delete) return null;
@@ -257,6 +317,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
           h('span', { class: 'p-muted' }, thread.author),
           h('span', { class: 'crumb-sep' }, '·'),
           h('span', { class: 'p-muted' }, when(thread.created_at)),
+          editedStamp(thread),
           latest != null
             ? h('span', { class: 'thread-last-reply' },
                 `last reply ${when(latest.created_at)} by ${latest.author}`)
@@ -264,6 +325,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         h('div', { class: 'board-thread-preview' }, renderBody(thread.body)));
       const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
         h('span', { class: 'thread-unread-dot', title: unread ? 'New activity' : '' }),
+        editButton(thread),
         deleteButton(thread, true),
         h('div', { class: 'board-thread-row' }, thumb, content));
       card.addEventListener('click', () => {
@@ -291,6 +353,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     body.replaceChildren(
       h('div', { class: 'browser-head' }, h('div', { class: 'crumbs' }, back)),
       h('article', { class: 'card board-op' },
+        editButton(thread),
         deleteButton(thread, true),
         thread.cover_node_id
           ? h('img', {
@@ -303,7 +366,8 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
           h('span', { class: 'thread-avatar' }, initialOf(thread.author)),
           h('strong', null, thread.author),
           h('span', { class: 'crumb-sep' }, '·'),
-          h('span', { class: 'p-muted' }, when(thread.created_at))),
+          h('span', { class: 'p-muted' }, when(thread.created_at)),
+          editedStamp(thread)),
         h('h1', { class: 'board-thread-title' }, thread.title),
         renderBody(thread.body)));
     const replies = posts.filter((p) => p.parent_id === thread.id);
@@ -311,12 +375,14 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       const list = h('div', { class: 'board-replies' });
       for (const reply of replies) {
         list.append(h('article', { class: 'card board-reply' },
+          editButton(reply),
           deleteButton(reply, false),
           h('div', { class: 'board-thread-meta' },
             h('span', { class: 'thread-avatar' }, initialOf(reply.author)),
             h('strong', null, reply.author),
             h('span', { class: 'crumb-sep' }, '·'),
-            h('span', { class: 'p-muted' }, when(reply.created_at))),
+            h('span', { class: 'p-muted' }, when(reply.created_at)),
+            editedStamp(reply)),
           renderBody(reply.body)));
       }
       body.append(list);

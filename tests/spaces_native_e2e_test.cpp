@@ -377,10 +377,11 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         for (const auto& row : json::parse(ivy_listed.body()).as_array()) {
             const auto& obj = row.as_object();
             CHECK(obj.at("can_delete").as_bool() == (obj.at("author").as_string() == "ivy"));
+            CHECK(obj.at("can_edit").as_bool() == (obj.at("author").as_string() == "ivy"));
         }
 
-        // Authors may delete their own posts; non-authors may not. The space
-        // owner can delete anything (thread deletion cascades to replies).
+        // Editing is the author's alone: even the space owner may not rewrite
+        // someone else's words; the author's edit stamps edited_at.
         std::string reply_id;
         for (const auto& row :
              json::parse(
@@ -391,6 +392,23 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                 reply_id = std::string{obj.at("id").as_string()};
             }
         }
+        const auto patched =
+            send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/posts/" + reply_id, ivy,
+                 json::serialize(json::object{{"body", "<p>quoting <b>you</b>, amended</p>"}}));
+        REQUIRE(patched.result_int() == 200);
+        const auto patched_obj = json::parse(patched.body()).as_object();
+        CHECK(patched_obj.at("body").as_string().find("amended") != std::string::npos);
+        CHECK(patched_obj.at("edited_at").is_string());
+        CHECK(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/posts/" + reply_id, token,
+                   json::serialize(json::object{{"body", "<p>hijacked</p>"}}))
+                  .result_int() == 403);
+        CHECK(send(s.port, http::verb::patch,
+                   "/api/v1/spaces/" + sid + "/posts/00000000-0000-0000-0000-000000000000", ivy,
+                   json::serialize(json::object{{"body", "<p>x</p>"}}))
+                  .result_int() == 404);
+
+        // Authors may delete their own posts; non-authors may not. The space
+        // owner can delete anything (thread deletion cascades to replies).
         // ivy did not author the thread and is not the owner/admin.
         CHECK(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + tid, ivy)
                   .result_int() == 404);

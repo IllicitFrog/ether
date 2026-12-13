@@ -290,7 +290,9 @@ export interface BoardPost {
   body: string;
   cover_node_id: string | null;
   created_at: string;
+  edited_at: string | null;
   can_delete: boolean;
+  can_edit: boolean;
 }
 
 export interface DeletedSpaceRow {
@@ -556,7 +558,9 @@ function boardPost(value: unknown): BoardPost {
     body: String(o.body ?? ''),
     cover_node_id: o.cover_node_id == null || o.cover_node_id === '' ? null : String(o.cover_node_id),
     created_at: String(o.created_at ?? ''),
+    edited_at: o.edited_at == null || o.edited_at === '' ? null : String(o.edited_at),
     can_delete: Boolean(o.can_delete),
+    can_edit: Boolean(o.can_edit),
   };
 }
 
@@ -699,6 +703,9 @@ export const api = {
         ...(opts.coverNodeId ? { cover_node_id: opts.coverNodeId } : {}),
       }),
     );
+  },
+  async editPost(spaceId: string, postId: string, body: string): Promise<BoardPost> {
+    return boardPost(await req('PATCH', `/api/v1/spaces/${spaceId}/posts/${postId}`, { body }));
   },
   async deletePost(spaceId: string, postId: string): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${spaceId}/posts/${postId}`);

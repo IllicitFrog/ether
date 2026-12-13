@@ -172,12 +172,17 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
 }
 
 json::value post_json(const board_post& post) {
-    json::object out{
-        {"id", post.id},     {"author", post.author},         {"title", post.title},
-        {"body", post.body}, {"created_at", post.created_at}, {"can_delete", post.can_delete}};
+    json::object out{{"id", post.id},
+                     {"author", post.author},
+                     {"title", post.title},
+                     {"body", post.body},
+                     {"created_at", post.created_at},
+                     {"can_delete", post.can_delete},
+                     {"can_edit", post.can_edit}};
     out["cover_node_id"] =
         post.cover_node_id.has_value() ? json::value{*post.cover_node_id} : json::value{};
     out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};
+    out["edited_at"] = post.edited_at.has_value() ? json::value{*post.edited_at} : json::value{};
     return out;
 }
 

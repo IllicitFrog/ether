@@ -259,7 +259,9 @@ struct board_post {
     std::string body;
     std::optional<std::string> cover_node_id;
     std::string created_at;
+    std::optional<std::string> edited_at;
     bool can_delete{false};
+    bool can_edit{false}; // the author only — not even the owner may rewrite
 };
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
@@ -268,6 +270,10 @@ net::awaitable<board_post>
 create_post(db::pool& pool, const auth::user& actor, std::string_view sid, std::string_view title,
             std::string_view body, const std::optional<std::string>& parent_id,
             const std::optional<std::string>& cover_node_id = std::nullopt);
+// The author may re-edit the body; created_at stays, edited_at is stamped.
+net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, std::string_view pid,
+                                       std::string_view body);
 // Author, space owner or admin may delete; replies cascade with their thread.
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view pid);

@@ -2423,14 +2423,17 @@ board_post parse_post(const db::row& row) {
     post.title = *row.cells[3];
     post.body = *row.cells[4];
     post.created_at = *row.cells[5];
-    post.cover_node_id = row.cells.size() > 6 && row.cells[6].has_value()
-                             ? std::optional<std::string>{*row.cells[6]}
+    post.edited_at =
+        row.cells[6].has_value() ? std::optional<std::string>{*row.cells[6]} : std::nullopt;
+    post.cover_node_id = row.cells.size() > 7 && row.cells[7].has_value()
+                             ? std::optional<std::string>{*row.cells[7]}
                              : std::nullopt;
     return post;
 }
 
 constexpr auto kPostSelect = "SELECT id::text, parent_id::text, author, title, body, "
-                             "created_at::text, cover_node_id::text FROM board_posts ";
+                             "created_at::text, edited_at::text, cover_node_id::text "
+                             "FROM board_posts ";
 
 } // namespace
 
@@ -2448,6 +2451,7 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
     for (const auto& row : rows.rows) {
         auto post = parse_post(row);
         post.can_delete = space_owner || post.author == actor.username;
+        post.can_edit = post.author == actor.username;
         out.push_back(std::move(post));
     }
     co_return out;
@@ -2497,11 +2501,12 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
         "INSERT INTO board_posts (space_id, parent_id, author, title, body, cover_node_id) "
         "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
         "RETURNING id::text, parent_id::text, author, title, body, created_at::text, "
-        "cover_node_id::text",
+        "edited_at::text, cover_node_id::text",
         {std::string{sid}, parent_id, actor.username, title_text, std::string{body},
          cover_node_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
+    post.can_edit = true;
     // Notify everyone with access to the space except the author.
     {
         const std::string sid_text{sid};
@@ -2529,6 +2534,40 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                   space_name,
                               title_text, "#/s/" + sid_text, sid_text);
     }
+    co_return post;
+}
+
+net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, std::string_view pid,
+                                       std::string_view body) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    if (body.empty() || body.size() > 32 * 1024) {
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "body must be 1..32768 characters"};
+    }
+    // Editing is the author's privilege alone — even the space owner may not
+    // rewrite someone else's words.
+    const std::string pid_text{pid}, sid_text{sid}, body_text{body}, who{actor.username};
+    auto rows = co_await pool.query(
+        "UPDATE board_posts SET body = $3, edited_at = now() "
+        "WHERE id = $1::uuid AND space_id = $2::uuid AND author = $4::text "
+        "RETURNING id::text, parent_id::text, author, title, body, created_at::text, "
+        "edited_at::text, cover_node_id::text",
+        {pid_text, sid_text, body_text, who});
+    if (rows.rows.empty()) {
+        auto exists = co_await pool.query(
+            "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
+            {std::string{pid}, std::string{sid}});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Post not found"};
+        }
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your post"};
+    }
+    auto post = parse_post(rows.rows[0]);
+    post.can_delete = true;
+    post.can_edit = true;
     co_return post;
 }
 
