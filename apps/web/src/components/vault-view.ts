@@ -54,10 +54,14 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
       type: 'url', placeholder: 'https://example.com', value: existing?.url ?? '',
     }) as HTMLInputElement;
     const username = h('input', {
-      type: 'text', placeholder: 'you@example.com', value: existing?.username ?? '',
+      type: 'text', autocomplete: 'off', placeholder: 'you@example.com',
+      value: existing?.username ?? '',
     }) as HTMLInputElement;
+    // new-password tells the browser this is not your Ether login: without it,
+    // saved site credentials get autofilled into the vault entry.
     const secret = h('input', {
-      type: 'password', placeholder: '••••••••••', value: existing?.secret ?? '',
+      type: 'password', autocomplete: 'new-password',
+      placeholder: '••••••••••', value: existing?.secret ?? '',
     }) as HTMLInputElement;
     // Reveal toggle lives inside the field; generated passwords stay masked
     // until it is used.
@@ -178,8 +182,12 @@ function recoveryDialog(code: string): Promise<void> {
 // unthemeable and silently auto-dismissed in embedded browsers).
 function newPasswordDialog(): Promise<string | null> {
   return new Promise((resolve) => {
-    const pw = h('input', { type: 'password' }) as HTMLInputElement;
-    const confirm = h('input', { type: 'password' }) as HTMLInputElement;
+    const pw = h('input', {
+      type: 'password', autocomplete: 'new-password',
+    }) as HTMLInputElement;
+    const confirm = h('input', {
+      type: 'password', autocomplete: 'new-password',
+    }) as HTMLInputElement;
     const errorBox = h('div', { class: 'form-error' });
     const done = (value: string | null): void => {
       backdrop.remove();
@@ -224,7 +232,9 @@ function newPasswordDialog(): Promise<string | null> {
 // when adding a recovery code to an older vault).
 function vaultPasswordDialog(): Promise<string | null> {
   return new Promise((resolve) => {
-    const pw = h('input', { type: 'password', placeholder: 'Vault password' }) as HTMLInputElement;
+    const pw = h('input', {
+      type: 'password', autocomplete: 'off', placeholder: 'Vault password',
+    }) as HTMLInputElement;
     const done = (value: string | null): void => {
       backdrop.remove();
       resolve(value);
@@ -349,7 +359,9 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   };
 
   const renderLocked = (meta: VaultMeta) => {
-    const master = h('input', { type: 'password', placeholder: 'Vault password' }) as HTMLInputElement;
+    const master = h('input', {
+      type: 'password', autocomplete: 'off', placeholder: 'Vault password',
+    }) as HTMLInputElement;
     const errorBox = h('div', { class: 'form-error' });
     const unlock = h('button', { class: 'btn primary', type: 'submit' }, 'Unlock');
     const form = h('form', {
