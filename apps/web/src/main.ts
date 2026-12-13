@@ -207,6 +207,8 @@ async function render(): Promise<void> {
     space_id: entry.space_id,
     node_id: entry.node_id,
     role: entry.role,
+    owner_username: entry.owner_username,
+    group_name: entry.group_name,
   }));
   // Space ids are uuids; anything else (e.g. a stale "#/s/trash" URL from the
   // zero-spaces bug) would be sent to the API and 500. Fall back to the first

@@ -913,6 +913,22 @@ button {
 
 /* ---- shared UI primitives (settings, board, admin) -------------------------- */
 
+.shared-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--c-ink-soft);
+  font-size: 13px;
+  font-weight: normal;
+  margin-left: 10px;
+  white-space: nowrap;
+}
+
+.shared-inline .icon {
+  width: 14px;
+  height: 14px;
+}
+
 .p-muted {
   color: var(--c-ink-soft);
   font-size: 13px;

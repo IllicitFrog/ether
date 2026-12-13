@@ -6,6 +6,7 @@ import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { state } from '../state';
 import { confirmDialog } from './dialog';
+import { sharedTag } from './app-shell';
 import { toast } from './toast';
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -415,6 +416,7 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
     body.replaceChildren(
       h('div', { class: 'cal-head' },
         h('h1', { class: 'page-title' }, `${MONTHS[month]} ${year}`),
+        sharedTag(spaceId),
         h('span', { class: 'spacer' }),
         prev, today, next, addPoll, addEvent),
       renderGrid(),

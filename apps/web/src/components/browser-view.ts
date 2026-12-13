@@ -18,7 +18,7 @@ export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   }
   return false;
 }
-import { downloadNode, go } from './app-shell';
+import { downloadNode, go, sharedTag } from './app-shell';
 import { makeFolderTree } from './folder-tree';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
@@ -118,6 +118,8 @@ export async function browserView(
       }, entry.name),
     );
   });
+  const sharedFrom = sharedTag(spaceId);
+  if (sharedFrom != null) crumbs.append(sharedFrom);
 
   const toolbar = h('div', { class: 'row-between' }, crumbs, h('div', { class: 'row-between' }));
 

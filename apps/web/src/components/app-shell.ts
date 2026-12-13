@@ -26,6 +26,18 @@ export async function downloadNode(nodeId: string, name: string): Promise<void> 
   }
 }
 
+// Inline tag beside a shared space's title or crumbs: who it came from — the
+// granting user, or the group it arrived through. Null for owned spaces.
+export function sharedTag(spaceId: string): HTMLElement | null {
+  const entry = state.shared.find((e) => e.space_id === spaceId && !e.group_name)
+    ?? state.shared.find((e) => e.space_id === spaceId);
+  if (!entry) return null;
+  const text = entry.group_name
+    ? `Shared via group ${entry.group_name}`
+    : `Shared by ${entry.owner_username}`;
+  return h('span', { class: 'shared-inline' }, icon('share'), text);
+}
+
 export function appShell(
   root: HTMLElement,
   nav: Nav,
@@ -261,6 +273,7 @@ function refreshBellBadge(): void {
       const shared = await api.sharedWithMe();
       const lite = shared.map((entry) => ({
         space_id: entry.space_id, node_id: entry.node_id, role: entry.role,
+        owner_username: entry.owner_username, group_name: entry.group_name,
       }));
       if (JSON.stringify(lite) !== JSON.stringify(state.shared)) {
         state.shared = lite;

@@ -25,6 +25,8 @@ interface SharedEntryLite {
   space_id: string;
   node_id: string | null;
   role: 'viewer' | 'editor';
+  owner_username: string;
+  group_name: string | null;
 }
 
 export const state = {

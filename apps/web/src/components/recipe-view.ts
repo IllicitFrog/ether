@@ -5,7 +5,7 @@
 import { api, mediaSrc, safeUrl, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
-import { go } from './app-shell';
+import { go, sharedTag } from './app-shell';
 import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
@@ -315,6 +315,7 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
     body.replaceChildren(
       h('div', { class: 'recipe-head' },
         h('h1', { class: 'page-title' }, 'Recipes'),
+        sharedTag(spaceId),
         h('span', { class: 'spacer' }),
         h('div', { class: 'recipe-search' }, icon('search'), search),
         newBook, scrape, create),

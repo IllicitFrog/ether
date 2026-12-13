@@ -7,6 +7,7 @@ import { api, getToken, type BoardPost } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
+import { sharedTag } from './app-shell';
 import { authorizeBoardImages, createRichEditor } from './rich-editor';
 import { toast } from './toast';
 
@@ -219,6 +220,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     body.replaceChildren(
       h('div', { class: 'board-head' },
         h('h1', { class: 'page-title' }, 'Message board',
+          sharedTag(spaceId),
           unreadCount > 0 ? h('span', { class: 'board-unread-count' }, `${unreadCount} new`) : null),
         unreadCount > 0 ? markAll : null),
       composeCard(false));

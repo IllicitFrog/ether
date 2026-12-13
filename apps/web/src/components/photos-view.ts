@@ -7,7 +7,7 @@ import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { makeFolderTree } from './folder-tree';
-import { downloadNode } from './app-shell';
+import { downloadNode, sharedTag } from './app-shell';
 import { canWriteIn } from './browser-view';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
@@ -330,6 +330,8 @@ export async function photosView(
         },
       }, step.name));
     });
+    const sharedFrom = sharedTag(spaceId);
+    if (sharedFrom != null) crumbs.append(sharedFrom);
 
     const grid = await renderFolder(parent);
     const upload = h('button', { class: 'btn primary' }, icon('upload'), 'Add photos or videos');

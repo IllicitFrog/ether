@@ -12,7 +12,7 @@ import { confirmDialog, promptDialog } from './dialog';
 import { canWriteIn } from './browser-view';
 import { makeFolderTree } from './folder-tree';
 import { moveDialog } from './move-dialog';
-import { go } from './app-shell';
+import { go, sharedTag } from './app-shell';
 import { toast } from './toast';
 
 // One list drives the grid filter, the picker's accept filter and the
@@ -152,6 +152,8 @@ export async function officeView(
       }, entry.name),
     );
   });
+  const sharedFrom = sharedTag(spaceId);
+  if (sharedFrom != null) crumbs.append(sharedFrom);
 
   // Folder sidebar, same arrangement as the file browser and gallery.
   const tree = makeFolderTree(spaceId, 'Documents', 'office', dirId, (id) =>
