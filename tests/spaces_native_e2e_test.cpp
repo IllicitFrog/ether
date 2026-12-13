@@ -431,10 +431,33 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"title", ""}, {"starts_at", "2026-12-24"}}))
                   .result_int() == 400);
 
+        // Ranges: a same-day time window and a multi-day span both round-trip;
+        // an end before the start is refused.
+        const auto window =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/calendar/events", token,
+                 json::serialize(json::object{{"title", "Workshop"},
+                                              {"starts_at", "2026-12-24T09:00:00Z"},
+                                              {"ends_at", "2026-12-24T12:00:00Z"}}));
+        REQUIRE(window.result_int() == 201);
+        CHECK(json::parse(window.body()).as_object().at("ends_at").as_string().find("2026-12-24") !=
+              std::string::npos);
+        const auto spanning =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/calendar/events", token,
+                 json::serialize(json::object{{"title", "Offsite"},
+                                              {"starts_at", "2027-01-04T00:00:00Z"},
+                                              {"ends_at", "2027-01-06T00:00:00Z"},
+                                              {"all_day", true}}));
+        REQUIRE(spanning.result_int() == 201);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/calendar/events", token,
+                   json::serialize(json::object{{"title", "Backwards"},
+                                                {"starts_at", "2026-12-24T12:00:00Z"},
+                                                {"ends_at", "2026-12-24T09:00:00Z"}}))
+                  .result_int() == 400);
+
         const auto listed =
             send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/calendar/events", token);
         REQUIRE(listed.result_int() == 200);
-        CHECK(json::parse(listed.body()).as_array().size() == 1);
+        CHECK(json::parse(listed.body()).as_array().size() == 3);
 
         // A second user with a viewer grant can see events but not create them.
         REQUIRE(

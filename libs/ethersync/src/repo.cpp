@@ -2620,6 +2620,21 @@ create_event(db::pool& pool, const auth::user& actor, std::string_view sid, std:
     if (starts_at.empty()) {
         throw http::http_error{http::status::bad_request, "Invalid event", "starts_at is required"};
     }
+    if (ends_at.has_value()) {
+        // The cast validates the format (22-class errors become 400s through
+        // bad_date); the comparison refuses a range that runs backwards.
+        db::result ordered;
+        try {
+            ordered = co_await pool.query("SELECT ($1::timestamptz >= $2::timestamptz)::int::text",
+                                          {std::string{*ends_at}, std::string{starts_at}});
+        } catch (const db::error& err) {
+            throw bad_date(err);
+        }
+        if (ordered.rows.empty() || *ordered.rows[0].cells[0] == "0") {
+            throw http::http_error{http::status::bad_request, "Invalid event",
+                                   "ends_at must not be before starts_at"};
+        }
+    }
     const std::string title_text{title};
     const std::string description_text{description};
     const std::string starts_text{starts_at};

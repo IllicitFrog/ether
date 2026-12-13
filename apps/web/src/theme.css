@@ -2179,6 +2179,25 @@ button {
   color: #3d5c3d;
 }
 
+/* Continuation days of a multi-day event read as one faded thread. */
+.cal-chip.cont {
+  border-left-color: #b9cdc9;
+  background: #eef3f1;
+  color: #6d7f78;
+}
+
+.cal-chip.cont.all-day {
+  border-left-color: #a9c2a9;
+  background: #f2f7f2;
+  color: #6d826d;
+}
+
+.cal-chip-mark {
+  font-weight: 700;
+  opacity: 0.55;
+  flex: none;
+}
+
 .cal-chip-time {
   font-weight: 700;
   flex: none;

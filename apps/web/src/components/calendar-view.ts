@@ -18,17 +18,31 @@ const MONTHS = [
 const dayKey = (d: Date): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
+const clock = (iso: string): string =>
+  new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+function spansDays(ev: CalendarEvent): boolean {
+  return ev.ends_at != null && dayKey(new Date(ev.ends_at)) > dayKey(new Date(ev.starts_at));
+}
+
+// Same-day timed events show a range (9:00–12:00); spanning ones save space.
 function eventTime(ev: CalendarEvent): string {
-  const d = new Date(ev.starts_at);
-  return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return !spansDays(ev) && ev.ends_at
+    ? `${clock(ev.starts_at)}–${clock(ev.ends_at)}`
+    : clock(ev.starts_at);
 }
 
 function eventWhen(ev: CalendarEvent): string {
   const start = new Date(ev.starts_at);
-  if (ev.all_day) {
-    return start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  const day = (d: Date): string => d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  if (!ev.ends_at || !spansDays(ev)) {
+    const when = start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    return ev.all_day ? when : `${when} · ${eventTime(ev)}`;
   }
-  return `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · ${eventTime(ev)}`;
+  const end = new Date(ev.ends_at);
+  return ev.all_day
+    ? `${day(start)} – ${day(end)}`
+    : `${day(start)}, ${clock(ev.starts_at)} – ${day(end)}, ${clock(ev.ends_at)}`;
 }
 
 // Multi-day spans appear on every day they cover.
@@ -45,6 +59,8 @@ interface NewEventInput {
   title: string;
   date: string;
   time: string;
+  endDate: string;
+  endTime: string;
   allDay: boolean;
   description: string;
 }
@@ -54,10 +70,26 @@ function newEventDialog(date?: string): Promise<NewEventInput | null> {
     const title = h('input', { type: 'text', placeholder: 'Event title' }) as HTMLInputElement;
     const dateInput = h('input', { type: 'date', value: date ?? dayKey(new Date()) }) as HTMLInputElement;
     const timeInput = h('input', { type: 'time', value: '09:00' }) as HTMLInputElement;
+    const endDateInput = h('input',
+      { type: 'date', value: date ?? dayKey(new Date()) }) as HTMLInputElement;
+    const endTimeInput = h('input', { type: 'time', value: '10:00' }) as HTMLInputElement;
     const allDay = h('input', { type: 'checkbox' }) as HTMLInputElement;
     const description = h('textarea', {
       placeholder: 'Notes (optional)', rows: '3',
     }) as HTMLTextAreaElement;
+    // The end follows the start: never before it, never left behind on a
+    // change, and both times go grey once the event is all-day.
+    const syncEnd = () => {
+      if (dateInput.value) {
+        endDateInput.min = dateInput.value;
+        if (endDateInput.value < dateInput.value) endDateInput.value = dateInput.value;
+      }
+    };
+    dateInput.addEventListener('change', syncEnd);
+    allDay.addEventListener('change', () => {
+      timeInput.disabled = allDay.checked;
+      endTimeInput.disabled = allDay.checked;
+    });
     const errorBox = h('div', { class: 'form-error' });
     const done = (value: NewEventInput | null) => {
       backdrop.remove();
@@ -75,14 +107,30 @@ function newEventDialog(date?: string): Promise<NewEventInput | null> {
           errorBox.textContent = 'Please pick a date.';
           return;
         }
-        if (!allDay.checked && !timeInput.value) {
-          errorBox.textContent = 'Please pick a time, or mark it all-day.';
+        if (!endDateInput.value) {
+          errorBox.textContent = 'Please pick an end date.';
           return;
+        }
+        if (endDateInput.value < dateInput.value) {
+          errorBox.textContent = 'The end must be on or after the start date.';
+          return;
+        }
+        if (!allDay.checked) {
+          if (!timeInput.value || !endTimeInput.value) {
+            errorBox.textContent = 'Please pick times, or mark it all-day.';
+            return;
+          }
+          if (endDateInput.value === dateInput.value && endTimeInput.value <= timeInput.value) {
+            errorBox.textContent = 'The end time must be after the start time.';
+            return;
+          }
         }
         done({
           title: title.value.trim(),
           date: dateInput.value,
           time: timeInput.value,
+          endDate: endDateInput.value,
+          endTime: endTimeInput.value,
           allDay: allDay.checked,
           description: description.value.trim(),
         });
@@ -90,10 +138,13 @@ function newEventDialog(date?: string): Promise<NewEventInput | null> {
     },
       h('div', { class: 'field' }, h('label', null, 'Title'), title),
       h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', null, 'From date'), dateInput),
         h('div', { class: 'field' },
-          h('label', null, 'Date'), dateInput,
-          h('label', { class: 'cal-all-day' }, allDay, ' All-day')),
-        h('div', { class: 'field' }, h('label', null, 'Time'), timeInput)),
+          h('label', null, 'From time'), timeInput,
+          h('label', { class: 'cal-all-day' }, allDay, ' All-day'))),
+      h('div', { class: 'grid-2' },
+        h('div', { class: 'field' }, h('label', null, 'To date'), endDateInput),
+        h('div', { class: 'field' }, h('label', null, 'To time'), endTimeInput)),
       h('div', { class: 'field' }, h('label', null, 'Description'), description),
       errorBox,
       h('div', { class: 'row-between' },
@@ -194,6 +245,25 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
     let best = 0;
     for (const option of poll.options) best = Math.max(best, option.voters.length);
     return best;
+  };
+
+  const submitEvent = async (picked: NewEventInput): Promise<void> => {
+    try {
+      await api.createEvent(spaceId, {
+        title: picked.title,
+        starts_at: picked.allDay ? `${picked.date}T00:00:00` : `${picked.date}T${picked.time}:00`,
+        // A single all-day day needs no end; a timed event or a span does.
+        ends_at: !picked.allDay
+          ? `${picked.endDate}T${picked.endTime}:00`
+          : picked.endDate > picked.date ? `${picked.endDate}T00:00:00` : undefined,
+        all_day: picked.allDay,
+        description: picked.description,
+      });
+      toast('Event added', 'success');
+      await refresh();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
   };
 
   const pollCard = (poll: CalendarPoll): HTMLElement => {
@@ -306,29 +376,23 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
           void (async () => {
             const picked = await newEventDialog(key);
             if (!picked) return;
-            try {
-              await api.createEvent(spaceId, {
-                title: picked.title,
-                starts_at: picked.allDay
-                  ? `${picked.date}T00:00:00`
-                  : `${picked.date}T${picked.time}:00`,
-                all_day: picked.allDay,
-                description: picked.description,
-              });
-              toast('Event added', 'success');
-              await refresh();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
+            await submitEvent(picked);
           })();
         },
       },
         h('span', { class: 'cal-day-num' }, String(day)),
         ...dayEvents.map((ev) => {
+          const firstDay = dayKey(new Date(ev.starts_at)) === key;
+          const continuing = spansDays(ev) && !firstDay;
           const chip = h('button', {
-            class: `cal-chip${ev.all_day ? ' all-day' : ''}`,
+            class: `cal-chip${ev.all_day ? ' all-day' : ''}${continuing ? ' cont' : ''}`,
             title: `${ev.title} — ${eventWhen(ev)}`,
-          }, !ev.all_day ? h('span', { class: 'cal-chip-time' }, eventTime(ev)) : null, ev.title);
+          },
+            // Continuation days of a timed span show no time: the day chip is
+            // about where the event is, the details dialog carries the range.
+            !ev.all_day && firstDay ? h('span', { class: 'cal-chip-time' }, eventTime(ev)) : null,
+            continuing ? h('span', { class: 'cal-chip-mark' }, '›') : null,
+            ev.title);
           chip.addEventListener('click', (clickEvent) => {
             clickEvent.stopPropagation();
             eventDetailsDialog(ev, async () => {
@@ -386,20 +450,7 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
     addEvent.addEventListener('click', async () => {
       const picked = await newEventDialog();
       if (!picked) return;
-      try {
-        await api.createEvent(spaceId, {
-          title: picked.title,
-          starts_at: picked.allDay
-            ? `${picked.date}T00:00:00`
-            : `${picked.date}T${picked.time}:00`,
-          all_day: picked.allDay,
-          description: picked.description,
-        });
-        toast('Event added', 'success');
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
+      await submitEvent(picked);
     });
     addPoll.addEventListener('click', async () => {
       const picked = await newPollDialog();
