@@ -1,6 +1,7 @@
 #pragma once
 
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,6 +31,11 @@ struct scraped_recipe {
 // Parses Recipe JSON-LD out of an HTML document. Pure, so tests can feed it
 // fixtures; scrape_recipe is the networked wrapper.
 scraped_recipe parse_recipe_json_ld(std::string_view html);
+
+// Connect order for a resolved host: public addresses only (nullopt when
+// any is private), IPv4 first so a dead IPv6 route cannot stall the fetch.
+std::optional<std::vector<net::ip::tcp::endpoint>>
+connect_order(const std::vector<net::ip::tcp::endpoint>& resolved);
 
 net::awaitable<scraped_recipe> scrape_recipe(std::string_view url);
 

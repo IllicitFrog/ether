@@ -140,13 +140,16 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
 
     auto ex = co_await asio::this_coro::executor;
     asio::ip::tcp::resolver resolver{ex};
-    const auto endpoints =
+    const auto resolved =
         co_await resolver.async_resolve(parts->host, parts->port, asio::use_awaitable);
-    for (const auto& entry : endpoints) {
-        if (!address_public(entry.endpoint().address())) {
-            why = "URL must point at a public host";
-            co_return std::nullopt;
-        }
+    std::vector<asio::ip::tcp::endpoint> addresses;
+    for (const auto& entry : resolved) {
+        addresses.push_back(entry.endpoint());
+    }
+    const auto endpoints = connect_order(addresses);
+    if (!endpoints.has_value()) {
+        why = "URL must point at a public host";
+        co_return std::nullopt;
     }
 
     beast::flat_buffer buffer;
@@ -170,7 +173,7 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
             co_return std::nullopt;
         }
         beast::get_lowest_layer(stream).expires_after(kTimeout);
-        co_await beast::get_lowest_layer(stream).async_connect(endpoints, asio::use_awaitable);
+        co_await beast::get_lowest_layer(stream).async_connect(*endpoints, asio::use_awaitable);
         co_await stream.async_handshake(ssl::stream_base::client, asio::use_awaitable);
         co_await http::async_write(stream, req);
         co_await http::async_read(stream, buffer, parser);
@@ -180,7 +183,7 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
     } else {
         beast::tcp_stream stream{ex};
         stream.expires_after(kTimeout);
-        co_await stream.async_connect(endpoints, asio::use_awaitable);
+        co_await stream.async_connect(*endpoints, asio::use_awaitable);
         co_await http::async_write(stream, req);
         co_await http::async_read(stream, buffer, parser);
         res = parser.release();
@@ -577,6 +580,20 @@ scraped_recipe from_json_ld(const std::string& html) {
 }
 
 } // namespace
+
+std::optional<std::vector<asio::ip::tcp::endpoint>>
+connect_order(const std::vector<asio::ip::tcp::endpoint>& resolved) {
+    std::vector<asio::ip::tcp::endpoint> v4;
+    std::vector<asio::ip::tcp::endpoint> rest;
+    for (const auto& endpoint : resolved) {
+        if (!address_public(endpoint.address())) {
+            return std::nullopt;
+        }
+        (endpoint.address().is_v4() ? v4 : rest).push_back(endpoint);
+    }
+    v4.insert(v4.end(), rest.begin(), rest.end());
+    return v4;
+}
 
 scraped_recipe parse_recipe_json_ld(std::string_view html) {
     return from_json_ld(std::string{html});

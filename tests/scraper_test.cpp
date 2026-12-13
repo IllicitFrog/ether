@@ -149,3 +149,33 @@ TEST_CASE("scraper reports nothing for pages without a recipe") {
     CHECK(!scraped.found);
     CHECK(!scraped.error.empty());
 }
+
+TEST_CASE("scraper connects IPv4 first and refuses private addresses") {
+    using ether::sync::connect_order;
+    using ether::sync::net::ip::make_address;
+    using ether::sync::net::ip::tcp;
+
+    const tcp::endpoint v6a{make_address("2606:4700::6812:7ac"), 443};
+    const tcp::endpoint v6b{make_address("2606:4700::6812:6ac"), 443};
+    const tcp::endpoint v4a{make_address("104.18.7.172"), 443};
+    const tcp::endpoint v4b{make_address("104.18.6.172"), 443};
+
+    // DNS hands an IPv6-enabled host the AAAA records first; a dead IPv6
+    // route would sit on the first one until the whole time budget is gone.
+    const auto ordered = connect_order({v6a, v6b, v4a, v4b});
+    REQUIRE(ordered.has_value());
+    CHECK(*ordered == std::vector<tcp::endpoint>{v4a, v4b, v6a, v6b});
+
+    // IPv6-only hosts are untouched: order within a family is kept.
+    const auto v6_only = connect_order({v6b, v6a});
+    REQUIRE(v6_only.has_value());
+    CHECK(*v6_only == std::vector<tcp::endpoint>{v6b, v6a});
+
+    // Scraping still faces outward: one private address refuses the host.
+    const tcp::endpoint loopback{make_address("127.0.0.1"), 443};
+    const tcp::endpoint lan{make_address("192.168.1.5"), 443};
+    const tcp::endpoint v6_loopback{make_address("::1"), 443};
+    CHECK_FALSE(connect_order({v4a, loopback}).has_value());
+    CHECK_FALSE(connect_order({lan}).has_value());
+    CHECK_FALSE(connect_order({v6_loopback, v6a}).has_value());
+}
