@@ -1304,13 +1304,8 @@ net::awaitable<share_info> create_share(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::bad_request, "Invalid password",
                                "share password must be 4..1024 characters"};
     }
-    const node_info node = co_await fetch_node(pool, nid);
-    auto owner =
-        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                            {node.space_id, actor.id});
-    if (owner.rows.empty()) {
-        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
-    }
+    // Anyone who can open the node can publish a read-only link to it.
+    const node_info node = co_await get_node(pool, actor, nid);
 
     const std::string token = auth::new_session_token();
     std::optional<std::string> pass_hash;
@@ -1336,15 +1331,13 @@ net::awaitable<share_info> create_share(db::pool& pool, const auth::user& actor,
 
 net::awaitable<std::vector<share_info>> list_shares(db::pool& pool, const auth::user& actor,
                                                     std::string_view nid) {
-    const node_info node = co_await fetch_node(pool, nid);
-    auto owner =
-        co_await pool.query("SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid",
-                            {node.space_id, actor.id});
-    if (owner.rows.empty()) {
-        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
-    }
+    const node_info node = co_await get_node(pool, actor, nid);
+    // Your own links, plus everyone's when you own the space.
     auto rows = co_await pool.query(
-        std::string{kShareSelect} + "WHERE s.node_id = $1::uuid ORDER BY s.created_at", {node.id});
+        std::string{kShareSelect} +
+            "WHERE s.node_id = $1::uuid AND (s.created_by = $2::uuid OR EXISTS (SELECT 1 FROM "
+            "spaces WHERE id = $3::uuid AND owner_id = $2::uuid)) ORDER BY s.created_at",
+        {node.id, actor.id, node.space_id});
     std::vector<share_info> out;
     for (const auto& row : rows.rows) {
         out.push_back(parse_share(row));
@@ -1353,9 +1346,11 @@ net::awaitable<std::vector<share_info>> list_shares(db::pool& pool, const auth::
 }
 
 net::awaitable<void> revoke_share(db::pool& pool, const auth::user& actor, std::string_view id) {
+    // A link belongs to whoever made it; the space owner can revoke any.
     auto rows = co_await pool.query(
-        "DELETE FROM shares s USING spaces sp, nodes n WHERE s.id = $1::uuid AND "
-        "n.id = s.node_id AND sp.id = n.space_id AND sp.owner_id = $2::uuid RETURNING s.id",
+        "DELETE FROM shares s WHERE s.id = $1::uuid AND (s.created_by = $2::uuid OR EXISTS "
+        "(SELECT 1 FROM nodes n JOIN spaces sp ON sp.id = n.space_id WHERE n.id = s.node_id AND "
+        "sp.owner_id = $2::uuid)) RETURNING s.id",
         {std::string{id}, actor.id});
     if (rows.rows.empty()) {
         auto exists =

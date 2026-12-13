@@ -355,6 +355,96 @@ TEST_CASE("share links with password and expiry") {
                                              // token2 belongs to the live share
 }
 
+TEST_CASE("anyone with access can publish a share link") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const auto signup = [&](const std::string& name) {
+        REQUIRE(request(s.port,
+                        make_request(http::verb::post, "/api/v1/auth/register",
+                                     json::serialize(json::object{{"username", name},
+                                                                  {"password", "correct horse"}})))
+                    .result_int() == 201);
+        const auto login =
+            request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                         json::serialize(json::object{
+                                             {"username", name}, {"password", "correct horse"}})));
+        return std::string{body_json(login).at("token").as_string()};
+    };
+    const std::string owner_token = signup("linkowner");
+    const std::string viewer_token = signup("linkviewer");
+    const std::string outsider_token = signup("linkoutsider");
+    s.token = owner_token;
+    const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", s.token,
+                                                  json::serialize(json::object{{"name", "s"}})));
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    const auto data = make_random(4096, 7);
+    const std::string hash = upload_plain(s, data);
+    const std::string node_id = create_file(s, "linked.bin", hash, data.size());
+
+    // no access: no link
+    const auto denied = request(
+        s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares", outsider_token,
+                           json::serialize(json::object{{"perms", "read"}})));
+    CHECK(denied.result_int() == 403);
+
+    const auto granted =
+        request(s.port, authorized(http::verb::post, "/api/v1/grants", s.token,
+                                   json::serialize(json::object{{"space_id", s.space_id},
+                                                                {"role", "viewer"},
+                                                                {"principal_type", "user"},
+                                                                {"principal", "linkviewer"}})));
+    REQUIRE(granted.result_int() == 201);
+
+    // a view-only grant is enough to publish a working read-only link
+    const auto shared =
+        request(s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares",
+                                   viewer_token, json::serialize(json::object{{"perms", "read"}})));
+    REQUIRE(shared.result_int() == 201);
+    const std::string viewer_link = std::string{body_json(shared).at("link_token").as_string()};
+    const std::string viewer_share = std::string{body_json(shared).at("id").as_string()};
+    const auto fetched =
+        request(s.port, make_request(http::verb::get, "/api/v1/share/" + viewer_link + "/nodes/" +
+                                                          node_id + "/content"));
+    CHECK(fetched.result_int() == 200);
+
+    const auto owner_made =
+        request(s.port, authorized(http::verb::post, "/api/v1/nodes/" + node_id + "/shares",
+                                   s.token, json::serialize(json::object{{"perms", "read"}})));
+    REQUIRE(owner_made.result_int() == 201);
+    const std::string owner_share = std::string{body_json(owner_made).at("id").as_string()};
+
+    // the grantee sees only their own link; the owner sees both
+    const auto viewer_list = request(
+        s.port, authorized(http::verb::get, "/api/v1/nodes/" + node_id + "/shares", viewer_token));
+    REQUIRE(viewer_list.result_int() == 200);
+    CHECK(json::parse(viewer_list.body()).as_array().size() == 1);
+    const auto owner_list = request(
+        s.port, authorized(http::verb::get, "/api/v1/nodes/" + node_id + "/shares", s.token));
+    REQUIRE(owner_list.result_int() == 200);
+    CHECK(json::parse(owner_list.body()).as_array().size() == 2);
+
+    // a link is revoked by its maker or the owner — not by a fellow grantee
+    const auto not_mine = request(
+        s.port, authorized(http::verb::delete_, "/api/v1/shares/" + owner_share, viewer_token));
+    CHECK(not_mine.result_int() == 403);
+    const auto revoke_mine = request(
+        s.port, authorized(http::verb::delete_, "/api/v1/shares/" + viewer_share, viewer_token));
+    CHECK(revoke_mine.result_int() == 204);
+    const auto gone =
+        request(s.port, make_request(http::verb::get, "/api/v1/share/" + viewer_link));
+    CHECK(gone.result_int() == 404);
+    const auto revoke_other =
+        request(s.port, authorized(http::verb::delete_, "/api/v1/shares/" + owner_share, s.token));
+    CHECK(revoke_other.result_int() == 204);
+}
+
 TEST_CASE("trigram search finds files by fuzzy name") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));

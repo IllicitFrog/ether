@@ -99,7 +99,6 @@ export async function browserView(
     }
   }
   const writable = canWriteIn(spaceId, dirId ? chain.map((c) => c.id) : []);
-  const owned = state.ownedSpaceIds.has(spaceId);
 
   const crumbs = h('div', { class: 'breadcrumbs' }, h(
     'button',
@@ -210,16 +209,15 @@ export async function browserView(
           void downloadNode(node.id, node.name);
         },
       }, icon('download')),
-      owned
-        ? h('button', {
-            class: 'icon-btn',
-            title: 'Share',
-            onClick: (event: Event) => {
-              event.stopPropagation();
-              void shareDialog(node);
-            },
-          }, icon('share'))
-        : null,
+      // Anyone who can open the file may publish a read-only link to it.
+      h('button', {
+        class: 'icon-btn',
+        title: 'Share',
+        onClick: (event: Event) => {
+          event.stopPropagation();
+          void shareDialog(node);
+        },
+      }, icon('share')),
       writable
         ? h('button', {
             class: 'icon-btn',

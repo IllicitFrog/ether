@@ -199,6 +199,7 @@ struct share_view {
     bool locked{false}; // password required
 };
 
+// Public links are read-only; anyone who can open the node may publish one.
 net::awaitable<share_info> create_share(db::pool& pool, const auth::user& actor,
                                         std::string_view nid, std::string_view perms,
                                         std::optional<std::chrono::seconds> ttl,

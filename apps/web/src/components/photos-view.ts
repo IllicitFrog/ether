@@ -7,10 +7,12 @@ import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { makeFolderTree } from './folder-tree';
+import { downloadNode } from './app-shell';
 import { canWriteIn } from './browser-view';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
+import { shareDialog } from './share-dialog';
 import { toast } from './toast';
 
 const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|webp)$/i;
@@ -246,6 +248,15 @@ export async function photosView(
         toast((err as Error).message, 'error');
       }
     });
+    const download = h('button', { class: 'btn soft' }, icon('download'), 'Download');
+    download.addEventListener('click', () => {
+      void downloadNode(order[index].id, order[index].name);
+    });
+    // Anyone who can open the picture may publish a read-only link to it.
+    const share = h('button', { class: 'btn soft' }, icon('share'), 'Share');
+    share.addEventListener('click', () => {
+      void shareDialog(order[index]);
+    });
     const move = writable ? h('button', { class: 'btn soft' }, icon('folder'), 'Move') : null;
     move?.addEventListener('click', async () => {
       if (await moveDialog(spaceId, order[index])) {
@@ -284,7 +295,7 @@ export async function photosView(
     const overlay = h('div', { class: 'lightbox' },
       stage,
       h('div', { class: 'lightbox-bar' },
-        prev, counter, next, rename, move, del),
+        prev, counter, next, download, share, rename, move, del),
       closer,
       meta);
     overlay.addEventListener('click', (ev) => {
