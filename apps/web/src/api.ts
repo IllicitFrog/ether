@@ -647,6 +647,9 @@ export const api = {
   async reorderSpaces(ids: string[]): Promise<SpaceInfo[]> {
     return asArr(await req('PUT', '/api/v1/spaces/order', { ids })).map(space);
   },
+  async renameSpace(id: string, name: string): Promise<SpaceInfo> {
+    return space(await req('PATCH', `/api/v1/spaces/${id}`, { name }));
+  },
   async deleteSpace(id: string, purge = false): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${id}${purge ? '?purge=1' : ''}`);
   },

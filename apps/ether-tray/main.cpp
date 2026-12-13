@@ -13,6 +13,7 @@
 #include <QFile>
 #include <QFileSystemWatcher>
 #include <QFormLayout>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -234,7 +235,7 @@ int main(int argc, char** argv) {
                                   settings.value(pin_key(conn)).toString()};
     worker->moveToThread(thread);
     QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-    // The worker's timers must be created on the thread that owns them.
+    // The timers travel with the worker; starting them must wait for its thread.
     QObject::connect(thread, &QThread::started, worker, &SyncWorker::init);
     thread->start();
 
@@ -258,8 +259,16 @@ int main(int argc, char** argv) {
     };
     // Context object (qApp): the lambda runs on the GUI thread, not on the
     // emitting worker thread — QSettings and the watcher are not reentrant.
-    QObject::connect(worker, &SyncWorker::bindings_changed, qApp,
-                     [&](const QJsonObject&) { rebind_watches(); });
+    QObject::connect(worker, &SyncWorker::bindings_changed, qApp, [&](const QJsonObject& state) {
+        // Bound folders carry the server's current space names, so a rename
+        // in the web UI is stored here too and an offline start shows it.
+        for (const auto& value : state["bindings"].toArray()) {
+            const QJsonObject binding = value.toObject();
+            settings.setValue("bindings/" + binding["space_id"].toString() + "/name",
+                              binding["space_name"].toString());
+        }
+        rebind_watches();
+    });
 
     const QUrl base = normalize_server(
         QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));

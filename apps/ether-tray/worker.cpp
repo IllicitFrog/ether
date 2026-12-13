@@ -5,9 +5,16 @@
 
 #include <filesystem>
 
+namespace {
+
+constexpr auto kNamesRefresh = std::chrono::seconds{10};
+
+} // namespace
+
 SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QString pin,
                        QObject* parent)
-    : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)} {
+    : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
+      ticker_{this}, debounce_{this} {
     api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString(),
                                                        tls, false);
     api_->set_token(token_.toStdString());
@@ -18,9 +25,8 @@ SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QStr
     }
 }
 
-// Runs on the WORKER thread (invoked from QThread::started): timers must be
-// created and started in their owner's thread, and the ctor runs on the GUI
-// thread before moveToThread.
+// Runs on the WORKER thread (invoked from QThread::started). The timers are its
+// children, so moveToThread brought them along; Qt refuses to start one from elsewhere.
 void SyncWorker::init() {
     connect(&ticker_, &QTimer::timeout, this, &SyncWorker::sync_all);
     ticker_.setInterval(std::chrono::seconds{5});
@@ -74,16 +80,37 @@ QJsonObject SyncWorker::bindings_description() const {
     return QJsonObject{{"bindings", out}, {"paused", paused_}};
 }
 
-void SyncWorker::refresh_spaces() {
-    QJsonArray out;
+// Space names follow the server, so a rename in the web UI reaches the tray on
+// the next check. Throttled: passes also run on debounced file events.
+void SyncWorker::refresh_names() {
+    // Keep a tray with nothing bound off the network.
+    if (bindings_.empty()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - names_checked_ < kNamesRefresh) {
+        return;
+    }
+    names_checked_ = now;
+    std::map<QString, QString> names;
     try {
         for (const auto& space : api_->list_spaces()) {
-            out.append(QJsonObject{{"id", QString::fromStdString(space.id)},
-                                   {"name", QString::fromStdString(space.name)}});
+            names.emplace(QString::fromStdString(space.id), QString::fromStdString(space.name));
         }
-        emit spaces_ready(out);
     } catch (const std::exception&) {
-        // Leave the previous list in place; the menu shows its own error hint.
+        // Keep the previous names; the next check retries.
+        return;
+    }
+    bool renamed = false;
+    for (auto& [id, binding] : bindings_) {
+        const auto it = names.find(id);
+        if (it != names.end() && it->second != binding.space_name) {
+            binding.space_name = it->second;
+            renamed = true;
+        }
+    }
+    if (renamed) {
+        emit bindings_changed(bindings_description());
     }
 }
 
@@ -97,6 +124,7 @@ void SyncWorker::sync_all() {
     if (paused_) {
         return;
     }
+    refresh_names();
     for (auto& [id, binding] : bindings_) {
         run_binding(binding);
     }

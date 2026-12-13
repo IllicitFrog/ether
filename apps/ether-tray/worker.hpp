@@ -1,11 +1,11 @@
 #pragma once
 
-#include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 
+#include <chrono>
 #include <map>
 #include <memory>
 
@@ -39,20 +39,20 @@ class SyncWorker : public QObject {
     void unbind_folder(const QString& space_id);
     void sync_all();
     void watch_event();
-    void refresh_spaces();
 
   signals:
-    // The set of bindings changed (bind/unbind/config load) — watchers and
-    // persisted state must be rebuilt.
+    // The set of bindings changed (bind/unbind/config load) or a bound space
+    // was renamed — watchers and persisted state must be rebuilt.
     void bindings_changed(const QJsonObject& bindings);
     // A pass updated status text or counters; cheap to consume, fires often.
     void state_changed(const QJsonObject& bindings);
     void status(const QString& line);
     void auth_failed();
-    // Space list fetched off the GUI thread: [{id, name}] pairs.
-    void spaces_ready(const QJsonArray& spaces);
 
   private:
+    // Applies the server's current space names to bound folders, at most once
+    // per interval; emits bindings_changed when a name changed.
+    void refresh_names();
     void run_binding(FolderBinding& binding);
     QJsonObject bindings_description() const;
 
@@ -66,4 +66,5 @@ class SyncWorker : public QObject {
     std::map<QString, FolderBinding> bindings_;
     QTimer ticker_;
     QTimer debounce_;
+    std::chrono::steady_clock::time_point names_checked_{};
 };

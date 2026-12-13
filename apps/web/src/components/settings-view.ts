@@ -9,7 +9,7 @@ import { emit } from '../state';
 import {
   ensureChatIdentity, newChatKey, reloadChatIdentityFromVault, syncChatIdentityToVault,
 } from './chat-identity';
-import { confirmDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
 export async function settingsView(main: HTMLElement, me: { id: string; username: string; email: string; role: string }): Promise<void> {
@@ -92,6 +92,19 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
         disabled: index === spaces.length - 1 ? 'disabled' : undefined,
         onClick: () => void move(index, 1),
       }, icon('chevronDown'));
+      const rename = h('button', { class: 'btn soft' }, icon('pencil'), 'Rename');
+      rename.addEventListener('click', async () => {
+        const name = await promptDialog('Rename space', 'Space name', s.name);
+        if (name == null || name === s.name) return;
+        try {
+          await api.renameSpace(s.id, name);
+          toast(`Space “${name}” renamed`, 'success');
+          emit('spaces-changed');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
       const del = h('button', { class: 'btn soft danger-hover' }, icon('trash'), 'Delete');
       del.addEventListener('click', async () => {
         const ok = await confirmDialog('Delete space',
@@ -110,7 +123,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       const row = h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon(spaceKindIcon(s.kind)), h('span', null, s.name),
           h('code', { class: 'p-muted' }, s.kind)),
-        h('div', { class: 'settings-row-actions' }, up, down, del));
+        h('div', { class: 'settings-row-actions' }, up, down, rename, del));
       bodyBox.append(row);
     });
     card.append(bodyBox);
