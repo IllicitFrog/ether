@@ -3,6 +3,7 @@
 // image upload). Stores HTML directly (sanitized with DOMPurify on render);
 // embedded images are plain node URLs authorized per-viewer at render time.
 
+import DOMPurify from 'dompurify';
 import { api, getToken } from '../api';
 import { h } from '../dom';
 import { icon, type IconName } from '../icons';
@@ -107,7 +108,18 @@ export function createRichEditor(spaceId: string, placeholder: string): RichEdit
     focus: () => ed.focus(),
     getBody: () => {
       const hasContent = (ed.textContent ?? '').trim().length > 0 || ed.querySelector('img') != null;
-      return hasContent ? ed.innerHTML.trim() : '';
+      if (!hasContent) return '';
+      // Sanitize at the WRITE boundary as well as render: every consumer of
+      // the stored body (Qt client, backups) then receives clean HTML too,
+      // not just the web renderer.
+      const box = document.createElement('div');
+      box.innerHTML = DOMPurify.sanitize(ed.innerHTML, {
+        ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 's', 'code', 'pre', 'blockquote',
+                       'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2', 'h3', 'table', 'thead',
+                       'tbody', 'tr', 'th', 'td', 'hr'],
+        ALLOWED_ATTR: ['href', 'src', 'alt', 'title'],
+      });
+      return box.innerHTML.trim();
     },
     clear: () => {
       ed.replaceChildren();

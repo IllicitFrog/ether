@@ -34,7 +34,10 @@ struct http_response {
 
 // Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS. One connection
 // per request; blocking calls are meant to run on a worker thread. `verify`
-// controls certificate verification — off for self-signed LAN deployments.
+// enables CA + hostname verification; `set_pinned_cert` switches to the SSH
+// trust-on-first-use model instead — only the pinned certificate (SHA-256 of
+// the DER leaf, lowercase hex) is accepted, which is what self-signed LAN
+// deployments should store after the first connect.
 class http_transport {
   public:
     http_transport(std::string host, std::string port, bool tls = false, bool verify = true);
@@ -42,6 +45,12 @@ class http_transport {
 
     http_transport(const http_transport&) = delete;
     http_transport& operator=(const http_transport&) = delete;
+
+    // SHA-256 hex of the peer certificate served by the last TLS handshake,
+    // populated even when verification is off. Empty until one happened.
+    [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept { return fingerprint_; }
+
+    void set_pinned_cert(std::string sha256_hex);
 
     http_response request(std::string_view method, std::string_view target,
                           std::span<const std::byte> body, std::string_view content_type,
@@ -62,6 +71,8 @@ class http_transport {
     std::string port_;
     bool tls_{false};
     bool verify_{true};
+    std::string pinned_;
+    std::string fingerprint_;
 };
 
 } // namespace ether::client

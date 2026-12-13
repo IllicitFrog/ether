@@ -1,7 +1,7 @@
 #pragma once
 
 #include <boost/asio/any_io_executor.hpp>
-#include <boost/asio/experimental/channel.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,7 +16,11 @@ namespace net = boost::asio;
 // channel; publish delivers a text message to every matching subscriber.
 class ws_hub {
   public:
-    using channel = net::experimental::channel<void(boost::system::error_code, std::string)>;
+    // concurrent_channel, not channel: publish() runs on the notifier's
+    // own thread while the io thread drives receive/cancel — the plain
+    // channel is documented thread-unsafe.
+    using channel =
+        net::experimental::concurrent_channel<void(boost::system::error_code, std::string)>;
     using handle = std::shared_ptr<channel>;
 
     handle subscribe(const net::any_io_executor& executor, std::vector<std::string> space_ids);

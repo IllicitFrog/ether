@@ -236,6 +236,16 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
     int w = 0;
     int h = 0;
     int comp = 0;
+    // Read the header first and refuse absurd dimensions BEFORE decoding:
+    // stbi_load allocates w*h*channels up front, and a kilobyte PNG can
+    // declare 65536x65536 (~12 GiB).
+    if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) == 0) {
+        return std::nullopt;
+    }
+    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
+    if (w <= 0 || h <= 0 || static_cast<std::int64_t>(w) * h > kMaxPixels) {
+        return std::nullopt;
+    }
     stbi_uc* pixels =
         stbi_load_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp, 3);
     if (pixels == nullptr) {

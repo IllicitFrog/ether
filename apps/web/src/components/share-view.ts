@@ -65,7 +65,7 @@ function renderLockForm(root: HTMLElement, token: string, name: string): void {
   const password = h('input', {
     type: 'password',
     placeholder: 'Share password',
-    autocomplete: 'current-password',
+    autocomplete: 'off',
   }) as HTMLInputElement;
   clear(root);
   root.append(h('div', { class: 'auth-wrap' }, h('div', { class: 'auth-card lock-form' },

@@ -70,7 +70,7 @@ export function makeFolderTree(
   const folderRow = (folder: NodeInfo, depth: number) =>
     h('button', {
       class: `tree-row${selected === folder.id ? ' active' : ''}`,
-      style: `--depth:${depth}`,
+      style: { '--depth': String(depth) },
       title: folder.name,
       onClick: () => {
         selected = folder.id;
@@ -90,7 +90,7 @@ export function makeFolderTree(
       if (!expanded.has(folder.id)) continue;
       // Not yet loaded: placeholder keeps the tree from jumping on arrival.
       out.push(...(dirs.has(folder.id) ? rowsFor(folder.id, depth + 1)
-        : [h('div', { class: 'tree-loading', style: `--depth:${depth + 1}` }, '…')]));
+        : [h('div', { class: 'tree-loading', style: { '--depth': String(depth + 1) } }, '…')]));
     }
     return out;
   };
@@ -100,7 +100,7 @@ export function makeFolderTree(
       h('div', { class: 'tree-head' }, 'Folders'),
       h('button', {
         class: `tree-row${selected === null ? ' active' : ''}`,
-        style: '--depth:0',
+        style: { '--depth': '0' },
         onClick: () => {
           selected = null;
           onSelect(null);

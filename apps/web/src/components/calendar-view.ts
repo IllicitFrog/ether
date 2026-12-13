@@ -209,7 +209,7 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
       const bar = h('div', { class: 'cal-poll-bar' },
         h('div', {
           class: `cal-poll-fill${poll.closed && count === winner && count > 0 ? ' won' : ''}`,
-          style: `width:${pct}%`,
+          style: { width: `${pct}%` },
         }));
       const check = h('input', { type: 'checkbox' }) as HTMLInputElement;
       check.checked = myVotes.has(option.id);

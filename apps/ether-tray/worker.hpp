@@ -29,9 +29,11 @@ class SyncWorker : public QObject {
     };
 
     explicit SyncWorker(QString host, QString port, QString token, bool tls,
-                        QObject* parent = nullptr);
+                        QString pin = QString(), QObject* parent = nullptr);
 
   public slots:
+    // Timer wiring; must run on the worker thread (QThread::started).
+    void init();
     void set_paused(bool paused);
     void bind_folder(const QString& space_id, const QString& space_name, const QString& folder);
     void unbind_folder(const QString& space_id);

@@ -1,5 +1,7 @@
 #include "sync_dialog.hpp"
 
+#include <QSettings>
+
 #include <QBrush>
 #include <QColor>
 #include <QComboBox>
@@ -48,7 +50,7 @@ class pill_delegate final : public QStyledItemDelegate {
                                                         text_rect.width()));
         painter->restore();
     }
-    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override {
         return {qMax(option.rect.width(), 120), 32};
     }
 };
@@ -162,6 +164,13 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
 
 void SyncDialog::add_binding() {
     ether::client::api_client api{host_.toStdString(), port_.toStdString(), tls_, false};
+    // Honor the certificate pin captured at sign-in, like every other
+    // client this app builds.
+    QSettings settings;
+    const QString pin = settings.value("pin." + host_ + ":" + port_).toString();
+    if (!pin.isEmpty()) {
+        api.set_pinned_cert(pin.toStdString());
+    }
     api.set_token(token_.toStdString());
     std::vector<ether::client::remote_space> spaces;
     try {

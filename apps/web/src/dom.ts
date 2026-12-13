@@ -21,6 +21,13 @@ export function h<K extends keyof HTMLElementTagNameMap>(
         }
       } else if (key === 'disabled' || key === 'checked' || key === 'selected') {
         (el as unknown as Record<string, unknown>)[key] = value;
+      } else if (key === 'style' && typeof value === 'object') {
+        // CSSOM, not a style attribute: the production CSP sends
+        // style-src 'self' without 'unsafe-inline', so inline style
+        // ATTRIBUTES never apply.
+        for (const [prop, css] of Object.entries(value as Record<string, string>)) {
+          el.style.setProperty(prop, String(css));
+        }
       } else {
         el.setAttribute(key, String(value));
       }

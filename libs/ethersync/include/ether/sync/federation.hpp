@@ -6,9 +6,11 @@
 // root; friend configs pin the remote PUBLIC key by file path. Friend links
 // ride opportunistic TLS (self-signed accepted) because every request AND
 // response is signed and the pinned key is the identity — the SSH model.
-// Requests sign method·target·body-hash·timestamp·nonce (±30s window, nonce
-// cache); responses sign status·body-hash·request-nonce, which closes the
-// response-tampering hole a request-only scheme leaves open.
+// Requests sign method·target·body-hash·timestamp·nonce·recipient·sender
+// (±30s window, nonce cache): binding the recipient stops a friend from
+// replaying a captured request at a third server. Responses sign
+// status·body-hash·request-nonce, which closes the response-tampering hole a
+// request-only scheme leaves open.
 
 #include <boost/asio/awaitable.hpp>
 #include <cstdint>
@@ -59,13 +61,13 @@ class instance final : public http::federation_hooks {
         std::string signature;
     };
     signed_headers sign_request(std::string_view method, std::string_view target,
-                                std::string_view body) const;
+                                std::string_view body, std::string_view recipient_domain) const;
     signed_headers sign_response(unsigned status, std::string_view body,
                                  std::string_view request_nonce) const;
 
     // Returns the pinned friend on success; nullopt on any verification
     // failure (bad headers, stale timestamp, unknown key, bad signature,
-    // replayed nonce). `now` is injectable for tests.
+    // replayed nonce, wrong recipient). `now` is injectable for tests.
     std::optional<friend_pin> verify_request(const http::request& req, std::int64_t now);
     bool verify_response(const http::response_base& res, const friend_pin& friend_,
                          std::string_view request_nonce) const;
@@ -109,8 +111,10 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
 // ---- client role -------------------------------------------------------------
 
 // The pair=client loop: push my pending outbox, pull the friend's, apply,
-// advance cursors. Backs off on failure; never throws out of the loop.
-net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool);
+// advance cursors. Backs off on failure; never throws out of the loop. The
+// caller owns `clock` — cancelling it stops the loop cleanly on shutdown.
+net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool,
+                                 std::shared_ptr<net::steady_timer> clock);
 
 // Admin view: GET /api/v1/admin/friends (auth'd, admin only).
 void wire_friend_status(http::router& routes, db::pool& pool, const instance& fed);

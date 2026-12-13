@@ -82,6 +82,11 @@ parse_friends(const toml::table& tbl) {
         if (friend_.domain.empty()) {
             return std::unexpected(config_error{"friends[].domain must be a non-empty string"});
         }
+        if (friend_.domain.find("://") != std::string::npos ||
+            friend_.domain.find(' ') != std::string::npos) {
+            return std::unexpected(config_error{
+                std::format("friends[{}].domain must be a bare host or host:port", out.size())});
+        }
         if (auto keys = table->at_path("keys").value<std::string>()) {
             friend_.keys = *keys;
         }

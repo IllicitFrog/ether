@@ -114,9 +114,23 @@ result collect(PGresult* res) {
     return out;
 }
 
+// A dropped or server-restarted connection must heal itself: libpq will not
+// reconnect on its own, and a pool full of dead sockets means every query
+// fails until the process restarts. Cheap no-op while healthy.
+void ensure_connected(PGconn* pg) {
+    if (PQstatus(pg) == CONNECTION_OK) {
+        return;
+    }
+    PQreset(pg);
+    if (PQstatus(pg) != CONNECTION_OK) {
+        fail(nullptr, pg);
+    }
+}
+
 result exec_params_blocking(detail::pool_conn& conn, const std::string& sql,
                             const std::vector<std::optional<std::string>>& params) {
     const std::lock_guard lock{conn.mu};
+    ensure_connected(conn.pg);
     std::vector<const char*> argv;
     argv.reserve(params.size());
     for (const auto& param : params) {
@@ -136,6 +150,7 @@ result exec_params_blocking(detail::pool_conn& conn, const std::string& sql,
 
 result exec_plain_blocking(detail::pool_conn& conn, const std::string& sql) {
     const std::lock_guard lock{conn.mu};
+    ensure_connected(conn.pg);
     PGresult* res = PQexec(conn.pg, sql.c_str());
     if (res == nullptr) {
         fail(nullptr, conn.pg);
@@ -281,9 +296,15 @@ pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) 
         impl_->workers,
         [this, &fn]() -> net::awaitable<void> {
             auto& conn = impl_->acquire();
-            {
+            try {
                 const std::lock_guard lock{conn.mu};
+                ensure_connected(conn.pg);
                 exec_sql(conn.pg, "BEGIN");
+            } catch (...) {
+                // BEGIN failed: the connection was never opened for business,
+                // but it must go back to the pool or acquire() wedges forever.
+                impl_->release(conn);
+                throw;
             }
             session tx{conn};
             try {
@@ -322,6 +343,10 @@ net::awaitable<void> pool::migrate(std::span<const migration> migrations) {
             co_return;
         },
         net::use_awaitable);
+}
+
+net::thread_pool::executor_type pool::worker_executor() const noexcept {
+    return impl_->workers.get_executor();
 }
 
 const std::string& pool::dsn() const noexcept {

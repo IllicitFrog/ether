@@ -69,4 +69,6 @@ if(ETHER_ENABLE_FUZZING)
 endif()
 
 include(Catch)
-catch_discover_tests(ether_tests)
+# Unit tests are milliseconds; the DB-backed e2e cases get minutes. A test
+# that hangs must fail CI, not idle until the runner default (6 hours).
+catch_discover_tests(ether_tests PROPERTIES TIMEOUT 600)

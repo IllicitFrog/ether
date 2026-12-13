@@ -1,5 +1,7 @@
 #include "ether/api/api.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -172,13 +174,13 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
 
     // Accounts flagged must_change_password (boot-seeded admin, admin resets)
     // may do nothing but rotate their password. Enforced centrally so no
-    // route can forget the check.
+    // route can forget the check — on the normalized path, the same form
+    // route matching uses, so "//api/v1/..." cannot skip the prefix.
     routes.use([&pool](const request& req) -> http::net::awaitable<std::optional<response>> {
-        const auto parsed = boost::urls::parse_origin_form(req.target());
-        if (!parsed.has_value() || !parsed->path().starts_with("/api/v1/")) {
+        const std::string path = http::router::normalized_path(req);
+        if (!path.starts_with("/api/v1/")) {
             co_return std::nullopt;
         }
-        const std::string path{parsed->path()};
         if (path == "/api/v1/auth/password" || path == "/api/v1/auth/logout" ||
             path == "/api/v1/me") {
             co_return std::nullopt;
@@ -223,7 +225,14 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "registration throttled; retry in a minute");
             }
-            const std::string hash = auth::hash_password(password, pw_params);
+            // argon2 runs on the pool's worker threads: a hash on the io
+            // thread stalls every open connection for its full duration.
+            const std::string hash = co_await http::net::co_spawn(
+                pool.worker_executor(),
+                [&]() -> http::net::awaitable<std::string> {
+                    co_return auth::hash_password(password, pw_params);
+                },
+                http::net::use_awaitable);
             // In 'approval' mode new accounts wait for an admin before they can sign in.
             bool approved = true;
             auto mode_rows = co_await pool.query(
@@ -261,6 +270,14 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
             const auto body = http::require_object(req);
             std::string username = http::require_string(body, "username");
             std::string password = http::require_string(body, "password");
+            // The username keys the rate limiter and the login_throttles row:
+            // uncapped, every failed attempt pins its full body size in a
+            // std::map node until 10k entries evict. Register validates to 32;
+            // login must bound it before anything keys on it.
+            if (username.size() > 64 || password.size() > 1024) {
+                co_return http::make_problem(http::status::bad_request, "Invalid credentials",
+                                             "username or password exceeds the length limit");
+            }
             const auto remote = std::string{req["X-Ether-Remote-Addr"]};
             if (!remote.empty() && ip_throttled(remote, limits.login_per_min * 3)) {
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
@@ -285,7 +302,12 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
             }
             const auto record = co_await auth::find_user_by_username(pool, username);
             const std::string& hash = record.has_value() ? record->pass_hash : dummy_hash();
-            const bool verified = auth::verify_password(password, hash);
+            const bool verified = co_await http::net::co_spawn(
+                pool.worker_executor(),
+                [&]() -> http::net::awaitable<bool> {
+                    co_return auth::verify_password(password, hash);
+                },
+                http::net::use_awaitable);
             if (!record.has_value() || !verified) {
                 co_await pool.query(
                     "INSERT INTO login_throttles (subject, failed, lock_level) VALUES ($1, 1, 0) "
@@ -386,12 +408,25 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                                                     "password must be 8..1024 characters");
                    }
                    const auto record = co_await auth::find_user_by_username(pool, actor->username);
-                   if (!record.has_value() || !auth::verify_password(current, record->pass_hash)) {
+                   const bool verified =
+                       record.has_value() &&
+                       co_await http::net::co_spawn(
+                           pool.worker_executor(),
+                           [&]() -> http::net::awaitable<bool> {
+                               co_return auth::verify_password(current, record->pass_hash);
+                           },
+                           http::net::use_awaitable);
+                   if (!verified) {
                        co_return http::make_problem(http::status::unauthorized,
                                                     "Current password is wrong");
                    }
-                   co_await auth::replace_password(
-                       pool, actor->id, auth::hash_password(next, pw_params), token.value_or(""));
+                   const std::string next_hash = co_await http::net::co_spawn(
+                       pool.worker_executor(),
+                       [&]() -> http::net::awaitable<std::string> {
+                           co_return auth::hash_password(next, pw_params);
+                       },
+                       http::net::use_awaitable);
+                   co_await auth::replace_password(pool, actor->id, next_hash, token.value_or(""));
                    response res{http::status::no_content, 11};
                    res.prepare_payload();
                    co_return res;

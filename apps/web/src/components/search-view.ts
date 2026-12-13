@@ -92,7 +92,7 @@ export async function searchView(
   clear(root);
   root.append(
     h('div', { class: 'page-head' },
-      h('div', { class: 'field', style: 'flex:1; margin:0' }, input)),
+      h('div', { class: 'field', style: { flex: '1', margin: '0' } }, input)),
     card,
   );
   if (initial.trim().length >= 2) {

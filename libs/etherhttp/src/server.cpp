@@ -24,6 +24,13 @@ using plain_stream = beast::tcp_stream;
 using tls_stream = beast::ssl_stream<plain_stream>;
 
 constexpr auto kIdleTimeout = std::chrono::seconds{30};
+// A slow-but-real body transfer (chunk upload on a weak uplink) must not be
+// cut by the idle deadline: headers get 30s, the body gets its own budget.
+constexpr auto kBodyTimeout = std::chrono::seconds{300};
+constexpr auto kHandshakeTimeout = std::chrono::seconds{10};
+// Backstop against descriptor exhaustion; each session also holds a
+// coroutine and buffer set.
+constexpr std::size_t kMaxSessions = 1024;
 
 struct session_ctx {
     const router& routes;
@@ -33,6 +40,20 @@ struct session_ctx {
     const proxy::target* proxy;
     federation_hooks* fed;
     std::size_t max_body_bytes;
+    std::shared_ptr<std::atomic<std::size_t>> live;
+};
+
+class live_guard {
+  public:
+    explicit live_guard(const std::shared_ptr<std::atomic<std::size_t>>& count) : count_{count} {
+        ++*count_;
+    }
+    ~live_guard() { --*count_; }
+    live_guard(const live_guard&) = delete;
+    live_guard& operator=(const live_guard&) = delete;
+
+  private:
+    std::shared_ptr<std::atomic<std::size_t>> count_;
 };
 
 template <typename Stream> void set_idle_timeout(Stream& stream) {
@@ -41,6 +62,27 @@ template <typename Stream> void set_idle_timeout(Stream& stream) {
     } else {
         stream.expires_after(kIdleTimeout);
     }
+}
+
+template <typename Stream> void set_body_timeout(Stream& stream) {
+    if constexpr (std::is_same_v<Stream, tls_stream>) {
+        stream.next_layer().expires_after(kBodyTimeout);
+    } else {
+        stream.expires_after(kBodyTimeout);
+    }
+}
+
+// Request targets land verbatim in the log; ?token= (media elements) and
+// WOPI's access_token= would put live bearer credentials into journald.
+std::string logged_target(const request& req) {
+    static constexpr std::string_view kRedacted = "token=[redacted]";
+    std::string out{req.target().data(), req.target().size()};
+    for (auto pos = out.find("token="); pos != std::string::npos;
+         pos = out.find("token=", pos + kRedacted.size())) {
+        const auto end = out.find('&', pos);
+        out.replace(pos, (end == std::string::npos ? out.size() : end) - pos, kRedacted);
+    }
+    return out;
 }
 
 template <typename Stream> void disable_idle_timeout(Stream& stream) {
@@ -114,6 +156,11 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // Pass the parser itself: async_read(stream, buf, parser.get())
             // would resolve to the message overload, whose internal parser
             // enforces Beast's 1 MiB default request body limit.
+            // Header first, then the body under its own longer deadline: one
+            // absolute deadline over both would cut any transfer that needs
+            // more than 30 seconds total.
+            co_await http::async_read_header(stream, buffer, parser);
+            set_body_timeout(stream);
             co_await http::async_read(stream, buffer, parser);
             request req = parser.release();
 
@@ -135,23 +182,32 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             }
 
             // Federation endpoints authenticate by pinned-key signature, not
-            // by session; unsigned or failed requests get a signed 401.
-            const bool federated =
-                ctx.fed != nullptr && req.target().starts_with("/federation/v1/");
-            if (federated && !ctx.fed->verify_request(req).has_value()) {
-                // The friend had a key once; tell the operator which one died.
-                spdlog::warn("federation request rejected (key {} ts {} nonce {})",
-                             std::string_view{req["X-Ether-Key"]},
-                             std::string_view{req["X-Ether-Timestamp"]},
-                             std::string_view{req["X-Ether-Nonce"]});
-                response reject{http::status::unauthorized, 11};
-                reject.set(http::field::content_type, "application/problem+json");
-                reject.body() = R"({"type":"about:blank","title":"Unauthorized",)"
-                                R"("status":401,"detail":"signature verification failed"})";
-                reject.prepare_payload();
-                ctx.fed->sign_response(reject.plain(), req["X-Ether-Nonce"]);
-                co_await http::async_write(stream, reject.plain());
-                continue;
+            // by session; unsigned or failed requests get a signed 401. The
+            // gate matches on the normalized path — the raw target can spell
+            // the same route as "//federation/v1/x" or "/federation%2Fv1%2Fx",
+            // which the router would still serve.
+            bool federated = false;
+            if (ctx.fed != nullptr && router::normalized_path(req).starts_with("/federation/v1/")) {
+                const auto sender = ctx.fed->verify_request(req);
+                if (!sender.has_value()) {
+                    // The friend had a key once; tell the operator which one died.
+                    spdlog::warn("federation request rejected (key {} ts {} nonce {})",
+                                 std::string_view{req["X-Ether-Key"]},
+                                 std::string_view{req["X-Ether-Timestamp"]},
+                                 std::string_view{req["X-Ether-Nonce"]});
+                    response reject{http::status::unauthorized, 11};
+                    reject.set(http::field::content_type, "application/problem+json");
+                    reject.body() = R"({"type":"about:blank","title":"Unauthorized",)"
+                                    R"("status":401,"detail":"signature verification failed"})";
+                    reject.prepare_payload();
+                    ctx.fed->sign_response(reject.plain(), req["X-Ether-Nonce"]);
+                    co_await http::async_write(stream, reject.plain());
+                    continue;
+                }
+                // Hand the verified sender to the handlers: client-supplied
+                // headers are never trusted for identity (set() overwrites).
+                req.set("X-Ether-Verified-Domain", *sender);
+                federated = true;
             }
 
             if (ctx.hub != nullptr && ctx.ws != nullptr && websocket::is_upgrade(req)) {
@@ -207,8 +263,7 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
                             {{"route", route_label}, {"code", std::to_string(res.result_int())}});
             spdlog::info("{} {} -> {} ({} ms)",
                          std::string_view{req.method_string().data(), req.method_string().size()},
-                         std::string_view{req.target().data(), req.target().size()},
-                         res.result_int(), ms);
+                         logged_target(req), res.result_int(), ms);
 
             res.set(http::field::server, "etherd");
             res.set("x-content-type-options", "nosniff");
@@ -233,6 +288,9 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             if (federated) {
                 ctx.fed->sign_response(res.plain(), req["X-Ether-Nonce"]);
             }
+            // Fresh write budget: the deadline armed for reading must not
+            // bound the response too, or long transfers get cut mid-stream.
+            set_idle_timeout(stream);
             if (res.streamed()) {
                 // Head first, then chunked frames pulled from the source:
                 // a large download costs one chunk of memory, not its size.
@@ -251,8 +309,10 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
                     frame += std::format("{:x}\r\n", part->size());
                     frame.append(reinterpret_cast<const char*>(part->data()), part->size());
                     frame += "\r\n";
+                    set_idle_timeout(stream); // stall limit per chunk, not total
                     co_await net::async_write(stream, net::buffer(frame), net::use_awaitable);
                 }
+                set_idle_timeout(stream);
                 co_await net::async_write(stream, net::buffer("0\r\n\r\n", 5), net::use_awaitable);
             } else {
                 co_await http::async_write(stream, res.plain());
@@ -276,7 +336,11 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
 }
 
 net::awaitable<void> tls_session(std::shared_ptr<tls_stream> stream, session_ctx ctx) {
+    const live_guard guard{ctx.live};
     try {
+        // A ClientHello followed by silence must not hold the socket (and a
+        // coroutine) forever: serve() only arms deadlines once reading.
+        stream->next_layer().expires_after(kHandshakeTimeout);
         co_await stream->async_handshake(ssl::stream_base::server);
     } catch (const std::exception&) {
         co_return;
@@ -285,6 +349,7 @@ net::awaitable<void> tls_session(std::shared_ptr<tls_stream> stream, session_ctx
 }
 
 net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session_ctx ctx) {
+    const live_guard guard{ctx.live};
     co_await serve(*stream, ctx);
 }
 
@@ -345,7 +410,16 @@ net::awaitable<void> server::accept_loop() {
                               ws_.has_value() ? &*ws_ : nullptr,
                               proxy_,
                               fed_,
-                              max_body_bytes_};
+                              max_body_bytes_,
+                              live_sessions_};
+        // Refuse (don't queue) beyond the cap: an attacker with 16k silent
+        // sockets must not exhaust descriptors for real users.
+        if (ctx.live->load(std::memory_order_relaxed) >= kMaxSessions) {
+            boost::system::error_code ec;
+            socket.shutdown(tcp::socket::shutdown_both, ec);
+            socket.close(ec);
+            continue;
+        }
         if (tls_.has_value()) {
             auto stream = std::make_shared<tls_stream>(std::move(socket), tls_->get());
             net::co_spawn(io_, tls_session(std::move(stream), ctx), net::detached);

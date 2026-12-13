@@ -5,11 +5,23 @@
 
 #include <filesystem>
 
-SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QObject* parent)
+SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QString pin,
+                       QObject* parent)
     : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)} {
     api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString(),
                                                        tls, false);
     api_->set_token(token_.toStdString());
+    if (!pin.isEmpty()) {
+        // Trust-on-first-use: only the certificate captured at sign-in is
+        // accepted, verified against its SHA-256 pin.
+        api_->set_pinned_cert(pin.toStdString());
+    }
+}
+
+// Runs on the WORKER thread (invoked from QThread::started): timers must be
+// created and started in their owner's thread, and the ctor runs on the GUI
+// thread before moveToThread.
+void SyncWorker::init() {
     connect(&ticker_, &QTimer::timeout, this, &SyncWorker::sync_all);
     ticker_.setInterval(std::chrono::seconds{5});
     ticker_.start();

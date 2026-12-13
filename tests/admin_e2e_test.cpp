@@ -241,7 +241,6 @@ TEST_CASE("admin api manages users, gc and audit log") {
                  json::serialize(json::object{{"salt", "abcdef01"},
                                               {"iterations", 600000},
                                               {"check_blob", "iv:ct"},
-                                              {"master", "lost master secret 42"},
                                               {"recovery_salt", "11223344"},
                                               {"recovery_blob", "code-wrapped"}}))
                 .result_int() == 201);
@@ -268,10 +267,11 @@ TEST_CASE("admin api manages users, gc and audit log") {
             .result_int() == 404);
     // After a reset the user starts clean and can create a fresh vault.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", locked_token,
-                 json::serialize(json::object{{"salt", "abcdef02"},
-                                              {"iterations", 600000},
-                                              {"check_blob", "iv:ct2"},
-                                              {"master", "fresh master secret 43"}}))
+                 json::serialize(json::object{
+                     {"salt", "abcdef02"},
+                     {"iterations", 600000},
+                     {"check_blob", "iv:ct2"},
+                 }))
                 .result_int() == 201);
     const auto after_reset = send(s.port, http::verb::get, "/api/v1/admin/users", boss_token);
     CHECK(after_reset.body().find("\"has_vault\":true") != std::string::npos);

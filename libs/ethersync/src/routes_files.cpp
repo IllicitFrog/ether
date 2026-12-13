@@ -3,6 +3,7 @@
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -13,6 +14,7 @@
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/http/rate_limit.hpp>
 #include <ether/image/image.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
@@ -20,6 +22,10 @@
 namespace ether::sync {
 
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage) {
+    // Share-password guesses cost a full argon2 verify; cap them per source
+    // address and per link — this path is unauthenticated.
+    const auto share_limiter = std::make_shared<http::rate_limiter>();
+    constexpr auto kShareWindow = std::chrono::seconds{60};
     routes.add(http::verb::post, "/api/v1/spaces",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
@@ -461,16 +467,30 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                                        : json::value{}}});
                });
 
-    routes.add(http::verb::post, "/api/v1/share/{token}/unlock",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto body = http::require_object(req);
-                   const auto password = http::require_string(body, "password");
-                   const auto view = co_await unlock_share(pool, p.at("token"), password);
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"node", node_json(view.node)},
-                                                          {"perms", view.share.perms},
-                                                          {"locked", false}});
-               });
+    routes.add(
+        http::verb::post, "/api/v1/share/{token}/unlock",
+        [&pool, share_limiter, kShareWindow](const request& req,
+                                             const params& p) -> http::net::awaitable<response> {
+            const auto body = http::require_object(req);
+            const auto password = http::require_string(body, "password");
+            if (password.size() > 1024) {
+                throw http::http_error{http::status::bad_request, "Invalid password",
+                                       "password exceeds the length limit"};
+            }
+            const std::string remote =
+                req["X-Ether-Remote-Addr"].empty() ? "-" : std::string{req["X-Ether-Remote-Addr"]};
+            const bool allowed =
+                share_limiter->allow("share-ip:" + remote, 10, kShareWindow) &&
+                share_limiter->allow("share-token:" + std::string{p.at("token")}, 10, kShareWindow);
+            if (!allowed) {
+                throw http::http_error{http::status::too_many_requests, "Too many attempts",
+                                       "share unlock throttled; retry in a minute"};
+            }
+            const auto view = co_await unlock_share(pool, p.at("token"), password);
+            co_return http::make_json(http::status::ok, json::object{{"node", node_json(view.node)},
+                                                                     {"perms", view.share.perms},
+                                                                     {"locked", false}});
+        });
 
     routes.add(http::verb::get, "/api/v1/share/{token}/nodes",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {

@@ -13,6 +13,21 @@ namespace ether::store {
 
 namespace net = boost::asio;
 
+namespace {
+
+// A client-declared frame size is a claim, not a fact: allocating that size
+// before decompressing must stay bounded by the configured chunk maximum, or
+// a ~100-byte zstd frame declaring gigabytes OOMs the server before the hash
+// check ever runs.
+std::size_t checked_plain_size(std::uint64_t declared, std::size_t max_chunk) {
+    if (declared > max_chunk) {
+        throw std::runtime_error{"declared content size exceeds the chunk maximum"};
+    }
+    return static_cast<std::size_t>(declared);
+}
+
+} // namespace
+
 store::store(storage_params params, db::pool& database)
     : params_(params), database_(database), objects_(params_.root) {}
 
@@ -112,7 +127,7 @@ net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
         file_pool_,
         [this, hex_hash, input = std::move(body), &stored_size,
          &plain_size]() mutable -> net::awaitable<void> {
-            plain_size = static_cast<std::size_t>(zstd_plain_size(input));
+            plain_size = checked_plain_size(zstd_plain_size(input), params_.chunking.max_size);
             const std::vector<std::byte> plain = zstd_decompress(input, plain_size);
             if (to_hex(hash_bytes(plain)) != hex_hash) {
                 throw std::runtime_error{"chunk hash mismatch for " + hex_hash};
@@ -195,7 +210,8 @@ std::vector<std::byte> store::read_chunk_blocking(const std::string& hash_hex, b
 
     std::vector<std::byte> plain;
     if (env.compressed) {
-        plain = zstd_decompress(payload, static_cast<std::size_t>(env.plain_size));
+        plain =
+            zstd_decompress(payload, checked_plain_size(env.plain_size, params_.chunking.max_size));
     } else {
         plain = std::move(payload);
     }
@@ -241,7 +257,11 @@ net::awaitable<std::uint64_t> store::gc() {
         "  FROM chunks ch) sub"
         " WHERE c.hash = sub.hash AND c.refcount <> sub.refs");
     const auto stale = co_await database_.query(
-        "DELETE FROM chunks WHERE refcount <= 0 RETURNING encode(hash, 'hex')");
+        // Only collect chunks that have been unreferenced for a full day:
+        // freshly uploaded chunks sit at refcount 0 until their commit
+        // lands, and a gc crossing a large upload would 412 it.
+        "DELETE FROM chunks WHERE refcount <= 0 "
+        "AND created_at < now() - interval '1 day' RETURNING encode(hash, 'hex')");
 
     std::uint64_t removed = 0;
     for (const auto& row : stale.rows) {

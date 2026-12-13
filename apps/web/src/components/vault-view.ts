@@ -3,7 +3,7 @@
 // is locked explicitly or after 5 minutes of inactivity — navigating away
 // alone does not drop it.
 
-import { api, VaultMeta } from '../api';
+import { api, safeUrl, VaultMeta } from '../api';
 import { loadLocalIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
@@ -40,7 +40,7 @@ const genPrefs = { length: 20, symbols: true };
 
 function copySecret(text: string, what: string): void {
   void navigator.clipboard.writeText(text).then(
-    () => toast(`${what} copied — clipboard clears on next copy`, 'success'),
+    () => toast(`${what} copied to the clipboard`, 'success'),
     () => toast('Could not access the clipboard', 'error'),
   );
 }
@@ -258,6 +258,9 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   const body = h('div', { class: 'vault' });
   let key: CryptoKey | null = null;
   let items: DecryptedItem[] = [];
+  // Ciphertext as it came from the server: undecryptable rows must survive
+  // a rekey untouched instead of being sealed over with their placeholder.
+  let rawRows = new Map<string, { blob: string; iv: string }>();
   let autoLockTimer = 0;
 
   const lock = (): void => {
@@ -275,8 +278,11 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       }
     }, AUTO_LOCK_MS);
   };
+  // Document + capture: dialogs live in the body too, but input events
+  // from them must also re-arm the lock (body-level listeners miss key
+  // events consumed inside form fields in some paths).
   for (const eventName of ['pointerdown', 'keydown']) {
-    body.addEventListener(eventName, armAutoLock);
+    document.addEventListener(eventName, armAutoLock, { capture: true });
   }
 
   const renderSetup = () => {
@@ -306,13 +312,12 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             const code = generateRecoveryCode();
             const recoverySalt = randomSaltHex();
             const wrapped = await wrapVaultKey(derived, code, recoverySalt);
-            // The master password is sent once so the server can enforce
-            // "not the same as your login password"; it is never stored.
+            // The password stays here: the server stores only KDF params
+            // and sealed blobs, so vault secrecy never depends on it.
             await api.createVault({
               salt,
               iterations: 600000,
               check_blob: JSON.stringify(check),
-              master: master.value,
               recovery_salt: recoverySalt,
               recovery_blob: JSON.stringify(wrapped),
             });
@@ -332,7 +337,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       h('div', { class: 'field' }, h('label', null, 'Repeat vault password'), confirm),
       h('p', { class: 'p-muted vault-hint' },
         'This password unlocks your vault and is the only way to decrypt your entries — ',
-        'it cannot be your login password, and it is never sent to the server again.'),
+        'pick something you do not use elsewhere; it never leaves this device.'),
       errorBox,
       h('div', { class: 'row-between' },
         h('span', null), create));
@@ -457,7 +462,6 @@ export async function vaultView(main: HTMLElement): Promise<void> {
               salt,
               iterations: 600000,
               check_blob: JSON.stringify(check),
-              master: master.value,
               recovery_salt: recoverySalt,
               recovery_blob: JSON.stringify(wrapped),
               items: resealed,
@@ -504,6 +508,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   const loadItems = async (): Promise<void> => {
     if (key == null) return;
     const rows = await api.listVaultItems();
+    rawRows = new Map(rows.map(r => [r.id, { blob: r.blob, iv: r.iv }]));
     items = [];
     for (const row of rows) {
       try {
@@ -578,7 +583,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
               h('strong', null, item.entry.title || 'Untitled'),
               item.entry.url
                 ? h('a', {
-                    href: item.entry.url, target: '_blank', rel: 'noopener noreferrer',
+                    href: safeUrl(item.entry.url), target: '_blank', rel: 'noopener noreferrer',
                     class: 'vault-item-url',
                   }, item.entry.url.replace(/^https?:\/\//, '').split('/')[0])
                 : null),
@@ -618,14 +623,23 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         const code = generateRecoveryCode();
         const recoverySalt = randomSaltHex();
         const wrapped = await wrapVaultKey(newKey, code, recoverySalt);
+        // Rows that never decrypted keep their original ciphertext: sealing
+        // the placeholder over them would destroy the (possibly recoverable)
+        // data forever.
         const resealed = [];
         for (const item of items) {
+          const raw = rawRows.get(item.id);
+          if (raw == null) continue;
+          if (item.entry.title.startsWith('⚠ Undecryptable')) {
+            resealed.push({ id: item.id, blob: raw.blob, iv: raw.iv });
+            continue;
+          }
           const sealed = await seal(newKey, JSON.stringify(item.entry));
           resealed.push({ id: item.id, blob: sealed.blob, iv: sealed.iv });
         }
         await api.rekeyVault({
           salt, iterations: 600000,
-          check_blob: JSON.stringify(check), master, items: resealed,
+          check_blob: JSON.stringify(check), items: resealed,
           recovery_salt: recoverySalt, recovery_blob: JSON.stringify(wrapped),
         });
         key = newKey;
@@ -667,7 +681,6 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             salt: meta.salt,
             iterations: meta.iterations,
             check_blob: meta.check_blob,
-            master: password,
             recovery_salt: recoverySalt,
             recovery_blob: JSON.stringify(wrapped),
             items: [],

@@ -50,6 +50,19 @@ bool router::path_matches(const route& candidate, std::string_view path, params*
     return true;
 }
 
+std::string router::normalized_path(const request& req) {
+    const auto parsed = boost::urls::parse_origin_form(req.target());
+    if (!parsed.has_value()) {
+        return {};
+    }
+    std::string out;
+    for (const auto& segment : split_segments(std::string{parsed->path()})) {
+        out += '/';
+        out += segment;
+    }
+    return out;
+}
+
 const router::route* router::match(http::verb method, std::string_view path, params* out) const {
     for (const auto& entry : routes_) {
         if (entry.method == method && path_matches(entry, path, out)) {

@@ -463,6 +463,16 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(tls_request(api_host, stack.api_port(),
                                    authorized(http::verb::get, "/api/v1/spaces", token)),
                        403);
+        // The gate matches the path the way route matching does — decoded,
+        // empty segments collapsed. Every spelling of the same route stays
+        // locked until the password is rotated.
+        for (const std::string& target :
+             {std::string{"//api/v1/spaces"}, std::string{"/api//v1/spaces"},
+              std::string{"/api/v1//spaces"}}) {
+            expect_problem(
+                tls_request(api_host, stack.api_port(), authorized(http::verb::get, target, token)),
+                403);
+        }
 
         // Non-empty table: the seeder must be a no-op.
         CHECK_FALSE(ether::test::run(ether::auth::ensure_default_admin(

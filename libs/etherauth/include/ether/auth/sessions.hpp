@@ -13,10 +13,10 @@ namespace ether::auth {
 namespace net = boost::asio;
 
 struct user {
-    std::string id;
-    std::string username; // unique per domain; the identity users see
-    std::string email;    // optional contact field; never a login name
-    std::string role;
+    std::string id{};
+    std::string username{}; // unique per domain; the identity users see
+    std::string email{};    // optional contact field; never a login name
+    std::string role{};
     bool must_change_password{false};
 };
 

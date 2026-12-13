@@ -1407,24 +1407,17 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
 
         CHECK(send(s.port, http::verb::get, "/api/v1/vault", vid).result_int() == 404);
 
-        // The master password must differ from the login password.
-        CHECK(send(s.port, http::verb::post, "/api/v1/vault", vid,
-                   json::serialize(json::object{{"name", "My vault"},
-                                                {"salt", "aabbccdd"},
-                                                {"iterations", 600000},
-                                                {"check_blob", "iv:ct"},
-                                                {"master", "vault pass 1"}}))
-                  .result_int() == 400);
-        // A different one creates the vault; only ciphertext is stored. The
-        // recovery wrap (code-derived key sealing the raw vault key) is just
-        // more opaque ciphertext as far as the server is concerned.
+        // Zero-knowledge: the password never travels, so any payload creates
+        // the vault — there is no server-side "must differ from login"
+        // rule to satisfy, only the client's own hint. Only ciphertext is
+        // stored; the recovery wrap (code-derived key sealing the raw vault
+        // key) is more opaque ciphertext as far as the server is concerned.
         REQUIRE(
             send(s.port, http::verb::post, "/api/v1/vault", vid,
                  json::serialize(json::object{{"name", "My vault"},
                                               {"salt", "aabbccdd"},
                                               {"iterations", 600000},
                                               {"check_blob", "iv:ct"},
-                                              {"master", "a different secret 92"},
                                               {"recovery_salt", "99887766"},
                                               {"recovery_blob", R"({"blob":"cjE=","iv":"cnI="})"}}))
                 .result_int() == 201);
@@ -1432,8 +1425,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"name", "Second"},
                                                 {"salt", "eeff"},
                                                 {"iterations", 600000},
-                                                {"check_blob", "x"},
-                                                {"master", "another one 55"}}))
+                                                {"check_blob", "x"}}))
                   .result_int() == 409);
 
         const auto meta = send(s.port, http::verb::get, "/api/v1/vault", vid);
@@ -1465,21 +1457,12 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"blob", "eA=="}, {"iv", "aXZ2"}}))
                   .result_int() == 404);
 
-        // Rekey swaps the KDF params and item blobs atomically; login-equality
-        // still applies to the new master.
-        CHECK(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
-                   json::serialize(json::object{{"salt", "1122"},
-                                                {"iterations", 600000},
-                                                {"check_blob", "new"},
-                                                {"master", "vault pass 1"},
-                                                {"items", json::array{}}}))
-                  .result_int() == 400);
+        // Rekey swaps the KDF params and item blobs atomically.
         REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
                      json::serialize(json::object{
                          {"salt", "1122"},
                          {"iterations", 600000},
                          {"check_blob", "new"},
-                         {"master", "rotated secret 77"},
                          {"recovery_salt", "44556677"},
                          {"recovery_blob", R"({"blob":"cjI=","iv":"cnI="})"},
                          {"items", json::array{json::object{
@@ -1503,7 +1486,6 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                      json::serialize(json::object{{"salt", "7788"},
                                                   {"iterations", 600000},
                                                   {"check_blob", "n2"},
-                                                  {"master", "rotated secret 78"},
                                                   {"items", json::array{}}}))
                     .result_int() == 200);
         CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
@@ -1650,10 +1632,11 @@ TEST_CASE("user backup archives and restores an account") {
                  json::serialize(json::object{{"parent_id", folder_id}}))
                 .result_int() == 200);
     REQUIRE(send(s.port, http::verb::post, "/api/v1/vault", token,
-                 json::serialize(json::object{{"salt", "abcdef02"},
-                                              {"iterations", 600000},
-                                              {"check_blob", "iv:ct"},
-                                              {"master", "backup master secret 42"}}))
+                 json::serialize(json::object{
+                     {"salt", "abcdef02"},
+                     {"iterations", 600000},
+                     {"check_blob", "iv:ct"},
+                 }))
                 .result_int() == 201);
 
     // Download the archive; the streamed zip must contain the manifest, the
@@ -1741,4 +1724,16 @@ TEST_CASE("user backup archives and restores an account") {
             CHECK(node.as_object().at("size").as_int64() == 300'000);
         }
     }
+
+    // A restore manifest that lies about a chunk's size must be rejected
+    // before any read: span sizes index into the stored chunk buffer.
+    const auto mismatch = send(
+        s.port, http::verb::post, "/api/v1/me/backup/restore", token,
+        json::serialize(json::object{
+            {"size", static_cast<std::int64_t>(archive_text.size()) + 1},
+            {"chunks",
+             json::array{json::object{{"hash", archive_hash},
+                                      {"size", static_cast<std::int64_t>(archive_text.size()) + 1},
+                                      {"offset", 0}}}}}));
+    CHECK(mismatch.result_int() == 400);
 }

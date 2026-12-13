@@ -191,7 +191,15 @@ export interface RecipeTag {
 // (<img> tags cannot send headers); external links pass through untouched.
 export function mediaSrc(url: string): string {
   if (!url) return '';
-  return url.startsWith('/api/') ? `${url}?token=${encodeURIComponent(getToken())}` : url;
+  if (!url.startsWith('/api/')) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}token=${encodeURIComponent(getToken())}`;
+}
+
+// Only http(s) may become an href: javascript:/data: URLs are inert under
+// the CSP, but never let untrusted strings near an anchor anyway.
+export function safeUrl(url: string): string {
+  return /^https?:\/\//i.test(url) ? url : '#';
 }
 
 export interface ConversationMember {
@@ -1007,12 +1015,12 @@ export const api = {
     }
   },
   async createVault(input: {
-    salt: string; iterations: number; check_blob: string; master: string;
+    salt: string; iterations: number; check_blob: string;
     recovery_salt: string; recovery_blob: string;
   }): Promise<void> {
     await req('POST', '/api/v1/vault', {
       salt: input.salt, iterations: input.iterations,
-      check_blob: input.check_blob, master: input.master,
+      check_blob: input.check_blob,
       recovery_salt: input.recovery_salt, recovery_blob: input.recovery_blob,
     });
   },
@@ -1040,13 +1048,13 @@ export const api = {
     await req('DELETE', `/api/v1/vault/items/${itemId}`);
   },
   async rekeyVault(input: {
-    salt: string; iterations: number; check_blob: string; master: string;
+    salt: string; iterations: number; check_blob: string;
     recovery_salt: string; recovery_blob: string;
     items: Array<{ id: string; blob: string; iv: string }>;
   }): Promise<void> {
     await req('POST', '/api/v1/vault/rekey', {
       salt: input.salt, iterations: input.iterations, check_blob: input.check_blob,
-      master: input.master, items: input.items,
+      items: input.items,
       recovery_salt: input.recovery_salt, recovery_blob: input.recovery_blob,
     });
   },

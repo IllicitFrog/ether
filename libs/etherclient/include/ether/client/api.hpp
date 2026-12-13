@@ -65,6 +65,14 @@ class api_client {
     [[nodiscard]] const std::string& token() const noexcept { return token_; }
     void set_token(std::string token) { token_ = std::move(token); }
 
+    // Certificate pinning for self-signed LAN servers: pin the fingerprint
+    // captured after a first login, then every later connection verifies
+    // against it. fingerprint() reads what the last TLS handshake served.
+    void set_pinned_cert(std::string sha256_hex) { http_.set_pinned_cert(std::move(sha256_hex)); }
+    [[nodiscard]] const std::string& fingerprint() const noexcept {
+        return http_.last_cert_fingerprint();
+    }
+
     void register_account(std::string_view username, std::string_view password);
     void login(std::string_view username, std::string_view password);
     void logout();

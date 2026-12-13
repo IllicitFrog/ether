@@ -68,6 +68,8 @@ class server {
     const proxy::target* proxy_ = nullptr;
     federation_hooks* fed_ = nullptr;
     std::size_t max_body_bytes_;
+    std::shared_ptr<std::atomic<std::size_t>> live_sessions_{
+        std::make_shared<std::atomic<std::size_t>>(0)};
     std::shared_ptr<boost::asio::ip::tcp::acceptor> acceptor_;
     std::uint16_t port_{0};
     std::atomic<bool> stopped_{false};

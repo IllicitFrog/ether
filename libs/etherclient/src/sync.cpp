@@ -1,5 +1,6 @@
 #include "ether/client/sync.hpp"
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <chrono>
 #include <fstream>
@@ -21,11 +22,64 @@ std::int64_t mtime_of(const fs::path& path) {
     return std::chrono::duration_cast<std::chrono::seconds>(stamp.time_since_epoch()).count();
 }
 
+// State keys and journal names become filesystem paths. Anything that could
+// escape the sync root — absolute, '..' components — or overwrite the
+// engine's own state directory must never reach one.
+bool safe_key(const std::string& key) {
+    if (key.empty() || key.front() == '/' || key.back() == '/') {
+        return false;
+    }
+    if (key == ".ether" || key.starts_with(".ether/") || key.ends_with("/.ether") ||
+        key.find("/.ether/") != std::string::npos) {
+        return false;
+    }
+    std::size_t start = 0;
+    for (;;) {
+        const auto end = key.find('/', start);
+        const auto part = std::string_view{key}.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        if (part == "..") {
+            return false;
+        }
+        if (end == std::string::npos) {
+            return true;
+        }
+        start = end + 1;
+    }
+}
+
+// True only when the path genuinely does not exist; every other stat failure
+// (EACCES, EIO, a mount that went away) is an abort, not a deletion.
+bool really_missing(const fs::path& path, std::error_code& ec) {
+    const auto st = fs::status(path, ec);
+    if (ec == std::errc::no_such_file_or_directory) {
+        ec.clear();
+        return true;
+    }
+    if (ec) {
+        return false;
+    }
+    return st.type() == fs::file_type::not_found;
+}
+
 } // namespace
 
 sync_engine::sync_engine(api_client& api, options opts)
     : api_(api), opts_(std::move(opts)), meta_dir_(opts_.root / ".ether") {
+    // Auto-creating a missing root is fine on a fresh bind; auto-creating it
+    // on an UNMOUNTED mount point silently mirrors the whole space onto the
+    // system disk. Refuse when the parent is gone too.
     std::error_code ec;
+    if (!fs::exists(opts_.root, ec) || ec) {
+        if (!fs::exists(opts_.root.parent_path(), ec) || ec) {
+            throw std::runtime_error("sync root parent missing — is the volume mounted? " +
+                                     opts_.root.parent_path().string());
+        }
+        fs::create_directory(opts_.root, ec);
+        if (ec) {
+            throw std::runtime_error("cannot create sync root: " + ec.message());
+        }
+    }
     fs::create_directories(meta_dir_, ec);
     load_state();
 }
@@ -41,8 +95,29 @@ std::string sync_engine::read_text(const fs::path& path) const {
 }
 
 void sync_engine::write_text(const fs::path& path, const std::string& text) const {
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
-    out << text;
+    // Temp + rename so a crash mid-write leaves the previous state intact
+    // instead of a torn file that silently "starts over".
+    const fs::path tmp =
+        path.parent_path() /
+        ("." + path.filename().string() + ".tmp-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
+        out << text;
+        out.flush();
+        if (!out) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            throw std::runtime_error("cannot write " + path.string());
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code ignore;
+        fs::remove(tmp, ignore);
+        throw std::runtime_error("cannot replace " + path.string() + ": " + ec.message());
+    }
 }
 
 void sync_engine::load_state() {
@@ -67,7 +142,7 @@ void sync_engine::load_state() {
         if (const auto* nodes = doc.find("nodes");
             nodes != doc.end() && nodes->value().is_object()) {
             for (const auto& [key, value] : nodes->value().as_object()) {
-                if (!value.is_object()) {
+                if (!value.is_object() || !safe_key(key)) {
                     continue;
                 }
                 const auto& obj = value.as_object();
@@ -163,14 +238,54 @@ std::vector<manifest_chunk> sync_engine::upload_file_chunks(const fs::path& path
     return manifest;
 }
 
+// A symlink anywhere in the path would divert the write outside the root;
+// refuse rather than follow.
+bool sync_engine::remote_writable(const fs::path& path, stats& out) const {
+    fs::path cursor = opts_.root;
+    std::error_code ec;
+    for (const auto& part : fs::relative(path, opts_.root, ec)) {
+        cursor /= part;
+        if (fs::is_symlink(fs::symlink_status(cursor, ec))) {
+            out.errors.push_back("refusing to write through symlink: " +
+                                 rel_key(opts_.root, cursor));
+            return false;
+        }
+    }
+    return true;
+}
+
 void sync_engine::download_file(const std::string& node_id, const fs::path& path,
                                 std::uint64_t size) {
     const auto bytes = api_.download(node_id);
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
-    out.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
+    // A stale symlink at the target would divert the write out of the root.
+    if (fs::is_symlink(fs::symlink_status(path, ec))) {
+        fs::remove(path, ec);
+    }
+    // Temp + rename with the stream state checked: a full disk must not
+    // truncate the existing local file into a silent zero-byte "new version".
+    const fs::path tmp =
+        path.parent_path() /
+        (".ether-tmp-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out) {
+            std::error_code ignore;
+            fs::remove(tmp, ignore);
+            throw std::runtime_error("write failed for " + path.string());
+        }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code ignore;
+        fs::remove(tmp, ignore);
+        throw std::runtime_error("cannot replace " + path.string() + ": " + ec.message());
+    }
     last_.pulled_files += 1;
     last_.pulled_bytes += size;
 }
@@ -183,6 +298,12 @@ void sync_engine::push_local(state_map& state) {
              it{opts_.root, fs::directory_options::skip_permission_denied, ec},
          end;
          it != end; it.increment(ec)) {
+        // Symlinks are never followed: a symlinked file would upload its
+        // target's content, a symlinked dir could loop or leave the root.
+        if (it->symlink_status(ec).type() == fs::file_type::symlink) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (it->is_directory() && it->path().filename() == ".ether") {
             it.disable_recursion_pending();
             continue;
@@ -195,68 +316,170 @@ void sync_engine::push_local(state_map& state) {
 
     for (const auto& path : stack) {
         const std::string key = rel_key(opts_.root, path);
-        std::error_code attr_ec;
-        const bool is_dir = fs::is_directory(path, attr_ec);
-        const auto prior = state.find(key);
+        try {
+            std::error_code attr_ec;
+            const auto st = fs::symlink_status(path, attr_ec);
+            const bool is_dir = st.type() == fs::file_type::directory;
+            auto prior = state.find(key);
 
-        if (is_dir) {
-            if (prior == state.end()) {
-                const std::string parent_key = rel_key(opts_.root, path.parent_path());
-                const std::optional<std::string> parent =
-                    parent_key == "." ? std::nullopt : std::optional{state.at(parent_key).node_id};
-                const auto node = api_.mkdir(opts_.space_id, parent, path.filename().string());
-                state[key] = file_state{.node_id = node.id, .version_id = {}, .is_dir = true};
+            // File replaced by dir (or vice versa): the stale entry would
+            // create children under a file node — trash the old node first.
+            if (prior != state.end() && prior->second.is_dir != is_dir) {
+                if (!prior->second.node_id.empty()) {
+                    try {
+                        api_.trash(prior->second.node_id);
+                    } catch (const std::exception&) {
+                        // already trashed elsewhere is fine
+                    }
+                }
+                state.erase(prior);
+                prior = state.end();
             }
-            continue;
-        }
 
-        if (!fs::is_regular_file(path, attr_ec)) {
-            continue; // symlinked files are skipped; symlinked dirs
-                      // are followed above via is_directory
-        }
-        const std::uintmax_t size = fs::file_size(path, attr_ec);
-        const std::int64_t mtime = mtime_of(path);
-        if (prior != state.end() && prior->second.size == size && prior->second.mtime == mtime) {
-            continue; // unchanged since last pass
-        }
-        std::uint64_t uploaded_size = 0;
-        const auto manifest = upload_file_chunks(path, uploaded_size);
-        const std::string parent_key = rel_key(opts_.root, path.parent_path());
-        const std::optional<std::string> parent =
-            parent_key == "." ? std::nullopt : std::optional{state.at(parent_key).node_id};
+            if (is_dir) {
+                if (prior == state.end()) {
+                    const std::string parent_key = rel_key(opts_.root, path.parent_path());
+                    const std::optional<std::string> parent =
+                        parent_key == "." ? std::nullopt
+                                          : std::optional{state.at(parent_key).node_id};
+                    try {
+                        const auto node =
+                            api_.mkdir(opts_.space_id, parent, path.filename().string());
+                        state[key] =
+                            file_state{.node_id = node.id, .version_id = {}, .is_dir = true};
+                    } catch (const client_error& err) {
+                        if (err.status() != 409) {
+                            throw;
+                        }
+                        // Someone else created it: adopt instead of wedging.
+                        for (const auto& child : api_.list_children(opts_.space_id, parent)) {
+                            if (child.name == path.filename().string() && child.is_dir) {
+                                state[key] = file_state{
+                                    .node_id = child.id, .version_id = {}, .is_dir = true};
+                                break;
+                            }
+                        }
+                        if (state.find(key) == state.end()) {
+                            throw;
+                        }
+                    }
+                }
+                continue;
+            }
 
-        commit_outcome outcome;
-        if (prior != state.end() && !prior->second.node_id.empty()) {
-            outcome = api_.new_version(prior->second.node_id, prior->second.version_id, manifest,
-                                       uploaded_size);
-        } else {
-            outcome = api_.create_file(opts_.space_id, parent, path.filename().string(), manifest,
-                                       uploaded_size);
+            if (st.type() != fs::file_type::regular) {
+                continue; // sockets, fifos, device nodes: not syncable
+            }
+            const std::uintmax_t size = fs::file_size(path, attr_ec);
+            const std::int64_t mtime = mtime_of(path);
+            if (prior != state.end() && prior->second.size == size &&
+                prior->second.mtime == mtime) {
+                continue; // unchanged since last pass
+            }
+            std::uint64_t uploaded_size = 0;
+            auto manifest = upload_file_chunks(path, uploaded_size);
+            const std::string parent_key = rel_key(opts_.root, path.parent_path());
+            const std::optional<std::string> parent =
+                parent_key == "." ? std::nullopt : std::optional{state.at(parent_key).node_id};
+
+            commit_outcome outcome;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                try {
+                    if (prior != state.end() && !prior->second.node_id.empty()) {
+                        outcome = api_.new_version(prior->second.node_id, prior->second.version_id,
+                                                   manifest, uploaded_size);
+                    } else {
+                        outcome = api_.create_file(opts_.space_id, parent, path.filename().string(),
+                                                   manifest, uploaded_size);
+                    }
+                    break;
+                } catch (const client_error& err) {
+                    if (err.status() == 412 && attempt == 0) {
+                        // The cached chunk set lied — the server collected
+                        // some of those chunks meanwhile. Re-upload what is
+                        // actually missing and retry once.
+                        for (const auto& c : manifest) {
+                            known_chunks_.erase(c.hash_hex);
+                        }
+                        manifest = upload_file_chunks(path, uploaded_size);
+                        continue;
+                    }
+                    if ((err.status() == 409 || err.status() == 500) &&
+                        (prior == state.end() || prior->second.node_id.empty())) {
+                        // Name collision with a node this engine never saw
+                        // (server-side conflict copies, another device's
+                        // create): adopt the existing node instead of
+                        // failing this file forever.
+                        for (const auto& child : api_.list_children(opts_.space_id, parent)) {
+                            if (!child.is_dir && child.name == path.filename().string()) {
+                                outcome = api_.new_version(child.id,
+                                                           child.current_version_id.value_or(""),
+                                                           manifest, uploaded_size);
+                                break;
+                            }
+                        }
+                        if (outcome.node.id.empty()) {
+                            throw;
+                        }
+                        break;
+                    }
+                    throw;
+                }
+            }
+            state[key] = file_state{.node_id = outcome.node.id,
+                                    .version_id = outcome.version_id,
+                                    .size = size,
+                                    .mtime = mtime};
+            last_.pushed_files += 1;
+            last_.pushed_bytes += uploaded_size;
+        } catch (const std::exception& err) {
+            // One bad item must not wedge the whole binding: report it and
+            // keep the pass moving.
+            last_.errors.push_back("push " + key + ": " + err.what());
         }
-        state[key] = file_state{.node_id = outcome.node.id,
-                                .version_id = outcome.version_id,
-                                .size = size,
-                                .mtime = mtime};
-        last_.pushed_files += 1;
-        last_.pushed_bytes += uploaded_size;
     }
 
-    // Locally vanished entries are trashed server-side (soft delete).
+    // Locally vanished entries are trashed server-side (soft delete). Only a
+    // genuine ENOENT counts — every other stat failure aborts the pass,
+    // because "cannot stat" has historically trashed live data.
     std::vector<std::string> vanished;
     for (const auto& [key, entry] : state) {
-        if (!fs::exists(opts_.root / fs::path{key}, ec)) {
+        std::error_code sec;
+        if (really_missing(opts_.root / fs::path{key}, sec)) {
             vanished.push_back(key);
+        } else if (sec) {
+            throw std::runtime_error("cannot stat " + key + ": " + sec.message());
         }
     }
+    // Guard against propagating a catastrophe: a vanished root or a wiped
+    // folder must stop for a human, not trash the space everywhere.
+    const std::size_t limit = std::max<std::size_t>(50, state.size() / 2);
+    if (vanished.size() > limit) {
+        throw std::runtime_error(std::to_string(vanished.size()) +
+                                 " tracked items vanished at once — refusing to trash them "
+                                 "(check the folder's mount and permissions)");
+    }
+    // Parents before children; trashing a folder covers its subtree.
+    std::sort(vanished.begin(), vanished.end(), [](const std::string& a, const std::string& b) {
+        return std::count(a.begin(), a.end(), '/') < std::count(b.begin(), b.end(), '/');
+    });
     for (const auto& key : vanished) {
+        if (!state.contains(key)) {
+            continue; // already covered by a trashed folder above it
+        }
         const auto entry = state.at(key);
         if (!entry.node_id.empty()) {
             try {
                 api_.trash(entry.node_id);
                 last_.deleted += 1;
-            } catch (const client_error&) {
-                /* already trashed elsewhere: fine */
+            } catch (const std::exception&) {
+                // already trashed elsewhere: fine
             }
+        }
+        if (entry.is_dir) {
+            const std::string prefix = key + "/";
+            std::erase_if(state,
+                          [&prefix](const auto& item) { return item.first.starts_with(prefix); });
         }
         state.erase(key);
     }
@@ -290,6 +513,14 @@ bool sync_engine::pull_delta(state_map& state) {
             parent_key = parent->second;
         }
         const std::string key = parent_key.empty() ? change.name : parent_key + "/" + change.name;
+        if (!safe_key(key)) {
+            // A crafted or foreign name (.ether/, .., absolute) never
+            // touches disk; the cursor still moves past it.
+            if (change.seq > cursor_) {
+                cursor_ = change.seq;
+            }
+            continue;
+        }
         const fs::path path = opts_.root / fs::path{key};
 
         if (change.kind == "created") {
@@ -310,24 +541,34 @@ bool sync_engine::pull_delta(state_map& state) {
                 }
                 continue;
             }
-            // Untouched = the local file still carries the mtime we recorded;
-            // that is what makes the remote version safe to take (same rule
-            // as the full walk's "remote moved ahead" branch).
-            const bool untouched = prior == state.end() || prior->second.mtime == mtime_of(path);
-            if (!untouched && prior != state.end() && fs::exists(path)) {
+            if (prior == state.end() && fs::exists(path)) {
+                // Unknown local file wins over a remote commit for the same
+                // name: it was never uploaded, so overwriting it here would
+                // destroy data the delta path never saw. Record the mapping;
+                // the push pass adopts or conflicts it properly.
+                std::error_code ec;
+                state[key] = file_state{.node_id = change.node_id,
+                                        .version_id = change.version_id.value_or(""),
+                                        .is_dir = false,
+                                        .size = fs::file_size(path, ec),
+                                        .mtime = mtime_of(path)};
+                where[change.node_id] = key;
+            } else if (prior != state.end() && prior->second.mtime != mtime_of(path) &&
+                       fs::exists(path)) {
                 // Local edits race the remote change: the next push pass
                 // resolves it; do not clobber, just record the version.
                 state[key] = file_state{.node_id = change.node_id,
                                         .version_id = change.version_id.value_or(""),
                                         .size = prior->second.size,
                                         .mtime = prior->second.mtime};
+            } else if (!remote_writable(path, last_)) {
+                // refused through symlink: recorded in errors
             } else {
                 download_file(change.node_id, path, static_cast<std::uint64_t>(change.size));
                 state[key] = file_state{.node_id = change.node_id,
                                         .version_id = change.version_id.value_or(""),
                                         .size = static_cast<std::uintmax_t>(change.size),
                                         .mtime = mtime_of(path)};
-                last_.pulled_files += 1;
             }
             where[change.node_id] = key;
         } else if (change.kind == "renamed" || change.kind == "moved") {
@@ -350,6 +591,20 @@ bool sync_engine::pull_delta(state_map& state) {
             std::error_code ec;
             if (change.is_dir) {
                 fs::remove_all(path, ec);
+                // The server trashes only the folder row; erase the whole
+                // subtree from state so the next push does not "discover"
+                // every descendant as vanished and trash it again (which
+                // is also what makes a restored folder come back empty).
+                const std::string prefix = key + "/";
+                std::erase_if(
+                    state, [&prefix](const auto& item) { return item.first.starts_with(prefix); });
+                // journal events for the descendants still arrive; forget
+                // their node ids so they resolve nowhere.
+                for (const auto& [nid, k] : where) {
+                    if (k.starts_with(prefix)) {
+                        where.erase(nid);
+                    }
+                }
             } else {
                 fs::remove(path, ec);
             }
@@ -371,8 +626,16 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
         opts_.space_id,
         parent_node.empty() || parent_key == "." ? std::nullopt : std::optional{parent_node});
     for (const auto& node : children) {
+        // The server accepts ".ether" as a name: a remote folder of that
+        // name would overwrite the engine's own state file on pull.
+        if (node.name == ".ether") {
+            continue;
+        }
         const fs::path path = dir / node.name;
         const std::string key = rel_key(opts_.root, path);
+        if (!safe_key(key)) {
+            continue;
+        }
         const auto prior = state.find(key);
         seen_keys.insert(key);
 
@@ -389,6 +652,9 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
         const bool unchanged = prior != state.end() &&
                                prior->second.version_id == node.current_version_id.value_or("");
         if (!unchanged && !fs::exists(path)) {
+            if (!remote_writable(path, last_)) {
+                continue;
+            }
             download_file(node.id, path, static_cast<std::uint64_t>(node.size));
             state[key] = file_state{.node_id = node.id,
                                     .version_id = node.current_version_id.value_or(""),
@@ -396,6 +662,9 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
                                     .mtime = mtime_of(path)};
         } else if (!unchanged && prior != state.end() && prior->second.mtime == mtime_of(path)) {
             // remote moved ahead and the local copy is untouched: take remote
+            if (!remote_writable(path, last_)) {
+                continue;
+            }
             download_file(node.id, path, static_cast<std::uint64_t>(node.size));
             state[key] = file_state{.node_id = node.id,
                                     .version_id = node.current_version_id.value_or(""),
@@ -418,19 +687,25 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
 void sync_engine::reconcile_deletions(state_map& state, const std::set<std::string>& seen_keys) {
     std::vector<std::string> dropped;
     for (const auto& [key, entry] : state) {
-        if (seen_keys.count(key) != 0) {
+        if (!safe_key(key) || seen_keys.count(key) != 0) {
             continue;
         }
         const fs::path path = opts_.root / fs::path{key};
         std::error_code ec;
-        const bool unmodified = !fs::exists(path, ec) || (entry.size == fs::file_size(path, ec) &&
-                                                          entry.mtime == mtime_of(path));
+        bool unmodified;
+        if (really_missing(path, ec)) {
+            unmodified = true;
+        } else if (ec) {
+            throw std::runtime_error("cannot stat " + key + ": " + ec.message());
+        } else {
+            unmodified = entry.size == fs::file_size(path, ec) && entry.mtime == mtime_of(path);
+        }
         if (entry.is_dir) {
             // remove only when nothing inside is locally modified
             bool dirty = false;
             for (const auto& [inner_key, inner] : state) {
                 if (inner_key.rfind(key + "/", 0) == 0 &&
-                    (!fs::exists(opts_.root / fs::path{inner_key}, ec) ||
+                    (!really_missing(opts_.root / fs::path{inner_key}, ec) ||
                      inner.mtime != mtime_of(opts_.root / fs::path{inner_key}))) {
                     dirty = true;
                     break;
@@ -457,6 +732,7 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
 sync_engine::stats sync_engine::sync_once() {
     last_ = stats{};
     push_local(state_);
+    save_state();
     if (!pull_delta(state_)) {
         // No usable cursor (first run, gap, shape we do not understand):
         // the full walk also learns the journal high-water mark.

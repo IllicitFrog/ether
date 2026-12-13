@@ -202,4 +202,23 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         const auto remote_now = read_file(dir_b.path / "notes.txt");
         CHECK((remote_now == side_a || remote_now == side_b));
     }
+
+    // The client's response parser previously used Beast's 8 MiB default:
+    // anything bigger threw mid-pass and wedged the binding forever (the
+    // cursor never passed the file).
+    SECTION("a file over the old 8 MiB parser default round-trips") {
+        const auto huge = make_random(9 * 1024 * 1024 + 7, 21);
+        write_file(dir_a.path / "huge.bin", huge);
+        ether::client::api_client api_a = make_client(stack);
+        api_a.login("agent", "correct horse battery");
+        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        const auto pushed = engine_a.sync_once();
+        CHECK(pushed.pushed_files >= 1);
+
+        ether::client::api_client api_b = make_client(stack);
+        api_b.login("agent", "correct horse battery");
+        ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
+        engine_b.sync_once();
+        CHECK(read_file(dir_b.path / "huge.bin") == huge);
+    }
 }

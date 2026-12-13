@@ -92,6 +92,11 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
                 spdlog::info("retention: expired {} notifications", purged_notes);
             }
         });
+        co_await phase("login throttle prune", [&]() -> asio::awaitable<void> {
+            // Rows for names nobody tries anymore would otherwise live forever.
+            co_await pool.query(
+                "DELETE FROM login_throttles WHERE updated_at < now() - interval '30 days'");
+        });
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
@@ -170,12 +175,28 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     // Unfriend at boot: shadows of domains no longer in [[friends]] are gone,
     // along with the mirrors and grants that came with them. Only the instance
     // that owns this database's federation identity (a configured domain)
-    // prunes — a plain viewer sharing the DB must not wipe shadows.
+    // prunes — a plain viewer sharing the DB must not wipe shadows. Shadows
+    // of current friends stay, plus anyone still inside a conversation:
+    // mirrored groups legitimately carry members on friends-of-friends
+    // domains, and pruning those at every boot would cascade their messages
+    // away under them.
     if (!cfg.server_domain.empty()) {
         std::vector<std::string> keep_domains;
-        keep_domains.reserve(cfg.friends.size());
+        keep_domains.reserve(cfg.friends.size() + 8);
         for (const auto& friend_ : cfg.friends) {
             keep_domains.push_back(friend_.domain);
+        }
+        for (const auto& rows :
+             {co_await pool.query("SELECT DISTINCT origin_domain FROM conversations "
+                                  "WHERE origin_domain <> ''"),
+              co_await pool.query("SELECT DISTINCT domain FROM users u WHERE u.domain <> '' "
+                                  "AND EXISTS (SELECT 1 FROM conversation_members m "
+                                  "WHERE m.user_id = u.id)")}) {
+            for (const auto& row : rows.rows) {
+                if (row.cells[0].has_value()) {
+                    keep_domains.push_back(*row.cells[0]);
+                }
+            }
         }
         const auto pruned = co_await ether::sync::prune_federation_shadows(pool, keep_domains);
         if (pruned > 0) {
@@ -217,10 +238,16 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
     auto retention_timer = std::make_shared<asio::steady_timer>(io);
     asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
+    std::shared_ptr<asio::steady_timer> federation_clock;
     if (fed.has_value()) {
         for (const auto& friend_ : fed->friends()) {
             if (friend_.pair == "client") {
-                asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool), asio::detached);
+                // The loop owns this clock: cancelling it on shutdown stops
+                // the loop, so io.run() can drain instead of hanging until
+                // systemd's SIGKILL.
+                federation_clock = std::make_shared<asio::steady_timer>(io);
+                asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool, federation_clock),
+                               asio::detached);
                 break; // one loop serves every client-role friend
             }
         }
@@ -233,10 +260,24 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     co_await wait_for_stop();
     spdlog::info("shutdown signal received — stopping");
     retention_timer->cancel();
+    if (federation_clock != nullptr) {
+        federation_clock->cancel();
+    }
     api_server.stop();
     if (cfg.health_port != 0) {
         ops_server.stop();
     }
+    // A websocket or editor tunnel with its deadline disabled would hold
+    // io.run() open forever; after a short grace, stop the loop outright.
+    asio::co_spawn(
+        io,
+        [&io]() -> asio::awaitable<void> {
+            asio::steady_timer grace{io};
+            grace.expires_after(std::chrono::milliseconds{500});
+            co_await grace.async_wait(asio::use_awaitable);
+            io.stop();
+        },
+        asio::detached);
     co_return 0;
 }
 

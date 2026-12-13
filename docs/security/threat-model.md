@@ -30,7 +30,7 @@ mitigated / accepted risk, ❌ open.
 | Plugin record injection across spaces | `db_put`/`db_query`/`db_delete` are compiled with the request's `space_id`; records cannot leave the space | ✅ |
 | Stored XSS in board posts | Bodies are markdown rendered through DOMPurify on the web (CSP blocks inline script) and QTextDocument on Qt | ✅ |
 | Audit log tampering | Append-only inserts; no update/delete path exists in code | ✅ |
-| CSRF on the web UI | No cookies: auth is a bearer token in `sessionStorage`, never auto-attached by the browser | ✅ |
+| CSRF on the web UI | No cookies: auth is a bearer token in `localStorage`, sent explicitly as a header; never auto-attached by the browser | ✅ |
 | Clickjacking | `X-Frame-Options: DENY` on all static responses | ✅ |
 
 ## Repudiation
@@ -49,15 +49,15 @@ mitigated / accepted risk, ❌ open.
 | Share-link password bypass | Password verified server-side per request; wrong password keeps the share locked | ✅ |
 | Timing oracle on login (user exists?) | Dummy-hash verification for unknown emails keeps timing flat | ✅ |
 | EXIF/GPS exposure | Photo metadata only served to space members (viewer+) | ✅ |
-| Secret leakage in logs | Tokens are never logged; problem responses carry no internals on 5xx | 🟡 (log hygiene is convention, not enforced) |
+| Secret leakage in logs | `token=`/`access_token=` query values redacted in the access log; problem responses carry no internals on 5xx | ✅ (redaction enforced in the server) |
 | Error-message oracles | RFC 9457 problems with fixed messages; 5xx handlers log details server-side only | ✅ |
 
 ## Denial of Service
 
 | Threat | Mitigation | Status |
 | --- | --- | --- |
-| Oversized bodies | Per-request body limit (64 MiB default) | ✅ |
-| Slowloris | Idle timeouts on all streams | ✅ |
+| Oversized bodies | Per-request body limit (chunk max + 1 MiB, 9 MiB by default); decompression sizes bounded at ingest | ✅ |
+| Slowloris | 30 s header deadline, bounded body budget, 10 s TLS handshake deadline, connection cap | ✅ |
 | Plugin deadlocks blocking requests | Per-engine mutex; host db calls run on a private io_context with an overall wall-clock budget | ✅ |
 | Board flooding | Post bodies capped at 32 KiB; listing capped at 500 posts | ✅ |
 | Auth endpoint flooding | Rate limiting per email; global flood still possible | 🟡 (single-node accepted; reverse proxy recommended in deployment docs) |

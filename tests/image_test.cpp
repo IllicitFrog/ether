@@ -66,4 +66,41 @@ TEST_CASE("thumbnail generation") {
         const std::vector<Byte> noise(64, b(0x00));
         CHECK_FALSE(image::make_thumbnail({noise.data(), noise.size()}, 32).has_value());
     }
+
+    SECTION("absurd declared dimensions are refused before decoding") {
+        // A valid PNG header declaring 65536x65536 RGB (12 GiB decoded): the
+        // header is well-formed, so only a dimension guard stops the
+        // allocation. CRC32 over "IHDR" + the 13-byte data, standard poly.
+        const auto crc32 = [](const Byte* data, std::size_t size) {
+            std::uint32_t crc = 0xFFFFFFFFu;
+            for (std::size_t i = 0; i < size; ++i) {
+                crc ^= std::to_integer<unsigned>(data[i]);
+                for (int bit = 0; bit < 8; ++bit) {
+                    crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+                }
+            }
+            return ~crc;
+        };
+        std::vector<Byte> png{b(0x89), b(0x50), b(0x4E), b(0x47), b(0x0D), b(0x0A),
+                              b(0x1A), b(0x0A), b(0x00), b(0x00), b(0x00), b(0x0D)};
+        const auto put32 = [&png](std::uint32_t value) {
+            png.push_back(b(static_cast<unsigned char>(value >> 24)));
+            png.push_back(b(static_cast<unsigned char>(value >> 16)));
+            png.push_back(b(static_cast<unsigned char>(value >> 8)));
+            png.push_back(b(static_cast<unsigned char>(value)));
+        };
+        const std::size_t type_at = png.size();
+        for (const char c : std::string_view{"IHDR"}) {
+            png.push_back(b(static_cast<unsigned char>(c)));
+        }
+        put32(65536);        // width
+        put32(65536);        // height
+        png.push_back(b(8)); // bit depth
+        png.push_back(b(2)); // color type: truecolor RGB
+        png.push_back(b(0)); // compression
+        png.push_back(b(0)); // filter
+        png.push_back(b(0)); // interlace
+        put32(crc32(png.data() + type_at, 17));
+        CHECK_FALSE(image::make_thumbnail({png.data(), png.size()}, 32).has_value());
+    }
 }

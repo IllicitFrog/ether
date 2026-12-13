@@ -204,6 +204,124 @@ TEST_CASE("quota blocks oversized commits") {
                     http::http_error);
 }
 
+TEST_CASE("commit rejects manifests that lie about chunk sizes") {
+    env e{12};
+
+    const auto data = make_random(30 * 1024, 120); // comfortably one chunk
+    const auto put = ether::test::run(e.storage.put(data));
+    REQUIRE(put.chunks.size() == 1);
+
+    // Internally consistent manifest (offsets tile, sizes sum to size), but
+    // the declared chunk size differs from the stored chunk: billing must
+    // not trust the client's numbers.
+    sync::commit_request request;
+    request.name = "liar.bin";
+    request.chunks.push_back(
+        sync::manifest_chunk{put.chunks[0].hash_hex, put.chunks[0].plain_size + 1, 0});
+    request.size = put.chunks[0].plain_size + 1;
+    CHECK_THROWS_AS(ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request)),
+                    http::http_error);
+
+    const auto honest = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, [&] {
+        sync::commit_request ok;
+        ok.name = "honest.bin";
+        ok.chunks.push_back(
+            sync::manifest_chunk{put.chunks[0].hash_hex, put.chunks[0].plain_size, 0});
+        ok.size = put.chunks[0].plain_size;
+        return ok;
+    }()));
+    CHECK(honest.node.size == static_cast<std::int64_t>(put.chunks[0].plain_size));
+}
+
+TEST_CASE("trashing a folder refunds current versions only") {
+    env e{13};
+
+    const auto dir = ether::test::run(sync::mkdir(e.pool, e.actor, e.space.id, std::nullopt, "d"));
+    auto request = upload_and_manifest(e, make_random(60 * 1024, 130), 130);
+    request.parent_id = dir.id;
+    const auto committed = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
+
+    // Two re-commits of the SAME chunks: history grows, the bill must not.
+    std::string base = committed.version_id;
+    for (int i = 0; i < 2; ++i) {
+        auto re = upload_and_manifest(e, make_random(60 * 1024, 130), 130);
+        re.node_id = committed.node.id;
+        re.name.clear();
+        re.base_version = base;
+        const auto result = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, re));
+        base = result.version_id;
+    }
+
+    auto used = ether::test::run(
+        e.pool.query("SELECT used_bytes::text FROM users WHERE id = $1::uuid", {e.actor.id}));
+    CHECK(*used.rows[0].cells[0] == std::to_string(60 * 1024));
+
+    // Trashing the folder refunds exactly the current-version weight —
+    // refunding all three versions once let trash drive usage negative.
+    (void)ether::test::run(sync::trash_node(e.pool, e.actor, dir.id));
+    used = ether::test::run(
+        e.pool.query("SELECT used_bytes::text FROM users WHERE id = $1::uuid", {e.actor.id}));
+    CHECK(*used.rows[0].cells[0] == "0");
+
+    (void)ether::test::run(sync::restore_node(e.pool, e.actor, dir.id));
+    used = ether::test::run(
+        e.pool.query("SELECT used_bytes::text FROM users WHERE id = $1::uuid", {e.actor.id}));
+    CHECK(*used.rows[0].cells[0] == std::to_string(60 * 1024));
+}
+
+TEST_CASE("retention and purge survive a conflict copy") {
+    env e{14};
+    ether::test::run(
+        e.pool.query("UPDATE spaces SET retention_versions = 1 WHERE id = $1::uuid", {e.space.id}));
+
+    auto request = upload_and_manifest(e, make_random(80 * 1024, 140), 140);
+    const auto first = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
+
+    auto stale = upload_and_manifest(e, make_random(80 * 1024, 141), 141);
+    stale.node_id = first.node.id;
+    stale.name.clear();
+    stale.base_version = first.version_id;
+    (void)ether::test::run(sync::commit(e.pool, e.actor, e.space.id, stale));
+
+    auto a_stale = upload_and_manifest(e, make_random(80 * 1024, 142), 142);
+    a_stale.node_id = first.node.id;
+    a_stale.name.clear();
+    a_stale.base_version = first.version_id;
+    const auto conflict = ether::test::run(sync::commit(e.pool, e.actor, e.space.id, a_stale));
+    REQUIRE(conflict.conflict_copied);
+
+    // The copy owns its version now: pruning the version it used to alias
+    // must succeed instead of wedging the hourly sweep on a foreign key.
+    const auto removed = ether::test::run(sync::enforce_retention_all(e.pool, e.storage));
+    CHECK(removed >= 1);
+
+    // The copy stays readable end to end.
+    const auto bytes =
+        ether::test::run(sync::node_content(e.pool, e.storage, e.actor, conflict.node.id));
+    CHECK(bytes.size() == 80 * 1024);
+
+    // And trashing + purging the original must not wedge either.
+    (void)ether::test::run(sync::trash_node(e.pool, e.actor, first.node.id));
+    ether::test::run(
+        e.pool.query("UPDATE nodes SET deleted_at = now() - interval '30 days' WHERE id = $1::uuid",
+                     {first.node.id}));
+    const auto purged = ether::test::run(sync::purge_expired_trash(e.pool));
+    CHECK(purged >= 1);
+}
+
+TEST_CASE("hard-deleting a space releases the owner's quota") {
+    env e{15};
+
+    auto request = upload_and_manifest(e, make_random(90 * 1024, 150), 150);
+    (void)ether::test::run(sync::commit(e.pool, e.actor, e.space.id, request));
+
+    (void)ether::test::run(sync::soft_delete_space(e.pool, e.actor, e.space.id));
+    (void)ether::test::run(sync::hard_delete_space(e.pool, e.storage, e.actor, e.space.id));
+    auto used = ether::test::run(
+        e.pool.query("SELECT used_bytes::text FROM users WHERE id = $1::uuid", {e.actor.id}));
+    CHECK(*used.rows[0].cells[0] == "0");
+}
+
 TEST_CASE("retention prunes old versions and collects chunks") {
     env e{7};
     ether::test::run(

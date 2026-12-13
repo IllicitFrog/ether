@@ -1,7 +1,7 @@
 // App chrome: logo, space list, search entry, trash, user chip. Renders the
 // sidebar and returns the <main> element views mount into.
 
-import { api, getToken, saveBlob, type SharedEntry } from '../api';
+import { api, clearAuth, getToken, saveBlob, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit, state, type UserInfo } from '../state';
@@ -227,6 +227,9 @@ export function appShell(
                 } catch {
                   /* session may already be gone */
                 }
+                // Clear local state unconditionally: a failed request must
+                // not leave the token (and chat snippets, read marks) alive.
+                clearAuth();
                 emit('auth-expired');
               },
             }, icon('logout'))),
@@ -279,6 +282,7 @@ function toggleBellPanel(): void {
     document.removeEventListener('click', onDocClick, true);
   };
   const onDocClick = (ev: Event) => {
+    if (bellClosing) return; // our own toggle click: let the handler below run
     if (bellPanel != null && !bellPanel.contains(ev.target as Node)) close();
   };
   bellPanel = h('div', { class: 'notif-panel' }, h('span', { class: 'p-muted' }, 'Loading…'));
@@ -340,6 +344,10 @@ function toggleBellPanel(): void {
   document.addEventListener('click', onDocClick, true);
 }
 
+// Module scope: the bell button (another function) sets it around its own
+// toggle click so the capture-phase document listener ignores exactly that
+// click instead of tearing the panel down and reopening it.
+let bellClosing = false;
 function notificationBell(): HTMLElement {
   const badge = h('span', { class: 'notif-badge' });
   bellBadge = badge;
@@ -358,7 +366,11 @@ function notificationBell(): HTMLElement {
     'aria-label': 'Notifications',
     onClick: (ev: Event) => {
       ev.stopPropagation();
+      // Stop the capture-phase document listener from treating this click
+      // as "outside" and immediately reopening: one click, one toggle.
+      bellClosing = true;
       toggleBellPanel();
+      requestAnimationFrame(() => { bellClosing = false; });
     },
   }, icon('bell'), badge);
   return btn;

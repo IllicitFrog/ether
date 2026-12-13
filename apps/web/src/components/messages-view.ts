@@ -25,7 +25,7 @@ const SNIPPETS_KEY = 'ether-chat-snippets';
 
 function readSnippets(): Record<string, string> {
   try {
-    return JSON.parse(localStorage.getItem(SNIPPETS_KEY) ?? '{}') as Record<string, string>;
+    return JSON.parse(sessionStorage.getItem(SNIPPETS_KEY) ?? '{}') as Record<string, string>;
   } catch {
     return {};
   }
@@ -41,7 +41,9 @@ function rememberSnippet(convoId: string, text: string): void {
   if (keys.length > 200) {
     for (const key of keys.slice(0, keys.length - 200)) delete all[key];
   }
-  localStorage.setItem(SNIPPETS_KEY, JSON.stringify(all));
+  // sessionStorage, not localStorage: conversation previews are plaintext
+  // (decrypted list previews) and must not outlive the tab on shared machines.
+  sessionStorage.setItem(SNIPPETS_KEY, JSON.stringify(all));
 }
 
 function convoName(convo: Conversation, me: string): string {
@@ -428,11 +430,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     if (!text || !active || text.length > 8192) return;
     const ck = ckCache.get(active);
     if (ck == null) return;
-    input.value = '';
+    // Clear the input only once the send landed: a failed request must not
+    // eat the user's text.
     void (async () => {
       try {
         const sealed = await sealMessage(ck, active, text);
         await api.sendMessage(active, sealed.blob, sealed.iv);
+        input.value = '';
         await refresh(true);
       } catch (err) {
         toast((err as Error).message, 'error');
@@ -741,9 +745,20 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     render();
   }
 
-  // Poll for new messages while the view is attached; stop when it is not.
-  // A transient failure (laptop sleep, blip) keeps polling — only the loss
-  // of the session permanently stops it.
+  identity = await ensureChatIdentity(me).catch(() => null);
+  if (identity == null) {
+    vaultPresent = await api.getVault().catch(() => null) != null;
+  }
+  await refresh(true);
+  // Seed the wrapper once: later renders mutate listEl/paneEl in place, so
+  // a fresh account whose pane never "rebuilds" still shows the skeleton.
+  splitEl.replaceChildren(listEl, paneEl);
+  body.replaceChildren(splitEl);
+  clear(main);
+  main.append(body);
+  // Poll for new messages only AFTER the view is attached: starting the
+  // interval before the long identity setup let its first tick (5s, slow
+  // link) find body detached and silence the view until the next mount.
   window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
     if (!document.body.contains(body)) {
@@ -756,16 +771,4 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       }
     });
   }, 5000);
-
-  identity = await ensureChatIdentity(me).catch(() => null);
-  if (identity == null) {
-    vaultPresent = await api.getVault().catch(() => null) != null;
-  }
-  await refresh(true);
-  // Seed the wrapper once: later renders mutate listEl/paneEl in place, so
-  // a fresh account whose pane never "rebuilds" still shows the skeleton.
-  splitEl.replaceChildren(listEl, paneEl);
-  body.replaceChildren(splitEl);
-  clear(main);
-  main.append(body);
 }

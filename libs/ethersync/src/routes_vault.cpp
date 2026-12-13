@@ -1,5 +1,7 @@
 #include "routes_detail.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -19,21 +21,23 @@
 
 namespace ether::sync {
 
+namespace {
+
+// Whole-file decode ceiling for thumbnails and photo-meta backfill: node
+// bytes are assembled in RAM, so anything larger is refused rather than
+// loaded (matches the commit-time indexing cap in routes_detail.cpp).
+constexpr std::int64_t kMaxThumbSourceBytes = 32 * 1024 * 1024;
+
+} // namespace
+
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage) {
     // ---- password vault (zero-knowledge: blobs only) ----------------------------
-
-    // The master password is seen exactly once, here, to enforce the
-    // "not the same as your login password" rule; it is never stored. A
-    // captureless lambda (function pointer): capturing lambda coroutines
-    // outlive the lambda object they capture through.
-    auto (*master_differs)(db::pool&, const auth::user&, const std::string&)
-        ->http::net::awaitable<bool> =
-        +[](db::pool& db, const auth::user& actor,
-            const std::string& master) -> http::net::awaitable<bool> {
-        auto rows =
-            co_await db.query("SELECT pass_hash FROM users WHERE id = $1::uuid", {actor.id});
-        co_return rows.rows.empty() || !auth::verify_password(master, *rows.rows[0].cells[0]);
-    };
+    //
+    // The vault password never travels: everything stored here is derived
+    // or sealed client-side (KDF salt, wrapped check blob, item blobs). The
+    // server previously accepted the master password once to enforce
+    // "must differ from your login password" — which defeated the
+    // zero-knowledge property and is now the client's hint, not a rule.
 
     routes.add(http::verb::get, "/api/v1/vault",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -62,8 +66,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
 
     routes.add(
         http::verb::post, "/api/v1/vault",
-        [&pool, master_differs](const request& req,
-                                const params&) -> http::net::awaitable<response> {
+        [&pool](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             auto existing =
@@ -71,12 +74,6 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
             if (!existing.rows.empty()) {
                 co_return http::make_problem(http::status::conflict, "Vault exists",
                                              "each account has one vault");
-            }
-            const auto master = http::require_string(body, "master");
-            if (!(co_await master_differs(pool, actor, master))) {
-                co_return http::make_problem(
-                    http::status::bad_request, "Weak choice",
-                    "the vault password must be different from your login password");
             }
             auto inserted = co_await pool.query(
                 "INSERT INTO vaults (user_id, name, kdf, salt, iterations, check_blob, "
@@ -183,16 +180,9 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
 
     // Master-password change: swap KDF params and every item blob in one shot.
     routes.add(http::verb::post, "/api/v1/vault/rekey",
-               [&pool, master_differs](const request& req,
-                                       const params&) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
-                   const auto master = http::require_string(body, "master");
-                   if (!(co_await master_differs(pool, actor, master))) {
-                       co_return http::make_problem(
-                           http::status::bad_request, "Weak choice",
-                           "the vault password must be different from your login password");
-                   }
                    const auto* items = body.if_contains("items");
                    if (items == nullptr || !items->is_array() || items->as_array().size() > 10000) {
                        co_return http::make_problem(http::status::bad_request, "Invalid request",
@@ -311,7 +301,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
             const auto actor = co_await auth::require_user(pool, req);
             const auto node = co_await get_node(pool, actor, p.at("nid")); // access check
             auto meta = co_await read_photo_meta(pool, node.id);
-            if (!meta.has_value() && !node.is_dir) {
+            if (!meta.has_value() && !node.is_dir && node.size <= kMaxThumbSourceBytes) {
                 // Photos uploaded before commit-time indexing existed (or whose
                 // extraction failed) are backfilled on first view.
                 const auto content = co_await node_content(pool, storage, actor, node.id);
@@ -354,7 +344,8 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
             std::int64_t size_raw = query_int(req, "size", 256);
             const int size = size_raw == 1024 ? 1024 : 256;
             const node_info node = co_await get_node(pool, *actor, p.at("nid"));
-            if (node.is_dir || !node.current_version_id.has_value()) {
+            if (node.is_dir || !node.current_version_id.has_value() ||
+                node.size > kMaxThumbSourceBytes) {
                 co_return http::make_problem(http::status::not_found, "No thumbnail");
             }
             const std::string version_id = *node.current_version_id;

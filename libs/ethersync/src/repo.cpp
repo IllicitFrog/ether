@@ -6,12 +6,15 @@
 #include <array>
 #include <chrono>
 #include <format>
+#include <limits>
 #include <map>
 #include <set>
 #include <span>
 #include <stdexcept>
 
 #include <argon2.h>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 #include <ether/auth/password.hpp>
 #include <ether/http/problem.hpp>
@@ -67,10 +70,30 @@ net::awaitable<void> notify_users(db::pool& pool, const std::vector<std::string>
 }
 
 void validate_name(std::string_view name) {
-    if (name.empty() || name.size() > 255 || name.find('/') != std::string_view::npos ||
+    // Control characters (a NUL in particular) would be truncated at the
+    // libpq C-string boundary and stored under a different name than the
+    // client sent — reject rather than silently rewrite.
+    const bool control = std::any_of(name.begin(), name.end(), [](char c) {
+        return static_cast<unsigned char>(c) < 0x20 || c == '\x7f';
+    });
+    if (name.empty() || name.size() > 255 || control || name.find('/') != std::string_view::npos ||
         name == "." || name == "..") {
         throw http::http_error{http::status::bad_request, "Invalid name",
-                               "1..255 characters, no '/', not '.' or '..'"};
+                               "1..255 printable characters, no '/', not '.' or '..'"};
+    }
+}
+
+// Path parameters are spliced into $n::uuid casts; a non-uuid reaches
+// Postgres as a cast error and surfaces as a 500. Validate once, cheaply.
+void require_uuid(std::string_view id) {
+    const bool shaped = id.size() == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' &&
+                        id[23] == '-' && std::all_of(id.begin(), id.end(), [](char c) {
+                            return c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                                   (c >= 'A' && c <= 'F');
+                        });
+    if (!shaped) {
+        throw http::http_error{http::status::bad_request, "Invalid id",
+                               "expected a uuid-shaped identifier"};
     }
 }
 
@@ -128,12 +151,30 @@ constexpr const char* kNodeSelect =
     "FROM nodes n ";
 
 net::awaitable<node_info> fetch_node(db::pool& pool, std::string_view nid) {
+    require_uuid(nid);
     auto rows =
         co_await pool.query(std::string{kNodeSelect} + "WHERE n.id = $1::uuid", {std::string{nid}});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Node not found"};
     }
     co_return parse_node(rows.rows[0]);
+}
+
+// True when any ancestor of the node is soft-deleted. Trashing a folder
+// marks only the folder row; its children keep their flags clear, so
+// node.trashed alone does not mean "hidden under the trash".
+net::awaitable<bool> under_trashed_ancestor(db::pool& pool, const node_info& node) {
+    if (!node.parent_id.has_value()) {
+        co_return false;
+    }
+    auto rows = co_await pool.query(
+        "WITH RECURSIVE up(id, parent_id) AS ("
+        "  SELECT id, parent_id FROM nodes WHERE id = $1::uuid"
+        "  UNION"
+        "  SELECT n.id, n.parent_id FROM nodes n JOIN up c ON n.id = c.parent_id"
+        ") SELECT 1 FROM up JOIN nodes d ON d.id = up.id WHERE d.deleted_at IS NOT NULL LIMIT 1",
+        {*node.parent_id});
+    co_return !rows.rows.empty();
 }
 
 std::string conflict_suffix() {
@@ -332,15 +373,16 @@ net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
                                        const auth::user& actor, std::string_view sid) {
     // Force delete only applies to spaces already inside the grace window:
     // same ownership check as soft delete (role_on_space is none once
-    // deleted, so the owner_id match is the only workable one).
-    auto rows =
-        co_await pool.query("DELETE FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid "
-                            "AND deleted_at IS NOT NULL RETURNING 1",
-                            {std::string{sid}, actor.id});
-    if (rows.rows.empty()) {
-        auto still = co_await pool.query("SELECT (deleted_at IS NOT NULL)::int::text FROM spaces "
-                                         "WHERE id = $1::uuid AND owner_id = $2::uuid",
-                                         {std::string{sid}, actor.id});
+    // deleted, so the owner_id match is the only workable one). The whole
+    // delete is one transaction: the space's weight is read BEFORE the
+    // cascade and un-billed in the same commit, or the owner's quota would
+    // keep counting a space that no longer exists.
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        // State check FIRST: an aggregate without GROUP BY returns one row
+        // even for a no-match WHERE, so usage must not double as the probe.
+        auto still = co_await tx.query("SELECT (deleted_at IS NOT NULL)::int::text FROM spaces "
+                                       "WHERE id = $1::uuid AND owner_id = $2::uuid",
+                                       {std::string{sid}, actor.id});
         if (still.rows.empty()) {
             throw http::http_error{http::status::not_found, "Space not found"};
         }
@@ -348,8 +390,20 @@ net::awaitable<void> hard_delete_space(db::pool& pool, store::store& storage,
             throw http::http_error{http::status::conflict, "Space is not deleted yet",
                                    "delete it first, then force delete"};
         }
-        throw http::http_error{http::status::not_found, "Space not found"};
-    }
+        auto usage = co_await tx.query("SELECT COALESCE(SUM(v.size), 0)::text FROM nodes n "
+                                       "LEFT JOIN versions v ON v.id = n.current_version_id "
+                                       "WHERE n.space_id = $1::uuid AND n.deleted_at IS NULL",
+                                       {std::string{sid}});
+        auto del =
+            co_await tx.query("DELETE FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid "
+                              "AND deleted_at IS NOT NULL RETURNING owner_id::text",
+                              {std::string{sid}, actor.id});
+        if (del.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        co_await tx.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = $2::uuid",
+                          {*usage.rows[0].cells[0], *del.rows[0].cells[0]});
+    });
     // Rows cascade with the space; gc() reconciles chunk refcounts against
     // the surviving reference tables and collects what is now unreferenced.
     co_await storage.gc();
@@ -419,12 +473,39 @@ net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,
     co_return out;
 }
 
+// Un-bills a space's current-version weight from its owner. The caller must
+// run it in the same transaction as (and before) the space delete — after
+// the cascade the weight is unrecoverable.
+net::awaitable<void> release_space_bytes(db::session& tx, std::string_view sid) {
+    auto usage =
+        co_await tx.query("SELECT s.owner_id::text, COALESCE(SUM(v.size), 0)::text FROM spaces s "
+                          "LEFT JOIN nodes n ON n.space_id = s.id AND n.deleted_at IS NULL "
+                          "LEFT JOIN versions v ON v.id = n.current_version_id "
+                          "WHERE s.id = $1::uuid GROUP BY s.owner_id",
+                          {std::string{sid}});
+    if (usage.rows.empty()) {
+        co_return;
+    }
+    co_await tx.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = $2::uuid",
+                      {*usage.rows[0].cells[1], *usage.rows[0].cells[0]});
+}
+
 net::awaitable<std::int64_t> purge_expired_spaces(db::pool& pool) {
     const int grace = (co_await read_settings(pool)).space_grace_days;
-    auto res = co_await pool.query("DELETE FROM spaces WHERE deleted_at IS NOT NULL "
-                                   "AND deleted_at <= now() - ($1::int * interval '1 day')",
-                                   {std::to_string(grace)});
-    co_return static_cast<std::int64_t>(res.affected);
+    std::int64_t purged = 0;
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        auto doomed = co_await tx.query("SELECT id::text FROM spaces WHERE deleted_at IS NOT NULL "
+                                        "AND deleted_at <= now() - ($1::int * interval '1 day')",
+                                        {std::to_string(grace)});
+        for (const auto& row : doomed.rows) {
+            co_await release_space_bytes(tx, *row.cells[0]);
+        }
+        auto res = co_await tx.query("DELETE FROM spaces WHERE deleted_at IS NOT NULL "
+                                     "AND deleted_at <= now() - ($1::int * interval '1 day')",
+                                     {std::to_string(grace)});
+        purged = static_cast<std::int64_t>(res.affected);
+    });
+    co_return purged;
 }
 
 net::awaitable<std::int64_t> purge_expired_users(db::pool& pool) {
@@ -591,6 +672,10 @@ net::awaitable<node_info> rename_node(db::pool& pool, const auth::user& actor, s
                                       std::string_view new_name) {
     validate_name(new_name);
     node_info node = co_await fetch_node(pool, nid);
+    if (node.trashed || co_await under_trashed_ancestor(pool, node)) {
+        throw http::http_error{http::status::conflict, "Node is trashed",
+                               "restore it before renaming it"};
+    }
     if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
     }
@@ -617,6 +702,10 @@ net::awaitable<node_info> rename_node(db::pool& pool, const auth::user& actor, s
 net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std::string_view nid,
                                     const std::optional<std::string>& new_parent_id) {
     node_info node = co_await fetch_node(pool, nid);
+    if (co_await under_trashed_ancestor(pool, node)) {
+        throw http::http_error{http::status::conflict, "Node is trashed",
+                               "restore it before moving it"};
+    }
     if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
     }
@@ -624,6 +713,15 @@ net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std
         const node_info dest = co_await fetch_node(pool, *new_parent_id);
         if (!dest.is_dir || dest.trashed) {
             throw http::http_error{http::status::bad_request, "Invalid move target"};
+        }
+        if (co_await under_trashed_ancestor(pool, dest)) {
+            throw http::http_error{http::status::bad_request, "Invalid move target"};
+        }
+        // A node must stay in its space: cross-space re-parenting would hide
+        // it from both listings while billing the original owner.
+        if (dest.space_id != node.space_id) {
+            throw http::http_error{http::status::bad_request, "Invalid move target",
+                                   "cannot move a node into a different space"};
         }
         if ((co_await role_on_node(pool, actor, dest)) < access_role::editor) {
             throw http::http_error{http::status::forbidden, "Forbidden",
@@ -666,24 +764,29 @@ net::awaitable<node_info> move_node(db::pool& pool, const auth::user& actor, std
     co_return node;
 }
 
-// Sum of every version in the node's subtree — the amount that stops
-// counting against quota when a folder is trashed (the dir row itself has no
-// version and sizes 0). Must run inside the space lock like its callers.
+// Quota weight of the node's subtree: the CURRENT version of every live
+// node — the same quantity commits charge (size - old_size per version), so
+// trashing and restoring refund exactly what was billed. Summing all
+// versions here let every re-commit multiply a refund. Must run inside the
+// space lock like its callers.
 net::awaitable<std::int64_t> subtree_version_bytes(db::session& tx, const std::string& nid) {
-    auto rows = co_await tx.query(
-        "WITH RECURSIVE sub(id) AS ("
-        "  SELECT id FROM nodes WHERE id = $1::uuid"
-        "  UNION ALL"
-        "  SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id"
-        ") SELECT COALESCE(sum(v.size), 0) FROM versions v JOIN sub ON v.node_id = sub.id",
-        {nid});
+    auto rows = co_await tx.query("WITH RECURSIVE sub(id) AS ("
+                                  "  SELECT id FROM nodes WHERE id = $1::uuid"
+                                  "  UNION ALL"
+                                  "  SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id"
+                                  ") SELECT COALESCE(sum(v.size), 0) FROM nodes n "
+                                  "JOIN versions v ON v.id = n.current_version_id "
+                                  "WHERE n.id IN (SELECT id FROM sub) AND n.deleted_at IS NULL",
+                                  {nid});
     co_return rows.rows.empty() ? 0 : std::stoll(*rows.rows[0].cells[0]);
 }
 
 net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
                                      std::string_view nid) {
     node_info node = co_await fetch_node(pool, nid);
-    if (node.trashed) {
+    if (node.trashed || co_await under_trashed_ancestor(pool, node)) {
+        // A child of a trashed folder was already refunded with the folder:
+        // trashing it again would bill negative bytes.
         throw http::http_error{http::status::conflict, "Already trashed"};
     }
     if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
@@ -716,6 +819,12 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
     node_info node = co_await fetch_node(pool, nid);
     if (!node.trashed) {
         throw http::http_error{http::status::conflict, "Not trashed"};
+    }
+    if (co_await under_trashed_ancestor(pool, node)) {
+        // Restoring under a trashed folder re-bills bytes the folder's trash
+        // refund handed back, and the result stays invisible.
+        throw http::http_error{http::status::conflict, "Parent folder is trashed",
+                               "restore the parent folder first"};
     }
     if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
@@ -809,7 +918,8 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
     }
     std::uint64_t offset_check = 0;
     for (const auto& chunk : request.chunks) {
-        if (chunk.hash_hex.size() != 64 || chunk.offset != offset_check || chunk.size == 0) {
+        if (chunk.hash_hex.size() != 64 || chunk.offset != offset_check || chunk.size == 0 ||
+            offset_check > std::numeric_limits<std::uint64_t>::max() - chunk.size) {
             throw http::http_error{http::status::bad_request, "Invalid manifest",
                                    "chunks must be contiguous, ordered and hash-addressed"};
         }
@@ -862,7 +972,7 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
                 throw http::http_error{http::status::not_found, "File node not found"};
             }
             const node_info current = parse_node(node.rows[0]);
-            if (current.trashed) {
+            if (current.trashed || co_await under_trashed_ancestor(pool, current)) {
                 throw http::http_error{http::status::conflict, "Node is trashed",
                                        "restore it before committing"};
             }
@@ -873,16 +983,54 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
 
             if (request.base_version.has_value() && old_version != request.base_version &&
                 old_version.has_value()) {
-                const std::string copy_name = request.name.empty()
-                                                  ? current.name + conflict_suffix()
-                                                  : request.name + conflict_suffix();
-                auto copy = co_await tx.query(
-                    "INSERT INTO nodes (space_id, parent_id, name, is_dir, current_version_id) "
-                    "VALUES ($1::uuid, $2::uuid, $3, false, $4::uuid) RETURNING id::text",
-                    {space_id, parent_id, copy_name, old_version});
-                co_await journal_append(tx, space_id, *copy.rows[0].cells[0], "committed",
-                                        copy_name, parent_id, old_version, false, old_size,
-                                        actor.id);
+                // A second conflict on the same node the same day would collide
+                // with the first copy's name (unique over live nodes), so a
+                // random slice is appended until the name is free — checked
+                // BEFORE the insert, the unique index offers no retry.
+                const std::string base =
+                    (request.name.empty() ? current.name : request.name) + conflict_suffix();
+                std::string copy_name = base;
+                for (int attempt = 0; attempt < 8; ++attempt) {
+                    const auto clash = co_await tx.query(
+                        "SELECT 1 FROM nodes WHERE space_id = $1::uuid AND parent_id IS NOT "
+                        "DISTINCT FROM $2::uuid AND name = $3 AND deleted_at IS NULL",
+                        {space_id, parent_id, copy_name});
+                    if (clash.rows.empty()) {
+                        break;
+                    }
+                    auto salt =
+                        co_await tx.query("SELECT substr(gen_random_uuid()::text, 1, 8)", {});
+                    copy_name = base.substr(0, base.size() - conflict_suffix().size()) + "-" +
+                                *salt.rows[0].cells[0] + conflict_suffix();
+                }
+                auto node_row =
+                    co_await tx.query("INSERT INTO nodes (space_id, parent_id, name, is_dir) "
+                                      "VALUES ($1::uuid, $2::uuid, $3, false) RETURNING id::text",
+                                      {space_id, parent_id, copy_name});
+                const std::string copy_node = *node_row.rows[0].cells[0];
+                auto version =
+                    co_await tx.query("INSERT INTO versions (node_id, size, creator_id) VALUES "
+                                      "($1::uuid, $2, $3::uuid) RETURNING id::text",
+                                      {copy_node, std::to_string(old_size), actor.id});
+                const std::string copy_version = *version.rows[0].cells[0];
+                // The copy gets its OWN version row referencing the same
+                // chunks: aliasing the original node's version would make
+                // retention and trash purge fail on the foreign key forever.
+                co_await tx.query(
+                    "INSERT INTO chunk_refs (version_id, chunk_id, idx, plain_offset, size) "
+                    "SELECT $1::uuid, chunk_id, idx, plain_offset, size FROM chunk_refs "
+                    "WHERE version_id = $2::uuid",
+                    {copy_version, *old_version});
+                co_await tx.query(
+                    "UPDATE chunks c SET refcount = c.refcount + sub.n FROM "
+                    "(SELECT chunk_id, count(*) AS n FROM chunk_refs WHERE version_id = $1::uuid "
+                    "GROUP BY chunk_id) sub WHERE c.hash = sub.chunk_id",
+                    {copy_version});
+                co_await tx.query(
+                    "UPDATE nodes SET current_version_id = $1::uuid WHERE id = $2::uuid",
+                    {copy_version, copy_node});
+                co_await journal_append(tx, space_id, copy_node, "committed", copy_name, parent_id,
+                                        copy_version, false, old_size, actor.id);
                 result.conflict_copied = true;
                 old_size = 0; // the copy keeps accounting for the old bytes
             }
@@ -899,34 +1047,34 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
                     parse_node(parent.rows[0]).trashed) {
                     throw http::http_error{http::status::bad_request, "Invalid parent"};
                 }
+                // Creating under a trashed folder would bill bytes that the
+                // folder's trash refund already handed back.
+                if (co_await under_trashed_ancestor(pool, parse_node(parent.rows[0]))) {
+                    throw http::http_error{http::status::bad_request, "Invalid parent"};
+                }
             }
-        }
-
-        auto quota = co_await tx.query("SELECT quota_bytes::text, used_bytes::text FROM users "
-                                       "WHERE id = $1::uuid",
-                                       {billing_id});
-        const std::int64_t quota_bytes = std::stoll(*quota.rows[0].cells[0]);
-        const std::int64_t used = std::stoll(*quota.rows[0].cells[1]);
-        if (quota_bytes > 0 &&
-            used + static_cast<std::int64_t>(request.size) - old_size > quota_bytes) {
-            throw http::http_error{http::status::payload_too_large, "Quota exceeded",
-                                   "commit would exceed the storage quota"};
         }
 
         // One existence probe for the whole manifest instead of a round trip
-        // per chunk (chunk hashes/sizes are plain values — no escaping).
+        // per chunk. Declared per-chunk sizes must match the stored chunks:
+        // the client's numbers are what billing uses, and trusting them let
+        // a gigabyte of storage pass for a few declared bytes.
         {
             std::string hashes;
+            std::string sizes;
             for (const auto& chunk : request.chunks) {
                 if (!hashes.empty()) {
                     hashes += ',';
+                    sizes += ',';
                 }
                 hashes += chunk.hash_hex;
+                sizes += std::to_string(chunk.size);
             }
             auto known = co_await tx.query(
-                "SELECT count(*) = cardinality($1::text[]) FROM unnest($1::text[]) AS h "
-                "JOIN chunks ON chunks.hash = decode(h, 'hex')",
-                {"{" + hashes + "}"});
+                "SELECT count(*) = cardinality($1::text[]) FROM unnest($1::text[], "
+                "$2::bigint[]) AS t(h, s) "
+                "JOIN chunks ON chunks.hash = decode(h, 'hex') AND chunks.size = s",
+                {"{" + hashes + "}", "{" + sizes + "}"});
             if (known.rows.empty() || *known.rows[0].cells[0] != "t") {
                 throw http::http_error{http::status::precondition_failed, "Unknown chunk",
                                        "upload all chunks before committing"};
@@ -977,15 +1125,27 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
                 "unnest($2::text[], $3::int[], $4::bigint[], $5::bigint[]) AS t(h, i, o, s)",
                 {version_id, "{" + hashes + "}", "{" + idxs + "}", "{" + offsets + "}",
                  "{" + sizes + "}"});
+            // One bump per reference row (a manifest may repeat a hash):
+            // retention decrements once per chunk_refs row, so the counter
+            // must count rows or pruning trips the CHECK (refcount >= 0).
             co_await tx.query(
-                "UPDATE chunks SET refcount = refcount + 1 "
-                "WHERE hash IN (SELECT decode(h, 'hex') FROM unnest($1::text[]) AS h)",
-                {"{" + hashes + "}"});
+                "UPDATE chunks c SET refcount = c.refcount + sub.n FROM "
+                "(SELECT chunk_id, count(*) AS n FROM chunk_refs WHERE version_id = $1::uuid "
+                "GROUP BY chunk_id) sub WHERE c.hash = sub.chunk_id",
+                {version_id});
         }
 
-        co_await tx.query(
-            "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid",
+        // Atomic charge: the quota condition rides the UPDATE, so concurrent
+        // commits (the advisory lock is per space, billing is per user)
+        // cannot both squeeze past a nearly-full budget.
+        const auto charged = co_await tx.query(
+            "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid "
+            "AND (quota_bytes = 0 OR used_bytes + $1::bigint <= quota_bytes) RETURNING 1",
             {std::to_string(static_cast<std::int64_t>(request.size) - old_size), billing_id});
+        if (charged.rows.empty()) {
+            throw http::http_error{http::status::payload_too_large, "Quota exceeded",
+                                   "commit would exceed the storage quota"};
+        }
 
         co_await journal_append(tx, space_id, result.node.id, "committed", result.node.name,
                                 parent_id, version_id, false,
@@ -1057,6 +1217,8 @@ net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const au
     if (owner.rows.empty()) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
+    // A negative or absurd limit would return the whole journal in one go.
+    limit = std::clamp<std::int64_t>(limit, 1, 1000);
     auto rows = co_await pool.query(
         "SELECT seq::text, node_id::text, kind, name, parent_id::text, version_id::text, "
         "is_dir::int, size::text, ts::text FROM journal WHERE space_id = $1::uuid AND seq > $2 "
@@ -1208,11 +1370,14 @@ net::awaitable<void> revoke_share(db::pool& pool, const auth::user& actor, std::
 
 namespace {
 
-// Token -> share row + node, honoring expiry. lock flag reflects passwords.
+// Token -> share row + node, honoring expiry. Shares on soft-deleted spaces
+// stop resolving here, so every share route inherits the rule.
 net::awaitable<db::result> token_share_rows(db::pool& pool, std::string_view token) {
     const std::string token_hash = auth::sha256_hex(std::string{token});
     auto rows = co_await pool.query(
         std::string{kShareSelect} +
+            "JOIN nodes rn ON rn.id = s.node_id JOIN spaces sp ON sp.id = rn.space_id "
+            "AND sp.deleted_at IS NULL "
             "WHERE s.link_token_hash = $1 AND (s.expires_at IS NULL OR s.expires_at > now())",
         {token_hash});
     if (rows.rows.empty()) {
@@ -1227,16 +1392,24 @@ net::awaitable<db::result> token_share_rows(db::pool& pool, std::string_view tok
     co_return rows;
 }
 
-void check_share_password(const db::result& rows, const std::optional<std::string>& password) {
+net::awaitable<void> check_share_password(db::pool& pool, const db::result& rows,
+                                          const std::optional<std::string>& password) {
     const bool needs = rows.rows[0].cells[3].has_value();
     if (!needs) {
-        return;
+        co_return;
     }
     if (!password.has_value()) {
         throw http::http_error{http::status::unauthorized, "Password required",
                                "this share is protected"};
     }
-    if (!auth::verify_password(*password, *rows.rows[0].cells[3])) {
+    // argon2 on the pool's worker threads — this path is unauthenticated.
+    const bool verified = co_await net::co_spawn(
+        pool.worker_executor(),
+        [&]() -> net::awaitable<bool> {
+            co_return auth::verify_password(*password, *rows.rows[0].cells[3]);
+        },
+        net::use_awaitable);
+    if (!verified) {
         throw http::http_error{http::status::forbidden, "Wrong password"};
     }
 }
@@ -1259,6 +1432,23 @@ net::awaitable<std::string> require_in_subtree(db::pool& pool, const std::string
     throw http::http_error{http::status::forbidden, "Outside the shared tree"};
 }
 
+// Descendants of a trashed folder keep their own flags clear, so a node id
+// from an old listing would still serve bytes after the owner trashed the
+// folder above it. Walk the ancestor chain instead of trusting the flag.
+net::awaitable<void> require_not_trashed(db::pool& pool, std::string_view nid) {
+    auto rows = co_await pool.query(
+        "WITH RECURSIVE up(id, parent_id) AS ("
+        "  SELECT id, parent_id FROM nodes WHERE id = $1::uuid"
+        "  UNION"
+        "  SELECT n.id, n.parent_id FROM nodes n JOIN up c ON n.id = c.parent_id"
+        ") SELECT 1 FROM up JOIN nodes d ON d.id = up.id WHERE d.deleted_at IS NOT NULL LIMIT 1",
+        {std::string{nid}});
+    if (!rows.rows.empty()) {
+        throw http::http_error{http::status::gone, "Content was removed",
+                               "the shared item or one of its folders is trashed"};
+    }
+}
+
 } // namespace
 
 net::awaitable<share_view> resolve_share(db::pool& pool, std::string_view token,
@@ -1273,7 +1463,7 @@ net::awaitable<share_view> resolve_share(db::pool& pool, std::string_view token,
     view.locked = view.share.has_password;
     if (view.locked && password.has_value()) {
         try {
-            check_share_password(rows, password);
+            co_await check_share_password(pool, rows, password);
             view.locked = false;
         } catch (const http::http_error&) {
             // wrong password: stays locked so the page can show the unlock form
@@ -1285,7 +1475,7 @@ net::awaitable<share_view> resolve_share(db::pool& pool, std::string_view token,
 net::awaitable<share_view> unlock_share(db::pool& pool, std::string_view token,
                                         std::string_view password) {
     auto rows = co_await token_share_rows(pool, token);
-    check_share_password(rows, std::string{password});
+    co_await check_share_password(pool, rows, std::string{password});
     share_view view;
     view.share = parse_share(rows.rows[0]);
     view.node = co_await fetch_node(pool, view.share.node_id);
@@ -1297,10 +1487,11 @@ net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::strin
                                                       const std::optional<std::string>& parent_id,
                                                       const std::optional<std::string>& password) {
     auto rows = co_await token_share_rows(pool, token);
-    check_share_password(rows, password);
+    co_await check_share_password(pool, rows, password);
     const std::string root_id = *rows.rows[0].cells[1];
     const std::string effective_parent = parent_id.value_or(root_id);
     (void)co_await require_in_subtree(pool, root_id, effective_parent);
+    co_await require_not_trashed(pool, effective_parent);
 
     // A shared file lists itself; only directories have children.
     const node_info root_node = co_await fetch_node(pool, root_id);
@@ -1325,9 +1516,10 @@ net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::strin
 net::awaitable<node_info> share_node(db::pool& pool, std::string_view token, std::string_view nid,
                                      const std::optional<std::string>& password) {
     auto rows = co_await token_share_rows(pool, token);
-    check_share_password(rows, password);
+    co_await check_share_password(pool, rows, password);
     const std::string root_id = *rows.rows[0].cells[1];
     (void)co_await require_in_subtree(pool, root_id, nid);
+    co_await require_not_trashed(pool, nid);
     co_return co_await fetch_node(pool, nid);
 }
 
@@ -1345,24 +1537,31 @@ net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::stor
 
 net::awaitable<access_role> role_on_node(db::pool& pool, const auth::user& actor,
                                          const node_info& node) {
-    auto owner =
-        co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM spaces WHERE id = $1::uuid",
-                            {node.space_id, actor.id});
+    // Soft-deleted spaces are invisible to every route, exactly like the
+    // space-level gate: node ids stay resolvable during the grace window,
+    // but neither the owner nor grants may keep serving them.
+    auto owner = co_await pool.query("SELECT (s.owner_id = $2::uuid AND s.deleted_at IS NULL)::int "
+                                     "FROM spaces s WHERE s.id = $1::uuid",
+                                     {node.space_id, actor.id});
     if (owner.rows.empty()) {
         co_return access_role::none;
     }
     if (*owner.rows[0].cells[0] == "1") {
         co_return access_role::owner;
     }
-    // Best grant on the node itself, any ancestor, or the whole space.
+    // Best grant on the node itself, any ancestor, or the whole space —
+    // never on a soft-deleted space.
     auto grant = co_await pool.query(
-        "WITH RECURSIVE chain AS ("
+        "WITH RECURSIVE space_ok AS ("
+        "  SELECT 1 FROM spaces WHERE id = $2::uuid AND deleted_at IS NULL"
+        "), chain AS ("
         "  SELECT id, parent_id FROM nodes WHERE id = $1::uuid"
         "  UNION"
         "  SELECT n.id, n.parent_id FROM nodes n JOIN chain c ON n.id = c.parent_id"
         "), hit AS ("
         "  SELECT g.role FROM grants g"
-        "  WHERE ((g.node_id IS NULL AND g.space_id = $2::uuid)"
+        "  WHERE EXISTS (SELECT 1 FROM space_ok)"
+        "    AND ((g.node_id IS NULL AND g.space_id = $2::uuid)"
         "         OR g.node_id IN (SELECT id FROM chain))"
         "    AND ((g.principal_type = 'user' AND g.principal_id = $3::uuid)"
         "      OR (g.principal_type = 'group' AND g.principal_id IN"
@@ -1850,8 +2049,8 @@ net::awaitable<void> offer_space_ownership(db::pool& pool, const auth::user& act
                                "user_id must be another user's id"};
     }
     // The recipient must already see the space, and be alive.
-    if ((co_await role_on_space(pool, auth::user{.id = std::string{to_user_id}}, sid)) <
-        access_role::viewer) {
+    if ((co_await role_on_space(pool, auth::user{.id = std::string{to_user_id}, .username = ""},
+                                sid)) < access_role::viewer) {
         throw http::http_error{http::status::bad_request, "Invalid recipient",
                                "ownership passes to people who already have access"};
     }
@@ -1876,16 +2075,18 @@ net::awaitable<void> offer_space_ownership(db::pool& pool, const auth::user& act
 
 net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& actor,
                                             std::string_view sid) {
-    auto offer = co_await pool.query(
-        "SELECT o.from_id::text, s.name FROM space_transfer_offers o JOIN spaces s ON "
-        "s.id = o.space_id WHERE o.space_id = $1::uuid AND o.to_id = $2::uuid",
-        params_of(std::string{sid}, actor.id));
-    if (offer.rows.empty()) {
-        throw http::http_error{http::status::not_found, "No pending offer"};
-    }
-    const std::string from_id{*offer.rows[0].cells[0]};
-    const std::string name{*offer.rows[0].cells[1]};
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        // Claim the offer atomically: DELETE ... RETURNING is the CAS. Two
+        // concurrent accepts used to both pass the existence check and bill
+        // the transfer twice (free quota for the offeror).
+        auto offer = co_await tx.query(
+            "DELETE FROM space_transfer_offers WHERE space_id = $1::uuid AND to_id = $2::uuid "
+            "RETURNING from_id::text",
+            params_of(std::string{sid}, actor.id));
+        if (offer.rows.empty()) {
+            throw http::http_error{http::status::not_found, "No pending offer"};
+        }
+        const std::string from_id{*offer.rows[0].cells[0]};
         // The bill moves: recompute the space's live usage once, in-transaction,
         // rather than trusting anything recorded at offer time.
         auto usage = co_await tx.query(
@@ -1912,12 +2113,18 @@ net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& ac
             "(SELECT 1 FROM grants WHERE space_id = $1::uuid AND node_id IS NULL AND "
             "principal_type = 'user' AND principal_id = $2::uuid)",
             params_of(std::string{sid}, from_id, actor.id));
-        co_await tx.query("DELETE FROM space_transfer_offers WHERE space_id = $1::uuid",
-                          params_of(std::string{sid}));
         co_await tx.query("DELETE FROM notifications WHERE user_id = $1::uuid AND subject_id = $2",
                           params_of(actor.id, std::string{sid}));
-        co_return;
     });
+    const auto offer = co_await pool.query("SELECT s.name FROM spaces s WHERE s.id = $1::uuid",
+                                           params_of(std::string{sid}));
+    const std::string name = offer.rows.empty() ? "" : std::string{*offer.rows[0].cells[0]};
+    // from_id for the audit trail: re-read from the grant the accept created.
+    const auto grant = co_await pool.query(
+        "SELECT principal_id::text FROM grants WHERE space_id = $1::uuid AND node_id IS NULL "
+        "AND principal_type = 'user' AND role = 'editor'",
+        params_of(std::string{sid}));
+    const std::string from_id = grant.rows.empty() ? "" : std::string{*grant.rows[0].cells[0]};
     co_await audit_event(pool, actor, "space.transferred", name,
                          json::serialize(json::object{{"from", from_id}}));
     co_await notify_users(pool, {from_id}, "transfer",
@@ -3862,12 +4069,23 @@ net::awaitable<void> forget_recipe_image(db::pool& pool, store::store& storage,
     if (last == std::string_view::npos || last + 37 != url.size()) {
         co_return; // not an id-shaped recipe-images path
     }
+    // Only drop the picture when no recipe in the space still references it:
+    // image ids travel in recipe bodies, and dropping a sibling recipe's
+    // picture by id was an editor-visible destruct act. Billing follows the
+    // same decision.
+    const std::string image_id{url.substr(last + 1)};
     auto rows =
         co_await pool.query("DELETE FROM recipe_images WHERE id = $1::uuid AND space_id = $2::uuid "
-                            "RETURNING encode(chunk_hash, 'hex')",
-                            {std::string{url.substr(last + 1)}, std::string{sid}});
+                            "AND NOT EXISTS (SELECT 1 FROM recipes r WHERE r.space_id = $2::uuid "
+                            "AND EXISTS (SELECT 1 FROM unnest(r.image_urls) AS u WHERE u LIKE "
+                            "'%' || $1)) "
+                            "RETURNING encode(chunk_hash, 'hex'), size::text",
+                            {image_id, std::string{sid}});
     for (const auto& row : rows.rows) {
         co_await storage.dec_ref(*row.cells[0]);
+        co_await pool.query("UPDATE users SET used_bytes = used_bytes - $1 WHERE id = "
+                            "(SELECT owner_id FROM spaces WHERE id = $2::uuid)",
+                            {row.cells[1].value_or("0"), std::string{sid}});
     }
     co_return;
 }
@@ -4151,6 +4369,18 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
     if (bytes.empty() || bytes.size() > kMaxRecipeImageBytes) {
         throw http::http_error{http::status::bad_request, "Invalid image",
                                "image must be between 1 byte and 8 MiB"};
+    }
+    // Recipe pictures share the space owner's quota like any other content:
+    // unbilled, they were an uncapped storage side door.
+    const auto billing = co_await pool.query(
+        "SELECT owner_id::text FROM spaces WHERE id = $1::uuid", {std::string{sid}});
+    const auto charged = co_await pool.query(
+        "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid "
+        "AND (quota_bytes = 0 OR used_bytes + $1::bigint <= quota_bytes) RETURNING 1",
+        {std::to_string(bytes.size()), *billing.rows[0].cells[0]});
+    if (charged.rows.empty()) {
+        throw http::http_error{http::status::payload_too_large, "Quota exceeded",
+                               "image would exceed the storage quota"};
     }
     const std::string hash = co_await storage.ingest_plain(bytes);
     co_await storage.inc_ref(hash);

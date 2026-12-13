@@ -2,7 +2,7 @@
 // search, scraping recipes straight from popular sites, a per-recipe page at
 // #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
-import { api, mediaSrc, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
+import { api, mediaSrc, safeUrl, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { go } from './app-shell';
@@ -452,7 +452,7 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
           r.description ? h('p', { class: 'p-muted recipe-notes' }, r.description) : null),
         h('div', { class: 'recipe-layout-ingredients' },
           r.source_url
-            ? h('a', { class: 'recipe-source', href: r.source_url, target: '_blank', rel: 'noopener noreferrer' },
+            ? h('a', { class: 'recipe-source', href: safeUrl(r.source_url), target: '_blank', rel: 'noopener noreferrer' },
               'View original recipe ↗')
             : null,
           h('h3', null, 'Ingredients'),
@@ -721,6 +721,13 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
       if (!value) return;
       if (imageUrls.length >= 8) {
         toast('At most 8 pictures per recipe', 'error');
+        return;
+      }
+      // Only this server's image paths: the CSP serves img-src 'self', so
+      // a remote URL could never display — and untrusted hosts have no
+      // business in recipe markup at all.
+      if (!value.startsWith('/api/')) {
+        toast('Use an image uploaded to this server', 'error');
         return;
       }
       imageUrls.push(value);

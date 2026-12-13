@@ -28,12 +28,12 @@ namespace json = boost::json;
 namespace http = ether::http;
 
 struct plan_item {
-    std::string name; // zip entry name
-    std::string text; // materialized content (non-file items)
+    std::string name{}; // zip entry name
+    std::string text{}; // materialized content (non-file items)
     bool is_file{false};
-    std::vector<std::string> hashes; // file content, assembly order
+    std::vector<std::string> hashes{}; // file content, assembly order
     std::int64_t size{0};
-    std::string current_version_id; // for content_hashes()
+    std::string current_version_id{}; // for content_hashes()
 };
 
 struct space_plan {
@@ -495,13 +495,24 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
             if (idx >= spans->size()) {
                 throw http::http_error{http::status::bad_request, "Backup read out of range"};
             }
+            const span_chunk& span = (*spans)[idx];
             if (cache->first != idx) {
-                cache->second = co_await storage.get((*spans)[idx].hash);
+                cache->second = co_await storage.get(span.hash);
                 cache->first = idx;
             }
-            const span_chunk& span = (*spans)[idx];
+            // span.size comes from the client's manifest; only the stored
+            // chunk's real length may bound reads here, or a declared size
+            // walks the pointer past the buffer (crash / heap disclosure).
+            const std::uint64_t real = cache->second.size();
+            if (span.size != real) {
+                throw http::http_error{http::status::bad_request, "Backup chunk size mismatch",
+                                       "manifest span size does not match the stored chunk"};
+            }
             const std::uint64_t within = offset - span.offset;
-            const std::uint64_t take = std::min<std::uint64_t>(remaining, span.size - within);
+            if (within >= real) {
+                throw http::http_error{http::status::bad_request, "Backup read out of range"};
+            }
+            const std::uint64_t take = std::min<std::uint64_t>(remaining, real - within);
             const auto* base = cache->second.data() + within;
             out.insert(out.end(), base, base + take);
             offset += take;

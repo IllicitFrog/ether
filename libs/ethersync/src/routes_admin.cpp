@@ -76,11 +76,15 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                        std::vector<std::optional<std::string>>{actor.id, domain,
                                                                all_domains ? "true" : "false"});
                    json::array out;
+                   // Email addresses stay admin-visible: pickers need id,
+                   // name and domain, not contact data for everyone.
+                   const bool show_email = actor.role == "admin";
                    for (const auto& r : rows.rows) {
-                       out.push_back(json::object{{"id", *r.cells[0]},
-                                                  {"username", *r.cells[1]},
-                                                  {"email", r.cells[2].value_or("")},
-                                                  {"domain", *r.cells[3]}});
+                       out.push_back(
+                           json::object{{"id", *r.cells[0]},
+                                        {"username", *r.cells[1]},
+                                        {"email", show_email ? r.cells[2].value_or("") : ""},
+                                        {"domain", *r.cells[3]}});
                    }
                    co_return http::make_json(http::status::ok, out);
                });

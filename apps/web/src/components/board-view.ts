@@ -12,9 +12,18 @@ import { toast } from './toast';
 
 function renderBody(html: string): HTMLElement {
   // Board bodies are user input: sanitize the HTML before it touches the DOM,
-  // then authorize embedded node images for the current viewer.
+  // then authorize embedded node images for the current viewer. A restrictive
+  // allowlist, not the default profile — the default keeps class/id/style and
+  // form controls, which is enough to draw an app-styled fake dialog over the
+  // whole UI (position:fixed modal backdrop is one class away).
   const box = h('div', { class: 'board-md' });
-  box.innerHTML = DOMPurify.sanitize(html, { ADD_ATTR: ['target'] });
+  box.innerHTML = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 's', 'code', 'pre', 'blockquote',
+                   'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2', 'h3', 'table', 'thead',
+                   'tbody', 'tr', 'th', 'td', 'hr'],
+    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'target', 'rel'],
+    ADD_ATTR: ['target'],
+  });
   box.querySelectorAll('a[href]').forEach(a => {
     (a as HTMLAnchorElement).target = '_blank';
     (a as HTMLAnchorElement).rel = 'noopener noreferrer';

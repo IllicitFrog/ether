@@ -4,8 +4,11 @@ Self-hosted file sync and share service. C++23, Boost.Asio/Beast coroutines,
 PostgreSQL, files stored content-addressed and compressed (zstd), a native Qt 6
 client, a web UI, and native space kinds (files, gallery, message board).
 
-Status: **M0 — foundation**. Architecture, data model, sync protocol,
-deployment, security model and the full roadmap live in
+Status: the foundation milestones (HTTP + middleware, connection pool,
+migrations, argon2id auth, `/healthz` + `/metrics`) are done; current work is
+federation, end-to-end-encrypted chat, the password vault and native space
+kinds. Architecture, data model, sync protocol, deployment, security model
+and the full roadmap live in
 [docs/design/ether-design.drawio](docs/design/ether-design.drawio).
 
 ## Layout
@@ -96,12 +99,16 @@ Spaces are typed, and every kind ships native on the server **and** both
 clients (the Qt app mirrors the web — hard rule):
 
 - **files** — the classic browser: chunked upload with dedup, versions, trash,
-  search, sharing.
+  search, sharing (grants inherit down the tree; only the owner manages them).
 - **gallery** — a media gallery over the same node tree: folders, thumbnail
   grid, click-to-enlarge lightbox with EXIF details for photos (indexed on
   upload into `photo_meta`) and inline playback for videos.
-- **board** — a message board with threads and replies; bodies are
-  **markdown** (web: marked + DOMPurify, Qt: QTextDocument markdown).
+- **calendar, recipes, messages (E2EE chat), vault** — further native kinds;
+  the vault and chat keys are sealed client-side, and paired servers can
+  federate chat across closed friend pairs.
+- **board** — a message board with threads and replies; bodies are rich HTML
+  authored in a WYSIWYG editor and sanitized with DOMPurify (the Qt client
+  renders the same sanitized subset).
 
 ## Sharing model
 

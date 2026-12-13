@@ -10,6 +10,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFile>
 #include <QFileSystemWatcher>
 #include <QFormLayout>
 #include <QJsonObject>
@@ -79,10 +80,28 @@ constexpr const char* kPalette =
 struct Connection {
     QString host{"127.0.0.1"};
     QString port{"8080"};
-    bool tls{true}; // https/wss; self-signed LAN certs are accepted
+    bool tls{true}; // https/wss; self-signed LAN certs are pinned on trust
     QString token;
     QString username;
 };
+
+// Trust-on-first-use storage: the SHA-256 of the certificate captured at
+// sign-in, keyed per server. Later connections verify against it.
+QString pin_key(const Connection& conn) {
+    return "pin." + conn.host + ":" + conn.port;
+}
+
+// Builds a client for conn, applying the stored certificate pin when one is
+// known (verification then means "this exact certificate", not a CA chain).
+std::unique_ptr<ether::client::api_client> make_api(const Connection& conn, QSettings& settings) {
+    auto api = std::make_unique<ether::client::api_client>(
+        conn.host.toStdString(), conn.port.toStdString(), conn.tls, false);
+    const QString pin = settings.value(pin_key(conn)).toString();
+    if (!pin.isEmpty()) {
+        api->set_pinned_cert(pin.toStdString());
+    }
+    return api;
+}
 
 // "host:port" or a full URL -> url with a scheme (bare hosts default to https,
 // the LAN deployment norm).
@@ -95,20 +114,19 @@ QUrl normalize_server(QString text) {
 }
 
 bool sign_in(QWidget* parent, Connection& conn) {
+    QSettings settings;
     // Stored session first: no dialog when the token still works.
     if (!conn.token.isEmpty()) {
         try {
-            ether::client::api_client api{conn.host.toStdString(), conn.port.toStdString(),
-                                          conn.tls, false};
-            api.set_token(conn.token.toStdString());
-            if (api.token_valid()) {
+            auto api = make_api(conn, settings);
+            api->set_token(conn.token.toStdString());
+            if (api->token_valid()) {
                 return true;
             }
         } catch (const std::exception&) {
             /* server unreachable: fall through to the dialog for a retry */
         }
     }
-    QSettings settings;
     QStringList servers = settings.value("servers").toStringList();
     if (servers.isEmpty()) {
         servers << "https://127.0.0.1:8080";
@@ -142,13 +160,26 @@ bool sign_in(QWidget* parent, Connection& conn) {
         conn.tls = url.scheme() != "http";
         conn.host = url.host();
         conn.port = QString::number(url.port(conn.tls ? 443 : 80));
-        auto api = std::make_unique<ether::client::api_client>(
-            conn.host.toStdString(), conn.port.toStdString(), conn.tls, false);
+        auto api = make_api(conn, settings);
         try {
-            api->register_account(username->text().toStdString(), password->text().toStdString());
-            api->login(username->text().toStdString(), password->text().toStdString());
+            // Login first: with registration closed, register-then-login
+            // could never sign in at all, and with open registration a typo
+            // silently minted a throwaway account holding the real password.
+            try {
+                api->login(username->text().toStdString(), password->text().toStdString());
+            } catch (const std::exception&) {
+                api->register_account(username->text().toStdString(),
+                                      password->text().toStdString());
+                api->login(username->text().toStdString(), password->text().toStdString());
+            }
             conn.token = QString::fromStdString(api->token());
             conn.username = QString::fromStdString(api->username());
+            // Capture the served certificate once (TOFU); later connections
+            // refuse anything but this exact certificate.
+            const std::string fingerprint = api->fingerprint();
+            if (conn.tls && !fingerprint.empty()) {
+                settings.setValue(pin_key(conn), QString::fromStdString(fingerprint));
+            }
             // Remember the server in the recents list (most recent first).
             const QString chosen = url.toString(QUrl::RemovePath | QUrl::RemoveQuery);
             servers.removeAll(chosen);
@@ -193,12 +224,18 @@ int main(int argc, char** argv) {
     settings.setValue("tls", conn.tls);
     settings.setValue("token", conn.token);
     settings.setValue("username", conn.username);
+    // The settings file holds a live session token; keep it owner-only.
+    QFile settings_file{settings.fileName()};
+    settings_file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
 
     // worker thread
     auto* thread = new QThread{&app};
-    auto* worker = new SyncWorker{conn.host, conn.port, conn.token, conn.tls};
+    auto* worker = new SyncWorker{conn.host, conn.port, conn.token, conn.tls,
+                                  settings.value(pin_key(conn)).toString()};
     worker->moveToThread(thread);
     QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
+    // The worker's timers must be created on the thread that owns them.
+    QObject::connect(thread, &QThread::started, worker, &SyncWorker::init);
     thread->start();
 
     // inotify-backed push trigger: changes in bound folder roots debounce
@@ -219,7 +256,9 @@ int main(int argc, char** argv) {
             watcher.addPaths(paths);
         }
     };
-    QObject::connect(worker, &SyncWorker::bindings_changed,
+    // Context object (qApp): the lambda runs on the GUI thread, not on the
+    // emitting worker thread — QSettings and the watcher are not reentrant.
+    QObject::connect(worker, &SyncWorker::bindings_changed, qApp,
                      [&](const QJsonObject&) { rebind_watches(); });
 
     const QUrl base = normalize_server(
@@ -286,13 +325,21 @@ int main(int argc, char** argv) {
 
     auto* sign_out = menu.addAction(QApplication::tr("Sign out and quit"));
     QObject::connect(sign_out, &QAction::triggered, [&]() {
+        // Tell the server too, or the session lives out its 7-day TTL.
+        try {
+            auto api = make_api(conn, settings);
+            api->set_token(conn.token.toStdString());
+            api->logout();
+        } catch (const std::exception&) {
+            // best effort: dropping the local token is the critical part
+        }
         settings.remove("token");
         QApplication::quit();
     });
     auto* quit = menu.addAction(QApplication::tr("Quit"));
     QObject::connect(quit, &QAction::triggered, &QApplication::quit);
 
-    QObject::connect(worker, &SyncWorker::auth_failed, [&]() {
+    QObject::connect(worker, &SyncWorker::auth_failed, qApp, [&]() {
         settings.remove("token");
         QMessageBox::warning(nullptr, QApplication::tr("Ether"),
                              QApplication::tr("Session expired — sign in again."));

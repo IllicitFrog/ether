@@ -160,9 +160,16 @@ function passwordGate(root: HTMLElement): void {
   );
 }
 
+// One generation counter for the whole render pass: two overlapping renders
+// must not race into the DOM, or space A's content lands under space B's
+// URL (whoever's fetches resolve last wins — the stale one, usually).
+let renderGeneration = 0;
+
 async function render(): Promise<void> {
   emit('nav-away');
   const route = parseHash();
+  const epoch = ++renderGeneration;
+  const stale = (): boolean => epoch !== renderGeneration;
 
   if (route.view === 'share' && route.token) {
     disconnect();
@@ -183,9 +190,11 @@ async function render(): Promise<void> {
     // must never drive rendering — the server is the only truth.
     state.user = await api.me();
   } catch {
+    if (stale()) return;
     authView(appRoot);
     return;
   }
+  if (stale()) return;
   if (state.user.must_change_password) {
     disconnect();
     passwordGate(appRoot);
@@ -193,6 +202,7 @@ async function render(): Promise<void> {
   }
 
   const [spaces, shared] = await Promise.all([api.listSpaces(), api.sharedWithMe()]);
+  if (stale()) return;
   state.shared = shared.map((entry) => ({
     space_id: entry.space_id,
     node_id: entry.node_id,
@@ -208,6 +218,7 @@ async function render(): Promise<void> {
     view: route.view === 'search' ? route.view : 'files',
   };
   if (nav.spaceId) lastSpaceId = nav.spaceId;
+  if (stale()) return;
   if (route.view === 'trash') {
     disconnect();
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'trash' }, spaces, state.user, shared);
@@ -322,6 +333,13 @@ on('auth-expired', () => {
 on('spaces-changed', () => void render());
 
 window.addEventListener('hashchange', () => void render());
+// A rejected view fetch used to leave a blank pane and no message at all:
+// unhandled rejections never hit the 'error' listener.
+window.addEventListener('unhandledrejection', (event) => {
+  const detail = event.reason instanceof Error ? event.reason.message : String(event.reason);
+  console.error(detail);
+  toast(`Something went wrong: ${detail}`, 'error');
+});
 window.addEventListener('error', (event) => {
   if (event.message) toast(event.message, 'error');
 });

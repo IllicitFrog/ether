@@ -51,7 +51,9 @@ json = true               # journal-friendly
 root = "/var/lib/ether"   # chunk store; back this up, owns the master key
 
 [db]
-dsn = "host=localhost dbname=ether user=ether password=..."
+# local socket when etherd runs beside PostgreSQL (as below);
+# host=... for a remote database
+dsn = "host=/run/postgresql dbname=ether"
 
 [web]
 root = "/opt/ether/dist"
@@ -76,22 +78,89 @@ login), which must rotate its password before doing anything else. The ops
 listener (healthz + metrics) binds 127.0.0.1:8444; set `server.health_port = 0`
 to disable.
 
-Minimal systemd unit:
+### Run as a service (user/group `ether` on port 443)
+
+Create the service user and put the artifacts in place. `/etc/ether` stays
+**root:root 700** — root-only, as it should be; the unit uses systemd
+credential mounts so the `ether` user never needs to read it (requires
+systemd ≥ 247). `/var/lib/ether` (the `StateDirectory`) is the only place
+the service owns by default — a second writable home for the store is
+covered further down:
+
+```sh
+sudo useradd -r -s /usr/sbin/nologin ether
+sudo install -d -o ether -g ether /var/lib/ether
+sudo install -d -o root -g root -m 0700 /etc/ether
+sudo install -d -m 0755 /opt/ether
+sudo install -m 0755 build/release/apps/etherd/etherd /opt/ether/etherd
+sudo cp -r apps/web/dist /opt/ether/dist
+sudo cp ether.toml /etc/ether/ether.toml        # root:root 0600 is fine
+```
+
+The unit ships in the repo. It runs as `ether:ether`, binds 443 without root
+via `CAP_NET_BIND_SERVICE` (the only capability in its bounding set), locks
+the filesystem down to the state directory, and hands the service its config
+and TLS files through `LoadCredential=` — PID1 reads them as root, and the
+service sees private copies under `/run/credentials/etherd.service/`:
+
+```sh
+sudo cp packaging/systemd/etherd.service /etc/systemd/system/etherd.service
+sudo systemctl daemon-reload
+```
+
+Uncomment the `cert.pem`/`key.pem` `LoadCredential=` lines in the unit for
+the TLS deployment, and point the config's `[tls]` table at the mounted
+copies — same sample as above, with the port and credential paths:
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 443
+
+[tls]
+cert = "/run/credentials/etherd.service/cert.pem"
+key = "/run/credentials/etherd.service/key.pem"
+```
+
+The credential sources stay locked down wherever they live (`fullchain.pem`
+chain as `cert.pem`, unencrypted `privkey.pem` as `key.pem`, both `0600`
+root:root is fine). Renewals still need a restart — etherd reads the key at
+boot:
+
+```sh
+sudo systemctl enable --now etherd
+journalctl -u etherd -f
+# let's encrypt deploy hook:
+# systemctl restart etherd
+```
+
+`ProtectSystem=strict` keeps the filesystem read-only except
+`/var/lib/ether`; the database rides the local PostgreSQL socket, so the
+`After=postgresql.service` ordering plus `Restart=on-failure` covers boot
+order (etherd exits if the database is unreachable and systemd retries).
+
+### Storage on another mount (e.g. a RAID array)
+
+The storage root can live anywhere; the unit needs two lines so the sandbox
+and boot order follow it — and they live in **different sections**:
+`RequiresMountsFor` in `[Unit]`, `ReadWritePaths` in `[Service]` (systemd
+ignores a mount directive in the wrong section with a log warning):
 
 ```ini
 [Unit]
-Description=Ether
-After=network-online.target postgresql.service
+RequiresMountsFor=/mnt/raid/ether
 
 [Service]
-User=ether
-ExecStart=/opt/ether/etherd --config /etc/ether/ether.toml
-StateDirectory=ether
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
+ReadWritePaths=/mnt/raid/ether
 ```
+
+`ReadWritePaths` opens exactly that hole in `ProtectSystem=strict`;
+`RequiresMountsFor` stops etherd from starting against an unmounted path —
+otherwise a late or failed RAID mount would leave it generating a fresh
+`master.key` into an empty directory while the database still references the
+old chunks. Move with `cp -a` (preserves `master.key` and `instance.key`),
+`chown -R ether:ether` the destination, update `[storage] root`, and use the
+real mount path in the config rather than a symlink.
 
 ## TLS
 

@@ -136,7 +136,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::get, "/api/v1/messages/{cid}",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    json::array out;
                    for (const auto& message : co_await list_messages(pool, actor, p.at("cid"))) {
@@ -186,7 +186,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/members",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    co_await add_conversation_member(pool, actor, p.at("cid"),
@@ -298,7 +298,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::get, "/api/v1/conversations/{cid}/member-keys",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    json::array out;
                    for (const auto& key :
@@ -311,7 +311,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::get, "/api/v1/conversations/{cid}/keys",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    json::array out;
                    for (const auto& bag :
@@ -372,7 +372,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
 
     // Legacy import: plaintext rows, only for a not-yet-encrypted conversation.
     routes.add(http::verb::get, "/api/v1/conversations/{cid}/legacy",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    json::array out;
                    for (const auto& message :
@@ -388,7 +388,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
 
     routes.add(
         http::verb::post, "/api/v1/conversations/{cid}/reseed",
-        [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             const auto* messages = body.if_contains("messages");
@@ -461,7 +461,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::delete_, "/api/v1/notifications/{id}",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    co_await delete_notification(pool, actor, p.at("id"));
                    response res{http::status::no_content, 11};

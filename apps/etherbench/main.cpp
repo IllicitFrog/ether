@@ -189,22 +189,22 @@ int main(int argc, char** argv) {
         report(mkdir_run);
 
         // --- chunk pipeline throughput -------------------------------------
-        // One shared incompressible file; each iteration uploads it as a new
-        // node (unique name) then downloads and verifies its content.
-        const auto payload = random_bytes(size_mib * 1024 * 1024, 42);
+        // A UNIQUE incompressible file per iteration: identical payloads
+        // dedupe to zero chunk uploads after the first, measuring the commit
+        // path instead of the pipeline.
         const auto src = bench_root / "payload.bin";
-        {
-            std::ofstream out{src, std::ios::binary};
-            out.write(reinterpret_cast<const char*>(payload.data()),
-                      static_cast<std::streamsize>(payload.size()));
-        }
         timing_run up_run{.samples_ms = {}, .label = "upload " + std::to_string(size_mib) + " MiB"};
         timing_run down_run{.samples_ms = {},
                             .label = "download " + std::to_string(size_mib) + " MiB"};
         for (std::size_t i = 0; i < std::max<std::size_t>(ops / 10, 5); ++i) {
+            const auto payload =
+                random_bytes(size_mib * 1024 * 1024, static_cast<std::uint32_t>(42 + i));
             const auto path = bench_root / ("up" + std::to_string(i) + ".bin");
-            std::filesystem::copy_file(src, path,
-                                       std::filesystem::copy_options::overwrite_existing);
+            {
+                std::ofstream out{path, std::ios::binary};
+                out.write(reinterpret_cast<const char*>(payload.data()),
+                          static_cast<std::streamsize>(payload.size()));
+            }
             double t0 = now_ms();
             const auto node =
                 api.upload_file(path, space.id, std::nullopt, std::nullopt, std::nullopt);
@@ -224,14 +224,13 @@ int main(int argc, char** argv) {
             const double sum = std::accumulate(v.begin(), v.end(), 0.0);
             return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
         };
-        const double up_mbps = up_run.samples_ms.empty()
-                                   ? 0.0
-                                   : mib * static_cast<double>(up_run.samples_ms.size()) /
-                                         (mean_ms(up_run.samples_ms) / 1000.0);
-        const double down_mbps = down_run.samples_ms.empty()
-                                     ? 0.0
-                                     : mib * static_cast<double>(down_run.samples_ms.size()) /
-                                           (mean_ms(down_run.samples_ms) / 1000.0);
+        // Total bytes over total time: size / (mean_ms / 1000). The old
+        // size * samples / mean counted each sample's bytes n times, so the
+        // reported number inflated by the sample count.
+        const double up_mbps =
+            up_run.samples_ms.empty() ? 0.0 : mib / (mean_ms(up_run.samples_ms) / 1000.0);
+        const double down_mbps =
+            down_run.samples_ms.empty() ? 0.0 : mib / (mean_ms(down_run.samples_ms) / 1000.0);
         report(up_run);
         report(down_run);
         std::cout << std::left << std::setw(26) << "throughput" << std::right

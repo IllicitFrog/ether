@@ -58,7 +58,7 @@ std::int64_t now_seconds() {
 
 http::request<http::string_body> signed_request(const ether::fed::instance& b,
                                                 const std::string& body) {
-    const auto headers = b.sign_request("GET", "/federation/v1/ping", body);
+    const auto headers = b.sign_request("GET", "/federation/v1/ping", body, "a.ca");
     http::request<http::string_body> req{http::verb::get, "/federation/v1/ping", 11};
     req.set("X-Ether-Key", headers.key);
     req.set("X-Ether-Timestamp", headers.timestamp);
@@ -118,6 +118,18 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
             req.set("X-Ether-Timestamp", std::to_string(now - 300));
             CHECK(pinned.verify_request(req, now).has_value() == false);
         }
+        // A signature made for a DIFFERENT recipient must not verify here:
+        // without the recipient binding, a friend could replay a captured
+        // request at a third server.
+        {
+            const auto wrong = pinned.sign_request("GET", "/federation/v1/ping", "", "other.ca");
+            http::request<http::string_body> req{http::verb::get, "/federation/v1/ping", 11};
+            req.set("X-Ether-Key", wrong.key);
+            req.set("X-Ether-Timestamp", wrong.timestamp);
+            req.set("X-Ether-Nonce", wrong.nonce);
+            req.set("X-Ether-Signature", wrong.signature);
+            CHECK(pinned.verify_request(req, now).has_value() == false);
+        }
     }
 
     SECTION("responses sign and verify against the pin of the signer") {
@@ -172,7 +184,6 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         "b.ca",
         {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
     auto pinned = pin_friend(a_keys, b_keys);
-    ether::fed::instance& a_server = pinned;
 
     net::io_context io;
     ether::http::router routes;
@@ -206,6 +217,22 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(b.verify_response(parsed, *a_pin, ""));
     }
 
+    // The gate and the router must agree on what "the federation prefix"
+    // means. The router matches the percent-decoded path with empty segments
+    // collapsed, so each of these spellings serves the same route — none of
+    // them may reach a handler without a verified signature.
+    SECTION("non-canonical path spellings cannot skip the signature gate") {
+        for (const std::string& target :
+             {std::string{"//federation/v1/ping"}, std::string{"/federation/v1%2Fping"},
+              std::string{"/%66ederation/v1/ping"}}) {
+            http::request<http::string_body> bare{http::verb::get, target, 11};
+            bare.set(http::field::host, "127.0.0.1");
+            const auto res = fetch(port, bare);
+            INFO("target: " << target);
+            CHECK(res.result_int() == 401);
+        }
+    }
+
     SECTION("a signed ping handshakes; the response verifies; replay dies") {
         auto req = signed_request(b, "");
         req.set(http::field::host, "127.0.0.1");
@@ -218,6 +245,36 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         // nonce cache holds it for the timestamp window.
         const auto again = fetch(port, req);
         CHECK(again.result_int() == 401);
+    }
+
+    // The outbox is a PER-FRIEND queue: a signed pull returns only the
+    // caller domain's rows and prunes only rows actually handed over, or a
+    // hub's spokes would read each other's events and delete rows their
+    // peers never received.
+    SECTION("/updates serves only the verified sender's rows") {
+        ether::test::run(pool.query(
+            "INSERT INTO federation_outbox (domain, kind, payload) VALUES "
+            "('b.ca', 'message', '{}'), ('b.ca', 'message', '{}'), ('c.ca', 'message', '{}')"));
+        // Sign the target the request will actually carry.
+        const auto headers = b.sign_request("GET", "/federation/v1/updates?after=0", "", "a.ca");
+        http::request<http::string_body> req{http::verb::get, "/federation/v1/updates?after=0", 11};
+        req.set("X-Ether-Key", headers.key);
+        req.set("X-Ether-Timestamp", headers.timestamp);
+        req.set("X-Ether-Nonce", headers.nonce);
+        req.set("X-Ether-Signature", headers.signature);
+        req.set(http::field::host, "127.0.0.1");
+        const auto res = fetch(port, req);
+        REQUIRE(res.result_int() == 200);
+        const auto body = boost::json::parse(res.body()).as_object();
+        const auto& events = body.at("events").as_array();
+        REQUIRE(events.size() == 2);
+        const auto left =
+            ether::test::run(pool.query("SELECT domain, count(*)::int::text FROM federation_outbox "
+                                        "GROUP BY domain ORDER BY domain"));
+        REQUIRE(left.rows.size() == 1);
+        CHECK(*left.rows[0].cells[0] == "c.ca");
+        CHECK(*left.rows[0].cells[1] == "1");
+        ether::test::run(pool.exec("DELETE FROM federation_outbox"));
     }
 
     guard.reset();
@@ -282,8 +339,71 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
     REQUIRE(message.rows.size() == 1);
     CHECK(*message.rows[0].cells[0] == "ciphertext");
 
-    // Applying the batch again is a no-op (uuid dedup).
+    // Applying the batch again is a no-op (uuid dedup) — including the
+    // unread notifications the message path fans out.
     ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", events));
     auto count = ether::test::run(pool.query("SELECT count(*) FROM messages"));
     CHECK(std::stoi(*count.rows[0].cells[0]) == 1);
+    auto notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
+    CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
+}
+
+TEST_CASE("federation applier guards home conversations and skips poison events", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, conversations, conversation_members, "
+                               "messages, chat_identities, conversation_keys, notifications, "
+                               "federation_outbox, federation_state CASCADE"));
+    ether::test::run(
+        pool.query("INSERT INTO users (username, domain, pass_hash) VALUES ('carol', '', 'x')"));
+    // A HOME conversation: origin_domain = '' — ours, governed here.
+    const std::string home_id = "33333333-3333-4333-8333-333333333333";
+    ether::test::run(pool.query(
+        "INSERT INTO conversations (id, kind, title) VALUES ($1::uuid, 'dm', '')", {home_id}));
+    ether::test::run(pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                                "SELECT $1::uuid, id FROM users WHERE username = 'carol'",
+                                {home_id}));
+
+    const auto events = boost::json::parse(R"([
+      {"kind": "membership",
+       "payload": {"origin_uuid": "33333333-3333-4333-8333-333333333333",
+                   "principal": "carol", "action": "remove"}},
+      {"kind": "message",
+       "payload": {"origin_uuid": "33333333-3333-4333-8333-333333333333",
+                   "uuid": "44444444-4444-4444-8444-444444444444",
+                   "sender": "carol", "body": "spoofed", "iv": "iv",
+                   "created_at": "2026-12-11 10:00:00+00",
+                   "title": "pretend", "preview": ""}},
+      {"kind": "message",
+       "payload": {"origin_uuid": "33333333-3333-4333-8333-333333333333",
+                   "uuid": "55555555-5555-4555-8555-555555555555",
+                   "sender": "rita@a.ca", "body": "legit", "iv": "iv",
+                   "created_at": "2026-12-11 10:01:00+00",
+                   "title": "from friend", "preview": ""}},
+      {"kind": "notification",
+       "payload": {"uuid": "66666666-6666-4666-8666-666666666666",
+                   "kind": "x", "title": "t", "body": "b", "link": "",
+                   "created_at": "2026-12-11 10:02:00+00", "for": "carol"}},
+      {"kind": "poison", "payload": {"garbage": 1}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", events));
+
+    // Home membership untouched: the friend cannot remove our local member.
+    auto members = ether::test::run(pool.query(
+        "SELECT count(*) FROM conversation_members WHERE conversation_id = $1::uuid", {home_id}));
+    CHECK(std::stoi(*members.rows[0].cells[0]) == 1);
+    // A message attributed to our LOCAL user by bare name is ignored...
+    auto spoofed = ether::test::run(pool.query(
+        "SELECT count(*) FROM messages WHERE id = '44444444-4444-4444-8444-444444444444'"));
+    CHECK(std::stoi(*spoofed.rows[0].cells[0]) == 0);
+    // ...while the friend's own user (rita@a.ca, shadow) gets through.
+    auto legit = ether::test::run(pool.query(
+        "SELECT count(*) FROM messages WHERE id = '55555555-5555-4555-8555-555555555555'"));
+    CHECK(std::stoi(*legit.rows[0].cells[0]) == 1);
+    // A notification addressed to a LOCAL user by bare name is refused;
+    // the only notification present is the legit message's fan-out.
+    auto notes = ether::test::run(pool.query("SELECT title FROM notifications"));
+    REQUIRE(notes.rows.size() == 1);
+    CHECK(*notes.rows[0].cells[0] == "from friend");
+    // The poison event did not halt the batch: everything above was applied.
 }

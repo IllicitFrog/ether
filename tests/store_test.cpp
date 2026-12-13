@@ -183,8 +183,13 @@ TEST_CASE("reference tables drive garbage collection") {
     CHECK(ether::test::run(storage.gc()) == 0); // still referenced
 
     // A cascade delete drops the ref rows without telling the store; gc()
-    // must reconcile and collect both the row and the stored object.
+    // must reconcile and collect both the row and the stored object. Only
+    // chunks past a one-day grace are collectable — freshly uploaded chunks
+    // sit at refcount 0 until their commit lands, and a gc crossing a large
+    // upload would 412 it — so age the row out of the grace window first.
     ether::test::run(pool.exec("DELETE FROM users"));
+    CHECK(ether::test::run(storage.gc()) == 0); // inside the grace window
+    ether::test::run(pool.exec("UPDATE chunks SET created_at = now() - interval '2 days'"));
     CHECK(ether::test::run(storage.gc()) >= 1);
     CHECK_FALSE(std::filesystem::exists(root.path / "objects" / hex.substr(0, 2) / hex.substr(2)));
 
@@ -274,4 +279,28 @@ TEST_CASE("ingest_chunk stores verified compressed payloads") {
     CHECK(back == plain);
 
     CHECK_THROWS(ether::test::run(storage.ingest_chunk(std::string(64, '0'), compressed)));
+}
+
+TEST_CASE("ingest_chunk refuses frames declaring oversized content") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+
+    // small_params caps chunks at 512 KiB. A couple of kilobytes of zeros
+    // compresses tiny but declares 2 MiB: the claim, not the wire size, is
+    // what a decompression bomb weaponizes.
+    store::store storage{small_params(root.path, true), pool};
+    ether::test::run(storage.open());
+
+    const std::vector<std::byte> plain(2 * 1024 * 1024, std::byte{0x00});
+    const auto compressed = store::zstd_compress(plain, 3);
+    CHECK(compressed.size() < 16 * 1024);
+    CHECK_THROWS_AS(ether::test::run(storage.ingest_chunk(store::hash_hex(plain), compressed)),
+                    std::runtime_error);
+
+    // Nothing was persisted for the rejected chunk.
+    const auto rows = ether::test::run(pool.query(
+        "SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')", {store::hash_hex(plain)}));
+    CHECK(rows.rows.empty());
 }

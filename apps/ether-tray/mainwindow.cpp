@@ -1,5 +1,9 @@
 #include "mainwindow.hpp"
 
+#include <QCryptographicHash>
+#include <QSettings>
+#include <QSslCertificate>
+
 #include "sync_dialog.hpp"
 #include "worker.hpp"
 
@@ -13,8 +17,20 @@ namespace {
 // accepts it (verify=false), so the shell's webview does too. The signal
 // delivers a const error whose accept is non-const; the emitter's object is
 // not actually const.
-void accept_self_signed(const QWebEngineCertificateError& error) {
-    if (error.isOverridable()) {
+// The webview accepts a self-signed certificate only when it matches the
+// pin stored at sign-in — blanket-accepting every overridable error would
+// also welcome expired and hostname-mismatch certificates.
+void accept_self_signed(const QWebEngineCertificateError& error, const QString& pin) {
+    if (!error.isOverridable()) {
+        return;
+    }
+    const QList<QSslCertificate> chain = error.certificateChain();
+    if (pin.isEmpty() || chain.isEmpty()) {
+        return; // no pin yet, or no chain to check it against: refuse
+    }
+    const QString digest =
+        QString::fromLatin1(chain.first().digest(QCryptographicHash::Sha256).toHex());
+    if (digest == pin) {
         const_cast<QWebEngineCertificateError&>(error).acceptCertificate();
     }
 }
@@ -27,9 +43,17 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     setWindowTitle(tr("Ether — %1").arg(username_));
     resize(1180, 760);
 
+    // The pin is captured BY VALUE: the certificate error fires long after
+    // this constructor returned, and a settings reference would dangle.
+    const QSettings settings;
+    const QString pin =
+        settings
+            .value("pin." + server_.host() + ":" +
+                   QString::number(server_.port(server_.scheme() == "https" ? 443 : 80)))
+            .toString();
     view_ = new QWebEngineView{this};
     connect(view_->page(), &QWebEnginePage::certificateError, this,
-            [](const QWebEngineCertificateError& error) { accept_self_signed(error); });
+            [pin](const QWebEngineCertificateError& error) { accept_self_signed(error, pin); });
     connect(view_, &QWebEngineView::titleChanged, this, [this](const QString& title) {
         setWindowTitle(title.isEmpty() ? tr("Ether — %1").arg(username_) : title);
     });

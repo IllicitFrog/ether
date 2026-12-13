@@ -86,6 +86,11 @@ class pool {
     // transaction; safe to call on every boot.
     net::awaitable<void> migrate(std::span<const migration> migrations);
 
+    // Executor of the internal blocking worker threads. CPU-heavy work
+    // (argon2 hash/verify) must co_spawn here — a hash on the io thread
+    // stalls every open connection for its full duration.
+    [[nodiscard]] net::thread_pool::executor_type worker_executor() const noexcept;
+
     [[nodiscard]] const std::string& dsn() const noexcept;
 
   private:

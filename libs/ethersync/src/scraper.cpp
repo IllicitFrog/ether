@@ -102,6 +102,30 @@ struct fetched_page {
     std::string body; // binary-safe: also carries image bytes
 };
 
+// SSRF guard: scraping faces outward only. Loopback (the ops listener,
+// PostgreSQL's socket proxy), RFC1918 and IPv6 ULA/link-local ranges are
+// refused — checked per hop, because redirects re-resolve.
+bool address_public(const asio::ip::address& address) {
+    if (address.is_loopback() || address.is_multicast() || address.is_unspecified()) {
+        return false;
+    }
+    if (address.is_v4()) {
+        const auto bytes = address.to_v4().to_bytes();
+        // RFC1918 + link-local 169.254/16.
+        return !(bytes[0] == 10 || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16) ||
+                 (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 169 && bytes[1] == 254));
+    }
+    if (address.to_v6().is_link_local()) {
+        return false;
+    }
+    const auto bytes = address.to_v6().to_bytes();
+    if (address.to_v6().is_v4_mapped()) {
+        const unsigned char v4 = bytes[12];
+        return !(v4 == 10 || v4 == 127 || v4 == 0);
+    }
+    return (bytes[0] & 0xFE) != 0xFC; // unique-local fc00::/7 out too
+}
+
 // GET with redirects; returns nullopt with `why` set on failure.
 net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int hops,
                                                      std::string& why) {
@@ -118,6 +142,12 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
     asio::ip::tcp::resolver resolver{ex};
     const auto endpoints =
         co_await resolver.async_resolve(parts->host, parts->port, asio::use_awaitable);
+    for (const auto& entry : endpoints) {
+        if (!address_public(entry.endpoint().address())) {
+            why = "URL must point at a public host";
+            co_return std::nullopt;
+        }
+    }
 
     beast::flat_buffer buffer;
     http::request<http::empty_body> req{http::verb::get, parts->target, 11};
@@ -280,8 +310,10 @@ std::string decode_entities(std::string_view text) {
 std::string clean_text(std::string_view text) {
     std::string out = decode_entities(text);
     const auto not_space = [](char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; };
-    const std::size_t start = std::ranges::find_if(out, not_space) - out.begin();
-    const std::size_t end = std::find_if(out.rbegin(), out.rend(), not_space).base() - out.begin();
+    const std::size_t start =
+        static_cast<std::size_t>(std::ranges::find_if(out, not_space) - out.begin());
+    const std::size_t end = static_cast<std::size_t>(
+        std::find_if(out.rbegin(), out.rend(), not_space).base() - out.begin());
     return start < end ? out.substr(start, end - start) : std::string{};
 }
 

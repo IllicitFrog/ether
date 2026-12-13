@@ -52,7 +52,7 @@ implementation; "Test" pointers reference the verifying test binary
 | --- | --- | --- |
 | 7.x Structured errors | RFC 9457 problem+json everywhere | problem tests |
 | 7.x Audit trail | append-only `audit_log` for admin/auth-significant actions | `admin api manages… audit trail` |
-| 7.x No secret logging | tokens excluded from request logs | review + convention |
+| 7.x No secret logging | `token=`/`access_token=` query values redacted in the access log | enforced in server.cpp |
 
 ## V8 Data Protection
 
@@ -89,6 +89,6 @@ implementation; "Test" pointers reference the verifying test binary
 
 ## Known gaps (accepted, documented)
 
-- Auth throttling is email-scoped, not IP-scoped (no trusted-proxy story yet).
+- Throttling is per-username AND per-source-IP (the socket peer, set by the server). Behind a TLS-terminating reverse proxy every client shares one IP budget.
 - The single-instance deployment model assumes an operator-controlled reverse
   proxy for internet exposure (TLS termination guidance in the book).

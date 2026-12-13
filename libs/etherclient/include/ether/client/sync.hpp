@@ -41,6 +41,9 @@ class sync_engine {
         std::uint64_t uploaded_chunks{0};
         std::uint64_t deduped_chunks{0};
         std::uint64_t deleted{0};
+        // Items skipped this pass (bad names, 409s, symlinks): reported to
+        // the tray instead of wedging the binding forever.
+        std::vector<std::string> errors;
     };
 
     sync_engine(api_client& api, options opts);
@@ -65,6 +68,7 @@ class sync_engine {
     std::string read_text(const std::filesystem::path& path) const;
     void write_text(const std::filesystem::path& path, const std::string& text) const;
     static std::string rel_key(const std::filesystem::path& root, const std::filesystem::path& p);
+    bool remote_writable(const std::filesystem::path& path, stats& out) const;
 
     void push_local(state_map& state);
     // Delta pass over the journal; returns false when the cursor is unusable

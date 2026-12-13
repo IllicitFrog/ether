@@ -5,12 +5,15 @@
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/url.hpp>
+#include <fcntl.h>
 #include <fstream>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
-#include <random>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <unistd.h>
 #include <utility>
 
 #include "routes_detail.hpp"
@@ -36,7 +39,7 @@ namespace json = boost::json;
 
 constexpr auto kTimestampWindow = std::chrono::seconds{30};
 constexpr std::size_t kNonceCacheSize = 4096;
-constexpr std::string_view kSigPrefix = "ether-federation-v1";
+constexpr std::string_view kSigPrefix = "ether-federation-v2";
 
 template <typename... Args> std::vector<std::optional<std::string>> params_of(Args... args) {
     return {std::optional<std::string>{std::string{std::forward<Args>(args)}}...};
@@ -125,12 +128,14 @@ std::string fingerprint_of(const std::string& public_key_b64) {
 }
 
 std::string random_hex(std::size_t bytes) {
-    static thread_local std::mt19937_64 engine{std::random_device{}()};
     static constexpr char kHex[] = "0123456789abcdef";
+    std::vector<unsigned char> raw(bytes);
+    if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) {
+        throw std::runtime_error{"RAND_bytes failed"};
+    }
     std::string out;
     out.reserve(bytes * 2);
-    for (std::size_t i = 0; i < bytes; ++i) {
-        const unsigned char byte = static_cast<unsigned char>(engine());
+    for (const auto byte : raw) {
         out += kHex[byte >> 4];
         out += kHex[byte & 0x0f];
     }
@@ -225,15 +230,28 @@ instance::instance(const std::string& storage_root, std::string domain,
         if (key == nullptr) {
             throw std::runtime_error("ed25519 keygen failed");
         }
-        BIO* bio = BIO_new_file(key_path.c_str(), "w");
+        // open() with an explicit 0600 mode: the private half must never
+        // land world-readable, whatever the umask is.
+        const int key_fd = ::open(key_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        FILE* key_file = key_fd >= 0 ? fdopen(key_fd, "w") : nullptr;
+        BIO* bio = key_file != nullptr ? BIO_new_fp(key_file, BIO_NOCLOSE) : nullptr;
         if (bio == nullptr ||
             PEM_write_bio_PrivateKey(bio, key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
             EVP_PKEY_free(key);
-            if (bio != nullptr)
+            if (bio != nullptr) {
                 BIO_free(bio);
+            }
+            if (key_file != nullptr) {
+                fclose(key_file);
+            } else if (key_fd >= 0) {
+                ::close(key_fd);
+            }
             throw std::runtime_error("cannot write instance key to " + key_path);
         }
         BIO_free(bio);
+        fflush(key_file);
+        ::fsync(fileno(key_file));
+        fclose(key_file);
         // The shareable half lands next to it: this is the file operators
         // copy to the friend, and what [[friends]].keys points at there.
         BIO* pub_bio = BIO_new_file((storage_root + "/instance.pub").c_str(), "w");
@@ -297,12 +315,17 @@ const friend_pin* instance::friend_by_domain(std::string_view domain) const {
 }
 
 instance::signed_headers instance::sign_request(std::string_view method, std::string_view target,
-                                                std::string_view body) const {
+                                                std::string_view body,
+                                                std::string_view recipient_domain) const {
     const auto timestamp = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::system_clock::now().time_since_epoch())
                                               .count());
     const auto nonce = random_hex(12);
-    const std::string data = signing_string(method, target, sha256_hex(body), timestamp, nonce);
+    // Recipient + sender ride inside the signed data: with only the target
+    // signed, a friend could replay a captured request at a third server.
+    const std::string data =
+        signing_string(method, target, sha256_hex(body), timestamp,
+                       nonce + "\n" + std::string{recipient_domain} + "\n" + fingerprint_);
     auto signature = ed25519_sign(private_key_pem_, data);
     if (!signature.has_value()) {
         throw std::runtime_error("ed25519 signing failed");
@@ -349,11 +372,13 @@ std::optional<friend_pin> instance::verify_request(const http::request& req, std
     } catch (const std::exception&) {
         return std::nullopt;
     }
-    if (std::abs(now - then) > kTimestampWindow.count()) {
+    // Direct range compare: abs(now - then) overflows on LLONG_MIN.
+    if (then < now - kTimestampWindow.count() || then > now + kTimestampWindow.count()) {
         return std::nullopt;
     }
-    const std::string data =
-        signing_string(req.method_string(), req.target(), sha256_hex(req.body()), timestamp, nonce);
+    const std::string nonce_tail = std::string{nonce} + "\n" + domain_ + "\n" + sender->fingerprint;
+    const std::string data = signing_string(req.method_string(), req.target(),
+                                            sha256_hex(req.body()), timestamp, nonce_tail);
     if (!ed25519_verify(sender->public_key_b64, data, signature)) {
         return std::nullopt;
     }
@@ -447,19 +472,43 @@ std::string principal_part(const json::value& value) {
 
 // Finds the local row for a federated conversation: a mirror tagged with
 // the emitter's domain, or our own home row — whose id IS the origin uuid
-// (home rows leave origin_uuid null; the id plays that role).
-net::awaitable<std::optional<std::string>> conversation_by_origin(db::pool& pool,
-                                                                  std::string_view emitter_domain,
-                                                                  std::string_view origin_uuid) {
+// (home rows leave origin_uuid null; the id plays that role). The flag
+// matters: home conversations are governed by THIS server, and a friend
+// may never mutate their membership or act on our local users in them.
+struct conversation_locus {
+    std::string id;
+    bool home{false};
+};
+net::awaitable<std::optional<conversation_locus>>
+conversation_by_origin(db::pool& pool, std::string_view emitter_domain,
+                       std::string_view origin_uuid) {
     auto rows =
-        co_await pool.query("SELECT id::text FROM conversations WHERE "
+        co_await pool.query("SELECT id::text, (origin_domain = '')::int FROM conversations WHERE "
                             "(origin_domain = $2 AND origin_uuid = $1::uuid) OR "
                             "(origin_domain = '' AND id = $1::uuid) LIMIT 1",
                             params_of(std::string{origin_uuid}, std::string{emitter_domain}));
     if (rows.rows.empty()) {
         co_return std::nullopt;
     }
-    co_return std::string{*rows.rows[0].cells[0]};
+    co_return conversation_locus{std::string{*rows.rows[0].cells[0]},
+                                 *rows.rows[0].cells[1] == "1"};
+}
+
+// "bob" and "bob@<my domain>" name a LOCAL user. A friend may only speak
+// about its own users inside our home conversations, so require the
+// explicit @<emitter> form there.
+bool principal_on_domain(const std::string& principal, std::string_view domain) {
+    const auto at = principal.rfind('@');
+    return at != std::string::npos && principal.substr(at + 1) == domain;
+}
+
+net::awaitable<bool> is_member(db::pool& pool, const std::string& conversation_id,
+                               const std::string& user_id) {
+    auto rows = co_await pool.query(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid AND "
+        "user_id = $2::uuid LIMIT 1",
+        params_of(conversation_id, user_id));
+    co_return !rows.rows.empty();
 }
 
 // Installs (or repairs) a replicated key bag. wrapped_by is the principal
@@ -494,133 +543,187 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                "events must be an array"};
     }
     for (const auto& event_value : events_value.as_array()) {
-        const json::object& event = event_value.as_object();
-        const std::string kind{event.at("kind").as_string()};
-        const json::object& payload = event.at("payload").as_object();
+        std::string kind;
+        try {
+            const json::object& event = event_value.as_object();
+            kind = std::string{event.at("kind").as_string()};
+            const json::object& payload = event.at("payload").as_object();
 
-        if (kind == "conversation") {
-            // The emitter homed a conversation; mirror it. Members arrive
-            // with their wrapped key bags so each side installs its locals'.
-            const std::string origin{principal_part(payload.at("origin_uuid"))};
-            const auto existing = co_await conversation_by_origin(pool, emitter_domain, origin);
-            if (existing.has_value()) {
-                continue;
-            }
-            // The mirror keeps the home's uuid as its own id: the SPA salts
-            // the key wrap and message AAD with the conversation id, so a
-            // fresh local id would break every unwrap on this side.
-            co_await pool.query(
-                "INSERT INTO conversations (id, kind, title, origin_domain, origin_uuid) "
-                "VALUES ($1::uuid, $2, $3, $4, $1::uuid)",
-                params_of(origin, std::string{payload.at("kind").as_string()},
-                          std::string{payload.at("title").as_string()},
-                          std::string{emitter_domain}));
-            const std::string local_id{origin};
-            for (const auto& member_value : payload.at("members").as_array()) {
-                const json::object& member = member_value.as_object();
-                const std::string member_key =
-                    member.contains("public_key") ? std::string{member.at("public_key").as_string()}
-                                                  : std::string{};
-                const std::string user_id = co_await resolve_principal(
-                    pool, my_domain, principal_part(member.at("principal")), member_key);
+            if (kind == "conversation") {
+                // The emitter homed a conversation; mirror it. Members arrive
+                // with their wrapped key bags so each side installs its locals'.
+                const std::string origin{principal_part(payload.at("origin_uuid"))};
+                const auto existing = co_await conversation_by_origin(pool, emitter_domain, origin);
+                if (existing.has_value()) {
+                    continue;
+                }
+                // The mirror keeps the home's uuid as its own id: the SPA salts
+                // the key wrap and message AAD with the conversation id, so a
+                // fresh local id would break every unwrap on this side.
+                co_await pool.query(
+                    "INSERT INTO conversations (id, kind, title, origin_domain, origin_uuid) "
+                    "VALUES ($1::uuid, $2, $3, $4, $1::uuid)",
+                    params_of(origin, std::string{payload.at("kind").as_string()},
+                              std::string{payload.at("title").as_string()},
+                              std::string{emitter_domain}));
+                const std::string local_id{origin};
+                for (const auto& member_value : payload.at("members").as_array()) {
+                    const json::object& member = member_value.as_object();
+                    const std::string member_key =
+                        member.contains("public_key")
+                            ? std::string{member.at("public_key").as_string()}
+                            : std::string{};
+                    const std::string user_id = co_await resolve_principal(
+                        pool, my_domain, principal_part(member.at("principal")), member_key);
+                    co_await pool.query(
+                        "INSERT INTO conversation_members (conversation_id, user_id) "
+                        "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
+                        params_of(local_id, user_id));
+                    if (auto* wrapped = member.if_contains("wrapped");
+                        wrapped != nullptr && wrapped->is_object()) {
+                        const json::object& bag = wrapped->as_object();
+                        const std::string wrapper =
+                            bag.contains("wrapped_by")
+                                ? co_await resolve_principal(pool, my_domain,
+                                                             principal_part(bag.at("wrapped_by")))
+                                : user_id;
+                        co_await install_bag(pool, local_id, user_id, wrapper, bag);
+                    }
+                }
+            } else if (kind == "membership") {
+                const std::string origin{principal_part(payload.at("origin_uuid"))};
+                const auto locus = co_await conversation_by_origin(pool, emitter_domain, origin);
+                if (!locus.has_value()) {
+                    continue;
+                }
+                const std::string principal = principal_part(payload.at("principal"));
+                if (locus->home) {
+                    // The home owns membership: a friend may neither remove
+                    // members nor add principals in our own conversations.
+                    if (payload.at("action") == "remove") {
+                        spdlog::warn(
+                            "federation: ignored membership remove on home conversation {}",
+                            locus->id);
+                        continue;
+                    }
+                    if (!principal_on_domain(principal, emitter_domain)) {
+                        spdlog::warn(
+                            "federation: ignored non-friend principal on home conversation");
+                        continue;
+                    }
+                }
+                const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
+                if (payload.at("action") == "remove") {
+                    co_await pool.query(
+                        "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND "
+                        "user_id = $2::uuid",
+                        params_of(locus->id, user_id));
+                    continue;
+                }
+                if (locus->home && !(co_await is_member(pool, locus->id, user_id))) {
+                    spdlog::warn("federation: ignored membership add for non-member on home "
+                                 "conversation");
+                    continue;
+                }
                 co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                                     "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
-                                    params_of(local_id, user_id));
-                if (auto* wrapped = member.if_contains("wrapped");
-                    wrapped != nullptr && wrapped->is_object()) {
-                    const json::object& bag = wrapped->as_object();
-                    const std::string wrapper =
-                        bag.contains("wrapped_by")
-                            ? co_await resolve_principal(pool, my_domain,
-                                                         principal_part(bag.at("wrapped_by")))
-                            : user_id;
-                    co_await install_bag(pool, local_id, user_id, wrapper, bag);
+                                    params_of(locus->id, user_id));
+                if (auto* wrapped = payload.if_contains("wrapped");
+                    wrapped != nullptr && wrapped->is_object() &&
+                    (co_await is_member(pool, locus->id, user_id))) {
+                    const std::string wrapper = co_await resolve_principal(
+                        pool, my_domain, principal_part(wrapped->as_object().at("wrapped_by")));
+                    co_await install_bag(pool, locus->id, user_id, wrapper, wrapped->as_object());
                 }
-            }
-        } else if (kind == "membership") {
-            const std::string origin{principal_part(payload.at("origin_uuid"))};
-            const auto local_id = co_await conversation_by_origin(pool, emitter_domain, origin);
-            if (!local_id.has_value()) {
-                continue;
-            }
-            const std::string user_id = co_await resolve_principal(
-                pool, my_domain, principal_part(payload.at("principal")));
-            if (payload.at("action") == "remove") {
+            } else if (kind == "message") {
+                const std::string origin{principal_part(payload.at("origin_uuid"))};
+                const auto locus = co_await conversation_by_origin(pool, emitter_domain, origin);
+                if (!locus.has_value()) {
+                    continue;
+                }
+                const std::string sender_principal = principal_part(payload.at("sender"));
+                if (locus->home && !principal_on_domain(sender_principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored message from non-friend sender on home "
+                                 "conversation");
+                    continue;
+                }
+                const std::string sender =
+                    co_await resolve_principal(pool, my_domain, sender_principal);
+                const auto inserted = co_await pool.query(
+                    "INSERT INTO messages (id, conversation_id, sender_id, body, iv, created_at) "
+                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::timestamptz) "
+                    "ON CONFLICT (id) DO NOTHING RETURNING id::text",
+                    params_of(principal_part(payload.at("uuid")), locus->id, sender,
+                              std::string{payload.at("body").as_string()},
+                              std::string{payload.at("iv").as_string()},
+                              std::string{payload.at("created_at").as_string()}));
+                // Unread badges for LOCAL members, only when the message was
+                // actually new: redelivery (at-least-once, crash between apply
+                // and cursor persist) must not duplicate notifications.
+                if (inserted.rows.empty()) {
+                    continue;
+                }
+                const auto members =
+                    co_await pool.query("SELECT u.id::text FROM conversation_members m JOIN users "
+                                        "u ON u.id = m.user_id "
+                                        "WHERE m.conversation_id = $1::uuid AND u.id <> $2::uuid "
+                                        "AND (u.domain = '' OR u.domain = $3)",
+                                        params_of(locus->id, sender, std::string{my_domain}));
+                for (const auto& row : members.rows) {
+                    co_await pool.query(
+                        "INSERT INTO notifications (user_id, kind, title, body, link) "
+                        "VALUES ($1::uuid, 'message', $2, $3, '')",
+                        params_of(*row.cells[0], std::string{payload.at("title").as_string()},
+                                  std::string{payload.at("preview").as_string()}));
+                }
+            } else if (kind == "receipt") {
+                const std::string origin{principal_part(payload.at("origin_uuid"))};
+                const auto locus = co_await conversation_by_origin(pool, emitter_domain, origin);
+                if (!locus.has_value()) {
+                    continue;
+                }
+                const std::string principal = principal_part(payload.at("principal"));
+                if (locus->home && !principal_on_domain(principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored receipt for non-friend principal on home "
+                                 "conversation");
+                    continue;
+                }
+                const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
                 co_await pool.query(
-                    "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND "
-                    "user_id = $2::uuid",
-                    params_of(*local_id, user_id));
-                continue;
+                    "UPDATE conversation_members SET last_read_at = $3::timestamptz "
+                    "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
+                    params_of(locus->id, user_id,
+                              std::string{payload.at("last_read_at").as_string()}));
+            } else if (kind == "notification") {
+                const std::string target_principal = principal_part(payload.at("for"));
+                if (!principal_on_domain(target_principal, emitter_domain)) {
+                    // Inbound-only kind: without the domain pin, a friend could
+                    // target any LOCAL user by bare name.
+                    spdlog::warn("federation: ignored notification for non-friend principal");
+                    continue;
+                }
+                const std::string user_id =
+                    co_await resolve_principal(pool, my_domain, target_principal);
+                co_await pool.query(
+                    "INSERT INTO notifications (id, user_id, kind, title, body, link, created_at) "
+                    "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::timestamptz) "
+                    "ON CONFLICT (id) DO NOTHING",
+                    params_of(principal_part(payload.at("uuid")), user_id,
+                              std::string{payload.at("kind").as_string()},
+                              std::string{payload.at("title").as_string()},
+                              std::string{payload.at("body").as_string()},
+                              std::string{payload.at("link").as_string()},
+                              std::string{payload.at("created_at").as_string()}));
+            } else if (kind == "notification-read") {
+                // Read on the mirror side; the home's shadow copy follows.
+                co_await pool.query("UPDATE notifications SET read_at = now() WHERE id = $1::uuid "
+                                    "AND read_at IS NULL",
+                                    params_of(principal_part(payload.at("uuid"))));
             }
-            co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
-                                "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
-                                params_of(*local_id, user_id));
-            if (auto* wrapped = payload.if_contains("wrapped");
-                wrapped != nullptr && wrapped->is_object()) {
-                const std::string wrapper = co_await resolve_principal(
-                    pool, my_domain, principal_part(wrapped->as_object().at("wrapped_by")));
-                co_await install_bag(pool, *local_id, user_id, wrapper, wrapped->as_object());
-            }
-        } else if (kind == "message") {
-            const std::string origin{principal_part(payload.at("origin_uuid"))};
-            const auto local_id = co_await conversation_by_origin(pool, emitter_domain, origin);
-            if (!local_id.has_value()) {
-                continue;
-            }
-            const std::string sender =
-                co_await resolve_principal(pool, my_domain, principal_part(payload.at("sender")));
-            co_await pool.query(
-                "INSERT INTO messages (id, conversation_id, sender_id, body, iv, created_at) "
-                "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::timestamptz) "
-                "ON CONFLICT (id) DO NOTHING",
-                params_of(principal_part(payload.at("uuid")), *local_id, sender,
-                          std::string{payload.at("body").as_string()},
-                          std::string{payload.at("iv").as_string()},
-                          std::string{payload.at("created_at").as_string()}));
-            // Unread badges for LOCAL members; remote members receive theirs
-            // as separate notification events from the emitter.
-            const auto members = co_await pool.query(
-                "SELECT u.id::text FROM conversation_members m JOIN users u ON u.id = m.user_id "
-                "WHERE m.conversation_id = $1::uuid AND u.id <> $2::uuid "
-                "AND (u.domain = '' OR u.domain = $3)",
-                params_of(*local_id, sender, std::string{my_domain}));
-            for (const auto& row : members.rows) {
-                co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link) "
-                                    "VALUES ($1::uuid, 'message', $2, $3, '')",
-                                    params_of(*row.cells[0],
-                                              std::string{payload.at("title").as_string()},
-                                              std::string{payload.at("preview").as_string()}));
-            }
-        } else if (kind == "receipt") {
-            const std::string origin{principal_part(payload.at("origin_uuid"))};
-            const auto local_id = co_await conversation_by_origin(pool, emitter_domain, origin);
-            if (!local_id.has_value()) {
-                continue;
-            }
-            const std::string user_id = co_await resolve_principal(
-                pool, my_domain, principal_part(payload.at("principal")));
-            co_await pool.query(
-                "UPDATE conversation_members SET last_read_at = $3::timestamptz "
-                "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
-                params_of(*local_id, user_id, std::string{payload.at("last_read_at").as_string()}));
-        } else if (kind == "notification") {
-            const std::string user_id =
-                co_await resolve_principal(pool, my_domain, principal_part(payload.at("for")));
-            co_await pool.query(
-                "INSERT INTO notifications (id, user_id, kind, title, body, link, created_at) "
-                "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::timestamptz) "
-                "ON CONFLICT (id) DO NOTHING",
-                params_of(principal_part(payload.at("uuid")), user_id,
-                          std::string{payload.at("kind").as_string()},
-                          std::string{payload.at("title").as_string()},
-                          std::string{payload.at("body").as_string()},
-                          std::string{payload.at("link").as_string()},
-                          std::string{payload.at("created_at").as_string()}));
-        } else if (kind == "notification-read") {
-            // Read on the mirror side; the home's shadow copy follows.
-            co_await pool.query(
-                "UPDATE notifications SET read_at = now() WHERE id = $1::uuid AND read_at IS NULL",
-                params_of(principal_part(payload.at("uuid"))));
+        } catch (const std::exception& err) {
+            // One malformed or stale event must not halt replication for the
+            // pair forever: log, skip, and let the cursor advance.
+            spdlog::warn("federation: skipped event ({}): {}", kind, err.what());
         }
         // Unknown kinds are ignored: forward compatibility between versions.
     }
@@ -674,10 +777,18 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                          {"public_key", *rows.rows[0].cells[0]}});
         });
 
-    // The friend pulls our outbox; rows through the acked cursor are pruned.
+    // The friend pulls OUR outbox for ITS domain; rows actually returned
+    // (and only those) are pruned. Filtering by the verified sender is what
+    // makes this a per-friend queue — unfiltered, a hub's spokes would read
+    // each other's events and delete rows their peers never received.
     routes.add(
         http::verb::get, "/federation/v1/updates",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+            const std::string sender{req["X-Ether-Verified-Domain"]};
+            if (sender.empty()) {
+                throw http::http_error{http::status::forbidden, "Unknown sender",
+                                       "no verified friend on this connection"};
+            }
             std::int64_t after = 0;
             try {
                 after =
@@ -688,8 +799,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
             }
             auto rows =
                 co_await pool.query("SELECT seq::text, kind, payload FROM federation_outbox "
-                                    "WHERE seq > $1 ORDER BY seq LIMIT 200",
-                                    params_of(std::to_string(after)));
+                                    "WHERE domain = $2 AND seq > $1 ORDER BY seq LIMIT 200",
+                                    params_of(std::to_string(after), sender));
             http::json::array events;
             std::int64_t next = after;
             for (const auto& row : rows.rows) {
@@ -698,9 +809,11 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 events.push_back(http::json::object{{"kind", *row.cells[1]},
                                                     {"payload", http::json::parse(*row.cells[2])}});
             }
-            if (after > 0) {
-                co_await pool.query("DELETE FROM federation_outbox WHERE seq <= $1",
-                                    params_of(std::to_string(after)));
+            // Prune through the highest sequence ACTUALLY RETURNED — a caller
+            // cannot drop rows it has not been handed.
+            if (next > after) {
+                co_await pool.query("DELETE FROM federation_outbox WHERE domain = $2 AND seq <= $1",
+                                    params_of(std::to_string(next), sender));
             }
             co_return http::make_json(
                 http::status::ok,
@@ -712,14 +825,11 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
     routes.add(http::verb::post, "/federation/v1/ingest",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
-                   // server.cpp verified the signature; the emitter is the
-                   // pinned friend whose fingerprint signed the request.
-                   const friend_pin* emitter = nullptr;
-                   for (const auto& friend_ : fed.friends()) {
-                       if (friend_.fingerprint == req["X-Ether-Key"]) {
-                           emitter = &friend_;
-                       }
-                   }
+                   // server.cpp verified the signature and stamped the
+                   // verified sender domain — a client-supplied header never
+                   // names the emitter (set() overwrites anything sent).
+                   const std::string domain{req["X-Ether-Verified-Domain"]};
+                   const friend_pin* emitter = fed.friend_by_domain(domain);
                    if (emitter == nullptr) {
                        throw http::http_error{http::status::forbidden, "Unknown sender",
                                               "key is not a pinned friend"};
@@ -759,7 +869,7 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
     using tcp = net::ip::tcp;
     const std::string body_text =
         body.kind() == http::json::kind::null ? "" : json::serialize(body);
-    const auto headers = fed.sign_request(method, target, body_text);
+    const auto headers = fed.sign_request(method, target, body_text, friend_.domain);
 
     // Keep the URL string alive: parse_uri's view references it, so building
     // the address inline would leave host()/port() dangling mid-call.
@@ -819,18 +929,22 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
 
 // ---- client role ----------------------------------------------------------------
 
-net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool) {
+net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool,
+                                 std::shared_ptr<net::steady_timer> clock) {
     auto backoff = std::chrono::seconds{3};
     for (;;) {
-        net::steady_timer wait{io};
-        wait.expires_after(backoff);
-        co_await wait.async_wait(net::use_awaitable);
+        clock->expires_after(backoff);
+        boost::system::error_code wait_ec;
+        co_await clock->async_wait(net::redirect_error(net::use_awaitable, wait_ec));
+        if (wait_ec == net::error::operation_aborted) {
+            co_return; // shutdown: the caller cancelled the clock
+        }
         bool ok = true;
-        try {
-            for (const auto& friend_ : fed.friends()) {
-                if (friend_.pair != "client") {
-                    continue; // server role: the friend dials us
-                }
+        for (const auto& friend_ : fed.friends()) {
+            if (friend_.pair != "client") {
+                continue; // server role: the friend dials us
+            }
+            try {
                 // 1. Push everything my outbox has not delivered yet.
                 auto state = co_await pool.query(
                     "SELECT pull_cursor::text, push_cursor::text FROM federation_state "
@@ -883,9 +997,14 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
                     "last_contact = now(), updated_at = now()",
                     params_of(friend_.domain, std::to_string(next_cursor),
                               std::to_string(push_cursor)));
+            } catch (const std::exception& err) {
+                // Friend down or wire flaky: back off, log it, and keep the
+                // remaining friends ticking — one dead pair must not starve
+                // every other pair in silence.
+                ok = false;
+                spdlog::warn("federation: {} failed: {}", friend_.domain, err.what());
+                continue;
             }
-        } catch (const std::exception&) {
-            ok = false; // friend down or wire flaky: back off and try again
         }
         backoff = ok ? std::chrono::seconds{3} : std::min(backoff * 2, std::chrono::seconds{30});
     }

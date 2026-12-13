@@ -12,6 +12,7 @@ concurrency:
 jobs:
   format:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install clang-format
@@ -21,9 +22,56 @@ jobs:
           find apps libs tests -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
             | xargs -0 --no-run-if-empty clang-format --dry-run --Werror
 
+  web:
+    name: web (typecheck + build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+      - name: Install
+        run: npm install
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+
+  tray:
+    name: tray client compiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Qt 6
+        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-webengine-dev
+        # The vcpkg manifest has no Qt, so the tray otherwise compiles nowhere.
+      - name: Export GitHub Actions cache variables (vcpkg binary cache)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+      - name: Bootstrap vcpkg
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Configure
+        run: cmake --preset ci-release
+      - name: Build the tray target
+        run: cmake --build --preset ci-release --target ether_tray
+
   build:
     name: build (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -67,10 +115,15 @@ jobs:
       - name: Build
         run: cmake --build --preset ci-release
       - name: Test
-        run: ctest --preset ci-release
+        # A silent SKIP (database unreachable) must fail the job, not report
+        # 100% on a third fewer tests.
+        run: |
+          ctest --preset ci-release --output-on-failure | tee ctest.log
+          ! grep -q "test database unavailable" ctest.log
 
   sanitize:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:16
@@ -108,4 +161,6 @@ jobs:
       - name: Build
         run: cmake --build --preset ci-sanitize
       - name: Test
-        run: ctest --preset ci-sanitize
+        run: |
+          ctest --preset ci-sanitize --output-on-failure | tee ctest.log
+          ! grep -q "test database unavailable" ctest.log

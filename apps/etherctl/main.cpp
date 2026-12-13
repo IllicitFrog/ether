@@ -13,6 +13,7 @@
 //   settings [get | grace N | user-grace N | trash N | registration public|approval]
 //   audit [--limit N]               tail the audit log (newest first)
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,23 @@ namespace {
 
 namespace json = boost::json;
 using ether::client::api_client;
+
+// Strict base-10 integer parse: stoll happily accepts "10GB" as 10 and
+// "1e9" as 1, silently sending the wrong number to the server. Usage errors
+// exit 2 like every other malformed invocation.
+long long parse_int(const std::string& text) {
+    if (text.empty() || !std::all_of(text.begin(), text.end(),
+                                     [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+        std::cerr << "etherctl: '" << text << "' is not a whole number\n";
+        std::exit(2);
+    }
+    try {
+        return std::stoll(text);
+    } catch (const std::exception&) {
+        std::cerr << "etherctl: '" << text << "' is out of range\n";
+        std::exit(2);
+    }
+}
 
 struct settings {
     std::string host = "127.0.0.1";
@@ -107,7 +125,7 @@ int collect_flags(const std::vector<std::string>& args, std::size_t begin, json:
             body["role"] = args[i + 1];
             i += 2;
         } else if (flag == "--quota" && i + 1 < args.size()) {
-            body["quota_bytes"] = std::stoll(args[i + 1]);
+            body["quota_bytes"] = parse_int(args[i + 1]);
             i += 2;
         } else if (flag == "--email" && i + 1 < args.size()) {
             body["email"] = args[i + 1];
@@ -279,7 +297,7 @@ int run(int argc, char** argv) {
         const std::string key =
             args[1] == "grace" ? "space_grace_days"
                                : (args[1] == "user-grace" ? "user_grace_days" : "trash_grace_days");
-        const json::object body{{key, std::stoll(args[2])}};
+        const json::object body{{key, parse_int(args[2])}};
         std::cout << pretty(
                          api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
                   << "\n";
