@@ -329,9 +329,13 @@ net::awaitable<std::string> http_get(const std::string& url) {
         auto& wire = stream.next_layer();
         wire.expires_after(std::chrono::seconds{10});
         co_await wire.async_connect(endpoints, net::use_awaitable);
+        // The OpenSSL macro's C-style cast fires gcc -Wold-style-cast at the use site.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
         if (!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())) {
             throw http::http_error{http::status::bad_gateway, "SNI failed", url};
         }
+#pragma GCC diagnostic pop
         co_await stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
         co_await beast::http::async_write(stream, req, net::use_awaitable);
         co_await beast::http::async_read(stream, buffer, res, net::use_awaitable);

@@ -891,9 +891,13 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
     const auto endpoints = co_await resolver.async_resolve(host, service, net::use_awaitable);
     beast::get_lowest_layer(stream).expires_after(std::chrono::seconds{10});
     co_await beast::get_lowest_layer(stream).async_connect(endpoints, net::use_awaitable);
+    // The OpenSSL macro's C-style cast fires gcc -Wold-style-cast at the use site.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
     if (!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())) {
         throw http::http_error{http::status::bad_gateway, "SNI failed", host};
     }
+#pragma GCC diagnostic pop
     co_await stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
 
     beast::http::request<beast::http::string_body> req{beast::http::string_to_verb(method),

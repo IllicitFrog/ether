@@ -1651,12 +1651,12 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
                                         std::string_view principal_name, std::string_view role) {
     db::result inserted;
     try {
+        const std::string space{space_id}, ptype{principal_type}, pid{principal_id}, role_s{role};
         inserted = co_await pool.query(
             "INSERT INTO grants (space_id, node_id, principal_type, principal_id, role, "
             "granted_by) VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5, $6::uuid) "
             "RETURNING id::text, created_at::text",
-            {std::string{space_id}, node_id, std::string{principal_type}, std::string{principal_id},
-             std::string{role}, actor.id});
+            {space, node_id, ptype, pid, role_s, actor.id});
     } catch (const db::error& err) {
         if (err.sqlstate() == "23505") {
             throw http::http_error{http::status::conflict, "Already shared",

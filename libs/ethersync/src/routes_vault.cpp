@@ -28,6 +28,13 @@ namespace {
 // loaded (matches the commit-time indexing cap in routes_detail.cpp).
 constexpr std::int64_t kMaxThumbSourceBytes = 32 * 1024 * 1024;
 
+// A JSON string field, or a fallback when it is absent or not a string (this
+// shape also dodges a gcc -Wdangling-pointer false positive on inline temps).
+std::string opt_string(const json::object& body, const char* key, std::string dflt = {}) {
+    const auto* value = body.if_contains(key);
+    return value != nullptr && value->is_string() ? std::string{value->get_string()} : dflt;
+}
+
 } // namespace
 
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage) {
@@ -80,28 +87,15 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                 "recovery_salt, recovery_blob) "
                 "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8) "
                 "RETURNING id::text, created_at::text",
-                {actor.id,
-                 body.if_contains("name") != nullptr && body.at("name").is_string()
-                     ? std::string{body.at("name").as_string()}
-                     : std::string{"Vault"},
-                 body.if_contains("kdf") != nullptr && body.at("kdf").is_string()
-                     ? std::string{body.at("kdf").as_string()}
-                     : std::string{"pbkdf2-sha256"},
-                 http::require_string(body, "salt"),
+                {actor.id, opt_string(body, "name", "Vault"),
+                 opt_string(body, "kdf", "pbkdf2-sha256"), http::require_string(body, "salt"),
                  std::to_string(static_cast<long long>(
                      body.if_contains("iterations") != nullptr && body.at("iterations").is_int64()
                          ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
                                                     10000000)
                          : 600000)),
-                 http::require_string(body, "check_blob"),
-                 body.if_contains("recovery_salt") != nullptr &&
-                         body.at("recovery_salt").is_string()
-                     ? std::string{body.at("recovery_salt").as_string()}
-                     : std::string{},
-                 body.if_contains("recovery_blob") != nullptr &&
-                         body.at("recovery_blob").is_string()
-                     ? std::string{body.at("recovery_blob").as_string()}
-                     : std::string{}});
+                 http::require_string(body, "check_blob"), opt_string(body, "recovery_salt"),
+                 opt_string(body, "recovery_blob")});
             const auto& c = inserted.rows[0].cells;
             co_return http::make_json(http::status::created,
                                       json::object{{"id", *c[0]}, {"created_at", *c[1]}});
@@ -197,10 +191,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                            "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
                            "updated_at = now() WHERE user_id = $1::uuid "
                            "RETURNING id::text",
-                           {actor.id,
-                            body.if_contains("kdf") != nullptr && body.at("kdf").is_string()
-                                ? std::string{body.at("kdf").as_string()}
-                                : std::string{"pbkdf2-sha256"},
+                           {actor.id, opt_string(body, "kdf", "pbkdf2-sha256"),
                             http::require_string(body, "salt"),
                             std::to_string(static_cast<long long>(
                                 body.if_contains("iterations") != nullptr &&
@@ -209,14 +200,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                                                                100000, 10000000)
                                     : 600000)),
                             http::require_string(body, "check_blob"),
-                            body.if_contains("recovery_salt") != nullptr &&
-                                    body.at("recovery_salt").is_string()
-                                ? std::string{body.at("recovery_salt").as_string()}
-                                : std::string{},
-                            body.if_contains("recovery_blob") != nullptr &&
-                                    body.at("recovery_blob").is_string()
-                                ? std::string{body.at("recovery_blob").as_string()}
-                                : std::string{}});
+                            opt_string(body, "recovery_salt"), opt_string(body, "recovery_blob")});
                        if (vault.rows.empty()) {
                            throw http::http_error{http::status::not_found, "No vault"};
                        }

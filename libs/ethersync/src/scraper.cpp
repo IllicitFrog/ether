@@ -166,12 +166,16 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
 
     if (parts->https) {
         beast::ssl_stream<beast::tcp_stream> stream{ex, tls};
-        // Most recipe-site CDNs reject ClientHellos without SNI.
+        // Most recipe-site CDNs reject ClientHellos without SNI. The OpenSSL
+        // macro's C-style cast fires gcc -Wold-style-cast at the use site.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
         if (!SSL_set_tlsext_host_name(static_cast<SSL*>(stream.native_handle()),
                                       parts->host.c_str())) {
             why = "could not set SNI for " + parts->host;
             co_return std::nullopt;
         }
+#pragma GCC diagnostic pop
         beast::get_lowest_layer(stream).expires_after(kTimeout);
         co_await beast::get_lowest_layer(stream).async_connect(*endpoints, asio::use_awaitable);
         co_await stream.async_handshake(ssl::stream_base::client, asio::use_awaitable);
@@ -568,7 +572,7 @@ scraped_recipe from_json_ld(const std::string& html) {
             value = clean_text(value);
         }
         out.tags.erase(std::remove_if(out.tags.begin(), out.tags.end(),
-                                      [](const std::string& tag) { return tag.empty(); }),
+                                      [](const std::string& entry) { return entry.empty(); }),
                        out.tags.end());
         if (!out.title.empty() && !out.ingredients.empty()) {
             out.found = true;
