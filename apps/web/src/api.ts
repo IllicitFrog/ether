@@ -120,6 +120,7 @@ export interface SpaceInfo {
   retention_versions: number;
   seq: number;
   created_at: string;
+  notify: boolean;
 }
 
 export interface CalendarEvent {
@@ -392,6 +393,7 @@ export interface SharedEntry {
   size: number;
   role: 'viewer' | 'editor';
   owner_username: string;
+  notify: boolean;
 }
 
 export interface GrantInfo {
@@ -428,6 +430,7 @@ function sharedEntry(value: unknown): SharedEntry {
     size: Number(o.size ?? 0),
     role: o.role === 'editor' ? 'editor' : 'viewer',
     owner_username: String(o.owner_username ?? o.owner_email ?? ''),
+    notify: o.notify === true,
   };
 }
 
@@ -467,6 +470,7 @@ const space = (value: unknown): SpaceInfo => {
     retention_versions: Number(o.retention_versions ?? 0),
     seq: Number(o.seq ?? 0),
     created_at: String(o.created_at ?? ''),
+    notify: o.notify === true,
   };
 };
 
@@ -985,6 +989,19 @@ export const api = {
   },
   async clearNotifications(): Promise<void> {
     await req('DELETE', '/api/v1/notifications');
+  },
+  async notifPrefs(): Promise<{ chat: boolean; spaces: string[] }> {
+    const o = asObj(await req('GET', '/api/v1/notifications/prefs'));
+    return { chat: o.chat === true, spaces: asArr(o.spaces).map((s) => String(s)) };
+  },
+  async setNotifPrefs(body: { chat?: boolean; spaceId?: string; enabled?: boolean }): Promise<void> {
+    const payload: Record<string, unknown> = {};
+    if (body.chat != null) payload.chat = body.chat;
+    if (body.spaceId) {
+      payload.space_id = body.spaceId;
+      payload.enabled = body.enabled === true;
+    }
+    await req('PUT', '/api/v1/notifications/prefs', payload);
   },
   async listBlocks(): Promise<BlockEntry[]> {
     return asArr(await req('GET', '/api/v1/blocks')).map((v) => {

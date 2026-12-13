@@ -26,6 +26,7 @@ struct space_info {
     std::int64_t retention_versions{10};
     std::int64_t seq{0};
     std::string created_at;
+    bool notify{false}; // space notifications are off unless enabled
 };
 
 struct node_info {
@@ -632,6 +633,7 @@ struct shared_entry {
     std::int64_t size{0};
     std::string role;
     std::string owner_username;
+    bool notify{false}; // space notifications are off unless enabled
 };
 
 struct group_info {

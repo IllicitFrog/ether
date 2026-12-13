@@ -949,6 +949,20 @@ button {
 
 /* ---- shared UI primitives (settings, board, admin) -------------------------- */
 
+/* The bell toggle in Settings: muted grey until enabled, then orange. */
+.notify-btn {
+  color: #b6a394;
+}
+
+.notify-btn.on {
+  color: var(--c-orange);
+}
+
+.notify-btn .icon {
+  width: 16px;
+  height: 16px;
+}
+
 .presence-dot {
   display: inline-block;
   width: 8px;

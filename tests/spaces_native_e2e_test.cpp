@@ -371,6 +371,38 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         }
         CHECK(replies == 1);
 
+        // Board notifications are per-space and default off: ivy saw nothing
+        // from the first thread; enabling the space delivers the next one.
+        {
+            const auto board_notes = [&](const std::string& who) {
+                int seen = 0;
+                for (const auto& note :
+                     json::parse(send(s.port, http::verb::get, "/api/v1/notifications", who).body())
+                         .as_array()) {
+                    if (note.as_object().at("kind").as_string() == "board") {
+                        seen += 1;
+                    }
+                }
+                return seen;
+            };
+            CHECK(board_notes(ivy) == 0);
+            REQUIRE(send(s.port, http::verb::put, "/api/v1/notifications/prefs", ivy,
+                         json::serialize(json::object{{"space_id", sid}, {"enabled", true}}))
+                        .result_int() == 200);
+            const auto second =
+                send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                     json::serialize(
+                         json::object{{"title", "Second thread"}, {"body", "<p>more news</p>"}}));
+            REQUIRE(second.result_int() == 201);
+            CHECK(board_notes(ivy) == 1);
+            // The extra thread goes away so the later empty-listing check holds.
+            const std::string second_id =
+                std::string{json::parse(second.body()).as_object().at("id").as_string()};
+            REQUIRE(send(s.port, http::verb::delete_,
+                         "/api/v1/spaces/" + sid + "/posts/" + second_id, token)
+                        .result_int() == 204);
+        }
+
         const auto ivy_listed =
             send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy);
         REQUIRE(ivy_listed.result_int() == 200);
@@ -976,6 +1008,31 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             }
             CHECK(!message_note);
         }
+        // Chat notifications default on; muting chat stops them entirely.
+        const auto count_message_notes = [&](const std::string& who) {
+            int seen = 0;
+            for (const auto& note :
+                 json::parse(send(s.port, http::verb::get, "/api/v1/notifications", who).body())
+                     .as_array()) {
+                if (note.as_object().at("kind").as_string() == "message")
+                    seen += 1;
+            }
+            return seen;
+        };
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/notifications/prefs", bob,
+                     json::serialize(json::object{{"chat", false}}))
+                    .result_int() == 200);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                     json::serialize(json::object{{"body", "bXV0ZWQ="}, {"iv", "aXZ2"}}))
+                    .result_int() == 201);
+        CHECK(count_message_notes(bob) == 0);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/notifications/prefs", bob,
+                     json::serialize(json::object{{"chat", true}}))
+                    .result_int() == 200);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                     json::serialize(json::object{{"body", "dW5tdXRlZA=="}, {"iv", "aXZ2"}}))
+                    .result_int() == 201);
+        CHECK(count_message_notes(bob) == 1);
         {
             const auto alice_convos =
                 json::parse(send(s.port, http::verb::get, "/api/v1/messages", alice).body())
@@ -1027,7 +1084,9 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                                                 {"principal", "msg-b"},
                                                 {"role", "viewer"}}))
                   .result_int() == 201);
-        // …and the share notification arrived with it.
+        // …and the share invitation arrived with it — share notices always
+        // deliver (they are how you learn a space exists) even though the
+        // space itself starts notification-muted.
         const auto bob_notes =
             json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
                 .as_array();

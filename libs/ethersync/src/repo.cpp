@@ -36,11 +36,27 @@ template <typename... Args> std::vector<std::optional<std::string>> params_of(Ar
     return out;
 }
 
+// Notification gating. 'message' follows the user's chat_notify flag; 'board'
+// activity is per-space opt-in (space_notify row) since spaces are silent by
+// default. 'space' share invitations always arrive — they are how a user
+// learns a space was shared with them at all — and 'transfer' is a one-time
+// actionable event.
+constexpr const char* kNotifyGate = R"(
+    ($2 <> 'message' OR EXISTS (SELECT 1 FROM users WHERE id = $1::uuid AND chat_notify))
+    AND ($2 <> 'board' OR EXISTS (SELECT 1 FROM space_notify
+         WHERE user_id = $1::uuid AND space_id::text = $6)))";
+
+constexpr const char* kNotifyGateUsers = R"(
+    ($2 <> 'message' OR EXISTS (SELECT 1 FROM users WHERE id = u::uuid AND chat_notify))
+    AND ($2 <> 'board' OR EXISTS (SELECT 1 FROM space_notify n
+         WHERE n.user_id = u::uuid AND n.space_id::text = $6)))";
+
 net::awaitable<void> notify_user(db::pool& pool, std::string_view user_id, std::string_view kind,
                                  std::string_view title, std::string_view body,
                                  std::string_view link, std::string_view subject_id = "") {
     co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link, subject_id) "
-                        "VALUES ($1::uuid, $2, $3, $4, $5, $6)",
+                        "SELECT $1::uuid, $2, $3, $4, $5, $6 WHERE " +
+                            std::string{kNotifyGate},
                         params_of(std::string{user_id}, std::string{kind}, std::string{title},
                                   std::string{body}, std::string{link}, std::string{subject_id}));
     co_return;
@@ -63,7 +79,8 @@ net::awaitable<void> notify_users(db::pool& pool, const std::vector<std::string>
         ids += id;
     }
     co_await pool.query("INSERT INTO notifications (user_id, kind, title, body, link, subject_id) "
-                        "SELECT u::uuid, $2, $3, $4, $5, $6 FROM unnest($1::uuid[]) AS u",
+                        "SELECT u::uuid, $2, $3, $4, $5, $6 FROM unnest($1::uuid[]) AS u WHERE " +
+                            std::string{kNotifyGateUsers},
                         params_of("{" + ids + "}", std::string{kind}, std::string{title},
                                   std::string{body}, std::string{link}, std::string{subject_id}));
     co_return;
@@ -125,6 +142,7 @@ space_info parse_space(const db::row& row) {
     info.seq = row.cells[3]->empty() ? 0 : std::stoll(*row.cells[3]);
     info.created_at = *row.cells[4];
     info.kind = row.cells.size() > 5 ? row.cells[5].value_or("files") : "files";
+    info.notify = row.cells.size() > 6 && *row.cells[6] == "1";
     return info;
 }
 
@@ -214,7 +232,9 @@ net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, s.retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind FROM spaces s "
+        "s.created_at::text, s.kind, "
+        "EXISTS (SELECT 1 FROM space_notify n WHERE n.user_id = $1::uuid "
+        "AND n.space_id = s.id)::int::text FROM spaces s "
         "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
         "ORDER BY s.position, s.created_at",
         {actor.id});
@@ -1848,7 +1868,9 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
     auto rows = co_await pool.query(
         "SELECT s.id::text, s.name, g.node_id::text, COALESCE(n.name, ''), "
         "COALESCE(n.is_dir::int, 1)::int, COALESCE((SELECT size FROM versions WHERE id = "
-        "n.current_version_id), 0)::text, g.role, u.username, s.kind, g.id::text, gr.name "
+        "n.current_version_id), 0)::text, g.role, u.username, s.kind, g.id::text, gr.name, "
+        "EXISTS (SELECT 1 FROM space_notify n2 WHERE n2.user_id = $1::uuid "
+        "AND n2.space_id = s.id)::int::text "
         "FROM grants g "
         "JOIN spaces s ON s.id = g.space_id "
         "JOIN users u ON u.id = s.owner_id "
@@ -1874,6 +1896,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         entry.space_kind = row.cells.size() > 8 ? row.cells[8].value_or("files") : "files";
         entry.grant_id = row.cells.size() > 9 ? row.cells[9].value_or("") : "";
         entry.group_name = row.cells.size() > 10 ? row.cells[10] : std::nullopt;
+        entry.notify = row.cells.size() > 11 && *row.cells[11] == "1";
         out.push_back(entry);
     }
     co_return out;
@@ -3170,11 +3193,11 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
         *existing = false;
     }
     convo.members.push_back(conversation_member_summary{
-        .user_id = actor.id, .username = actor.username, .read_at = ""});
+        .user_id = actor.id, .username = actor.username, .read_at = "", .presence = ""});
     for (const auto& member : member_ids) {
         if (member != actor.id) {
-            convo.members.push_back(
-                conversation_member_summary{.user_id = member, .username = "", .read_at = ""});
+            convo.members.push_back(conversation_member_summary{
+                .user_id = member, .username = "", .read_at = "", .presence = ""});
         }
     }
     // Federated members learn the conversation through the outbox; their

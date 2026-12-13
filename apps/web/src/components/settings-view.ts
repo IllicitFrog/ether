@@ -1,7 +1,7 @@
 // Per-user settings: account (password change) and space lifecycle
 // (soft delete with a recoverable grace window, restore).
 
-import { api, type BlockEntry, type SpaceInfo } from '../api';
+import { api, type BlockEntry, type SharedEntry, type SpaceInfo } from '../api';
 import { fingerprint, loadLocalIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
@@ -11,6 +11,19 @@ import {
 } from './chat-identity';
 import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
+
+// Bell toggle for a space's notifications. Spaces are silent by default; the
+// bell lights up when the user turned them on for that one space.
+function bellToggle(on: boolean, flip: () => Promise<void>): HTMLElement {
+  const btn = h('button', {
+    class: `icon-btn notify-btn${on ? ' on' : ''}`,
+    type: 'button',
+    title: on ? 'Notifications on — click to mute' : 'Notifications off — click to enable',
+    'aria-label': 'Toggle notifications',
+  }, icon('bell'));
+  btn.addEventListener('click', () => void flip());
+  return btn;
+}
 
 export async function settingsView(main: HTMLElement, me: { id: string; username: string; email: string; role: string }): Promise<void> {
   const body = h('div', { class: 'settings' });
@@ -123,9 +136,69 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       const row = h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon(spaceKindIcon(s.kind)), h('span', null, s.name),
           h('code', { class: 'p-muted' }, s.kind)),
-        h('div', { class: 'settings-row-actions' }, up, down, rename, del));
+        h('div', { class: 'settings-row-actions' }, up, down,
+          bellToggle(s.notify, async () => {
+            try {
+              await api.setNotifPrefs({ spaceId: s.id, enabled: !s.notify });
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          }),
+          rename, del));
       bodyBox.append(row);
     });
+    card.append(bodyBox);
+    return card;
+  };
+
+  // Spaces others share with you: mute/unmute each and leave (revoke the
+  // grant) — the same removal the sidebar's Shared with me ✕ performs.
+  const renderShared = (shared: SharedEntry[]) => {
+    const card = h('div', { class: 'card settings-card' },
+      h('div', { class: 'admin-table-head' }, h('h2', null, 'Shared spaces'),
+        h('span', { class: 'drop-hint' }, 'Removing revokes your access')));
+    const bodyBox = h('div', { class: 'settings-card-body' });
+    if (shared.length === 0) {
+      bodyBox.append(h('p', { class: 'p-muted' }, 'Nothing is shared with you yet.'));
+    }
+    for (const entry of shared) {
+      const label = entry.group_name
+        ? `via ${entry.group_name}`
+        : `by ${entry.owner_username}`;
+      const remove = h('button', { class: 'btn soft danger-hover' }, icon('close'), 'Remove');
+      remove.addEventListener('click', async () => {
+        const ok = await confirmDialog('Remove shared space',
+          `You will lose access to “${entry.space_name}” unless ${entry.owner_username} ` +
+          'shares it again.',
+          'Remove');
+        if (!ok) return;
+        try {
+          await api.revokeGrant(entry.grant_id);
+          toast(`Removed “${entry.space_name}”`, 'success');
+          emit('spaces-changed');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      const row = h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' },
+          icon(spaceKindIcon(entry.space_kind)),
+          h('span', null, entry.space_name),
+          h('span', { class: 'p-muted' }, label)),
+        h('div', { class: 'settings-row-actions' },
+          bellToggle(entry.notify, async () => {
+            try {
+              await api.setNotifPrefs({ spaceId: entry.space_id, enabled: !entry.notify });
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          }),
+          remove));
+      bodyBox.append(row);
+    }
     card.append(bodyBox);
     return card;
   };
@@ -236,8 +309,36 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       h('div', { class: 'admin-table-head' }, h('h2', null, 'Chat identity'),
         h('span', { class: 'drop-hint' }, 'Key for end-to-end encrypted messages')));
     const bodyBox = h('div', { class: 'settings-card-body' });
-    bodyBox.append(h('p', { class: 'p-muted' }, 'Loading…'));
+    // The chat notifications toggle lives above the key state and survives
+    // the key section's re-renders; chat notifications default on.
+    const notifyRow = h('div', { class: 'settings-row' });
+    const keyBox = h('div');
+    bodyBox.append(notifyRow, keyBox);
     card.append(bodyBox);
+    void (async () => {
+      // Render the toggle with defaults even if the fetch fails — a hidden
+      // row reads as "no such setting"; the flip itself surfaces errors.
+      let prefs = { chat: true, spaces: [] as string[] };
+      try {
+        prefs = await api.notifPrefs();
+      } catch {
+        toast('Could not load notification preferences', 'error');
+      }
+      notifyRow.replaceChildren(
+        h('span', { class: 'settings-row-name' }, icon('bell'),
+          h('span', null, 'Message notifications'),
+          h('span', { class: 'p-muted' }, prefs.chat ? 'on' : 'muted')),
+        h('span', { class: 'admin-actions' },
+          bellToggle(prefs.chat, async () => {
+            try {
+              await api.setNotifPrefs({ chat: !prefs.chat });
+              toast(prefs.chat ? 'Chat notifications muted' : 'Chat notifications on', 'success');
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          })));
+    })();
     void (async () => {
       const [local, row, vault] = await Promise.all([
         loadLocalIdentity(me.id).catch(() => null),
@@ -246,7 +347,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       ]);
       if (vault == null) {
         // No vault: no chat key, no chat — that is the whole model.
-        bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+        keyBox.replaceChildren(h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
             h('span', null, 'Chat needs a vault'),
             h('span', { class: 'p-muted' },
@@ -268,7 +369,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
             toast((err as Error).message, 'error');
           }
         });
-        bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+        keyBox.replaceChildren(h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
             h('span', null, row == null ? 'No chat key yet' : 'Chat key not synced from any device'),
             h('span', { class: 'p-muted' }, 'Needed to read and send encrypted messages')),
@@ -346,13 +447,13 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
         action = h('span', { class: 'admin-actions' }, ...actions);
       }
       const fp = await fingerprint(local?.publicKeySpki ?? row?.public_key ?? '');
-      bodyBox.replaceChildren(h('div', { class: 'settings-row' },
+      keyBox.replaceChildren(h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon('key'),
           h('code', { class: 'p-muted' }, fp),
           h('span', { class: 'p-muted' }, status)),
         h('span', { class: 'admin-actions' }, action)));
     })().catch(() => {
-      bodyBox.replaceChildren(
+      keyBox.replaceChildren(
         h('p', { class: 'p-muted' }, 'Could not load the chat identity.'));
     });
     return card;
@@ -436,8 +537,8 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
   };
 
   async function render(): Promise<void> {
-    const [spaces, deleted, blocks] = await Promise.all([
-      api.listSpaces(), api.deletedSpaces(), api.listBlocks(),
+    const [spaces, deleted, blocks, shared] = await Promise.all([
+      api.listSpaces(), api.deletedSpaces(), api.listBlocks(), api.sharedWithMe(),
     ]);
     body.replaceChildren(
       h('h1', { class: 'page-title' }, 'Settings'),
@@ -446,6 +547,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       renderChatIdentity(),
       renderBlocks(blocks),
       renderSpaces(spaces),
+      renderShared(shared),
       renderDeleted(deleted),
     );
   }

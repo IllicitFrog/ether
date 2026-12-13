@@ -479,6 +479,59 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return res;
                });
 
+    // ---- notification preferences: spaces off by default, chat on --------------
+    routes.add(http::verb::get, "/api/v1/notifications/prefs",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto chat = co_await pool.query(
+                       "SELECT chat_notify::int::text FROM users WHERE id = $1::uuid", {actor.id});
+                   auto spaces = co_await pool.query(
+                       "SELECT space_id::text FROM space_notify WHERE user_id = $1::uuid",
+                       {actor.id});
+                   json::array ids;
+                   for (const auto& row : spaces.rows) {
+                       ids.push_back(json::string(*row.cells[0]));
+                   }
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"chat", !chat.rows.empty() && *chat.rows[0].cells[0] == "1"},
+                                    {"spaces", std::move(ids)}});
+               });
+
+    routes.add(
+        http::verb::put, "/api/v1/notifications/prefs",
+        [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            if (const auto* chat = body.if_contains("chat"); chat != nullptr && chat->is_bool()) {
+                co_await pool.query("UPDATE users SET chat_notify = $2 WHERE id = $1::uuid",
+                                    {actor.id, chat->as_bool() ? "true" : "false"});
+            }
+            if (const auto* sid = body.if_contains("space_id");
+                sid != nullptr && sid->is_string()) {
+                const auto role = co_await role_on_space(pool, actor, sid->get_string());
+                if (role < access_role::viewer) {
+                    throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+                }
+                bool enabled = false;
+                if (const auto* value = body.if_contains("enabled");
+                    value != nullptr && value->is_bool()) {
+                    enabled = value->as_bool();
+                }
+                if (enabled) {
+                    co_await pool.query(
+                        "INSERT INTO space_notify (user_id, space_id) VALUES ($1::uuid, $2::uuid) "
+                        "ON CONFLICT DO NOTHING",
+                        {actor.id, std::string{sid->get_string()}});
+                } else {
+                    co_await pool.query("DELETE FROM space_notify WHERE user_id = $1::uuid "
+                                        "AND space_id = $2::uuid",
+                                        {actor.id, std::string{sid->get_string()}});
+                }
+            }
+            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+        });
+
     // ---- blocks -----------------------------------------------------------------
 
 } // wire_chat_routes

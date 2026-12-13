@@ -671,8 +671,10 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                         params_of(locus->id, sender, std::string{my_domain}));
                 for (const auto& row : members.rows) {
                     co_await pool.query(
+                        // Chat notifications follow the recipient's chat_notify.
                         "INSERT INTO notifications (user_id, kind, title, body, link) "
-                        "VALUES ($1::uuid, 'message', $2, $3, '')",
+                        "SELECT $1::uuid, 'message', $2, $3, '' "
+                        "WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid AND chat_notify)",
                         params_of(*row.cells[0], std::string{payload.at("title").as_string()},
                                   std::string{payload.at("preview").as_string()}));
                 }
@@ -705,8 +707,11 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 const std::string user_id =
                     co_await resolve_principal(pool, my_domain, target_principal);
                 co_await pool.query(
+                    // A remote 'message' still honors the local chat_notify flag.
                     "INSERT INTO notifications (id, user_id, kind, title, body, link, created_at) "
-                    "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::timestamptz) "
+                    "SELECT $1::uuid, $2::uuid, $3, $4, $5, $6, $7::timestamptz "
+                    "WHERE ($3 <> 'message' OR EXISTS (SELECT 1 FROM users "
+                    "WHERE id = $2::uuid AND chat_notify)) "
                     "ON CONFLICT (id) DO NOTHING",
                     params_of(principal_part(payload.at("uuid")), user_id,
                               std::string{payload.at("kind").as_string()},

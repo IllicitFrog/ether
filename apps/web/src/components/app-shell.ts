@@ -38,6 +38,10 @@ export function sharedTag(spaceId: string): HTMLElement | null {
   return h('span', { class: 'shared-inline' }, icon('share'), text);
 }
 
+// Set by appShell so the module-scope reconcile poll can refresh just the
+// sidebar's shared lists instead of rebuilding the whole page.
+let sharedSectionsRefresher: ((entries: SharedEntry[]) => void) | null = null;
+
 export function appShell(
   root: HTMLElement,
   nav: Nav,
@@ -58,15 +62,6 @@ export function appShell(
         h('span', null, space.name),
       ),
     );
-  }
-
-  const directShares = shared.filter((e) => !e.group_name);
-  const groupShares = new Map<string, SharedEntry[]>();
-  for (const entry of shared) {
-    if (!entry.group_name) continue;
-    const list = groupShares.get(entry.group_name) ?? [];
-    list.push(entry);
-    groupShares.set(entry.group_name, list);
   }
 
   const sharedRow = (entry: SharedEntry, removable: boolean) => {
@@ -116,25 +111,42 @@ export function appShell(
     );
   };
 
-  const sharedSections: HTMLElement[] = [];
-  if (directShares.length > 0 || groupShares.size === 0) {
-    const directList = h('div', { class: 'spaces' });
-    if (directShares.length > 0) {
-      for (const entry of directShares.slice(0, 8)) {
-        directList.append(sharedRow(entry, true));
+  // The shared lists live in their own box so the reconcile poll can refresh
+  // them in place when shares change — a full page rebuild would reset
+  // whatever the user is in the middle of on the current view.
+  const sharedBox = h('div');
+  const renderSharedSections = (entries: SharedEntry[]): void => {
+    const directShares = entries.filter((e) => !e.group_name);
+    const groupShares = new Map<string, SharedEntry[]>();
+    for (const entry of entries) {
+      if (!entry.group_name) continue;
+      const list = groupShares.get(entry.group_name) ?? [];
+      list.push(entry);
+      groupShares.set(entry.group_name, list);
+    }
+    const sections: HTMLElement[] = [];
+    if (directShares.length > 0 || groupShares.size === 0) {
+      const directList = h('div', { class: 'spaces' });
+      if (directShares.length > 0) {
+        for (const entry of directShares.slice(0, 8)) {
+          directList.append(sharedRow(entry, true));
+        }
+      } else {
+        directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
       }
-    } else {
-      directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
+      sections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
     }
-    sharedSections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
-  }
-  for (const [groupName, entries] of groupShares) {
-    const list = h('div', { class: 'spaces' });
-    for (const entry of entries.slice(0, 8)) {
-      list.append(sharedRow(entry, false));
+    for (const [groupName, list] of groupShares) {
+      const box = h('div', { class: 'spaces' });
+      for (const entry of list.slice(0, 8)) {
+        box.append(sharedRow(entry, false));
+      }
+      sections.push(h('div', { class: 'side-label' }, groupName), box);
     }
-    sharedSections.push(h('div', { class: 'side-label' }, groupName), list);
-  }
+    sharedBox.replaceChildren(...sections);
+  };
+  renderSharedSections(shared);
+  sharedSectionsRefresher = renderSharedSections;
 
   const newSpace = h('button', {
     class: 'btn soft',
@@ -179,7 +191,7 @@ export function appShell(
         h('div', { class: 'side-label' }, 'Spaces'),
         spaceList,
         newSpace,
-        ...sharedSections,
+        sharedBox,
         h(
           'div',
           { class: 'side-links' },
@@ -277,7 +289,9 @@ function refreshBellBadge(): void {
       }));
       if (JSON.stringify(lite) !== JSON.stringify(state.shared)) {
         state.shared = lite;
-        emit('spaces-changed');
+        // Sidebar-only refresh: rebuilding the whole page here would reset
+        // whatever the user is in the middle of on the current view.
+        sharedSectionsRefresher?.(shared);
       }
     } catch {
       /* signed out mid-poll */
@@ -303,6 +317,13 @@ function toggleBellPanel(): void {
   const renderList = async (): Promise<void> => {
     const notes = await api.listNotifications();
     if (!document.body.contains(bellPanel)) return;
+    // Already on that page? Skip the rebuild — re-rendering yanks the scroll
+    // position for no gain. A link into the space you are currently browsing
+    // (its root while you are in a folder of it) counts as the same place.
+    const spaceOf = (hash: string): string | null =>
+      /^#\/s\/([0-9a-f-]{36})/.exec(hash)?.[1] ?? null;
+    const samePlace = (link: string): boolean =>
+      link === location.hash || (spaceOf(link) != null && spaceOf(link) === spaceOf(location.hash));
     const list = h('div', { class: 'notif-list' });
     if (notes.length === 0) {
       list.append(h('div', { class: 'notif-empty p-muted' }, 'No notifications'));
@@ -316,7 +337,7 @@ function toggleBellPanel(): void {
             await api.deleteNotification(note.id).catch(() => undefined);
             close();
             refreshBellBadge();
-            if (note.link) go(note.link);
+            if (note.link && !samePlace(note.link)) go(note.link);
           },
         },
           h('span', { class: 'notif-icon' },

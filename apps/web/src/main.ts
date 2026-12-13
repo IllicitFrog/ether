@@ -165,7 +165,24 @@ function passwordGate(root: HTMLElement): void {
 // URL (whoever's fetches resolve last wins — the stale one, usually).
 let renderGeneration = 0;
 
+// Re-rendering the same route (badge poll, spaces-changed, a notification
+// pointing at where you already are) must not yank the scroll position.
+let lastRenderedHash = '';
+
 async function render(): Promise<void> {
+  const previousMain = appRoot.querySelector('.main');
+  const savedScroll = previousMain instanceof HTMLElement ? previousMain.scrollTop : 0;
+  const routeChanged = location.hash !== lastRenderedHash;
+  lastRenderedHash = location.hash;
+  try {
+    await renderInner();
+  } finally {
+    const main = appRoot.querySelector('.main');
+    if (main instanceof HTMLElement) main.scrollTop = routeChanged ? 0 : savedScroll;
+  }
+}
+
+async function renderInner(): Promise<void> {
   emit('nav-away');
   const route = parseHash();
   const epoch = ++renderGeneration;

@@ -46,9 +46,10 @@ std::int64_t query_int(const request& req, std::string_view key, std::int64_t fa
 }
 
 json::value space_json(const space_info& space) {
-    return json::object{{"id", space.id},     {"name", space.name},
-                        {"kind", space.kind}, {"retention_versions", space.retention_versions},
-                        {"seq", space.seq},   {"created_at", space.created_at}};
+    return json::object{{"id", space.id},        {"name", space.name},
+                        {"kind", space.kind},    {"retention_versions", space.retention_versions},
+                        {"seq", space.seq},      {"created_at", space.created_at},
+                        {"notify", space.notify}};
 }
 
 json::value node_json(const node_info& node) {
@@ -86,7 +87,8 @@ json::value shared_json(const shared_entry& entry) {
                      {"is_dir", entry.is_dir},
                      {"size", entry.size},
                      {"role", entry.role},
-                     {"owner_username", entry.owner_username}};
+                     {"owner_username", entry.owner_username},
+                     {"notify", entry.notify}};
     out["group_name"] =
         entry.group_name.has_value() ? json::value{*entry.group_name} : json::value{};
     out["node_id"] = entry.node_id.has_value() ? json::value{*entry.node_id} : json::value{};
