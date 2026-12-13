@@ -107,6 +107,12 @@ net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
+    // Presence rides the freshest session activity; throttled to one write per
+    // half minute so hot request loops (sync passes, polls) do not spam the table.
+    (void)co_await pool.query(
+        "UPDATE sessions SET last_used_at = now() WHERE token_hash = $1 "
+        "AND (last_used_at IS NULL OR last_used_at < now() - interval '30 seconds')",
+        {sha256_hex(token)});
     co_return parse_user(res.rows[0]);
 }
 

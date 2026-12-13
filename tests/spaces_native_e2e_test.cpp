@@ -922,6 +922,33 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(bob_convos.size() == 1);
         CHECK(bob_convos.at(0).as_object().at("unread").as_int64() == 1);
         CHECK(bob_convos.at(0).as_object().at("last_body").as_string().empty());
+
+        // Presence rides session activity: alice just acted, so she is online
+        // to bob; past the away window the dot clears to 'away', then offline.
+        {
+            const auto member_of = [&](const json::value& convos,
+                                       const std::string& needle) -> std::string {
+                for (const auto& m : convos.as_array().at(0).as_object().at("members").as_array()) {
+                    if (m.as_object().at("id").as_string() == needle) {
+                        return std::string{m.as_object().at("presence").as_string()};
+                    }
+                }
+                return "missing";
+            };
+            CHECK(member_of(bob_convos, alice_id) == "online");
+            ether::test::run(pool.exec("UPDATE sessions SET last_used_at = "
+                                       "now() - interval '10 minutes' WHERE user_id = '" +
+                                       alice_id + "'"));
+            const auto away_convos =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
+            CHECK(member_of(away_convos, alice_id) == "away");
+            ether::test::run(pool.exec("UPDATE sessions SET last_used_at = NULL "
+                                       "WHERE user_id = '" +
+                                       alice_id + "'"));
+            const auto gone_convos =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
+            CHECK(member_of(gone_convos, alice_id) == "");
+        }
         // The recipient was notified about the message.
         {
             const auto notes =

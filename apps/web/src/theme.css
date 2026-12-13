@@ -949,6 +949,32 @@ button {
 
 /* ---- shared UI primitives (settings, board, admin) -------------------------- */
 
+.presence-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin: 0 5px 1px 0;
+  vertical-align: middle;
+  flex: none;
+}
+
+.presence-dot.online {
+  background: #57a15a;
+  box-shadow: 0 0 0 3px rgb(87 161 90 / 0.18);
+}
+
+.presence-dot.away {
+  background: #d0533d;
+  box-shadow: 0 0 0 3px rgb(208 83 61 / 0.15);
+}
+
+/* In chat the dot trails the name, so the gap goes on its left instead. */
+.dm-item-name .presence-dot,
+.dm-head-info .presence-dot {
+  margin: 0 0 1px 5px;
+}
+
 .shared-inline {
   display: inline-flex;
   align-items: center;

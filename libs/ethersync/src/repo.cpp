@@ -2985,6 +2985,13 @@ net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_
     co_return !rows.rows.empty();
 }
 
+std::string presence_sql(const std::string& user_expr) {
+    return "COALESCE((SELECT CASE WHEN MAX(s.last_used_at) >= now() - interval '2 minutes' "
+           "THEN 'online' WHEN MAX(s.last_used_at) >= now() - interval '30 minutes' "
+           "THEN 'away' ELSE '' END FROM sessions s WHERE s.user_id = " +
+           user_expr + " AND s.expires_at > now() AND s.last_used_at IS NOT NULL), '')";
+}
+
 net::awaitable<std::vector<conversation_summary>>
 list_conversations(db::pool& pool, const auth::user& actor,
                    const std::optional<std::string>& only_id) {
@@ -3016,17 +3023,22 @@ list_conversations(db::pool& pool, const auth::user& actor,
         }
         list += "}";
         // Display names: federation shadows render as user@domain.
-        auto member_rows =
-            co_await pool.query("SELECT cm.conversation_id::text, u.id::text, "
-                                "CASE WHEN u.domain = '' THEN u.username::text ELSE "
-                                "(u.username || '@' || u.domain)::text END AS shown, "
-                                "COALESCE(cm.last_read_at::text, '') "
-                                "FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
-                                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY shown",
-                                params_of(list));
+        auto member_rows = co_await pool.query(
+            "SELECT cm.conversation_id::text, u.id::text, "
+            "CASE WHEN u.domain = '' THEN u.username::text ELSE "
+            "(u.username || '@' || u.domain)::text END AS shown, "
+            "COALESCE(cm.last_read_at::text, ''), " +
+                presence_sql("u.id") +
+                " FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
+                "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY shown",
+            params_of(list));
         for (const auto& row : member_rows.rows) {
             members[*row.cells[0]].push_back(conversation_member_summary{
-                .user_id = *row.cells[1], .username = *row.cells[2], .read_at = *row.cells[3]});
+                .user_id = *row.cells[1],
+                .username = *row.cells[2],
+                .read_at = *row.cells[3],
+                .presence = row.cells[4].value_or(""),
+            });
         }
     }
     std::vector<conversation_summary> out;

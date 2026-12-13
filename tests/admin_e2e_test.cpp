@@ -118,6 +118,28 @@ TEST_CASE("admin api manages users, gc and audit log") {
     const std::string bob_token =
         std::string{json::parse(bob_login.body()).as_object().at("token").as_string()};
 
+    // Presence: the acting admin is online (fresh activity); bob has only a
+    // fresh login, which stamps nothing until he calls the api; backdated
+    // session activity reads as away.
+    {
+        const auto member_presence = [&](const std::string& username) -> std::string {
+            const auto users = json::parse(
+                send(s.port, http::verb::get, "/api/v1/admin/users", boss_token).body());
+            for (const auto& u : users.as_array()) {
+                if (u.as_object().at("username").as_string() == username) {
+                    return std::string{u.as_object().at("presence").as_string()};
+                }
+            }
+            return "missing";
+        };
+        CHECK(member_presence("boss") == "online");
+        CHECK(member_presence("bob") == "");
+        ether::test::run(pool.exec("UPDATE sessions SET last_used_at = "
+                                   "now() - interval '10 minutes' WHERE user_id = "
+                                   "(SELECT id FROM users WHERE username = 'bob')"));
+        CHECK(member_presence("bob") == "away");
+    }
+
     REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/users/" + bob_id, boss_token,
                  json::serialize(json::object{{"disabled", true}}))
                 .result_int() == 200);

@@ -5,6 +5,7 @@ import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog, promptDialog } from './dialog';
+import { presenceDot } from './presence';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
 
@@ -22,6 +23,7 @@ interface AdminUser {
   used_bytes: number;
   created_at: string;
   has_vault: boolean;
+  presence: '' | 'online' | 'away';
 }
 
 interface AdminSettings {
@@ -420,7 +422,8 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       }
       const row = h('tr', { class: u.disabled ? 'admin-row-disabled' : '' },
         h('td', null,
-          h('span', null, u.username + (u.id === me.id ? ' (you)' : ''),
+          h('span', null, presenceDot(u.presence), ' ',
+            u.username + (u.id === me.id ? ' (you)' : ''),
             u.must_change_password ? ' ' : null,
             u.must_change_password ? h('span', { class: 'p-badge warn' }, 'must change') : null),
           u.email ? h('div', { class: 'p-muted' }, u.email) : null),

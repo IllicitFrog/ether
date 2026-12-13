@@ -13,6 +13,7 @@ import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { state } from '../state';
 import { ensureChatIdentity } from './chat-identity';
+import { presenceDot } from './presence';
 import { toast } from './toast';
 
 const EMOJIS = [
@@ -52,6 +53,10 @@ function convoName(convo: Conversation, me: string): string {
   }
   const other = convo.members.find((m) => m.id !== me);
   return other?.username ?? 'Direct message';
+}
+
+function otherMember(convo: Conversation, me: string) {
+  return convo.kind === 'dm' ? convo.members.find((m) => m.id !== me) : undefined;
 }
 
 function convoInitials(name: string): string {
@@ -569,7 +574,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
         h('div', { class: 'dm-head-info' },
-          h('strong', null, convoName(convo, me)),
+          h('strong', null, convoName(convo, me),
+            // A DM's dot belongs to the other person; a group speaks as a whole.
+            presenceDot(otherMember(convo, me)?.presence ?? '')),
           h('span', { class: 'p-muted' },
             isGroup ? `${convo.members.length} members` : '')),
         leave),
@@ -664,7 +671,8 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           convoInitials(convoName(convo, me))),
         h('div', { class: 'dm-item-info' },
           h('span', { class: `dm-item-name${convo.unread > 0 ? ' bold' : ''}` },
-            convoName(convo, me)),
+            convoName(convo, me),
+            presenceDot(otherMember(convo, me)?.presence ?? '')),
           h('span', { class: 'p-muted dm-item-snippet' },
             snippets[convo.id]?.slice(0, 40)
             ?? (convo.last_at ? '🔒 Encrypted message' : 'No messages yet'))),

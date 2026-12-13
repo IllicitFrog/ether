@@ -431,8 +431,13 @@ net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user&
 struct conversation_member_summary {
     std::string user_id;
     std::string username;
-    std::string read_at; // '' when the member never read
+    std::string read_at;  // '' when the member never read
+    std::string presence; // 'online' | 'away' | '' (offline)
 };
+
+// SQL computing 'online' (active within 2 min) / 'away' (within 30 min) / ''
+// from the freshest live session of the user identified by user_expr.
+std::string presence_sql(const std::string& user_expr);
 
 struct conversation_summary {
     std::string id;

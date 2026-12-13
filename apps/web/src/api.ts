@@ -206,6 +206,7 @@ export interface ConversationMember {
   id: string;
   username: string;
   read_at: string; // '' when the member never read
+  presence: '' | 'online' | 'away';
 }
 
 export interface Conversation {
@@ -838,6 +839,7 @@ export const api = {
             id: String(mo.id ?? ''),
             username: String(mo.username ?? ''),
             read_at: String(mo.read_at ?? ''),
+            presence: mo.presence === 'online' || mo.presence === 'away' ? mo.presence : '',
           };
         }),
       };
@@ -858,6 +860,7 @@ export const api = {
           id: String(mo.id ?? ''),
           username: String(mo.username ?? ''),
           read_at: String(mo.read_at ?? ''),
+          presence: mo.presence === 'online' || mo.presence === 'away' ? mo.presence : '',
         };
       }),
     };

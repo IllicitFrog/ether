@@ -104,9 +104,10 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 "CASE WHEN u.deleted_at IS NULL THEN NULL ELSE "
                 "GREATEST(0, CEIL(EXTRACT(EPOCH FROM "
                 "(u.deleted_at + ($1::int * interval '1 day') - now())) / 86400))::int::text END, "
-                "u.must_change_password::int::text "
-                "FROM users u WHERE u.domain = '' "
-                "ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
+                "u.must_change_password::int::text, " +
+                    presence_sql("u.id") +
+                    " FROM users u WHERE u.domain = '' "
+                    "ORDER BY u.approved ASC, u.deleted_at NULLS FIRST, u.created_at",
                 {std::to_string(grace)});
             json::array out;
             for (const auto& r : rows.rows) {
@@ -125,6 +126,7 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 item["days_left"] =
                     r.cells[11].has_value() ? json::value{std::stoi(*r.cells[11])} : json::value{};
                 item["must_change_password"] = *r.cells[12] == "1";
+                item["presence"] = r.cells[13].value_or("");
                 out.push_back(std::move(item));
             }
             co_return http::make_json(http::status::ok, out);

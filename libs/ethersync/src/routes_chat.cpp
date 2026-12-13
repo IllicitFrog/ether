@@ -82,7 +82,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
         for (const auto& member : c.members) {
             members.push_back(json::object{{"id", member.user_id},
                                            {"username", member.username},
-                                           {"read_at", member.read_at}});
+                                           {"read_at", member.read_at},
+                                           {"presence", member.presence}});
         }
         return json::object{{"id", c.id},
                             {"kind", c.kind},
