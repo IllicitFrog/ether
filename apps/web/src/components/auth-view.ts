@@ -4,6 +4,26 @@ import { icon } from '../icons';
 import { emit, state } from '../state';
 import { toast } from './toast';
 
+// Eye button inside a password box: reveal until clicked back. Separate
+// helper because the sign-up form needs it on the repeat field too.
+function eyeToggle(input: HTMLInputElement): HTMLElement {
+  const toggle = h('button', {
+    type: 'button',
+    class: 'input-eye',
+    title: 'Show password',
+    'aria-label': 'Show password',
+  }, icon('eye'));
+  toggle.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    toggle.replaceChildren(icon(show ? 'eyeOff' : 'eye'));
+    const label = show ? 'Hide password' : 'Show password';
+    toggle.title = label;
+    toggle.setAttribute('aria-label', label);
+  });
+  return h('div', { class: 'input-eye-wrap' }, input, toggle);
+}
+
 export function authView(root: HTMLElement): void {
   let mode: 'login' | 'register' = 'login';
   const errorBox = h('div', { class: 'form-error' });
@@ -20,7 +40,8 @@ export function authView(root: HTMLElement): void {
     type: 'password', autocomplete: 'new-password', placeholder: '••••••••',
   });
   const emailField = h('div', { class: 'field hidden' }, h('label', null, 'Email'), email);
-  const confirmField = h('div', { class: 'field hidden' }, h('label', null, 'Repeat password'), confirm);
+  const confirmField = h('div', { class: 'field hidden' },
+    h('label', null, 'Repeat password'), eyeToggle(confirm));
   const submit = h('button', { class: 'btn', type: 'submit' }, 'Sign in');
 
   const tabLogin = h('button', {
@@ -93,7 +114,7 @@ export function authView(root: HTMLElement): void {
     },
     h('div', { class: 'field' }, h('label', null, 'Username'), username),
     emailField,
-    h('div', { class: 'field' }, h('label', null, 'Password'), password),
+    h('div', { class: 'field' }, h('label', null, 'Password'), eyeToggle(password)),
     confirmField,
     errorBox,
     submit,
