@@ -65,7 +65,9 @@ http::ws_config make_ws_config(
             }
         }
         if (space_id.empty()) {
-            co_return std::nullopt;
+            // No space requested: the socket rides the personal channel only
+            // (chat and notification pings).
+            co_return std::vector<std::string>{"user:" + user_id};
         }
         auto allowed = co_await pool.query(
             "SELECT 1 FROM spaces s WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND ("
@@ -81,7 +83,9 @@ http::ws_config make_ws_config(
         if (allowed.rows.empty()) {
             co_return std::nullopt;
         }
-        co_return std::vector<std::string>{space_id};
+        // Every socket also rides its personal channel: chat and notification
+        // pings reach it regardless of which space view opened the socket.
+        co_return std::vector<std::string>{"user:" + user_id, space_id};
     };
     return config;
 }

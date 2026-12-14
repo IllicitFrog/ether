@@ -11,7 +11,8 @@ import {
 import type { ChatIdentity } from '../chat-crypto';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
-import { state } from '../state';
+import { on, state } from '../state';
+import { watchUser } from '../ws';
 import { ensureChatIdentity } from './chat-identity';
 import { presenceDot } from './presence';
 import { toast } from './toast';
@@ -707,6 +708,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // Bumped whenever the active conversation changes: an in-flight refresh
   // for a previous conversation must not paint under the new one.
   let refreshEpoch = 0;
+  let refreshInFlight = false;
   async function refresh(markRead = false): Promise<void> {
     const epoch = refreshEpoch;
     conversations = await api.listConversations();
@@ -764,8 +766,18 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   body.replaceChildren(splitEl);
   clear(main);
   main.append(body);
+  // Server push over the events socket: a chat ping refreshes immediately.
+  // The poll stays as the fallback path (socket down, missed frame).
+  watchUser();
+  const offChat = on('chat', () => {
+    if (document.body.contains(body)) void refresh(true);
+  });
+  const offNav = on('nav-away', () => {
+    offChat();
+    offNav();
+  });
   // Poll for new messages only AFTER the view is attached: starting the
-  // interval before the long identity setup let its first tick (5s, slow
+  // interval before the long identity setup let its first tick (2s, slow
   // link) find body detached and silence the view until the next mount.
   window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
@@ -773,10 +785,19 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       window.clearInterval(pollTimer);
       return;
     }
-    void refresh(true).catch((err: unknown) => {
-      if (err instanceof ApiError && err.status === 401) {
-        window.clearInterval(pollTimer);
-      }
-    });
-  }, 5000);
+    // A slow tick must not stack overlapping fetches.
+    if (refreshInFlight) {
+      return;
+    }
+    refreshInFlight = true;
+    void refresh(true)
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) {
+          window.clearInterval(pollTimer);
+        }
+      })
+      .finally(() => {
+        refreshInFlight = false;
+      });
+  }, 2000);
 }

@@ -4,7 +4,8 @@
 import { api, clearAuth, getToken, saveBlob, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
-import { emit, state, type UserInfo } from '../state';
+import { emit, on, state, type UserInfo } from '../state';
+import { watchUser } from '../ws';
 import { confirmDialog, newSpaceDialog } from './dialog';
 import { toast } from './toast';
 
@@ -271,6 +272,9 @@ export function appShell(
 let bellBadge: HTMLElement | null = null;
 let bellPanel: HTMLElement | null = null;
 
+// Server push keeps the badge live; the 30s poll below stays as fallback.
+let bellPushWired = false;
+
 function refreshBellBadge(): void {
   void (async () => {
     try {
@@ -386,6 +390,13 @@ function notificationBell(): HTMLElement {
   const badge = h('span', { class: 'notif-badge' });
   bellBadge = badge;
   refreshBellBadge();
+  if (!bellPushWired) {
+    bellPushWired = true;
+    watchUser();
+    on('notif', () => {
+      if (bellBadge != null) refreshBellBadge();
+    });
+  }
   window.clearInterval((notificationBell as unknown as { _t?: number })._t);
   (notificationBell as unknown as { _t?: number })._t = window.setInterval(() => {
     if (bellBadge == null || !document.body.contains(bellBadge)) {

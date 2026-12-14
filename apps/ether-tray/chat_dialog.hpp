@@ -32,6 +32,8 @@ class ChatDialog : public QWidget {
 
   public:
     ChatDialog(ether::client::api_client& api, const QString& username, QWidget* parent = nullptr);
+    // A server push pinged this dialog's conversation set (events socket).
+    void push_refresh();
 
   protected:
     void showEvent(QShowEvent* event) override;
@@ -60,6 +62,7 @@ class ChatDialog : public QWidget {
     std::optional<ether::client::vault_meta> meta_;
     std::vector<std::byte> identity_key_; // ECDH private key, PKCS8 DER
     bool identity_loaded_{false};
+    bool refreshing_{false};
     std::vector<ether::client::chat_conversation> conversations_;
     std::string open_convo_;
     std::vector<ether::client::chat_message> message_rows_;

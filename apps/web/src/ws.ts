@@ -1,14 +1,29 @@
-// /api/v1/events websocket: auto-reconnect, fans journal pings into 'refresh'.
+// /api/v1/events websocket: auto-reconnect, fans journal pings into
+// 'refresh' and personal-channel pings into 'chat' / 'notif'.
 
 import { getToken } from './api';
 import { emit } from './state';
 
 let socket: WebSocket | null = null;
 let spaceId = '';
+let userOnly = false;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let attempts = 0;
 
+// Personal channel only (chat and notification pings) — for routes with no
+// space context, like messages. Every socket carries the personal channel
+// server-side; this just opens one without a space subscription.
+export function watchUser(): void {
+  userOnly = true;
+  if (spaceId) {
+    spaceId = '';
+    disconnect();
+  }
+  connect();
+}
+
 export function watchSpace(id: string): void {
+  userOnly = false;
   if (spaceId === id && (socket?.readyState === WebSocket.OPEN || retryTimer)) return;
   disconnect();
   spaceId = id;
@@ -17,6 +32,7 @@ export function watchSpace(id: string): void {
 
 export function disconnect(): void {
   spaceId = '';
+  userOnly = false;
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -32,7 +48,7 @@ export function disconnect(): void {
 // URL (access logs, browser history). Falls back to the token param only
 // if the ticket endpoint is unavailable (older server).
 async function connect(): Promise<void> {
-  if (!spaceId || !getToken()) return;
+  if ((!spaceId && !userOnly) || !getToken()) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   let query = `token=${encodeURIComponent(getToken())}`;
   try {
@@ -47,12 +63,19 @@ async function connect(): Promise<void> {
   } catch {
     // ticketing unavailable — the token fallback still connects
   }
-  const url = `${proto}://${location.host}/api/v1/events?${query}&space=${encodeURIComponent(spaceId)}`;
+  const space = spaceId ? `&space=${encodeURIComponent(spaceId)}` : '';
+  const url = `${proto}://${location.host}/api/v1/events?${query}${space}`;
   socket = new WebSocket(url);
   socket.onmessage = (event) => {
     try {
-      const message = JSON.parse(event.data as string) as { space?: string };
-      if (message.space === spaceId) emit('refresh');
+      const message = JSON.parse(event.data as string) as {
+        space?: string;
+        chat?: boolean;
+        notif?: boolean;
+      };
+      if (message.chat) emit('chat');
+      if (message.notif) emit('notif');
+      if (message.space === spaceId && spaceId) emit('refresh');
     } catch {
       /* ignore malformed frames */
     }
@@ -62,7 +85,7 @@ async function connect(): Promise<void> {
   };
   socket.onclose = () => {
     socket = null;
-    if (!spaceId || !getToken()) return;
+    if ((!spaceId && !userOnly) || !getToken()) return;
     const delay = Math.min(15_000, 500 * 2 ** attempts);
     attempts += 1;
     retryTimer = setTimeout(() => {

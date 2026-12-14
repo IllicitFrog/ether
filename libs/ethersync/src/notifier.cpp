@@ -11,12 +11,28 @@ namespace ether::sync {
 
 namespace {
 
-// "space-uuid:seq" -> hub publish as a JSON text frame.
+// "<space-uuid>:<seq>" pings a space channel; "user:<uuid>:<kind>" pings a
+// client's personal channel ("chat" or "notif"). Either way the payload
+// becomes a JSON text frame on the matching hub channel.
 void dispatch(http::ws_hub& hub, const char* payload) {
     if (payload == nullptr) {
         return;
     }
     const std::string_view text{payload};
+    if (text.starts_with("user:")) {
+        const auto rest = text.substr(5);
+        const auto colon = rest.find(':');
+        if (colon == std::string_view::npos) {
+            return;
+        }
+        const std::string_view user{rest.substr(0, colon)};
+        const std::string_view kind{rest.substr(colon + 1)};
+        if (kind != "chat" && kind != "notif") {
+            return;
+        }
+        hub.publish("user:" + std::string{user}, "{\"" + std::string{kind} + "\":true}");
+        return;
+    }
     const auto colon = text.find(':');
     if (colon == std::string_view::npos) {
         return;

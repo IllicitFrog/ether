@@ -11,5 +11,6 @@ qt_add_executable(ether_tray
   worker.cpp
   worker.hpp)
 set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
-target_link_libraries(ether_tray PRIVATE ether::client Qt6::Widgets Qt6::WebEngineWidgets)
+target_link_libraries(ether_tray PRIVATE ether::client Qt6::Widgets Qt6::WebEngineWidgets
+                                            Qt6::WebSockets)
 ether_enable_warnings(ether_tray)

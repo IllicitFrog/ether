@@ -67,7 +67,7 @@ option(ETHER_ENABLE_FUZZING "Build the libFuzzer target (requires clang)" OFF)
 
 find_package(
   Qt6
-  COMPONENTS Widgets WebEngineWidgets
+  COMPONENTS Widgets WebEngineWidgets WebSockets
   QUIET)
 if(Qt6_FOUND)
   message(STATUS "Qt6 found — building the tray client")
@@ -75,7 +75,7 @@ if(Qt6_FOUND)
 else()
   message(
     STATUS
-      "Qt6 not found — skipping the tray client (install qt6-base qt6-webengine to build it)")
+      "Qt6 not found — skipping the tray client (install qt6-base qt6-webengine qt6-websockets to build it)")
 endif()
 
 if(ETHER_BUILD_TESTS)

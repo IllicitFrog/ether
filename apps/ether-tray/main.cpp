@@ -292,6 +292,8 @@ int main(int argc, char** argv) {
     const QUrl base = normalize_server(
         QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));
     MainWindow window{base, conn.username, conn.token, worker};
+    QObject::connect(&window, &MainWindow::notifications_pending, worker,
+                     &SyncWorker::poll_notifications, Qt::QueuedConnection);
 
     QSystemTrayIcon tray{tray_icon(false)};
     QMenu menu;

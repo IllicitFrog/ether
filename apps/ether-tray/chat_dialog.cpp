@@ -26,7 +26,9 @@
 
 namespace {
 
-constexpr auto kPollMs = 5000;
+// Visible-window cadence: the web polls at 5s, but a chat that only moves
+// every 5s reads as laggy, so the tray ticks at 2s while shown.
+constexpr auto kPollMs = 2000;
 
 // The picker's emoji set: everyday faces, gestures, hearts and a few scene
 // props. Plain unicode — the bubble QLabels render them natively.
@@ -348,7 +350,24 @@ void ChatDialog::ensure_key(const std::string& cid) {
     }
 }
 
+// Push path from the events socket; same guard as the poll so a push
+// arriving mid-refresh never stacks work on the GUI thread.
+void ChatDialog::push_refresh() {
+    if (!identity_loaded_) {
+        return;
+    }
+    refresh();
+}
+
 void ChatDialog::refresh() {
+    if (refreshing_) {
+        return; // a slow tick must not let queued timer events stack
+    }
+    refreshing_ = true;
+    struct poll_guard {
+        bool& flag;
+        ~poll_guard() { flag = false; }
+    } guard{refreshing_};
     try {
         conversations_ = api_.list_conversations();
     } catch (const std::exception&) {

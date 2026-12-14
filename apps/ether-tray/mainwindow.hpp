@@ -2,7 +2,9 @@
 
 #include <QMainWindow>
 #include <QString>
+#include <QTimer>
 #include <QUrl>
+#include <QtWebSockets/QWebSocket>
 
 #include <memory>
 
@@ -35,6 +37,9 @@ class MainWindow : public QMainWindow {
     void bind_requested(const QString& space_id, const QString& space_name, const QString& folder);
     void unbind_requested(const QString& space_id);
     void sync_now_requested();
+    // A notification landed server-side: the worker should poll for toasts
+    // now instead of waiting for its 30s timer.
+    void notifications_pending();
     void pause_toggled(bool paused);
     // The tray menu renames Show/Hide as the window comes and goes.
     void visibility_changed(bool visible);
@@ -55,4 +60,7 @@ class MainWindow : public QMainWindow {
     std::unique_ptr<ether::client::api_client> chat_api_;
     ChatDialog* chat_dialog_{nullptr};
     bool page_loaded_{false};
+    QWebSocket events_;
+    QTimer events_retry_;
+    void connect_events();
 };

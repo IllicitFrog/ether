@@ -1,9 +1,11 @@
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
+
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <filesystem>
+#include <iostream>
 #include <random>
 #include <thread>
 
@@ -333,4 +335,103 @@ TEST_CASE("two clients converge through journal pulls and ws push") {
     bad.body() = "not-a-zstd-frame";
     bad.prepare_payload();
     CHECK(request(s.port, bad).result_int() == 422);
+}
+
+// The personal ws channel: chat message inserts and notification inserts ping
+// the recipient's 'user:<id>' channel so clients refresh on arrival.
+TEST_CASE("chat and notification inserts push over the user ws channel") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, conversations, messages, notifications CASCADE"));
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root =
+        std::filesystem::temp_directory_path() / ("ether-e2e-" + std::to_string(stamp));
+    std::filesystem::create_directories(root);
+    struct cleanup {
+        std::filesystem::path path;
+        ~cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    stack s{pool, root};
+
+    const auto register_user = [&](const char* name) {
+        const auto registered =
+            request(s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                                         json::serialize(json::object{
+                                             {"username", name}, {"password", "correct horse"}})));
+        REQUIRE(registered.result_int() == 201);
+        const auto login =
+            request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                         json::serialize(json::object{
+                                             {"username", name}, {"password", "correct horse"}})));
+        REQUIRE(login.result_int() == 200);
+        return std::string{body_json(login).at("token").as_string()};
+    };
+    const auto sender_token = register_user("push-sender");
+    const auto peer_token = register_user("push-peer");
+
+    // A conversation with both users, so the chat trigger has a member set.
+    const auto peer_id = [&] {
+        const auto me = request(s.port, authorized(http::verb::get, "/api/v1/me", peer_token));
+        REQUIRE(me.result_int() == 200);
+        return std::string{body_json(me).at("id").as_string()};
+    }();
+    const auto sender_id = [&] {
+        const auto me = request(s.port, authorized(http::verb::get, "/api/v1/me", sender_token));
+        REQUIRE(me.result_int() == 200);
+        return std::string{body_json(me).at("id").as_string()};
+    }();
+    const auto convo = ether::test::run(pool.query(
+        "WITH c AS (INSERT INTO conversations (created_by) VALUES ($1::uuid) RETURNING id) "
+        "INSERT INTO conversation_members (conversation_id, user_id) "
+        "SELECT c.id, m FROM c, unnest(ARRAY[$1::uuid, $2::uuid]) m RETURNING conversation_id",
+        {sender_id, peer_id}));
+
+    // The peer watches the personal channel (no space param); the sender
+    // writes a message row, which fires the chat trigger. The "ready" frame
+    // guards the subscribe race: the server's reader only exists after the
+    // hub subscription, so seeing it consumed means pushes can't be missed.
+    std::string chat_frame;
+    std::string notif_frame;
+    net::io_context ws_io;
+    std::thread watcher([&] {
+        try {
+            tcp::resolver resolver{ws_io};
+            tcp::socket socket{ws_io};
+            net::connect(socket, resolver.resolve("127.0.0.1", s.port));
+            beast::websocket::stream<tcp::socket> ws{std::move(socket)};
+            ws.handshake("127.0.0.1:" + s.port, "/api/v1/events?token=" + peer_token);
+            ws.write(net::buffer(std::string{"ready"}));
+            beast::flat_buffer buffer;
+            ws.read(buffer); // chat ping
+            chat_frame = beast::buffers_to_string(buffer.data());
+            buffer.clear();  // read() leaves pipelined leftovers in the buffer
+            ws.read(buffer); // notification ping (kind 'message' insert)
+            notif_frame = beast::buffers_to_string(buffer.data());
+        } catch (const std::exception&) {
+            if (chat_frame.empty()) {
+                chat_frame = "error";
+            }
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+
+    REQUIRE(convo.rows.size() >= 1);
+    const std::string convo_id{*convo.rows[0].cells[0]};
+    (void)ether::test::run(pool.query("INSERT INTO messages (conversation_id, sender_id, body) "
+                                      "VALUES ($1::uuid, $2::uuid, 'hello')",
+                                      {convo_id, sender_id}));
+    (void)ether::test::run(pool.query("INSERT INTO notifications (user_id, kind, title, body, "
+                                      "link) VALUES ($1::uuid, 'message', 't', 'b', '')",
+                                      {peer_id}));
+
+    watcher.join();
+    REQUIRE(chat_frame != "error");
+    CHECK(json::parse(chat_frame).as_object().at("chat").as_bool());
+    CHECK(json::parse(notif_frame).as_object().at("notif").as_bool());
 }

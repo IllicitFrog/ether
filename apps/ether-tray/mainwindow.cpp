@@ -1,8 +1,11 @@
 #include "mainwindow.hpp"
 
 #include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSettings>
 #include <QSslCertificate>
+#include <QSslError>
 
 #include "chat_dialog.hpp"
 #include "sync_dialog.hpp"
@@ -62,6 +65,22 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     connect(view_, &QWebEngineView::titleChanged, this, [this](const QString& title) {
         setWindowTitle(title.isEmpty() ? tr("Ether — %1").arg(username_) : title);
     });
+    // Server push: chat pings refresh the chat dialog, notification pings
+    // wake the worker's toast poll. REST pins the server; refresh-only pings
+    // need no second trust decision on the socket.
+    events_retry_.setSingleShot(true);
+    connect(&events_retry_, &QTimer::timeout, this, [this]() { connect_events(); });
+    connect(&events_, &QWebSocket::textMessageReceived, this, [this](const QString& text) {
+        const auto doc = QJsonDocument::fromJson(text.toUtf8()).object();
+        if (doc.value(QStringLiteral("chat")).toBool() && chat_dialog_ != nullptr) {
+            chat_dialog_->push_refresh();
+        }
+        if (doc.value(QStringLiteral("notif")).toBool()) {
+            emit notifications_pending();
+        }
+    });
+    connect(&events_, &QWebSocket::disconnected, this, [this]() { events_retry_.start(3000); });
+    connect_events();
     connect(view_, &QWebEngineView::loadStarted, this, [this]() { page_loaded_ = false; });
     connect(view_, &QWebEngineView::loadFinished, this, [this](bool ok) {
         page_loaded_ = ok && !page_loaded_; // loadStarted already cleared it
@@ -127,6 +146,22 @@ void MainWindow::open_vault_dialog() {
 
 // Chat needs its own client for the same reason the vault dialog does: the
 // worker's client lives on the worker thread.
+// One long-lived events socket; reconnects with backoff-free 3s spacing —
+// the server being down is the common case and the poll covers the gap.
+void MainWindow::connect_events() {
+    if (events_.state() != QAbstractSocket::UnconnectedState) {
+        return;
+    }
+    const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
+    const QString url =
+        (server_.scheme() == "https" ? QStringLiteral("wss://") : QStringLiteral("ws://")) +
+        server_.host() + ':' + QString::number(port) +
+        "/api/v1/events?token=" + QUrl::toPercentEncoding(token_);
+    connect(&events_, &QWebSocket::sslErrors, this,
+            [this](const QList<QSslError>&) { events_.ignoreSslErrors(); });
+    events_.open(url);
+}
+
 void MainWindow::open_chat_dialog() {
     if (chat_dialog_ == nullptr) {
         const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
