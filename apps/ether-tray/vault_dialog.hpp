@@ -57,6 +57,7 @@ class VaultDialog : public QWidget {
     void unlock(const QString& password);
     void render_unlocked();
     void load_vault_data();
+    void reload_after_write();
     void rebuild_rows();
     int selected_entry_index() const;
     QString selected_folder_id() const;

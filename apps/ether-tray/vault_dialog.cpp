@@ -216,10 +216,10 @@ void VaultDialog::unlock(const QString& password) {
     render_unlocked();
 }
 
-// Fetches and decrypts everything under the already-verified key: folder
-// names and entries alike. Runs again after every folder/move operation.
+// Fetches and decrypts under the verified key; commits only when both
+// fetches succeed, so a failed refresh leaves the previous lists on screen.
 void VaultDialog::load_vault_data() {
-    folders_.clear();
+    std::vector<VaultFolder> folders;
     for (const auto& folder : api_.vault_folders()) {
         VaultFolder decrypted;
         decrypted.id = QString::fromStdString(folder.id);
@@ -229,9 +229,9 @@ void VaultDialog::load_vault_data() {
         } catch (const std::exception&) {
             decrypted.name = tr("🔒 unreadable");
         }
-        folders_.push_back(std::move(decrypted));
+        folders.push_back(std::move(decrypted));
     }
-    entries_.clear();
+    std::vector<VaultEntry> entries;
     for (const auto& item : api_.vault_items()) {
         VaultEntry entry;
         entry.item_id = QString::fromStdString(item.id);
@@ -249,12 +249,26 @@ void VaultDialog::load_vault_data() {
         } catch (const std::exception&) {
             entry.title = tr("🔒 sealed"); // not decryptable under this key
         }
-        entries_.push_back(std::move(entry));
+        entries.push_back(std::move(entry));
     }
+    folders_ = std::move(folders);
+    entries_ = std::move(entries);
     // unlock() calls this before the unlocked view exists — nothing to
     // repaint yet; render_unlocked() does the first rebuild itself.
     if (rows_ != nullptr) {
         rebuild_rows();
+    }
+}
+
+// An exception from the post-write reload escapes the click slot and kills
+// the process; the write already landed, so the status line explains.
+void VaultDialog::reload_after_write() {
+    try {
+        load_vault_data();
+    } catch (const std::exception& err) {
+        status_->setText(
+            tr("Saved, but refreshing the list failed: %1").arg(QString::fromUtf8(err.what())));
+        status_->show();
     }
 }
 
@@ -516,7 +530,7 @@ void VaultDialog::create_folder() {
     }
     status_->setText(tr("Folder created"));
     status_->show();
-    load_vault_data();
+    reload_after_write();
 }
 
 void VaultDialog::rename_folder() {
@@ -546,7 +560,7 @@ void VaultDialog::rename_folder() {
     }
     status_->setText(tr("Folder renamed"));
     status_->show();
-    load_vault_data();
+    reload_after_write();
     restore_selection(QString{}, folder_id);
 }
 
@@ -575,7 +589,7 @@ void VaultDialog::delete_folder() {
     }
     status_->setText(tr("Folder deleted"));
     status_->show();
-    load_vault_data();
+    reload_after_write();
 }
 
 // Modal entry form, shared by create and edit. The password box gets a
@@ -702,7 +716,7 @@ void VaultDialog::create_entry() {
         const auto created = api_.create_vault_item(sealed.first, sealed.second, folder);
         status_->setText(tr("Entry created"));
         status_->show();
-        load_vault_data();
+        reload_after_write();
         restore_selection(QString::fromStdString(created.id), QString{});
     } catch (const std::exception& err) {
         status_->setText(tr("Could not create the entry: %1").arg(QString::fromUtf8(err.what())));
@@ -727,7 +741,7 @@ void VaultDialog::edit_entry() {
         api_.move_vault_item(entry->item_id.toStdString(), sealed.first, sealed.second, folder);
         status_->setText(tr("Entry saved"));
         status_->show();
-        load_vault_data();
+        reload_after_write();
         restore_selection(entry->item_id, QString{});
     } catch (const std::exception& err) {
         status_->setText(tr("Could not save the entry: %1").arg(QString::fromUtf8(err.what())));
@@ -757,7 +771,7 @@ void VaultDialog::delete_entry() {
     }
     status_->setText(tr("Entry deleted"));
     status_->show();
-    load_vault_data();
+    reload_after_write();
 }
 
 void VaultDialog::move_selected(const QString& folder_id) {
@@ -778,7 +792,7 @@ void VaultDialog::move_selected(const QString& folder_id) {
     }
     status_->setText(tr("Entry moved"));
     status_->show();
-    load_vault_data();
+    reload_after_write();
     restore_selection(entry.item_id, QString{});
 }
 

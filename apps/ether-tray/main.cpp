@@ -22,6 +22,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPushButton>
 #include <QSettings>
 #include <QSystemTrayIcon>
 #include <QThread>
@@ -147,13 +148,30 @@ bool sign_in(QWidget* parent, Connection& conn) {
     auto* username = new QLineEdit{conn.username, &dialog};
     auto* password = new QLineEdit{&dialog};
     password->setEchoMode(QLineEdit::Password);
+    auto* email = new QLineEdit{&dialog};
+    email->setPlaceholderText(QApplication::tr("optional"));
     form->addRow(QApplication::tr("Server"), server);
     form->addRow(QApplication::tr("Username"), username);
     form->addRow(QApplication::tr("Password"), password);
+    form->addRow(QApplication::tr("Email"), email);
+    const int email_row = 3;
+    form->setRowVisible(email_row, false);
     auto* status = new QLabel{&dialog};
     form->addRow(status);
     auto* buttons = new QDialogButtonBox{QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog};
     form->addRow(buttons);
+    // Sign-up is explicit: register-on-failed-login minted a throwaway
+    // account whenever a login typo looked new.
+    bool signup = false;
+    auto* create_toggle =
+        buttons->addButton(QApplication::tr("Create account"), QDialogButtonBox::ActionRole);
+    QObject::connect(create_toggle, &QPushButton::clicked, &dialog, [&]() {
+        signup = !signup;
+        form->setRowVisible(email_row, signup);
+        dialog.setWindowTitle(
+            QApplication::tr(signup ? "Ether — create account" : "Ether — sign in"));
+        status->clear();
+    });
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
@@ -169,16 +187,11 @@ bool sign_in(QWidget* parent, Connection& conn) {
         conn.port = QString::number(url.port(conn.tls ? 443 : 80));
         auto api = make_api(conn, settings);
         try {
-            // Login first: with registration closed, register-then-login
-            // could never sign in at all, and with open registration a typo
-            // silently minted a throwaway account holding the real password.
-            try {
-                api->login(username->text().toStdString(), password->text().toStdString());
-            } catch (const std::exception&) {
+            if (signup) {
                 api->register_account(username->text().toStdString(),
                                       password->text().toStdString());
-                api->login(username->text().toStdString(), password->text().toStdString());
             }
+            api->login(username->text().toStdString(), password->text().toStdString());
             conn.token = QString::fromStdString(api->token());
             conn.username = QString::fromStdString(api->username());
             // Capture the served certificate once (TOFU); later connections

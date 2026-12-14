@@ -25,9 +25,37 @@ using tcp = net::ip::tcp;
 // default response parser limit; content downloads are the whole point.
 constexpr std::uint64_t kMaxResponseBody = 512ull * 1024 * 1024;
 
+// Hard per-phase deadlines: the old beast expiry never fired through the
+// ssl_stream, so a black-holed server froze the caller forever.
+using phase_budget = std::chrono::seconds;
+constexpr phase_budget kResolveBudget{5};
+constexpr phase_budget kConnectBudget{5};
+constexpr phase_budget kHandshakeBudget{15};
+constexpr phase_budget kIoBudget{60};
+
+// run_for returns on completion OR deadline; the completion flag separates
+// them, and a timed-out op dies with the io_context/stream scopes.
+template <typename Op>
+void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_view what) {
+    bool done = false;
+    boost::system::error_code ec;
+    std::forward<Op>(op)([&](const boost::system::error_code& err) {
+        ec = err;
+        done = true;
+    });
+    io.restart();
+    io.run_for(budget);
+    if (!done) {
+        throw std::runtime_error{std::string{what} + " timed out — the server did not answer"};
+    }
+    if (ec) {
+        throw boost::system::system_error{ec};
+    }
+}
+
 template <typename Stream>
-http_response talk(Stream& stream, const std::string& host, const std::string& port,
-                   std::string_view method, std::string_view target,
+http_response talk(net::io_context& io, Stream& stream, const std::string& host,
+                   const std::string& port, std::string_view method, std::string_view target,
                    std::span<const std::byte> body, std::string_view content_type,
                    const std::map<std::string, std::string>& headers) {
     http::request<http::vector_body<std::byte>> req{http::string_to_verb(std::string{method}),
@@ -42,12 +70,26 @@ http_response talk(Stream& stream, const std::string& host, const std::string& p
     }
     req.body().assign(body.begin(), body.end());
     req.prepare_payload();
-    http::write(stream, req);
+    run_bounded(
+        io,
+        [&](auto&& handler) {
+            http::async_write(stream, req, [&](const boost::system::error_code& ec, std::size_t) {
+                handler(ec);
+            });
+        },
+        kIoBudget, "sending the request");
 
     beast::flat_buffer buffer;
     http::response_parser<http::vector_body<std::byte>> parser;
     parser.body_limit(kMaxResponseBody);
-    http::read(stream, buffer, parser);
+    run_bounded(
+        io,
+        [&](auto&& handler) {
+            http::async_read(
+                stream, buffer, parser,
+                [&](const boost::system::error_code& ec, std::size_t) { handler(ec); });
+        },
+        kIoBudget, "reading the response");
     http::response<http::vector_body<std::byte>> res = parser.release();
 
     http_response out;
@@ -99,16 +141,32 @@ http_response http_transport::request(std::string_view method, std::string_view 
                                       const std::map<std::string, std::string>& headers) {
     net::io_context io;
     tcp::resolver resolver{io};
-    const auto endpoints = resolver.resolve(host_, port_);
+    tcp::resolver::results_type endpoints;
+    run_bounded(
+        io,
+        [&](auto&& handler) {
+            resolver.async_resolve(host_, port_,
+                                   [&](const boost::system::error_code& ec,
+                                       const tcp::resolver::results_type& results) {
+                                       endpoints = results;
+                                       handler(ec);
+                                   });
+        },
+        kResolveBudget, "resolving the server");
 
     if (!tls_) {
         beast::tcp_stream stream{io};
-        // Connect under its own short clock: menu/dialog callers share this
-        // transport, and a dead host must not hang them near a minute.
-        stream.expires_after(std::chrono::seconds{5});
-        stream.connect(endpoints);
-        stream.expires_after(std::chrono::seconds{60});
-        http_response out = talk(stream, host_, port_, method, target, body, content_type, headers);
+        run_bounded(
+            io,
+            [&](auto&& handler) {
+                stream.async_connect(
+                    endpoints,
+                    [&](const boost::system::error_code& ec,
+                        const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
+            },
+            kConnectBudget, "connecting");
+        http_response out =
+            talk(io, stream, host_, port_, method, target, body, content_type, headers);
         boost::system::error_code ec;
         stream.socket().shutdown(tcp::socket::shutdown_both, ec);
         return out;
@@ -140,16 +198,27 @@ http_response http_transport::request(std::string_view method, std::string_view 
         SSL_set1_host(stream.native_handle(), host_.c_str());
     }
 #pragma GCC diagnostic pop
-    stream.next_layer().expires_after(std::chrono::seconds{5});
-    stream.next_layer().connect(endpoints);
-    stream.next_layer().expires_after(std::chrono::seconds{60});
-    stream.handshake(ssl::stream_base::client);
+    run_bounded(
+        io,
+        [&](auto&& handler) {
+            stream.next_layer().async_connect(
+                endpoints, [&](const boost::system::error_code& ec,
+                               const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
+        },
+        kConnectBudget, "connecting");
+    run_bounded(
+        io,
+        [&](auto&& handler) {
+            stream.async_handshake(ssl::stream_base::client,
+                                   [&](const boost::system::error_code& ec) { handler(ec); });
+        },
+        kHandshakeBudget, "securing the connection");
     fingerprint_ = cert_fingerprint(SSL_get1_peer_certificate(stream.native_handle()));
     if (pinned_mode && fingerprint_ != pinned_) {
         throw std::runtime_error{"certificate pin mismatch — the server certificate changed; "
                                  "delete the stored pin and sign in again"};
     }
-    http_response out = talk(stream, host_, port_, method, target, body, content_type, headers);
+    http_response out = talk(io, stream, host_, port_, method, target, body, content_type, headers);
     boost::system::error_code ec;
     stream.shutdown(ec); // server may close without a clean TLS shutdown
     return out;
