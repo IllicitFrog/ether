@@ -957,6 +957,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
 
         // Presence rides session activity: alice just acted, so she is online
         // to bob; past the away window the dot clears to 'away', then offline.
+        // An explicit app report (POST /api/v1/presence) wins over the ladder
+        // while fresh — even against fresh sync traffic.
         {
             const auto member_of = [&](const json::value& convos,
                                        const std::string& needle) -> std::string {
@@ -980,6 +982,40 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             const auto gone_convos =
                 json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
             CHECK(member_of(gone_convos, alice_id) == "");
+
+            // Away report beats fresh sync stamps...
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/presence", alice,
+                         json::serialize(json::object{{"status", "away"}}))
+                        .result_int() == 200);
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                         json::serialize(json::object{{"body", "c3RhbXA="}, {"iv", "aXZ2"}}))
+                        .result_int() == 201);
+            const auto away_override =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
+            CHECK(member_of(away_override, alice_id) == "away");
+            CHECK(send(s.port, http::verb::post, "/api/v1/presence", alice,
+                       json::serialize(json::object{{"status", "bogus"}}))
+                      .result_int() == 400);
+            // ...until a newer online report replaces it.
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/presence", alice,
+                         json::serialize(json::object{{"status", "online"}}))
+                        .result_int() == 200);
+            const auto online_override =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
+            CHECK(member_of(online_override, alice_id) == "online");
+            // A stale override decays to the session ladder: with the
+            // reporter gone (no sessions), the dot clears.
+            ether::test::run(pool.exec("UPDATE users SET presence_at = "
+                                       "now() - interval '31 minutes' WHERE id = '" +
+                                       alice_id + "'"));
+            ether::test::run(pool.exec("UPDATE sessions SET last_used_at = NULL WHERE user_id = '" +
+                                       alice_id + "'"));
+            const auto decayed =
+                json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body());
+            CHECK(member_of(decayed, alice_id) == "");
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/presence", alice,
+                         json::serialize(json::object{{"status", "online"}}))
+                        .result_int() == 200);
         }
         // The recipient was notified about the message.
         {

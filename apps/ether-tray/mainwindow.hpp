@@ -4,9 +4,16 @@
 #include <QString>
 #include <QUrl>
 
+#include <memory>
+
 class SyncDialog;
 class SyncWorker;
+class VaultDialog;
+class ChatDialog;
 class QWebEngineView;
+namespace ether::client {
+class api_client;
+}
 
 // The client shell: the served web UI inside a web engine view plus the
 // native folder-sync dialog. Tray behavior and worker wiring live in main.
@@ -18,6 +25,11 @@ class MainWindow : public QMainWindow {
                SyncWorker* worker, QWidget* parent = nullptr);
 
     void open_sync_dialog();
+    void open_vault_dialog();
+    void open_chat_dialog();
+    // Brings the window up and points the webview at an in-app route
+    // ("#/messages", "#/vault", a notification link…).
+    void navigate_to(const QString& hash);
 
   signals:
     void bind_requested(const QString& space_id, const QString& space_name, const QString& folder);
@@ -38,4 +50,9 @@ class MainWindow : public QMainWindow {
     SyncWorker* worker_;
     QWebEngineView* view_{nullptr};
     SyncDialog* sync_dialog_{nullptr};
+    std::unique_ptr<ether::client::api_client> vault_api_;
+    VaultDialog* vault_dialog_{nullptr};
+    std::unique_ptr<ether::client::api_client> chat_api_;
+    ChatDialog* chat_dialog_{nullptr};
+    bool page_loaded_{false};
 };

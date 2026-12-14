@@ -35,6 +35,7 @@ import { sharingView } from './components/sharing-view';
 import { toast } from './components/toast';
 import { trashView } from './components/trash-view';
 import { emit, on, state } from './state';
+import { initPresence } from './presence';
 import { disconnect, watchSpace } from './ws';
 
 const appRoot = document.getElementById('app')!;
@@ -350,6 +351,7 @@ on('auth-expired', () => {
   navigate('#/login');
 });
 on('spaces-changed', () => void render());
+initPresence();
 
 window.addEventListener('hashchange', () => void render());
 // A rejected view fetch used to leave a blank pane and no message at all:

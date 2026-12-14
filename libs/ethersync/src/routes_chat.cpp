@@ -532,6 +532,22 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             co_return http::make_json(http::status::ok, json::object{{"ok", true}});
         });
 
+    // ---- presence: explicit app-activity reports --------------------------------
+    routes.add(http::verb::post, "/api/v1/presence",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto status = http::require_string(body, "status");
+                   if (status != "online" && status != "away") {
+                       throw http::http_error{http::status::bad_request, "Invalid status",
+                                              "status must be 'online' or 'away'"};
+                   }
+                   co_await pool.query("UPDATE users SET presence_status = $2, presence_at = now() "
+                                       "WHERE id = $1::uuid",
+                                       {actor.id, status});
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
     // ---- blocks -----------------------------------------------------------------
 
 } // wire_chat_routes

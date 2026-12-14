@@ -383,4 +383,204 @@ std::string api_client::admin_send(std::string_view method, std::string_view pat
     return res.body;
 }
 
+void api_client::set_presence(std::string_view status) {
+    const json::object body{{"status", std::string{status}}};
+    const auto res = send_json("/api/v1/presence", json::serialize(body));
+    check(res);
+}
+
+std::vector<notification> api_client::notifications() {
+    const auto res = send("GET", "/api/v1/notifications", {}, "");
+    check(res);
+    std::vector<notification> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        const auto obj = item.as_object();
+        notification note;
+        note.id = opt_string(obj, "id");
+        note.kind = opt_string(obj, "kind");
+        note.title = opt_string(obj, "title");
+        note.body = opt_string(obj, "body");
+        note.link = opt_string(obj, "link");
+        note.unread = field(obj, "unread").is_bool() && field(obj, "unread").as_bool();
+        note.created_at = opt_string(obj, "created_at");
+        out.push_back(std::move(note));
+    }
+    return out;
+}
+
+void api_client::delete_notification(std::string_view id) {
+    const auto res = send("DELETE", "/api/v1/notifications/" + std::string{id}, {}, "");
+    check(res);
+}
+
+std::optional<vault_meta> api_client::vault() {
+    const auto res = send("GET", "/api/v1/vault", {}, "");
+    if (res.status == 404) {
+        return std::nullopt;
+    }
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    struct vault_meta meta; // the member name shadows the struct in this scope
+    meta.id = opt_string(obj, "id");
+    meta.name = opt_string(obj, "name");
+    meta.kdf = opt_string(obj, "kdf");
+    meta.salt = opt_string(obj, "salt");
+    if (const auto& iterations = field(obj, "iterations"); iterations.is_int64()) {
+        meta.iterations = iterations.as_int64();
+    }
+    meta.check_blob = opt_string(obj, "check_blob");
+    return meta;
+}
+
+std::vector<api_client::vault_item> api_client::vault_items() {
+    const auto res = send("GET", "/api/v1/vault/items", {}, "");
+    check(res);
+    std::vector<vault_item> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        const auto obj = item.as_object();
+        out.push_back(vault_item{.id = opt_string(obj, "id"),
+                                 .blob = opt_string(obj, "blob"),
+                                 .iv = opt_string(obj, "iv")});
+    }
+    return out;
+}
+
+std::string api_client::me_id() {
+    const auto res = send("GET", "/api/v1/me", {}, "");
+    check(res);
+    return opt_string(json::parse(res.body).as_object(), "id");
+}
+
+std::optional<chat_identity_row> api_client::chat_identity() {
+    const auto res = send("GET", "/api/v1/chat/identity", {}, "");
+    if (res.status == 404) {
+        return std::nullopt;
+    }
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    return chat_identity_row{.public_key = opt_string(obj, "public_key"),
+                             .blob = opt_string(obj, "blob"),
+                             .iv = opt_string(obj, "iv")};
+}
+
+void api_client::put_chat_identity(const std::string& public_key, const std::string& blob,
+                                   const std::string& iv) {
+    const json::object body{{"public_key", public_key}, {"blob", blob}, {"iv", iv}};
+    const auto res = send_json("/api/v1/chat/identity", json::serialize(body));
+    check(res);
+}
+
+std::vector<chat_conversation> api_client::list_conversations() {
+    const auto res = send("GET", "/api/v1/messages", {}, "");
+    check(res);
+    std::vector<chat_conversation> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto obj = value.as_object();
+        chat_conversation convo;
+        convo.id = opt_string(obj, "id");
+        convo.kind = opt_string(obj, "kind");
+        convo.title = opt_string(obj, "title");
+        if (const auto& unread = field(obj, "unread"); unread.is_int64()) {
+            convo.unread = unread.as_int64();
+        }
+        if (const auto* members = obj.if_contains("members");
+            members != nullptr && members->is_array()) {
+            for (const auto& m : members->as_array()) {
+                const auto mo = m.as_object();
+                convo.members.push_back(chat_member{.id = opt_string(mo, "id"),
+                                                    .username = opt_string(mo, "username")});
+            }
+        }
+        out.push_back(std::move(convo));
+    }
+    return out;
+}
+
+std::vector<chat_message> api_client::conversation_messages(std::string_view cid) {
+    const auto res = send("GET", "/api/v1/messages/" + std::string{cid}, {}, "");
+    check(res);
+    std::vector<chat_message> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto obj = value.as_object();
+        chat_message message;
+        message.id = opt_string(obj, "id");
+        message.sender_id = opt_string(obj, "sender_id");
+        message.sender_username = opt_string(obj, "sender_username");
+        message.body = opt_string(obj, "body");
+        message.iv = opt_string(obj, "iv");
+        message.created_at = opt_string(obj, "created_at");
+        out.push_back(std::move(message));
+    }
+    return out;
+}
+
+std::vector<chat_member_key> api_client::conversation_member_keys(std::string_view cid) {
+    const auto res =
+        send("GET", "/api/v1/conversations/" + std::string{cid} + "/member-keys", {}, "");
+    check(res);
+    std::vector<chat_member_key> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto obj = value.as_object();
+        out.push_back(chat_member_key{.user_id = opt_string(obj, "user_id"),
+                                      .username = opt_string(obj, "username"),
+                                      .public_key = opt_string(obj, "public_key")});
+    }
+    return out;
+}
+
+std::vector<chat_key_bag> api_client::conversation_key_bags(std::string_view cid) {
+    const auto res = send("GET", "/api/v1/conversations/" + std::string{cid} + "/keys", {}, "");
+    check(res);
+    std::vector<chat_key_bag> out;
+    for (const auto& value : json::parse(res.body).as_array()) {
+        const auto obj = value.as_object();
+        out.push_back(chat_key_bag{.user_id = opt_string(obj, "user_id"),
+                                   .wrapped_by = opt_string(obj, "wrapped_by"),
+                                   .blob = opt_string(obj, "blob"),
+                                   .iv = opt_string(obj, "iv")});
+    }
+    return out;
+}
+
+void api_client::put_conversation_key_bags(std::string_view cid,
+                                           const std::vector<chat_key_bag>& bags) {
+    json::array arr;
+    for (const auto& bag : bags) {
+        arr.push_back(json::object{{"user_id", bag.user_id},
+                                   {"wrapped_by", bag.wrapped_by},
+                                   {"blob", bag.blob},
+                                   {"iv", bag.iv}});
+    }
+    const json::object body{{"bags", std::move(arr)}};
+    const std::string text = json::serialize(body);
+    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(text.data()),
+                                           text.size()};
+    const auto res = send("PUT", "/api/v1/conversations/" + std::string{cid} + "/keys", bytes,
+                          "application/json");
+    check(res);
+}
+
+chat_message api_client::send_chat_message(std::string_view cid, std::string_view blob,
+                                           std::string_view iv) {
+    const json::object body{{"body", std::string{blob}}, {"iv", std::string{iv}}};
+    const auto res = send_json("/api/v1/messages/" + std::string{cid}, json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    chat_message message;
+    message.id = opt_string(obj, "id");
+    message.sender_id = opt_string(obj, "sender_id");
+    message.sender_username = opt_string(obj, "sender_username");
+    message.body = opt_string(obj, "body");
+    message.iv = opt_string(obj, "iv");
+    message.created_at = opt_string(obj, "created_at");
+    return message;
+}
+
+void api_client::mark_conversation_read(std::string_view cid) {
+    const json::object body{};
+    const auto res =
+        send_json("/api/v1/messages/" + std::string{cid} + "/read", json::serialize(body));
+    check(res);
+}
+
 } // namespace ether::client

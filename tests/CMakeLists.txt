@@ -5,6 +5,7 @@ add_executable(ether_tests
   admin_e2e_test.cpp
   auth_e2e_test.cpp
   chunker_test.cpp
+  client_crypto_test.cpp
   compress_test.cpp
   config_test.cpp
   crypt_test.cpp

@@ -35,7 +35,7 @@
 
 namespace {
 
-QIcon tray_icon() {
+QIcon tray_icon(bool dot) {
     QPixmap pm{128, 128};
     pm.fill(Qt::transparent);
     QPainter painter{&pm};
@@ -54,6 +54,12 @@ QIcon tray_icon() {
     drop.arcTo(QRectF(42, 60, 44, 44), 180, -180);
     drop.cubicTo(86, 54, 64, 26, 64, 26);
     painter.drawPath(drop);
+    if (dot) {
+        // Outstanding chats: a badge dot pinned to the icon's corner.
+        painter.setBrush(QColor("#5BA85B"));
+        painter.setPen(QPen{QColor("#FFFFFF"), 6});
+        painter.drawEllipse(QPointF(108, 24), 22, 22);
+    }
     painter.end();
     return QIcon{pm};
 }
@@ -207,7 +213,7 @@ int main(int argc, char** argv) {
     QApplication::setApplicationName("ether-tray");
     QApplication::setOrganizationName("ether");
     QApplication::setQuitOnLastWindowClosed(false);
-    QApplication::setWindowIcon(tray_icon());
+    QApplication::setWindowIcon(tray_icon(false));
     app.setStyleSheet(kPalette);
 
     QSettings settings;
@@ -274,8 +280,36 @@ int main(int argc, char** argv) {
         QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));
     MainWindow window{base, conn.username, conn.token, worker};
 
-    QSystemTrayIcon tray{tray_icon()};
+    QSystemTrayIcon tray{tray_icon(false)};
     QMenu menu;
+
+    // Ether notifications become desktop toasts; clicking one opens the app
+    // at the notification's link and consumes it (worker deletes it). Unread
+    // chat messages also pin a badge dot onto the tray icon.
+    QString pending_link;
+    int unread_chats = 0;
+    const auto update_dot = [&tray, &unread_chats]() { tray.setIcon(tray_icon(unread_chats > 0)); };
+    QObject::connect(
+        worker, &SyncWorker::notify_arrived, &tray,
+        [&tray, &pending_link](const QString& title, const QString& body, const QString& link) {
+            pending_link = link;
+            tray.showMessage(title, body, QSystemTrayIcon::Information, 8000);
+        });
+    QObject::connect(worker, &SyncWorker::unread_chats, &tray,
+                     [&unread_chats, &update_dot](int count) {
+                         if (count != unread_chats) {
+                             unread_chats = count;
+                             update_dot();
+                         }
+                     });
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, [&]() {
+        if (pending_link.isEmpty())
+            return;
+        const QString link = pending_link;
+        pending_link.clear();
+        window.navigate_to(link);
+    });
+
     // The window starts hidden; showEvent flips the label when --show or a
     // first run opens it.
     auto* show_action = menu.addAction(QApplication::tr("Show Ether"));
@@ -331,6 +365,11 @@ int main(int argc, char** argv) {
     // Spaces are bound through the sync folders dialog; the menu stays lean.
     auto* sync_dialog_action = menu.addAction(QApplication::tr("Sync folders…"));
     QObject::connect(sync_dialog_action, &QAction::triggered, [&]() { window.open_sync_dialog(); });
+
+    auto* chat_action = menu.addAction(QApplication::tr("Chat"));
+    QObject::connect(chat_action, &QAction::triggered, [&]() { window.open_chat_dialog(); });
+    auto* vault_action = menu.addAction(QApplication::tr("Vault…"));
+    QObject::connect(vault_action, &QAction::triggered, [&]() { window.open_vault_dialog(); });
 
     auto* sign_out = menu.addAction(QApplication::tr("Sign out and quit"));
     QObject::connect(sign_out, &QAction::triggered, [&]() {

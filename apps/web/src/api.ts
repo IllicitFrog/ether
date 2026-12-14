@@ -1003,6 +1003,9 @@ export const api = {
     }
     await req('PUT', '/api/v1/notifications/prefs', payload);
   },
+  async setPresence(status: 'online' | 'away'): Promise<void> {
+    await req('POST', '/api/v1/presence', { status });
+  },
   async listBlocks(): Promise<BlockEntry[]> {
     return asArr(await req('GET', '/api/v1/blocks')).map((v) => {
       const o = asObj(v);

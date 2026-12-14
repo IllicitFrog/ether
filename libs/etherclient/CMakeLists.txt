@@ -1,7 +1,9 @@
 add_library(ether_client STATIC
   src/api.cpp
+  src/chat_crypto.cpp
   src/http.cpp
-  src/sync.cpp)
+  src/sync.cpp
+  src/vault_crypto.cpp)
 add_library(ether::client ALIAS ether_client)
 
 target_include_directories(ether_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

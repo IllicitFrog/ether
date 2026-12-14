@@ -54,6 +54,67 @@ struct commit_outcome {
     bool conflict_copied{false};
 };
 
+struct notification {
+    std::string id;
+    std::string kind; // space | board | message | transfer
+    std::string title;
+    std::string body;
+    std::string link;
+    bool unread{false};
+    std::string created_at;
+};
+
+struct vault_meta {
+    std::string id;
+    std::string name;
+    std::string kdf;
+    std::string salt;
+    std::int64_t iterations{0};
+    std::string check_blob;
+};
+
+struct chat_member_key {
+    std::string user_id;
+    std::string username;
+    std::string public_key;
+};
+
+struct chat_key_bag {
+    std::string user_id;
+    std::string wrapped_by;
+    std::string blob;
+    std::string iv;
+};
+
+struct chat_member {
+    std::string id;
+    std::string username;
+    bool unread_member{false};
+};
+
+struct chat_conversation {
+    std::string id;
+    std::string kind; // dm | group
+    std::string title;
+    std::int64_t unread{0};
+    std::vector<chat_member> members;
+};
+
+struct chat_message {
+    std::string id;
+    std::string sender_id;
+    std::string sender_username;
+    std::string body; // base64 ciphertext (plaintext for legacy rows)
+    std::string iv;   // '' marks a legacy plaintext row
+    std::string created_at;
+};
+
+struct chat_identity_row {
+    std::string public_key;
+    std::string blob;
+    std::string iv;
+};
+
 // Typed wrapper over the etherd REST API. All calls throw client_error on
 // non-2xx responses.
 class api_client {
@@ -110,6 +171,37 @@ class api_client {
     std::string admin_get(std::string_view path);
     std::string admin_send(std::string_view method, std::string_view path,
                            std::string_view body_json);
+
+    // Presence: explicit app-activity report ('online' | 'away').
+    void set_presence(std::string_view status);
+
+    // Notifications (latest 100, newest first).
+    std::vector<notification> notifications();
+    void delete_notification(std::string_view id);
+
+    // Vault: the key material stays client-side — the api only moves sealed
+    // blobs. nullopt when the account has no vault yet.
+    std::optional<vault_meta> vault();
+    struct vault_item {
+        std::string id;
+        std::string blob; // base64 ciphertext||tag
+        std::string iv;   // base64 12-byte nonce
+    };
+    std::vector<vault_item> vault_items();
+
+    // Chat (end-to-end encrypted; bodies travel as sealed blobs).
+    std::string me_id();                              // own user id from /api/v1/me
+    std::optional<chat_identity_row> chat_identity(); // nullopt when none registered
+    void put_chat_identity(const std::string& public_key, const std::string& blob,
+                           const std::string& iv);
+    std::vector<chat_conversation> list_conversations();
+    std::vector<chat_message> conversation_messages(std::string_view cid);
+    std::vector<chat_member_key> conversation_member_keys(std::string_view cid);
+    std::vector<chat_key_bag> conversation_key_bags(std::string_view cid);
+    void put_conversation_key_bags(std::string_view cid, const std::vector<chat_key_bag>& bags);
+    chat_message send_chat_message(std::string_view cid, std::string_view blob,
+                                   std::string_view iv);
+    void mark_conversation_read(std::string_view cid);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 

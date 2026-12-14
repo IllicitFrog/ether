@@ -4,11 +4,16 @@
 #include <QSettings>
 #include <QSslCertificate>
 
+#include "chat_dialog.hpp"
 #include "sync_dialog.hpp"
+#include "vault_dialog.hpp"
 #include "worker.hpp"
 
 #include <QWebEngineCertificateError>
 #include <QWebEnginePage>
+#include <QWebEngineProfile>
+#include <QWebEngineScript>
+#include <QWebEngineScriptCollection>
 #include <QWebEngineView>
 
 namespace {
@@ -57,6 +62,24 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     connect(view_, &QWebEngineView::titleChanged, this, [this](const QString& title) {
         setWindowTitle(title.isEmpty() ? tr("Ether — %1").arg(username_) : title);
     });
+    connect(view_, &QWebEngineView::loadStarted, this, [this]() { page_loaded_ = false; });
+    connect(view_, &QWebEngineView::loadFinished, this, [this](bool ok) {
+        page_loaded_ = ok && !page_loaded_; // loadStarted already cleared it
+    });
+    // The tray's session rides into the webview: a creation-time script seeds
+    // the web app's localStorage token before its scripts run, so the page
+    // boots signed in as the tray account (no second login).
+    QWebEngineScript sso;
+    sso.setName(QStringLiteral("ether-tray-sso"));
+    sso.setInjectionPoint(QWebEngineScript::InjectionPoint::DocumentCreation);
+    sso.setWorldId(QWebEngineScript::MainWorld);
+    sso.setRunsOnSubFrames(false);
+    QString escaped = token_;
+    escaped.replace('\\', "\\\\").replace('\'', "\\'");
+    sso.setSourceCode(QStringLiteral("try { localStorage.setItem('ether.token', '%1'); "
+                                     "localStorage.removeItem('ether.user'); } catch (e) {}")
+                          .arg(escaped));
+    view_->page()->profile()->scripts()->insert(sso);
     setCentralWidget(view_);
     view_->load(server_);
 
@@ -77,6 +100,61 @@ void MainWindow::open_sync_dialog() {
     sync_dialog_->show();
     sync_dialog_->raise();
     sync_dialog_->activateWindow();
+}
+
+// The vault dialog talks to the server on its own client: the worker's client
+// lives on the worker thread, and this dialog runs on the GUI thread.
+void MainWindow::open_vault_dialog() {
+    if (vault_dialog_ == nullptr) {
+        const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
+        vault_api_ = std::make_unique<ether::client::api_client>(
+            server_.host().toStdString(), QString::number(port).toStdString(),
+            server_.scheme() == "https", false);
+        vault_api_->set_token(token_.toStdString());
+        const QSettings settings;
+        const QString pin =
+            settings.value(QStringLiteral("pin.") + server_.host() + ":" + QString::number(port))
+                .toString();
+        if (!pin.isEmpty()) {
+            vault_api_->set_pinned_cert(pin.toStdString());
+        }
+        vault_dialog_ = new VaultDialog{*vault_api_, username_, this};
+    }
+    vault_dialog_->show();
+    vault_dialog_->raise();
+    vault_dialog_->activateWindow();
+}
+
+// Chat needs its own client for the same reason the vault dialog does: the
+// worker's client lives on the worker thread.
+void MainWindow::open_chat_dialog() {
+    if (chat_dialog_ == nullptr) {
+        const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
+        chat_api_ = std::make_unique<ether::client::api_client>(server_.host().toStdString(),
+                                                                QString::number(port).toStdString(),
+                                                                server_.scheme() == "https", false);
+        chat_api_->set_token(token_.toStdString());
+        const QSettings settings;
+        const QString pin =
+            settings.value(QStringLiteral("pin.") + server_.host() + ":" + QString::number(port))
+                .toString();
+        if (!pin.isEmpty()) {
+            chat_api_->set_pinned_cert(pin.toStdString());
+        }
+        chat_dialog_ = new ChatDialog{*chat_api_, username_, this};
+    }
+    chat_dialog_->show();
+    chat_dialog_->raise();
+    chat_dialog_->activateWindow();
+}
+
+void MainWindow::navigate_to(const QString& hash) {
+    show();
+    raise();
+    activateWindow();
+    // Always load the full route URL: a hash-only hop onto a page that is
+    // still booting would silently land on the app home instead.
+    view_->load(QUrl{server_.toString() + hash});
 }
 
 void MainWindow::showEvent(QShowEvent* event) {

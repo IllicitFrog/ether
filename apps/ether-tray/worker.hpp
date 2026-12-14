@@ -39,6 +39,9 @@ class SyncWorker : public QObject {
     void unbind_folder(const QString& space_id);
     void sync_all();
     void watch_event();
+    // Polls GET /notifications for the tray toast. Runs on its own timer,
+    // independent of the sync pause.
+    void poll_notifications();
 
   signals:
     // The set of bindings changed (bind/unbind/config load) or a bound space
@@ -48,6 +51,10 @@ class SyncWorker : public QObject {
     void state_changed(const QJsonObject& bindings);
     void status(const QString& line);
     void auth_failed();
+    // A notification the tray has not shown yet (title, body, in-app link).
+    void notify_arrived(const QString& title, const QString& body, const QString& link);
+    // Outstanding unread chat messages (drives the tray icon badge dot).
+    void unread_chats(int count);
 
   private:
     // Applies the server's current space names to bound folders, at most once
@@ -66,5 +73,9 @@ class SyncWorker : public QObject {
     std::map<QString, FolderBinding> bindings_;
     QTimer ticker_;
     QTimer debounce_;
+    QTimer notify_timer_;
     std::chrono::steady_clock::time_point names_checked_{};
+    // Notification ids already seen (or toasted); seeded on the first poll so
+    // a tray start does not toast the whole history.
+    std::map<QString, bool> seen_notes_;
 };

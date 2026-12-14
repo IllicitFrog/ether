@@ -4,6 +4,7 @@
 #include <QJsonArray>
 
 #include <filesystem>
+#include <vector>
 
 namespace {
 
@@ -14,7 +15,7 @@ constexpr auto kNamesRefresh = std::chrono::seconds{10};
 SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QString pin,
                        QObject* parent)
     : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
-      ticker_{this}, debounce_{this} {
+      ticker_{this}, debounce_{this}, notify_timer_{this} {
     api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString(),
                                                        tls, false);
     api_->set_token(token_.toStdString());
@@ -35,6 +36,10 @@ void SyncWorker::init() {
     debounce_.setSingleShot(true);
     debounce_.setInterval(std::chrono::milliseconds{800});
     connect(&debounce_, &QTimer::timeout, this, &SyncWorker::sync_all);
+    // Tray toasts ride their own slower cadence, independent of sync pause.
+    connect(&notify_timer_, &QTimer::timeout, this, &SyncWorker::poll_notifications);
+    notify_timer_.setInterval(std::chrono::seconds{15});
+    notify_timer_.start();
 }
 
 void SyncWorker::set_paused(bool paused) {
@@ -118,6 +123,41 @@ void SyncWorker::watch_event() {
     if (!paused_) {
         debounce_.start();
     }
+}
+
+// New notifications become desktop toasts. The first poll seeds the seen set
+// (a tray start must not toast the account's whole history); 401 rides the
+// existing auth_failed handling.
+void SyncWorker::poll_notifications() {
+    std::vector<ether::client::notification> notes;
+    try {
+        notes = api_->notifications();
+    } catch (const ether::client::client_error& err) {
+        if (err.status() == 401) {
+            emit auth_failed();
+        }
+        return;
+    } catch (const std::exception&) {
+        return; // server unreachable: the next poll retries
+    }
+    const bool first = seen_notes_.empty();
+    std::map<QString, bool> fresh;
+    int unread_chats_count = 0;
+    for (const auto& note : notes) {
+        const QString id = QString::fromStdString(note.id);
+        const bool is_new = !seen_notes_.contains(id);
+        if (is_new && !first && note.unread) {
+            emit notify_arrived(QString::fromStdString(note.title),
+                                QString::fromStdString(note.body),
+                                QString::fromStdString(note.link));
+        }
+        if (note.kind == "message" && note.unread) {
+            unread_chats_count += 1;
+        }
+        fresh[id] = true;
+    }
+    seen_notes_ = std::move(fresh);
+    emit unread_chats(unread_chats_count);
 }
 
 void SyncWorker::sync_all() {

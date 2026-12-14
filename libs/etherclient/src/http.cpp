@@ -2,8 +2,10 @@
 
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/ssl/verify_context.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
+#include <iostream>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <stdexcept>
@@ -115,12 +117,15 @@ http_response http_transport::request(std::string_view method, std::string_view 
     ssl::context ctx{ssl::context::tls_client};
     ctx.set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
                     ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
-    // Pinning replaces CA verification entirely: the pinned fingerprint is
-    // the identity, exactly like a known_hosts entry.
+    // Pinning replaces CA verification entirely: the handshake runs without
+    // OpenSSL verification and the served certificate's fingerprint must
+    // match the pin before any request bytes leave the process.
     const bool pinned_mode = !pinned_.empty();
-    ctx.set_verify_mode(verify_ || pinned_mode ? ssl::verify_peer : ssl::verify_none);
     if (verify_ && !pinned_mode) {
+        ctx.set_verify_mode(ssl::verify_peer);
         ctx.set_default_verify_paths();
+    } else {
+        ctx.set_verify_mode(ssl::verify_none);
     }
     beast::ssl_stream<beast::tcp_stream> stream{io, ctx};
     // The OpenSSL macros carry C-style casts and 4.0 deprecates set1_host
@@ -135,35 +140,15 @@ http_response http_transport::request(std::string_view method, std::string_view 
         SSL_set1_host(stream.native_handle(), host_.c_str());
     }
 #pragma GCC diagnostic pop
-    if (pinned_mode) {
-        // SSL_set_verify's callback carries no user data, so the pin rides
-        // a thread-local armed only for this handshake (each request owns
-        // its own io_context; transports are used from one thread).
-        static thread_local std::string active_pin;
-        struct pin_guard {
-            ~pin_guard() { active_pin.clear(); }
-        } guard;
-        (void)guard;
-        active_pin = pinned_;
-        SSL_set_verify(
-            stream.native_handle(), SSL_VERIFY_PEER,
-            +[](int preverify, X509_STORE_CTX* store) -> int {
-                if (active_pin.empty()) {
-                    return preverify;
-                }
-                const auto* ssl = static_cast<const SSL*>(
-                    X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
-                X509* leaf = SSL_get_peer_certificate(const_cast<SSL*>(ssl));
-                const std::string got = cert_fingerprint(leaf);
-                X509_free(leaf);
-                return got == active_pin ? 1 : 0;
-            });
-    }
     stream.next_layer().expires_after(std::chrono::seconds{5});
     stream.next_layer().connect(endpoints);
     stream.next_layer().expires_after(std::chrono::seconds{60});
     stream.handshake(ssl::stream_base::client);
     fingerprint_ = cert_fingerprint(SSL_get1_peer_certificate(stream.native_handle()));
+    if (pinned_mode && fingerprint_ != pinned_) {
+        throw std::runtime_error{"certificate pin mismatch — the server certificate changed; "
+                                 "delete the stored pin and sign in again"};
+    }
     http_response out = talk(stream, host_, port_, method, target, body, content_type, headers);
     boost::system::error_code ec;
     stream.shutdown(ec); // server may close without a clean TLS shutdown

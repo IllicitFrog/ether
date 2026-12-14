@@ -3009,10 +3009,21 @@ net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_
 }
 
 std::string presence_sql(const std::string& user_expr) {
-    return "COALESCE((SELECT CASE WHEN MAX(s.last_used_at) >= now() - interval '2 minutes' "
+    // An explicit client report (POST /api/v1/presence — app activity) wins
+    // over the session ladder while fresh: sync traffic stamps last_used_at
+    // every few seconds, which must not override an away report.
+    return "COALESCE("
+           "(SELECT CASE WHEN pu.presence_status = 'online' "
+           "AND pu.presence_at >= now() - interval '2 minutes' THEN 'online' "
+           "WHEN pu.presence_status = 'away' "
+           "AND pu.presence_at >= now() - interval '30 minutes' THEN 'away' END "
+           "FROM users pu WHERE pu.id = " +
+           user_expr +
+           "), "
+           "COALESCE((SELECT CASE WHEN MAX(s.last_used_at) >= now() - interval '2 minutes' "
            "THEN 'online' WHEN MAX(s.last_used_at) >= now() - interval '30 minutes' "
            "THEN 'away' ELSE '' END FROM sessions s WHERE s.user_id = " +
-           user_expr + " AND s.expires_at > now() AND s.last_used_at IS NOT NULL), '')";
+           user_expr + " AND s.expires_at > now() AND s.last_used_at IS NOT NULL), ''))";
 }
 
 net::awaitable<std::vector<conversation_summary>>
