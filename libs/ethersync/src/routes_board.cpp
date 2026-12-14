@@ -79,6 +79,20 @@ void wire_board_routes(http::router& routes, db::pool& pool) {
                    co_return res;
                });
 
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/posts/{pid}/pin",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto& pinned = body.at("pinned");
+                   if (!pinned.is_bool()) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "pinned must be true or false");
+                   }
+                   co_return http::make_json(http::status::ok, post_json(co_await pin_post(
+                                                                   pool, actor, p.at("sid"),
+                                                                   p.at("pid"), pinned.as_bool())));
+               });
+
 } // wire_board_routes
 
 } // namespace ether::sync

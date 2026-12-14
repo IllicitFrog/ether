@@ -1443,6 +1443,19 @@ button {
   margin: 0;
 }
 
+/* Owner-pinned threads: small pushpin before the title, warm accent. */
+.board-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  color: #e35336;
+  flex: none;
+}
+
+.board-pin-badge .icon {
+  width: 15px;
+  height: 15px;
+}
+
 .board-thread-unread .board-thread-title {
   font-weight: 800;
 }
@@ -1554,6 +1567,11 @@ button {
   background: #fdeee6;
   border-color: #f0c9a8;
   color: #b45309;
+}
+
+/* And the pin parks left of the edit pencil. */
+.board-del.board-pin {
+  right: 78px;
 }
 
 .board-md {

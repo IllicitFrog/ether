@@ -302,8 +302,10 @@ export interface BoardPost {
   cover_node_id: string | null;
   created_at: string;
   edited_at: string | null;
+  pinned_at: string | null;
   can_delete: boolean;
   can_edit: boolean;
+  can_pin: boolean;
 }
 
 export interface DeletedSpaceRow {
@@ -573,8 +575,10 @@ function boardPost(value: unknown): BoardPost {
     cover_node_id: o.cover_node_id == null || o.cover_node_id === '' ? null : String(o.cover_node_id),
     created_at: String(o.created_at ?? ''),
     edited_at: o.edited_at == null || o.edited_at === '' ? null : String(o.edited_at),
+    pinned_at: o.pinned_at == null || o.pinned_at === '' ? null : String(o.pinned_at),
     can_delete: Boolean(o.can_delete),
     can_edit: Boolean(o.can_edit),
+    can_pin: Boolean(o.can_pin),
   };
 }
 
@@ -723,6 +727,10 @@ export const api = {
   },
   async deletePost(spaceId: string, postId: string): Promise<void> {
     await req('DELETE', `/api/v1/spaces/${spaceId}/posts/${postId}`);
+  },
+  // The board owner pins threads; pinned threads float to the top.
+  async pinPost(spaceId: string, postId: string, pinned: boolean): Promise<BoardPost> {
+    return boardPost(await req('POST', `/api/v1/spaces/${spaceId}/posts/${postId}/pin`, { pinned }));
   },
   async listEvents(spaceId: string): Promise<CalendarEvent[]> {
     return asArr(await req('GET', `/api/v1/spaces/${spaceId}/calendar/events`)).map(calendarEvent);

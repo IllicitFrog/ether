@@ -180,11 +180,13 @@ json::value post_json(const board_post& post) {
                      {"body", post.body},
                      {"created_at", post.created_at},
                      {"can_delete", post.can_delete},
-                     {"can_edit", post.can_edit}};
+                     {"can_edit", post.can_edit},
+                     {"can_pin", post.can_pin}};
     out["cover_node_id"] =
         post.cover_node_id.has_value() ? json::value{*post.cover_node_id} : json::value{};
     out["parent_id"] = post.parent_id.has_value() ? json::value{*post.parent_id} : json::value{};
     out["edited_at"] = post.edited_at.has_value() ? json::value{*post.edited_at} : json::value{};
+    out["pinned_at"] = post.pinned_at.has_value() ? json::value{*post.pinned_at} : json::value{};
     return out;
 }
 

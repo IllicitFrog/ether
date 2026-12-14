@@ -183,6 +183,31 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     return btn;
   };
 
+  // The board owner's pin: pinned threads float to the top of the list.
+  // Threads only — a reply's place is inside its thread.
+  const pinButton = (thread: BoardPost): HTMLElement | null => {
+    if (!thread.can_pin) return null;
+    const pinned = thread.pinned_at != null;
+    const label = pinned ? 'Unpin thread' : 'Pin thread to top';
+    const btn = h('button', {
+      type: 'button',
+      class: 'board-del board-pin',
+      title: label,
+      'aria-label': label,
+    }, pinned ? icon('close') : icon('pin'));
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      try {
+        await api.pinPost(spaceId, thread.id, !pinned);
+        toast(pinned ? 'Thread unpinned' : 'Thread pinned to the top', 'success');
+        await refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    return btn;
+  };
+
   const composeCard = (isReply: boolean) => {
     const title = h('input', {
       class: 'input', placeholder: isReply ? '' : 'Thread title',
@@ -268,7 +293,12 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     const pairs = posts
       .filter((p) => p.parent_id === null)
       .map(thread => [thread, posts.filter((p) => p.parent_id === thread.id)] as [BoardPost, BoardPost[]])
-      .sort((a, b) => threadActivity(b[0], b[1]) - threadActivity(a[0], a[1]));
+      .sort((a, b) => {
+        const ap = a[0].pinned_at != null ? 1 : 0;
+        const bp = b[0].pinned_at != null ? 1 : 0;
+        if (ap !== bp) return bp - ap;
+        return threadActivity(b[0], b[1]) - threadActivity(a[0], a[1]);
+      });
     const unreadCount = pairs.filter(([t, r]) => isUnread(spaceId, t, r)).length;
 
     const markAll = h('button', { class: 'btn ghost' }, icon('check'), 'Mark all read');
@@ -308,6 +338,10 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         : null;
       const content = h('div', { class: 'board-thread-body' },
         h('div', { class: 'board-thread-head' },
+          thread.pinned_at != null
+            ? h('span', { class: 'board-pin-badge', title: 'Pinned by the board owner' },
+                icon('pin'))
+            : null,
           h('h2', { class: 'board-thread-title' }, thread.title),
           h('span', { class: 'p-badge' },
             `${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}`),
@@ -326,6 +360,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       const card = h('article', { class: `card board-thread${unread ? ' board-thread-unread' : ''}` },
         h('span', { class: 'thread-unread-dot', title: unread ? 'New activity' : '' }),
         editButton(thread),
+        pinButton(thread),
         deleteButton(thread, true),
         h('div', { class: 'board-thread-row' }, thumb, content));
       card.addEventListener('click', () => {

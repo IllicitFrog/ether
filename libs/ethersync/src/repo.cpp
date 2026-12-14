@@ -2451,12 +2451,16 @@ board_post parse_post(const db::row& row) {
     post.cover_node_id = row.cells.size() > 7 && row.cells[7].has_value()
                              ? std::optional<std::string>{*row.cells[7]}
                              : std::nullopt;
+    post.pinned_at = row.cells.size() > 8 && row.cells[8].has_value()
+                         ? std::optional<std::string>{*row.cells[8]}
+                         : std::nullopt;
     return post;
 }
 
-constexpr auto kPostSelect = "SELECT id::text, parent_id::text, author, title, body, "
-                             "created_at::text, edited_at::text, cover_node_id::text "
-                             "FROM board_posts ";
+constexpr auto kPostColumns = "id::text, parent_id::text, author, title, body, "
+                              "created_at::text, edited_at::text, cover_node_id::text, "
+                              "pinned_at::text";
+const std::string kPostSelect = std::string{"SELECT "} + kPostColumns + " FROM board_posts ";
 
 } // namespace
 
@@ -2467,14 +2471,19 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
     const bool space_owner = role >= access_role::owner || actor.role == "admin";
-    auto rows = co_await pool.query(std::string{kPostSelect} +
-                                        "WHERE space_id = $1::uuid ORDER BY created_at LIMIT 500",
-                                    {std::string{sid}});
+    auto rows = co_await pool.query(
+        std::string{kPostSelect} +
+            "WHERE space_id = $1::uuid "
+            "ORDER BY (parent_id IS NULL AND pinned_at IS NOT NULL) DESC, created_at LIMIT 500",
+        {std::string{sid}});
     std::vector<board_post> out;
     for (const auto& row : rows.rows) {
         auto post = parse_post(row);
         post.can_delete = space_owner || post.author == actor.username;
         post.can_edit = post.author == actor.username;
+        // Threads only: a reply's place is inside its thread, however the
+        // viewer ranks.
+        post.can_pin = space_owner && !post.parent_id.has_value();
         out.push_back(std::move(post));
     }
     co_return out;
@@ -2523,13 +2532,15 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
     auto rows = co_await pool.query(
         "INSERT INTO board_posts (space_id, parent_id, author, title, body, cover_node_id) "
         "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
-        "RETURNING id::text, parent_id::text, author, title, body, created_at::text, "
-        "edited_at::text, cover_node_id::text",
+        "RETURNING " +
+            std::string{kPostColumns},
         {std::string{sid}, parent_id, actor.username, title_text, std::string{body},
          cover_node_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     post.can_edit = true;
+    post.can_pin =
+        (co_await role_on_space(pool, actor, sid)) >= access_role::owner || actor.role == "admin";
     // Notify everyone with access to the space except the author.
     {
         const std::string sid_text{sid};
@@ -2573,12 +2584,12 @@ net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
     // Editing is the author's privilege alone — even the space owner may not
     // rewrite someone else's words.
     const std::string pid_text{pid}, sid_text{sid}, body_text{body}, who{actor.username};
-    auto rows = co_await pool.query(
-        "UPDATE board_posts SET body = $3, edited_at = now() "
-        "WHERE id = $1::uuid AND space_id = $2::uuid AND author = $4::text "
-        "RETURNING id::text, parent_id::text, author, title, body, created_at::text, "
-        "edited_at::text, cover_node_id::text",
-        {pid_text, sid_text, body_text, who});
+    auto rows =
+        co_await pool.query("UPDATE board_posts SET body = $3, edited_at = now() "
+                            "WHERE id = $1::uuid AND space_id = $2::uuid AND author = $4::text "
+                            "RETURNING " +
+                                std::string{kPostColumns},
+                            {pid_text, sid_text, body_text, who});
     if (rows.rows.empty()) {
         auto exists = co_await pool.query(
             "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
@@ -2591,6 +2602,8 @@ net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     post.can_edit = true;
+    post.can_pin =
+        (co_await role_on_space(pool, actor, sid)) >= access_role::owner || actor.role == "admin";
     co_return post;
 }
 
@@ -2610,6 +2623,39 @@ net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::s
         throw http::http_error{http::status::not_found, "Post not found"};
     }
     co_return;
+}
+
+net::awaitable<board_post> pin_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                    std::string_view pid, bool pinned) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can pin threads"};
+    }
+    const std::string pid_text{pid}, sid_text{sid};
+    // Threads only: a pin is about the thread's place on the board, and a
+    // reply's place is inside its thread.
+    auto rows = co_await pool.query(
+        "UPDATE board_posts SET pinned_at = CASE WHEN $3 THEN now() END "
+        "WHERE id = $1::uuid AND space_id = $2::uuid AND parent_id IS NULL "
+        "RETURNING " +
+            std::string{kPostColumns},
+        {pid_text, sid_text, pinned ? std::string{"true"} : std::string{"false"}});
+    if (rows.rows.empty()) {
+        auto exists = co_await pool.query(
+            "SELECT parent_id FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
+            {pid_text, sid_text});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Post not found"};
+        }
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "only threads can be pinned"};
+    }
+    auto post = parse_post(rows.rows[0]);
+    post.can_delete = true;
+    post.can_edit = post.author == actor.username;
+    post.can_pin = true;
+    co_return post;
 }
 
 // ---- calendar spaces -----------------------------------------------------------

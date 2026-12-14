@@ -439,6 +439,63 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"body", "<p>x</p>"}}))
                   .result_int() == 404);
 
+        // Pinning is the board owner's privilege: a member cannot pin, a
+        // reply cannot carry a pin, a pinned thread floats above older
+        // threads, and unpinning restores the ordinary order.
+        const auto pin_state = [&](const std::string& who) {
+            bool any_pinned = false;
+            for (const auto& row :
+                 json::parse(
+                     send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", who).body())
+                     .as_array()) {
+                if (row.as_object().at("pinned_at").is_string()) {
+                    any_pinned = true;
+                }
+            }
+            return any_pinned;
+        };
+        CHECK(send(s.port, http::verb::post,
+                   "/api/v1/spaces/" + sid + "/posts/" + reply_id + "/pin", token,
+                   json::serialize(json::object{{"pinned", true}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts/" + tid + "/pin",
+                   ivy, json::serialize(json::object{{"pinned", true}}))
+                  .result_int() == 403);
+        const auto third = send(
+            s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+            json::serialize(json::object{{"title", "Pinned notice"}, {"body", "<p>read me</p>"}}));
+        REQUIRE(third.result_int() == 201);
+        const std::string third_id =
+            std::string{json::parse(third.body()).as_object().at("id").as_string()};
+        CHECK(pin_state(token) == false);
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + third_id + "/pin", token,
+                     json::serialize(json::object{{"pinned", true}}))
+                    .result_int() == 200);
+        CHECK(pin_state(token) == true);
+        {
+            const auto list_now = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", token).body());
+            bool first_thread = true;
+            for (const auto& row : list_now.as_array()) {
+                const auto& obj = row.as_object();
+                CHECK(obj.at("can_pin").as_bool() == (obj.at("author").as_string() != "ivy"));
+                if (!obj.at("parent_id").is_string()) {
+                    CHECK(first_thread == (obj.at("id").as_string() == third_id));
+                    first_thread = false;
+                }
+            }
+        }
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + third_id + "/pin", token,
+                     json::serialize(json::object{{"pinned", false}}))
+                    .result_int() == 200);
+        CHECK(pin_state(token) == false);
+        // Cleanup keeps the later empty-listing checks intact.
+        REQUIRE(
+            send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + third_id, token)
+                .result_int() == 204);
+
         // Authors may delete their own posts; non-authors may not. The space
         // owner can delete anything (thread deletion cascades to replies).
         // ivy did not author the thread and is not the owner/admin.

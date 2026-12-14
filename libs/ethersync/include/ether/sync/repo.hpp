@@ -261,8 +261,10 @@ struct board_post {
     std::optional<std::string> cover_node_id;
     std::string created_at;
     std::optional<std::string> edited_at;
+    std::optional<std::string> pinned_at; // threads only; set by the owner
     bool can_delete{false};
     bool can_edit{false}; // the author only — not even the owner may rewrite
+    bool can_pin{false};  // the space owner or admin
 };
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
@@ -278,6 +280,10 @@ net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
 // Author, space owner or admin may delete; replies cascade with their thread.
 net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view pid);
+// Pinning is the board owner's privilege: pinned threads float to the top
+// (both here and in the web's own sort). Replies cannot be pinned.
+net::awaitable<board_post> pin_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                    std::string_view pid, bool pinned);
 
 // ---- calendar spaces ----------------------------------------------------------
 
