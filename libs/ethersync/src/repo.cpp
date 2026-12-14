@@ -3760,9 +3760,11 @@ net::awaitable<std::string> mint_wopi_token(db::pool& pool, const auth::user& ac
     const bool can_write = (co_await role_on_node(pool, actor, node)) >= access_role::editor;
     const std::string raw = auth::new_session_token();
     co_await pool.query("DELETE FROM wopi_tokens WHERE expires_at <= now()");
+    // 24 hours: the editor page bakes the token in at open and WOPI has no
+    // re-auth, so a one-hour TTL made any longer session refuse to save.
     co_await pool.query(
         "INSERT INTO wopi_tokens (token_hash, user_id, node_id, can_write, expires_at) "
-        "VALUES ($1, $2::uuid, $3::uuid, $4, now() + interval '1 hour')",
+        "VALUES ($1, $2::uuid, $3::uuid, $4, now() + interval '24 hours')",
         {auth::sha256_hex(raw), actor.id, node.id, std::string{can_write ? "true" : "false"}});
     co_return raw;
 }
