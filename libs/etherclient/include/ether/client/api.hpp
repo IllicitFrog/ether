@@ -123,6 +123,18 @@ struct chat_identity_row {
     std::string iv;
 };
 
+// One entry of the new-chat picker: local users carry their id right away;
+// people on a friend domain arrive as name@domain handles and need resolve.
+struct chat_person {
+    std::string id;     // '' for handles until resolved
+    std::string handle; // username, or name@domain for remote
+};
+
+struct chat_domain {
+    std::string domain; // '' = local
+    std::string label;
+};
+
 // Typed wrapper over the etherd REST API. All calls throw client_error on
 // non-2xx responses.
 class api_client {
@@ -197,6 +209,11 @@ class api_client {
         std::string folder_id; // '' when unfiled
     };
     std::vector<vault_item> vault_items();
+    struct vault_item_created {
+        std::string id;
+    };
+    vault_item_created create_vault_item(std::string_view blob, std::string_view iv,
+                                         const std::optional<std::string>& folder_id);
     // Reparents an entry between folders (nullopt = unfile). blob/iv are
     // passed through: the route rewrites them, so callers echo what they hold.
     void move_vault_item(std::string_view id, std::string_view blob, std::string_view iv,
@@ -222,6 +239,17 @@ class api_client {
     chat_message send_chat_message(std::string_view cid, std::string_view blob,
                                    std::string_view iv);
     void mark_conversation_read(std::string_view cid);
+
+    // New-chat picker: domains ('' = local), the addressable people on one
+    // (ids for local, name@domain handles for friends), handle resolution,
+    // and creation (member ids, optional group title). Creating a DM that
+    // already exists returns it (200) instead of duplicating.
+    std::vector<chat_domain> chat_domains();
+    std::vector<chat_person> chat_people(std::string_view domain);
+    std::vector<chat_person> list_chat_users();
+    chat_person resolve_chat_handle(std::string_view handle);
+    chat_conversation create_conversation(const std::vector<std::string>& member_ids,
+                                          std::string_view title);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 

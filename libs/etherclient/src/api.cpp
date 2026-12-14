@@ -432,6 +432,18 @@ std::optional<vault_meta> api_client::vault() {
     return meta;
 }
 
+api_client::vault_item_created
+api_client::create_vault_item(std::string_view blob, std::string_view iv,
+                              const std::optional<std::string>& folder_id) {
+    json::object body{{"blob", blob}, {"iv", iv}};
+    if (folder_id.has_value() && !folder_id->empty()) {
+        body["folder_id"] = *folder_id;
+    }
+    const auto res = send_json("/api/v1/vault/items", json::serialize(body));
+    check(res);
+    return vault_item_created{.id = opt_string(json::parse(res.body).as_object(), "id")};
+}
+
 std::vector<api_client::vault_item> api_client::vault_items() {
     const auto res = send("GET", "/api/v1/vault/items", {}, "");
     check(res);
@@ -641,6 +653,74 @@ void api_client::mark_conversation_read(std::string_view cid) {
     const auto res =
         send_json("/api/v1/messages/" + std::string{cid} + "/read", json::serialize(body));
     check(res);
+}
+
+std::vector<chat_domain> api_client::chat_domains() {
+    const auto res = send("GET", "/api/v1/chat/domains", {}, "");
+    check(res);
+    std::vector<chat_domain> out;
+    for (const auto& item : field(json::parse(res.body).as_object(), "domains").as_array()) {
+        const auto obj = item.as_object();
+        out.push_back(
+            chat_domain{.domain = opt_string(obj, "domain"), .label = opt_string(obj, "label")});
+    }
+    return out;
+}
+
+std::vector<chat_person> api_client::chat_people(std::string_view domain) {
+    const auto res = send("GET", "/api/v1/chat/people?domain=" + std::string{domain}, {}, "");
+    check(res);
+    std::vector<chat_person> out;
+    for (const auto& name : field(json::parse(res.body).as_object(), "people").as_array()) {
+        out.push_back(chat_person{.id = "", .handle = std::string{name.as_string()}});
+    }
+    return out;
+}
+
+std::vector<chat_person> api_client::list_chat_users() {
+    const auto res = send("GET", "/api/v1/users?domain=", {}, "");
+    check(res);
+    std::vector<chat_person> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        const auto obj = item.as_object();
+        out.push_back(
+            chat_person{.id = opt_string(obj, "id"), .handle = opt_string(obj, "username")});
+    }
+    return out;
+}
+
+chat_person api_client::resolve_chat_handle(std::string_view handle) {
+    const json::object body{{"handle", handle}};
+    const auto res = send_json("/api/v1/chat/resolve", json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    const std::string name = opt_string(obj, "handle");
+    return chat_person{.id = opt_string(obj, "id"),
+                       .handle = name.empty() ? std::string{handle} : name};
+}
+
+chat_conversation api_client::create_conversation(const std::vector<std::string>& member_ids,
+                                                  std::string_view title) {
+    json::array ids;
+    for (const auto& id : member_ids) {
+        ids.push_back(json::string(id));
+    }
+    const json::object body{{"member_ids", std::move(ids)}, {"title", title}};
+    const auto res = send_json("/api/v1/messages", json::serialize(body));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    chat_conversation convo;
+    convo.id = opt_string(obj, "id");
+    convo.kind = opt_string(obj, "kind");
+    convo.title = opt_string(obj, "title");
+    if (const auto& members = field(obj, "members"); members.is_array()) {
+        for (const auto& item : members.as_array()) {
+            const auto m = item.as_object();
+            convo.members.push_back(
+                chat_member{.id = opt_string(m, "id"), .username = opt_string(m, "username")});
+        }
+    }
+    return convo;
 }
 
 } // namespace ether::client

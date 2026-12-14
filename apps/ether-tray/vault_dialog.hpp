@@ -1,10 +1,11 @@
 #pragma once
 
 // Native vault window: unlock with the master password, browse entries inside
-// encrypted folders, copy username/password. The key never leaves this
-// process; the dialog re-derives it from the password and auto-locks after
-// five idle minutes, like the web. Folder names are sealed under the vault
-// key exactly like entries, so the server still learns nothing.
+// encrypted folders, copy username/password, and create/edit/delete entries.
+// The key never leaves this process; the dialog re-derives it from the
+// password and auto-locks after five idle minutes, like the web. Folder and
+// entry contents are sealed under the vault key exactly like the web writes
+// them, so the server still learns nothing.
 // Crypto lives in ether/client/vault_crypto.hpp (same format as the web).
 
 #include <QMenu>
@@ -25,14 +26,14 @@ class QPushButton;
 class QTreeWidget;
 
 struct VaultEntry {
-    QString item_id;   // server uuid — the handle for moves
+    QString item_id;   // server uuid — the handle for moves/edits
     QString folder_id; // '' when unfiled
     QString title;
     QString url;
     QString username;
     QString secret;
     QString notes;
-    QString sealed_blob; // echoed back on move; the route rewrites them
+    QString sealed_blob; // echoed back on move/edit; the route rewrites them
     QString sealed_iv;
 };
 
@@ -64,6 +65,12 @@ class VaultDialog : public QWidget {
     void rename_folder();
     void delete_folder();
     void move_selected(const QString& folder_id);
+    // Modal title/url/user/password/notes form; nullopt on cancel. The folder
+    // combo rides on the returned entry's folder_id.
+    std::optional<VaultEntry> entry_form(const VaultEntry* existing);
+    void create_entry();
+    void edit_entry();
+    void delete_entry();
     void copy(const QString& text, const QString& what);
     void arm_auto_lock();
     void check_vault_state();
@@ -88,6 +95,8 @@ class VaultDialog : public QWidget {
     QPushButton* copy_user_btn_{nullptr};
     QPushButton* copy_secret_btn_{nullptr};
     QPushButton* reveal_btn_{nullptr};
+    QPushButton* edit_btn_{nullptr};
+    QPushButton* delete_entry_btn_{nullptr};
     QPushButton* rename_folder_btn_{nullptr};
     QPushButton* delete_folder_btn_{nullptr};
     QToolButton* move_btn_{nullptr};

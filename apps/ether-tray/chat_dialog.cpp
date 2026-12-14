@@ -1,30 +1,66 @@
 #include "chat_dialog.hpp"
 
-#include <QGuiApplication>
+#include <QComboBox>
+#include <QDate>
+#include <QDialog>
+#include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QRandomGenerator>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSplitter>
-#include <QTextBrowser>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
-#include <ether/client/chat_crypto.hpp>
 #include <ether/client/vault_crypto.hpp>
+
+#include "tray_theme.h"
 
 namespace {
 
 constexpr auto kPollMs = 5000;
 
-QString escape_html(const QString& text) {
-    return text.toHtmlEscaped();
+// The picker's emoji set: everyday faces, gestures, hearts and a few scene
+// props. Plain unicode — the bubble QLabels render them natively.
+const char* const kEmoji[] = {
+    "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉", "😊", "😍", "🥰", "😘", "🤔", "🤨",
+    "😐", "😴", "🤤", "😪", "🤯", "🥳", "😎", "🤓", "😭", "😢", "😤", "😡", "👀", "👋", "🤙", "👌",
+    "✌️",  "🤞", "🤟", "🤘", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️",  "🧡", "💛", "💚", "💙", "💜",
+    "🔥", "✨", "🎉", "🎊", "💯", "✅", "❌", "⚡", "🍕", "🍺", "☕", "🎂", "🎁", "🐱", "🐶", "🚀",
+};
+
+// "2026-12-13 21:04:55.123-06" → "21:04" (today) or "12-11 21:04" (older).
+QString short_time(const std::string& created_at) {
+    const QString raw = QString::fromStdString(created_at);
+    const QString date = raw.section(' ', 0, 0);
+    const QString time = raw.section(' ', 1, 1).section(':', 0, 1);
+    if (date == QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"))) {
+        return time;
+    }
+    const QStringList yearless = date.split('-').mid(1);
+    return QStringLiteral("%1 %2").arg(yearless.join('-'), time);
+}
+
+// 32 random bytes for a brand-new conversation key.
+std::vector<std::byte> random_conversation_key() {
+    std::vector<std::byte> key(32);
+    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(key.data()), 8);
+    return key;
 }
 
 } // namespace
 
 ChatDialog::ChatDialog(ether::client::api_client& api, const QString& username, QWidget* parent)
     : QWidget{parent, Qt::Window}, api_{api}, username_{username} {
+    setStyleSheet(tray_theme::style_sheet());
     setWindowTitle(tr("Ether chat — %1").arg(username_));
     resize(860, 560);
     poll_.setInterval(kPollMs);
@@ -87,10 +123,11 @@ void ChatDialog::render_locked() {
         password_->setEchoMode(QLineEdit::Password);
         password_->setPlaceholderText(tr("Vault password"));
         error_ = new QLabel;
-        error_->setStyleSheet(QStringLiteral("color: #991b1b;"));
+        error_->setProperty("role", "error");
         error_->setWordWrap(true);
         error_->hide();
         unlock_btn_ = new QPushButton{tr("Unlock chat")};
+        unlock_btn_->setProperty("variant", "primary");
         unlock_btn_->setDefault(true);
         const auto row = new QHBoxLayout;
         row->addWidget(password_, 1);
@@ -167,33 +204,98 @@ void ChatDialog::render_chat() {
         const auto box = new QVBoxLayout{chat_view_};
         header_ = new QLabel;
         const auto split = new QSplitter;
+
+        const auto left = new QWidget;
+        const auto left_box = new QVBoxLayout{left};
+        left_box->setContentsMargins(0, 0, 0, 0);
+        new_chat_btn_ = new QPushButton{tr("New chat")};
+        new_chat_btn_->setProperty("variant", "primary");
         convo_list_ = new QListWidget;
-        convo_list_->setMaximumWidth(260);
+        left_box->addWidget(new_chat_btn_);
+        left_box->addWidget(convo_list_, 1);
+
         const auto right = new QWidget;
         const auto right_box = new QVBoxLayout{right};
-        messages_pane_ = new QTextBrowser;
+        right_box->setContentsMargins(0, 0, 0, 0);
+        // Bubbles live in a plain scroll area; the layout adds a closing
+        // stretch so short histories hug the bottom like the web. The
+        // container carries the card look (white, rounded) like .dm-pane.
+        messages_container_ = new QWidget;
+        messages_container_->setObjectName(QStringLiteral("msgsCard"));
+        messages_layout_ = new QVBoxLayout{messages_container_};
+        messages_layout_->setContentsMargins(14, 14, 14, 14);
+        messages_layout_->setSpacing(6);
+        messages_layout_->addStretch(1);
+        messages_scroll_ = new QScrollArea;
+        messages_scroll_->setWidget(messages_container_);
+        messages_scroll_->setWidgetResizable(true);
         input_ = new QLineEdit;
         input_->setPlaceholderText(tr("Type a message…"));
+        emoji_btn_ = new QToolButton;
+        emoji_btn_->setText(QStringLiteral("😀"));
+        emoji_btn_->setToolTip(tr("Emoji"));
+        emoji_btn_->setAutoRaise(true);
         send_btn_ = new QPushButton{tr("Send")};
+        send_btn_->setProperty("variant", "primary");
         const auto input_row = new QHBoxLayout;
+        input_row->addWidget(emoji_btn_);
         input_row->addWidget(input_, 1);
         input_row->addWidget(send_btn_);
-        right_box->addWidget(messages_pane_, 1);
+        right_box->addWidget(messages_scroll_, 1);
         right_box->addLayout(input_row);
-        split->addWidget(convo_list_);
+
+        split->addWidget(left);
         split->addWidget(right);
         split->setStretchFactor(0, 0);
         split->setStretchFactor(1, 1);
+        split->setSizes({260, 600});
         box->addWidget(header_);
         box->addWidget(split, 1);
-        connect(convo_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
-            const int row = convo_list_->row(item);
-            if (row >= 0 && row < static_cast<int>(conversations_.size())) {
-                open_convo_ = conversations_[static_cast<std::size_t>(row)].id;
-                messages_pane_->clear();
-                refresh_messages();
-            }
+
+        // Emoji popup: a grid of buttons in a menu; picking inserts at the
+        // cursor inside the input.
+        auto* emoji_menu = new QMenu{emoji_btn_};
+        auto* grid_holder = new QWidget;
+        auto* grid = new QGridLayout{grid_holder};
+        grid->setContentsMargins(6, 6, 6, 6);
+        grid->setSpacing(2);
+        for (int i = 0; i < static_cast<int>(sizeof(kEmoji) / sizeof(kEmoji[0])); i += 1) {
+            auto* cell = new QPushButton{kEmoji[i]};
+            cell->setFlat(true);
+            cell->setCursor(Qt::PointingHandCursor);
+            cell->setStyleSheet(
+                QStringLiteral("QPushButton{font-size:18px;border:none;padding:2px;}"
+                               "QPushButton:hover{background:#f5ece4;border-radius:6px;}"));
+            const QString emoji = QString::fromUtf8(kEmoji[i]);
+            connect(cell, &QPushButton::clicked, emoji_menu, [this, emoji, emoji_menu]() {
+                input_->insert(emoji);
+                emoji_menu->hide();
+                input_->setFocus();
+            });
+            grid->addWidget(cell, i / 12, i % 12);
+        }
+        auto* holder = new QWidgetAction{emoji_menu};
+        holder->setDefaultWidget(grid_holder);
+        emoji_menu->addAction(holder);
+        connect(emoji_btn_, &QToolButton::clicked, this, [this, emoji_menu]() {
+            emoji_menu->exec(emoji_btn_->mapToGlobal(QPoint(0, -emoji_menu->sizeHint().height())));
         });
+
+        // Selection change opens the conversation — keyboard arrows included,
+        // not just mouse clicks.
+        connect(convo_list_, &QListWidget::currentItemChanged, this,
+                [this](QListWidgetItem* current, QListWidgetItem*) {
+                    if (current == nullptr) {
+                        return;
+                    }
+                    const int row = convo_list_->row(current);
+                    if (row >= 0 && row < static_cast<int>(conversations_.size())) {
+                        open_convo_ = conversations_[static_cast<std::size_t>(row)].id;
+                        rendered_key_.clear();
+                        refresh_messages();
+                    }
+                });
+        connect(new_chat_btn_, &QPushButton::clicked, this, [this]() { create_chat(); });
         connect(send_btn_, &QPushButton::clicked, this, [this]() { send(); });
         connect(input_, &QLineEdit::returnPressed, this, [this]() { send(); });
         layout()->addWidget(chat_view_);
@@ -276,6 +378,9 @@ void ChatDialog::refresh() {
     }
 }
 
+// One bubble row: mine right-aligned, theirs left, colors per the web theme.
+// The sender line only appears for other people in group conversations, like
+// the web's dm-pane.
 void ChatDialog::refresh_messages() {
     if (open_convo_.empty()) {
         return;
@@ -287,29 +392,85 @@ void ChatDialog::refresh_messages() {
     } catch (const std::exception&) {
         return;
     }
+    QString render_key;
+    for (const auto& message : message_rows_) {
+        render_key += QString::fromStdString(message.id) + QLatin1Char('|');
+    }
+    if (render_key == rendered_key_) {
+        return; // nothing new: keep scroll position and text selection
+    }
+    rendered_key_ = render_key;
+
     const bool have_key = conversation_keys_.contains(open_convo_);
-    QString html;
+    bool is_group = false;
+    for (const auto& convo : conversations_) {
+        if (convo.id == open_convo_) {
+            is_group = convo.kind == "group";
+            break;
+        }
+    }
+    // Rebuild the bubbles. takeAt alone only detaches the layout item — the
+    // row widgets would stay parented and pile up under the new ones, so
+    // each row widget is destroyed explicitly.
+    while (QLayoutItem* item = messages_layout_->takeAt(0)) {
+        if (item->widget() != nullptr) {
+            item->widget()->deleteLater();
+        }
+        delete item;
+    }
     for (const auto& message : message_rows_) {
         const bool mine = message.sender_id == QString::fromStdString(me_id_);
         QString body;
         if (message.iv.empty()) {
-            body = escape_html(QString::fromStdString(message.body)); // legacy plaintext row
+            body = QString::fromStdString(message.body); // legacy plaintext row
         } else if (have_key) {
             try {
-                body = escape_html(QString::fromStdString(ether::client::open_chat_message(
-                    conversation_keys_.at(open_convo_), open_convo_, message.body, message.iv)));
+                body = QString::fromStdString(ether::client::open_chat_message(
+                    conversation_keys_.at(open_convo_), open_convo_, message.body, message.iv));
             } catch (const std::exception&) {
                 body = tr("🔒 sealed — this key cannot read it");
             }
         } else {
             body = tr("🔒 sealed — no key for this conversation");
         }
-        html += QStringLiteral("<b>%1</b> · %2%3<br/>%4<br/>")
-                    .arg(escape_html(QString::fromStdString(message.sender_username)),
-                         escape_html(QString::fromStdString(message.created_at)),
-                         mine ? tr(" · mine") : QString(), body);
+        auto* row = new QWidget;
+        auto* row_layout = new QHBoxLayout{row};
+        row_layout->setContentsMargins(0, 0, 0, 0);
+        row_layout->setSpacing(0);
+        auto* bubble = new QFrame;
+        bubble->setProperty("role", mine ? "bubbleMine" : "bubble");
+        bubble->setMaximumWidth(480);
+        auto* bubble_layout = new QVBoxLayout{bubble};
+        bubble_layout->setContentsMargins(11, 7, 11, 6);
+        bubble_layout->setSpacing(1);
+        if (!mine && is_group) {
+            auto* sender = new QLabel{QString::fromStdString(message.sender_username)};
+            sender->setProperty("role", "sender");
+            bubble_layout->addWidget(sender);
+        }
+        auto* text = new QLabel{body};
+        text->setWordWrap(true);
+        text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        bubble_layout->addWidget(text);
+        auto* time = new QLabel{short_time(message.created_at)};
+        time->setProperty("role", "time");
+        time->setAlignment(Qt::AlignRight);
+        bubble_layout->addWidget(time);
+        if (mine) {
+            row_layout->addStretch(1);
+            row_layout->addWidget(bubble);
+        } else {
+            row_layout->addWidget(bubble);
+            row_layout->addStretch(1);
+        }
+        messages_layout_->addWidget(row);
     }
-    messages_pane_->setHtml(html);
+    messages_layout_->addStretch(1);
+    // Land on the newest message once the new rows have their final heights.
+    QTimer::singleShot(0, this, [this]() {
+        auto* bar = messages_scroll_->verticalScrollBar();
+        bar->setValue(bar->maximum());
+    });
 }
 
 void ChatDialog::send() {
@@ -349,9 +510,135 @@ void ChatDialog::send() {
         api_.put_conversation_key_bags(open_convo_, full);
         refresh_messages();
     } catch (const std::exception& err) {
-        messages_pane_->append(
-            tr("<i>send failed: %1</i>").arg(escape_html(QString::fromUtf8(err.what()))));
+        show_send_error(err.what());
     }
+}
+
+// New chat: pick a domain (local or a friend server), select people, and
+// create. The creator owns the first key: generate one, wrap it for every
+// member with their public key, and store the whole bag set.
+void ChatDialog::create_chat() {
+    if (!identity_loaded_) {
+        return;
+    }
+    std::vector<ether::client::chat_domain> domains;
+    try {
+        domains = api_.chat_domains();
+    } catch (const std::exception& err) {
+        show_send_error(err.what());
+        return;
+    }
+    QDialog dialog{this};
+    dialog.setWindowTitle(tr("New chat"));
+    dialog.setMinimumWidth(420);
+    auto* box = new QVBoxLayout{&dialog};
+    auto* domain_pick = new QComboBox;
+    for (const auto& domain : domains) {
+        domain_pick->addItem(domain.domain.empty() ? tr("Local users")
+                                                   : QString::fromStdString(domain.label),
+                             QString::fromStdString(domain.domain));
+    }
+    auto* people = new QListWidget;
+    people->setSelectionMode(QAbstractItemView::MultiSelection);
+    people->setMinimumHeight(220);
+    auto* title = new QLineEdit;
+    title->setPlaceholderText(tr("Group name (optional)"));
+    auto* error = new QLabel;
+    error->setProperty("role", "error");
+    error->hide();
+    const auto cancel = new QPushButton{tr("Cancel")};
+    const auto create = new QPushButton{tr("Start chat")};
+    create->setProperty("variant", "primary");
+    // Return submits from anywhere in the dialog — with several people listed,
+    // tabbing to the button should not be required.
+    create->setDefault(true);
+    create->setEnabled(false);
+    const auto buttons = new QHBoxLayout;
+    buttons->addWidget(cancel);
+    buttons->addStretch();
+    buttons->addWidget(create);
+    box->addWidget(domain_pick);
+    box->addWidget(people, 1);
+    box->addWidget(title);
+    box->addWidget(error);
+    box->addLayout(buttons);
+
+    const auto load_people = [this, domain_pick, people, error]() {
+        people->clear();
+        error->hide();
+        const QString domain = domain_pick->currentData().toString();
+        try {
+            if (domain.isEmpty()) {
+                // Local users arrive with their member ids already attached.
+                for (const auto& person : api_.list_chat_users()) {
+                    auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
+                    item->setData(Qt::UserRole, QString::fromStdString(person.id));
+                }
+            } else {
+                // Friend-domain people are handles; resolving happens on
+                // create (it also creates the shadow user server-side).
+                for (const auto& person : api_.chat_people(domain.toStdString())) {
+                    auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
+                    item->setData(Qt::UserRole,
+                                  QStringLiteral("@") + QString::fromStdString(person.handle));
+                }
+            }
+        } catch (const std::exception& err) {
+            error->setText(QString::fromUtf8(err.what()));
+            error->show();
+        }
+    };
+    connect(domain_pick, &QComboBox::currentIndexChanged, &dialog, load_people);
+    connect(people, &QListWidget::itemSelectionChanged, &dialog,
+            [create, people]() { create->setEnabled(people->selectedItems().size() > 0); });
+    load_people();
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(create, &QPushButton::clicked, &dialog, [&]() {
+        std::vector<std::string> member_ids;
+        for (auto* item : people->selectedItems()) {
+            const QString marker = item->data(Qt::UserRole).toString();
+            if (marker.startsWith(QLatin1Char('@'))) {
+                member_ids.push_back(api_.resolve_chat_handle(marker.mid(1).toStdString()).id);
+            } else {
+                member_ids.push_back(marker.toStdString());
+            }
+        }
+        try {
+            const ether::client::chat_conversation convo =
+                api_.create_conversation(member_ids, title->text().trimmed().toStdString());
+            // A brand-new conversation has no key bags at all: make a key and
+            // wrap it for every member now (myself included).
+            if (!conversation_keys_.contains(convo.id)) {
+                const auto fresh = random_conversation_key();
+                std::vector<ether::client::chat_key_bag> bags;
+                for (const auto& member : api_.conversation_member_keys(convo.id)) {
+                    const auto sealed_bag = ether::client::wrap_conversation_key(
+                        identity_key_, member.public_key, fresh, convo.id);
+                    bags.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
+                                                               .wrapped_by = member.user_id,
+                                                               .blob = sealed_bag.blob,
+                                                               .iv = sealed_bag.iv});
+                }
+                api_.put_conversation_key_bags(convo.id, bags);
+                conversation_keys_[convo.id] = fresh;
+            }
+            open_convo_ = convo.id;
+            rendered_key_.clear();
+            dialog.accept();
+            refresh();
+            refresh_messages();
+            input_->setFocus();
+        } catch (const std::exception& err) {
+            error->setText(QString::fromUtf8(err.what()));
+            error->show();
+        }
+    });
+    dialog.exec();
+}
+
+void ChatDialog::show_send_error(const std::string& what) {
+    QMessageBox::warning(this, tr("Ether chat"),
+                         tr("Send failed: %1").arg(QString::fromUtf8(what)));
 }
 
 #include "chat_dialog.hpp"

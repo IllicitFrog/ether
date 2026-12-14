@@ -1,6 +1,8 @@
 #include "vault_dialog.hpp"
 
 #include <QClipboard>
+#include <QComboBox>
+#include <QDialog>
 #include <QEvent>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -20,6 +22,8 @@
 #include <optional>
 
 #include <ether/client/vault_crypto.hpp>
+
+#include "tray_theme.h"
 
 namespace {
 
@@ -66,10 +70,25 @@ QString random_iv_b64() {
     return QString::fromLatin1(raw.toBase64());
 }
 
+// Seals an entry into the web's wire format: JSON body, fresh IV, base64
+// ciphertext||tag. Returns {blob, iv} for the item POST/PUT.
+std::pair<std::string, std::string> seal_entry(const std::vector<std::byte>& key,
+                                               const VaultEntry& entry) {
+    const boost::json::object obj{{"title", entry.title.toStdString()},
+                                  {"url", entry.url.toStdString()},
+                                  {"username", entry.username.toStdString()},
+                                  {"secret", entry.secret.toStdString()},
+                                  {"notes", entry.notes.toStdString()}};
+    const std::string json_text = boost::json::serialize(obj);
+    const std::string iv = random_iv_b64().toStdString();
+    return {ether::client::seal_text(key, json_text, iv), iv};
+}
+
 } // namespace
 
 VaultDialog::VaultDialog(ether::client::api_client& api, const QString& username, QWidget* parent)
     : QWidget{parent, Qt::Window}, api_{api}, username_{username} {
+    setStyleSheet(tray_theme::style_sheet());
     setWindowTitle(tr("Ether vault — %1").arg(username_));
     resize(420, 210);
     auto_lock_.setSingleShot(true);
@@ -249,9 +268,12 @@ void VaultDialog::render_unlocked() {
         search_->setPlaceholderText(tr("Search entries…"));
         search_->setClearButtonEnabled(true);
         const auto new_folder = new QPushButton{tr("New folder")};
+        const auto new_entry = new QPushButton{tr("New entry")};
+        new_entry->setProperty("variant", "primary");
         const auto search_row = new QHBoxLayout;
         search_row->addWidget(search_, 1);
         search_row->addWidget(new_folder);
+        search_row->addWidget(new_entry);
         rows_ = new QTreeWidget;
         rows_->setRootIsDecorated(false);
         rows_->setAlternatingRowColors(true);
@@ -271,11 +293,16 @@ void VaultDialog::render_unlocked() {
         move_btn_->setMenu(move_menu_);
         rename_folder_btn_ = new QPushButton{tr("Rename")};
         delete_folder_btn_ = new QPushButton{tr("Delete")};
+        edit_btn_ = new QPushButton{tr("Edit entry")};
+        delete_entry_btn_ = new QPushButton{tr("Delete entry")};
+        delete_entry_btn_->setProperty("variant", "danger");
         const auto lock = new QPushButton{tr("Lock")};
         actions->addWidget(copy_user_btn_);
         actions->addWidget(copy_secret_btn_);
         actions->addWidget(reveal_btn_);
         actions->addWidget(move_btn_);
+        actions->addWidget(edit_btn_);
+        actions->addWidget(delete_entry_btn_);
         actions->addStretch();
         actions->addWidget(rename_folder_btn_);
         actions->addWidget(delete_folder_btn_);
@@ -292,8 +319,11 @@ void VaultDialog::render_unlocked() {
         box->addWidget(status_);
         connect(search_, &QLineEdit::textChanged, this, [this]() { rebuild_rows(); });
         connect(new_folder, &QPushButton::clicked, this, [this]() { create_folder(); });
+        connect(new_entry, &QPushButton::clicked, this, [this]() { create_entry(); });
         connect(rename_folder_btn_, &QPushButton::clicked, this, [this]() { rename_folder(); });
         connect(delete_folder_btn_, &QPushButton::clicked, this, [this]() { delete_folder(); });
+        connect(edit_btn_, &QPushButton::clicked, this, [this]() { edit_entry(); });
+        connect(delete_entry_btn_, &QPushButton::clicked, this, [this]() { delete_entry(); });
         connect(move_menu_, &QMenu::aboutToShow, this, [this]() {
             // Rebuilt on every open so the checkmarks reflect the entry's
             // current folder.
@@ -331,6 +361,8 @@ void VaultDialog::render_unlocked() {
                     copy_secret_btn_->setEnabled(is_entry);
                     reveal_btn_->setEnabled(is_entry);
                     move_btn_->setEnabled(is_entry);
+                    edit_btn_->setEnabled(is_entry);
+                    delete_entry_btn_->setEnabled(is_entry);
                     rename_folder_btn_->setEnabled(is_folder);
                     delete_folder_btn_->setEnabled(is_folder);
                     if (is_entry) {
@@ -374,6 +406,8 @@ void VaultDialog::render_unlocked() {
     copy_secret_btn_->setEnabled(false);
     reveal_btn_->setEnabled(false);
     move_btn_->setEnabled(false);
+    edit_btn_->setEnabled(false);
+    delete_entry_btn_->setEnabled(false);
     rename_folder_btn_->setEnabled(false);
     delete_folder_btn_->setEnabled(false);
     arm_auto_lock();
@@ -540,6 +574,188 @@ void VaultDialog::delete_folder() {
         return;
     }
     status_->setText(tr("Folder deleted"));
+    status_->show();
+    load_vault_data();
+}
+
+// Modal entry form, shared by create and edit. The password box gets a
+// generator and a reveal toggle like the web's dialog. Returns nullopt on
+// cancel; the chosen folder rides back in folder_id ('' = unfiled).
+std::optional<VaultEntry> VaultDialog::entry_form(const VaultEntry* existing) {
+    QDialog dialog{this};
+    dialog.setWindowTitle(existing == nullptr ? tr("New entry") : tr("Edit entry"));
+    dialog.setMinimumWidth(420);
+    auto* box = new QVBoxLayout{&dialog};
+    auto* title = new QLineEdit{existing == nullptr ? QString{} : existing->title};
+    title->setPlaceholderText(tr("Example site"));
+    auto* url = new QLineEdit{existing == nullptr ? QString{} : existing->url};
+    url->setPlaceholderText(tr("https://example.com"));
+    auto* user = new QLineEdit{existing == nullptr ? QString{} : existing->username};
+    user->setPlaceholderText(tr("you@example.com"));
+    auto* secret = new QLineEdit{existing == nullptr ? QString{} : existing->secret};
+    secret->setEchoMode(QLineEdit::Password);
+    secret->setPlaceholderText(QStringLiteral("••••••••••"));
+    const auto generate = new QPushButton{tr("Generate")};
+    const auto eye = new QPushButton{tr("Show")};
+    const auto secret_row = new QHBoxLayout;
+    secret_row->addWidget(secret, 1);
+    secret_row->addWidget(generate);
+    secret_row->addWidget(eye);
+    auto* notes = new QLineEdit{existing == nullptr ? QString{} : existing->notes};
+    notes->setPlaceholderText(tr("Notes (encrypted)"));
+    auto* folder_pick = new QComboBox;
+    folder_pick->addItem(tr("No folder"), QString{});
+    for (const auto& folder : folders_) {
+        folder_pick->addItem(folder.name, folder.id);
+    }
+    if (existing != nullptr) {
+        folder_pick->setCurrentIndex(folder_pick->findData(existing->folder_id));
+    }
+    auto* error = new QLabel;
+    error->setProperty("role", "error");
+    error->hide();
+    const auto cancel = new QPushButton{tr("Cancel")};
+    const auto save = new QPushButton{existing == nullptr ? tr("Add entry") : tr("Save changes")};
+    save->setProperty("variant", "primary");
+    save->setDefault(true);
+    const auto buttons = new QHBoxLayout;
+    buttons->addWidget(cancel);
+    buttons->addStretch();
+    buttons->addWidget(save);
+    box->addWidget(new QLabel{tr("Title")}, 0, Qt::AlignLeft);
+    box->addWidget(title);
+    title->setFocus();
+    box->addWidget(new QLabel{tr("Website")}, 0, Qt::AlignLeft);
+    box->addWidget(url);
+    box->addWidget(new QLabel{tr("Username")}, 0, Qt::AlignLeft);
+    box->addWidget(user);
+    box->addWidget(new QLabel{tr("Password")}, 0, Qt::AlignLeft);
+    box->addLayout(secret_row);
+    box->addWidget(new QLabel{tr("Notes")}, 0, Qt::AlignLeft);
+    box->addWidget(notes);
+    if (!folders_.empty()) {
+        box->addWidget(new QLabel{tr("Folder")}, 0, Qt::AlignLeft);
+        box->addWidget(folder_pick);
+    }
+    box->addWidget(error);
+    box->addLayout(buttons);
+    connect(generate, &QPushButton::clicked, this, [secret]() {
+        // 20 printable characters, no quote/backslash: safe to paste anywhere.
+        const QString alphabet =
+            QStringLiteral("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+");
+        QString password;
+        for (int i = 0; i < 20; i += 1) {
+            password +=
+                alphabet.at(static_cast<int>(QRandomGenerator::system()->bounded(alphabet.size())));
+        }
+        secret->setText(password);
+        secret->setEchoMode(QLineEdit::Password);
+    });
+    connect(eye, &QPushButton::clicked, this, [secret, eye]() {
+        const bool showing = secret->echoMode() == QLineEdit::Normal;
+        secret->setEchoMode(showing ? QLineEdit::Password : QLineEdit::Normal);
+        eye->setText(showing ? tr("Show") : tr("Hide"));
+    });
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(save, &QPushButton::clicked, &dialog, [&]() {
+        if (title->text().trimmed().isEmpty() || secret->text().isEmpty()) {
+            error->setText(tr("Title and password are required."));
+            error->show();
+            return;
+        }
+        dialog.accept();
+    });
+    const int code = dialog.exec();
+    if (code != QDialog::Accepted) {
+        return std::nullopt;
+    }
+    VaultEntry entry;
+    if (existing != nullptr) {
+        entry.item_id = existing->item_id;
+        entry.sealed_blob = existing->sealed_blob;
+        entry.sealed_iv = existing->sealed_iv;
+    }
+    entry.folder_id = folder_pick->currentData().toString();
+    entry.title = title->text().trimmed();
+    entry.url = url->text().trimmed();
+    entry.username = user->text().trimmed();
+    entry.secret = secret->text();
+    entry.notes = notes->text().trimmed();
+    return entry;
+}
+
+// Seals the form's plaintext with the live vault key and writes it: POST for
+// a new entry, the item PUT (which owns blob/iv/folder) for an edit.
+void VaultDialog::create_entry() {
+    if (key_.empty()) {
+        return;
+    }
+    const auto entry = entry_form(nullptr);
+    if (!entry.has_value()) {
+        return;
+    }
+    try {
+        const auto sealed = seal_entry(key_, *entry);
+        const std::optional<std::string> folder =
+            entry->folder_id.isEmpty() ? std::nullopt
+                                       : std::optional{entry->folder_id.toStdString()};
+        const auto created = api_.create_vault_item(sealed.first, sealed.second, folder);
+        status_->setText(tr("Entry created"));
+        status_->show();
+        load_vault_data();
+        restore_selection(QString::fromStdString(created.id), QString{});
+    } catch (const std::exception& err) {
+        status_->setText(tr("Could not create the entry: %1").arg(QString::fromUtf8(err.what())));
+        status_->show();
+    }
+}
+
+void VaultDialog::edit_entry() {
+    const int index = selected_entry_index();
+    if (index < 0 || key_.empty()) {
+        return;
+    }
+    const auto entry = entry_form(&entries_[static_cast<std::size_t>(index)]);
+    if (!entry.has_value()) {
+        return;
+    }
+    try {
+        const auto sealed = seal_entry(key_, *entry);
+        const std::optional<std::string> folder =
+            entry->folder_id.isEmpty() ? std::nullopt
+                                       : std::optional{entry->folder_id.toStdString()};
+        api_.move_vault_item(entry->item_id.toStdString(), sealed.first, sealed.second, folder);
+        status_->setText(tr("Entry saved"));
+        status_->show();
+        load_vault_data();
+        restore_selection(entry->item_id, QString{});
+    } catch (const std::exception& err) {
+        status_->setText(tr("Could not save the entry: %1").arg(QString::fromUtf8(err.what())));
+        status_->show();
+    }
+}
+
+void VaultDialog::delete_entry() {
+    const int index = selected_entry_index();
+    if (index < 0) {
+        return;
+    }
+    const VaultEntry& entry = entries_[static_cast<std::size_t>(index)];
+    const auto answer =
+        QMessageBox::question(this, tr("Delete entry"),
+                              tr("Delete “%1”? This cannot be undone.")
+                                  .arg(entry.title.isEmpty() ? tr("Untitled") : entry.title));
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+    try {
+        api_.delete_vault_item(entry.item_id.toStdString());
+    } catch (const std::exception& err) {
+        status_->setText(tr("Could not delete the entry: %1").arg(QString::fromUtf8(err.what())));
+        status_->show();
+        return;
+    }
+    status_->setText(tr("Entry deleted"));
     status_->show();
     load_vault_data();
 }

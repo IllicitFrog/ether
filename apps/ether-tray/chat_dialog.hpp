@@ -1,9 +1,11 @@
 #pragma once
 
-// Native chat window: conversations on the left, decrypted messages on the
-// right, send at the bottom. End-to-end encrypted like the web — the chat
-// identity is loaded by unlocking the vault with the master password (the
-// identity's private key is sealed under the vault key server-side).
+// Native chat window: conversations on the left, decrypted messages as chat
+// bubbles on the right (mine right, theirs left, like the web), emoji picker
+// and send at the bottom, and a New chat flow (domain → people → create).
+// End-to-end encrypted like the web — the chat identity is loaded by
+// unlocking the vault with the master password (the identity's private key is
+// sealed under the vault key server-side).
 
 #include <QTimer>
 #include <QWidget>
@@ -20,7 +22,9 @@
 class QLineEdit;
 class QListWidget;
 class QPushButton;
-class QTextBrowser;
+class QScrollArea;
+class QToolButton;
+class QVBoxLayout;
 class QLabel;
 
 class ChatDialog : public QWidget {
@@ -45,6 +49,9 @@ class ChatDialog : public QWidget {
     void arm_poll();
     void check_chat_state();
     void show_send_error(const std::string& what);
+    // New chat: domain → people → (resolve handles) → create → wrap a fresh
+    // conversation key for every member.
+    void create_chat();
 
     ether::client::api_client& api_;
     QString username_;
@@ -59,6 +66,9 @@ class ChatDialog : public QWidget {
     // Unwrapped conversation keys, per conversation id.
     std::map<std::string, std::vector<std::byte>> conversation_keys_;
     std::map<std::string, bool> key_failed_;
+    // Signature of the last rendered message set: identical rows are skipped
+    // so the five-second poll does not reset bubble scrolling.
+    QString rendered_key_;
     QTimer poll_;
     // widgets
     QWidget* locked_view_{nullptr};
@@ -67,8 +77,12 @@ class ChatDialog : public QWidget {
     QPushButton* unlock_btn_{nullptr};
     QLabel* error_{nullptr};
     QListWidget* convo_list_{nullptr};
-    QTextBrowser* messages_pane_{nullptr};
+    QPushButton* new_chat_btn_{nullptr};
+    QScrollArea* messages_scroll_{nullptr};
+    QWidget* messages_container_{nullptr};
+    QVBoxLayout* messages_layout_{nullptr};
     QLineEdit* input_{nullptr};
+    QToolButton* emoji_btn_{nullptr};
     QPushButton* send_btn_{nullptr};
     QLabel* header_{nullptr};
 };
