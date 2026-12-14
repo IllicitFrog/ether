@@ -42,11 +42,38 @@ void ChatDialog::showEvent(QShowEvent* event) {
     if (identity_loaded_) {
         arm_poll();
         refresh();
+        return;
     }
+    check_chat_state();
 }
 
 void ChatDialog::arm_poll() {
     poll_.start();
+}
+
+// Probes the chat identity and vault when the dialog opens: without either,
+// the password prompt is disabled and the reason shown instead of failing
+// after the user typed a password.
+void ChatDialog::check_chat_state() {
+    try {
+        identity_row_ = api_.chat_identity();
+        meta_ = api_.vault();
+    } catch (const std::exception&) {
+        return; // unreachable: leave the prompt enabled, unlock will retry
+    }
+    if (identity_row_.has_value() && meta_.has_value()) {
+        password_->setEnabled(true);
+        unlock_btn_->setEnabled(true);
+        return;
+    }
+    password_->setEnabled(false);
+    unlock_btn_->setEnabled(false);
+    if (!identity_row_.has_value()) {
+        error_->setText(tr("No chat key yet — open Messages in the web app once to create one."));
+    } else {
+        error_->setText(tr("No vault on this account yet — create one in the web app."));
+    }
+    error_->show();
 }
 
 void ChatDialog::render_locked() {
@@ -63,17 +90,17 @@ void ChatDialog::render_locked() {
         error_->setStyleSheet(QStringLiteral("color: #991b1b;"));
         error_->setWordWrap(true);
         error_->hide();
-        const auto unlock_btn = new QPushButton{tr("Unlock chat")};
-        unlock_btn->setDefault(true);
+        unlock_btn_ = new QPushButton{tr("Unlock chat")};
+        unlock_btn_->setDefault(true);
         const auto row = new QHBoxLayout;
         row->addWidget(password_, 1);
-        row->addWidget(unlock_btn);
+        row->addWidget(unlock_btn_);
         box->addWidget(
             new QLabel{tr("Chat is end-to-end encrypted. Your chat key is sealed in your "
                           "vault — unlock to read and send in this window.")});
         box->addLayout(row);
         box->addWidget(error_);
-        connect(unlock_btn, &QPushButton::clicked, this,
+        connect(unlock_btn_, &QPushButton::clicked, this,
                 [this]() { load_identity(password_->text()); });
         connect(password_, &QLineEdit::returnPressed, this,
                 [this]() { load_identity(password_->text()); });
@@ -91,23 +118,25 @@ void ChatDialog::render_locked() {
 void ChatDialog::load_identity(const QString& password) {
     error_->hide();
     try {
-        identity_row_ = api_.chat_identity();
+        // The identity and vault meta were probed when the dialog opened; if
+        // that probe could not reach the server, fetch them now.
+        if (!identity_row_.has_value() || !meta_.has_value()) {
+            identity_row_ = api_.chat_identity();
+            meta_ = api_.vault();
+        }
         if (!identity_row_.has_value()) {
             error_->setText(
                 tr("No chat key yet — open Messages in the web app once to create one."));
             error_->show();
             return;
         }
-        // The chat identity is sealed under the vault key: derive it from the
-        // password using the vault's own parameters, then unwrap the key.
-        const auto meta = api_.vault();
-        if (!meta.has_value()) {
+        if (!meta_.has_value()) {
             error_->setText(tr("No vault on this account yet — create one in the web app."));
             error_->show();
             return;
         }
         const auto vault_key =
-            ether::client::derive_vault_key(password.toStdString(), meta->salt, meta->iterations);
+            ether::client::derive_vault_key(password.toStdString(), meta_->salt, meta_->iterations);
         const auto der =
             ether::client::open_sealed_text(vault_key, identity_row_->blob, identity_row_->iv);
         identity_key_ =
@@ -132,6 +161,7 @@ void ChatDialog::load_identity(const QString& password) {
 
 void ChatDialog::render_chat() {
     setWindowTitle(tr("Ether chat — %1").arg(username_));
+    resize(860, 560);
     if (chat_view_ == nullptr) {
         chat_view_ = new QWidget;
         const auto box = new QVBoxLayout{chat_view_};
