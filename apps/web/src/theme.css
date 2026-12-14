@@ -116,6 +116,18 @@ button {
   margin: 4px 0 -10px;
 }
 
+/* The shared sections live in their own box (no sidebar gap inside), so the
+   label keeps a small positive margin there instead of the shared -10px. */
+.shared-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shared-box .side-label {
+  margin: 4px 0 6px;
+}
+
 .spaces {
   display: flex;
   flex-direction: column;
@@ -948,6 +960,12 @@ button {
 }
 
 /* ---- shared UI primitives (settings, board, admin) -------------------------- */
+
+/* Async-filling settings rows keep their height so the cards around them
+   never jump when the content lands. */
+.settings-async-slot {
+  min-height: 56px;
+}
 
 /* The bell toggle in Settings: muted grey until enabled, then orange. */
 .notify-btn {

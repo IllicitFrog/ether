@@ -13,15 +13,29 @@ import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
 // Bell toggle for a space's notifications. Spaces are silent by default; the
-// bell lights up when the user turned them on for that one space.
-function bellToggle(on: boolean, flip: () => Promise<void>): HTMLElement {
+// bell lights up when the user turned them on for that one space. The flip
+// returns the new state and the button updates itself in place — a full
+// settings re-render here would shift the whole page on every click.
+function bellToggle(on: boolean, flip: () => Promise<boolean>): HTMLElement {
   const btn = h('button', {
     class: `icon-btn notify-btn${on ? ' on' : ''}`,
     type: 'button',
     title: on ? 'Notifications on — click to mute' : 'Notifications off — click to enable',
     'aria-label': 'Toggle notifications',
   }, icon('bell'));
-  btn.addEventListener('click', () => void flip());
+  const sync = (now: boolean): void => {
+    btn.classList.toggle('on', now);
+    const label = now ? 'Notifications on — click to mute' : 'Notifications off — click to enable';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  };
+  btn.addEventListener('click', () => void (async () => {
+    try {
+      sync(await flip());
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  })());
   return btn;
 }
 
@@ -138,12 +152,9 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
           h('code', { class: 'p-muted' }, s.kind)),
         h('div', { class: 'settings-row-actions' }, up, down,
           bellToggle(s.notify, async () => {
-            try {
-              await api.setNotifPrefs({ spaceId: s.id, enabled: !s.notify });
-              await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
+            await api.setNotifPrefs({ spaceId: s.id, enabled: !s.notify });
+            s.notify = !s.notify;
+            return s.notify;
           }),
           rename, del));
       bodyBox.append(row);
@@ -189,12 +200,9 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
           h('span', { class: 'p-muted' }, label)),
         h('div', { class: 'settings-row-actions' },
           bellToggle(entry.notify, async () => {
-            try {
-              await api.setNotifPrefs({ spaceId: entry.space_id, enabled: !entry.notify });
-              await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
+            await api.setNotifPrefs({ spaceId: entry.space_id, enabled: !entry.notify });
+            entry.notify = !entry.notify;
+            return entry.notify;
           }),
           remove));
       bodyBox.append(row);
@@ -207,41 +215,50 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
     const card = h('div', { class: 'card settings-card' },
       h('div', { class: 'admin-table-head' }, h('h2', null, 'Recently deleted')));
     const bodyBox = h('div', { class: 'settings-card-body' });
-    if (rows.length === 0) {
-      bodyBox.append(h('p', { class: 'p-muted' }, 'Nothing deleted within the grace period.'));
-    }
-    for (const r of rows) {
-      const restore = h('button', { class: 'btn soft' }, icon('restore'), 'Restore');
-      restore.addEventListener('click', async () => {
-        try {
-          await api.restoreSpace(r.id);
-          toast(`Space “${r.name}” restored`, 'success');
-          emit('spaces-changed');
-          await render();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-      const purge = h('button', { class: 'btn danger' }, icon('trash'), 'Force delete');
-      purge.addEventListener('click', async () => {
-        const ok = await confirmDialog('Force delete',
-          `Delete “${r.name}” right now? The grace period is skipped and this cannot be undone.`,
-          'Force delete');
-        if (!ok) return;
-        try {
-          await api.deleteSpace(r.id, true);
-          toast(`Space “${r.name}” permanently deleted`, 'success');
-          emit('spaces-changed');
-          await render();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-      const row = h('div', { class: 'settings-row settings-row-deleted' },
-        h('span', { class: 'settings-row-name' }, icon('restore'), h('span', null, r.name),
-          h('span', { class: 'p-badge' }, `${r.days_left} day${r.days_left === 1 ? '' : 's'} left`)),
-        h('div', { class: 'settings-row-actions' }, restore, purge));
-      bodyBox.append(row);
+    const paint = (current: typeof rows) => {
+      clear(bodyBox);
+      if (current.length === 0) {
+        bodyBox.append(h('p', { class: 'p-muted' }, 'Nothing deleted within the grace period.'));
+      }
+      for (const r of current) {
+        const restore = h('button', { class: 'btn soft' }, icon('restore'), 'Restore');
+        restore.addEventListener('click', async () => {
+          try {
+            await api.restoreSpace(r.id);
+            toast(`Space “${r.name}” restored`, 'success');
+            emit('spaces-changed');
+            await refreshDeleted();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        const purge = h('button', { class: 'btn danger' }, icon('trash'), 'Force delete');
+        purge.addEventListener('click', async () => {
+          const ok = await confirmDialog('Force delete',
+            `Delete “${r.name}” right now? The grace period is skipped and this cannot be undone.`,
+            'Force delete');
+          if (!ok) return;
+          try {
+            await api.deleteSpace(r.id, true);
+            toast(`Space “${r.name}” permanently deleted`, 'success');
+            // Scoped: a force-deleted space is already invisible everywhere,
+            // so only this card changes — no full-page re-render.
+            await refreshDeleted();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        });
+        const row = h('div', { class: 'settings-row settings-row-deleted' },
+          h('span', { class: 'settings-row-name' }, icon('restore'), h('span', null, r.name),
+            h('span', { class: 'p-badge' }, `${r.days_left} day${r.days_left === 1 ? '' : 's'} left`)),
+          h('div', { class: 'settings-row-actions' }, restore, purge));
+        bodyBox.append(row);
+      }
+    };
+    paint(rows);
+    // Scoped refresh: refetch and repaint only this card.
+    async function refreshDeleted() {
+      paint(await api.deletedSpaces());
     }
     card.append(bodyBox);
     return card;
@@ -324,19 +341,16 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       } catch {
         toast('Could not load notification preferences', 'error');
       }
+      const state_label = h('span', { class: 'p-muted' }, prefs.chat ? 'on' : 'muted');
       notifyRow.replaceChildren(
         h('span', { class: 'settings-row-name' }, icon('bell'),
-          h('span', null, 'Message notifications'),
-          h('span', { class: 'p-muted' }, prefs.chat ? 'on' : 'muted')),
+          h('span', null, 'Message notifications'), state_label),
         h('span', { class: 'admin-actions' },
           bellToggle(prefs.chat, async () => {
-            try {
-              await api.setNotifPrefs({ chat: !prefs.chat });
-              toast(prefs.chat ? 'Chat notifications muted' : 'Chat notifications on', 'success');
-              await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
+            await api.setNotifPrefs({ chat: !prefs.chat });
+            prefs.chat = !prefs.chat;
+            state_label.textContent = prefs.chat ? 'on' : 'muted';
+            return prefs.chat;
           })));
     })();
     void (async () => {

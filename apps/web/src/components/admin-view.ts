@@ -493,13 +493,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   }
 
   async function render(): Promise<void> {
-    body.replaceChildren();
-    body.append(h('h1', { class: 'page-title' }, 'Admin'));
-    body.append(await refreshStats());
-    body.append(refreshFriendsCard());
-    body.append(await renderInstance());
-    body.append(await renderUsers());
-    body.append(await renderAudit());
+    // Atomic swap: the old page stays visible and scroll-stable while the
+    // sections refetch; blanking first collapsed the page and threw the
+    // scroll to the top on every button click.
+    const fresh = h('div');
+    fresh.append(h('h1', { class: 'page-title' }, 'Admin'));
+    fresh.append(await refreshStats());
+    fresh.append(refreshFriendsCard());
+    fresh.append(await renderInstance());
+    fresh.append(await renderUsers());
+    fresh.append(await renderAudit());
+    body.replaceChildren(fresh);
   }
 
   await render();

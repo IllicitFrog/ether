@@ -114,7 +114,7 @@ export function appShell(
   // The shared lists live in their own box so the reconcile poll can refresh
   // them in place when shares change — a full page rebuild would reset
   // whatever the user is in the middle of on the current view.
-  const sharedBox = h('div');
+  const sharedBox = h('div', { class: 'shared-box' });
   const renderSharedSections = (entries: SharedEntry[]): void => {
     const directShares = entries.filter((e) => !e.group_name);
     const groupShares = new Map<string, SharedEntry[]>();
