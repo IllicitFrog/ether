@@ -355,7 +355,7 @@ QString ChatDialog::convo_name(const ether::client::chat_conversation& convo) co
         return convo.title.empty() ? tr("Group chat") : QString::fromStdString(convo.title);
     }
     for (const auto& member : convo.members) {
-        if (member.id != QString::fromStdString(me_id_)) {
+        if (member.id != me_id_) {
             return QString::fromStdString(member.username);
         }
     }
@@ -526,7 +526,7 @@ void ChatDialog::apply_messages(const std::string& cid,
         delete item;
     }
     for (const auto& message : message_rows_) {
-        const bool mine = message.sender_id == QString::fromStdString(me_id_);
+        const bool mine = message.sender_id == me_id_;
         QString body;
         if (message.iv.empty()) {
             body = QString::fromStdString(message.body); // legacy plaintext row

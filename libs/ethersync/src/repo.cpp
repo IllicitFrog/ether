@@ -2635,12 +2635,14 @@ net::awaitable<board_post> pin_post(db::pool& pool, const auth::user& actor, std
     const std::string pid_text{pid}, sid_text{sid};
     // Threads only: a pin is about the thread's place on the board, and a
     // reply's place is inside its thread.
-    auto rows = co_await pool.query(
-        "UPDATE board_posts SET pinned_at = CASE WHEN $3 THEN now() END "
-        "WHERE id = $1::uuid AND space_id = $2::uuid AND parent_id IS NULL "
-        "RETURNING " +
-            std::string{kPostColumns},
-        {pid_text, sid_text, pinned ? std::string{"true"} : std::string{"false"}});
+    // Named locals, not inline temporaries: gcc 15.1 ICEs (gimple_add_tmp_var)
+    // on this coroutine otherwise; gcc 16 and clang are fine either way.
+    const std::string pin_sql = "UPDATE board_posts SET pinned_at = CASE WHEN $3 THEN now() END "
+                                "WHERE id = $1::uuid AND space_id = $2::uuid AND parent_id IS NULL "
+                                "RETURNING " +
+                                std::string{kPostColumns};
+    const std::string pin_value = pinned ? "true" : "false";
+    auto rows = co_await pool.query(pin_sql, {pid_text, sid_text, pin_value});
     if (rows.rows.empty()) {
         auto exists = co_await pool.query(
             "SELECT parent_id FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
