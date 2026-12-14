@@ -43,12 +43,14 @@ class ChatDialog : public QWidget {
     QString convo_name(const ether::client::chat_conversation& convo) const;
     void ensure_key(const std::string& cid);
     void arm_poll();
+    void check_chat_state();
     void show_send_error(const std::string& what);
 
     ether::client::api_client& api_;
     QString username_;
     std::string me_id_;
     std::optional<ether::client::chat_identity_row> identity_row_;
+    std::optional<ether::client::vault_meta> meta_;
     std::vector<std::byte> identity_key_; // ECDH private key, PKCS8 DER
     bool identity_loaded_{false};
     std::vector<ether::client::chat_conversation> conversations_;
@@ -62,6 +64,7 @@ class ChatDialog : public QWidget {
     QWidget* locked_view_{nullptr};
     QWidget* chat_view_{nullptr};
     QLineEdit* password_{nullptr};
+    QPushButton* unlock_btn_{nullptr};
     QLabel* error_{nullptr};
     QListWidget* convo_list_{nullptr};
     QTextBrowser* messages_pane_{nullptr};
