@@ -157,8 +157,6 @@ void MainWindow::connect_events() {
         (server_.scheme() == "https" ? QStringLiteral("wss://") : QStringLiteral("ws://")) +
         server_.host() + ':' + QString::number(port) +
         "/api/v1/events?token=" + QUrl::toPercentEncoding(token_);
-    connect(&events_, &QWebSocket::sslErrors, this,
-            [this](const QList<QSslError>&) { events_.ignoreSslErrors(); });
     events_.open(url);
 }
 
@@ -176,7 +174,16 @@ void MainWindow::open_chat_dialog() {
         if (!pin.isEmpty()) {
             chat_api_->set_pinned_cert(pin.toStdString());
         }
-        chat_dialog_ = new ChatDialog{*chat_api_, username_, this};
+        chat_bg_api_ = std::make_unique<ether::client::api_client>(
+            server_.host().toStdString(), QString::number(port).toStdString(),
+            server_.scheme() == "https", false);
+        chat_bg_api_->set_token(token_.toStdString());
+        if (!pin.isEmpty()) {
+            chat_bg_api_->set_pinned_cert(pin.toStdString());
+        }
+        chat_dialog_ =
+            new ChatDialog{std::move(chat_api_), std::move(chat_bg_api_), username_, this};
+        chat_dialog_->set_push_live(events_.state() == QAbstractSocket::ConnectedState);
     }
     chat_dialog_->show();
     chat_dialog_->raise();

@@ -26,9 +26,11 @@
 
 namespace {
 
-// Visible-window cadence: the web polls at 5s, but a chat that only moves
-// every 5s reads as laggy, so the tray ticks at 2s while shown.
-constexpr auto kPollMs = 2000;
+// Fallback cadences: with the events socket live, push delivers arrivals
+// and the poll is just a 30s safety net; without push (old server, socket
+// down) the poll is the only liveness path and stays at the snappy 5s.
+constexpr auto kPushPollMs = 30000;
+constexpr auto kNoPushPollMs = 5000;
 
 // The picker's emoji set: everyday faces, gestures, hearts and a few scene
 // props. Plain unicode — the bubble QLabels render them natively.
@@ -60,12 +62,14 @@ std::vector<std::byte> random_conversation_key() {
 
 } // namespace
 
-ChatDialog::ChatDialog(ether::client::api_client& api, const QString& username, QWidget* parent)
-    : QWidget{parent, Qt::Window}, api_{api}, username_{username} {
+ChatDialog::ChatDialog(std::unique_ptr<ether::client::api_client> api,
+                       std::unique_ptr<ether::client::api_client> bg, const QString& username,
+                       QWidget* parent)
+    : QWidget{parent, Qt::Window}, api_{std::move(api)}, bg_{std::move(bg)}, username_{username} {
     setStyleSheet(tray_theme::style_sheet());
     setWindowTitle(tr("Ether chat — %1").arg(username_));
     resize(860, 560);
-    poll_.setInterval(kPollMs);
+    poll_.setInterval(kNoPushPollMs);
     connect(&poll_, &QTimer::timeout, this, [this]() {
         if (identity_loaded_ && isVisible()) {
             refresh();
@@ -73,6 +77,44 @@ ChatDialog::ChatDialog(ether::client::api_client& api, const QString& username, 
     });
     new QVBoxLayout{this};
     render_locked();
+    bg_thread_ = std::thread{[this] { bg_run(); }};
+}
+
+ChatDialog::~ChatDialog() {
+    {
+        const std::lock_guard lock{bg_mu_};
+        bg_stop_ = true;
+    }
+    bg_cv_.notify_all();
+    if (bg_thread_.joinable()) {
+        bg_thread_.join();
+    }
+}
+
+// One worker thread keeps the bg_ client serialized; results reach the GUI
+// thread through queued invocations, which Qt discards if this dialog is gone.
+void ChatDialog::bg_run() {
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock{bg_mu_};
+            bg_cv_.wait(lock, [this] { return bg_stop_ || !bg_jobs_.empty(); });
+            if (bg_stop_ && bg_jobs_.empty()) {
+                return;
+            }
+            job = std::move(bg_jobs_.front());
+            bg_jobs_.pop_front();
+        }
+        job();
+    }
+}
+
+void ChatDialog::bg_post(std::function<void()> job) {
+    {
+        const std::lock_guard lock{bg_mu_};
+        bg_jobs_.push_back(std::move(job));
+    }
+    bg_cv_.notify_all();
 }
 
 void ChatDialog::showEvent(QShowEvent* event) {
@@ -94,8 +136,8 @@ void ChatDialog::arm_poll() {
 // after the user typed a password.
 void ChatDialog::check_chat_state() {
     try {
-        identity_row_ = api_.chat_identity();
-        meta_ = api_.vault();
+        identity_row_ = api_->chat_identity();
+        meta_ = api_->vault();
     } catch (const std::exception&) {
         return; // unreachable: leave the prompt enabled, unlock will retry
     }
@@ -160,8 +202,8 @@ void ChatDialog::load_identity(const QString& password) {
         // The identity and vault meta were probed when the dialog opened; if
         // that probe could not reach the server, fetch them now.
         if (!identity_row_.has_value() || !meta_.has_value()) {
-            identity_row_ = api_.chat_identity();
-            meta_ = api_.vault();
+            identity_row_ = api_->chat_identity();
+            meta_ = api_->vault();
         }
         if (!identity_row_.has_value()) {
             error_->setText(
@@ -182,7 +224,7 @@ void ChatDialog::load_identity(const QString& password) {
             std::vector<std::byte>(reinterpret_cast<const std::byte*>(der.data()),
                                    reinterpret_cast<const std::byte*>(der.data()) + der.size());
         identity_loaded_ = true;
-        me_id_ = api_.me_id();
+        me_id_ = api_->me_id();
     } catch (const ether::client::client_error& err) {
         error_->setText(
             tr("Could not reach the vault: %1").arg(QString::fromStdString(err.title())));
@@ -195,7 +237,7 @@ void ChatDialog::load_identity(const QString& password) {
     }
     render_chat();
     arm_poll();
-    void refresh();
+    refresh();
 }
 
 void ChatDialog::render_chat() {
@@ -294,7 +336,7 @@ void ChatDialog::render_chat() {
                     if (row >= 0 && row < static_cast<int>(conversations_.size())) {
                         open_convo_ = conversations_[static_cast<std::size_t>(row)].id;
                         rendered_key_.clear();
-                        refresh_messages();
+                        refresh();
                     }
                 });
         connect(new_chat_btn_, &QPushButton::clicked, this, [this]() { create_chat(); });
@@ -324,30 +366,33 @@ QString ChatDialog::convo_name(const ether::client::chat_conversation& convo) co
 // conversation. wrapped_by is the user id of whoever wrapped the bag — the
 // server always overwrites it with the actor — so it resolves to that
 // member's current public key before the unwrap.
-void ChatDialog::ensure_key(const std::string& cid) {
-    if (conversation_keys_.contains(cid) || key_failed_.contains(cid)) {
+// The bag addressed to me, unwrapped with its wrapper's current key; a
+// conversation with no readable bag is marked so later jobs skip the fetch.
+// Runs on the GUI thread — the fetch itself happened on the background one.
+void ChatDialog::apply_key_material(const std::string& cid, const RefreshResult& result) {
+    if (conversation_keys_.contains(cid) || key_failed_.contains(cid) ||
+        !result.have_key_material) {
         return;
     }
-    try {
-        const auto bags = api_.conversation_key_bags(cid);
-        const auto members = api_.conversation_member_keys(cid);
-        for (const auto& bag : bags) {
-            if (bag.user_id != me_id_) {
+    for (const auto& bag : result.bags) {
+        if (bag.user_id != me_id_) {
+            continue;
+        }
+        for (const auto& member : result.members) {
+            if (member.user_id != bag.wrapped_by) {
                 continue;
             }
-            for (const auto& member : members) {
-                if (member.user_id != bag.wrapped_by) {
-                    continue;
-                }
+            try {
                 conversation_keys_[cid] = ether::client::unwrap_conversation_key(
                     identity_key_, member.public_key, bag.blob, bag.iv, cid);
                 return;
+            } catch (const std::exception&) {
+                key_failed_[cid] = true;
+                return;
             }
         }
-        key_failed_[cid] = true;
-    } catch (const std::exception&) {
-        key_failed_[cid] = true;
     }
+    key_failed_[cid] = true;
 }
 
 // Push path from the events socket; same guard as the poll so a push
@@ -359,58 +404,101 @@ void ChatDialog::push_refresh() {
     refresh();
 }
 
+void ChatDialog::set_push_live(bool live) {
+    if (push_live_ == live) {
+        return;
+    }
+    push_live_ = live;
+    poll_.setInterval(live ? kPushPollMs : kNoPushPollMs);
+}
+
+// One background job in flight; pushes and poll ticks landing mid-job set
+// pending_refresh_ and the apply re-runs the fetch, so a burst coalesces
+// instead of stacking and never drops the last message.
 void ChatDialog::refresh() {
-    if (refreshing_) {
-        return; // a slow tick must not let queued timer events stack
+    if (!identity_loaded_) {
+        return;
     }
-    refreshing_ = true;
-    struct poll_guard {
-        bool& flag;
-        ~poll_guard() { flag = false; }
-    } guard{refreshing_};
-    try {
-        conversations_ = api_.list_conversations();
-    } catch (const std::exception&) {
-        return; // transient: the next poll retries
+    if (bg_busy_.exchange(true)) {
+        pending_refresh_ = true;
+        return;
     }
-    // Keep the selection aligned with the refreshed list.
-    const std::string selected = open_convo_;
-    int selected_row = -1;
-    convo_list_->blockSignals(true);
-    convo_list_->clear();
-    for (std::size_t i = 0; i < conversations_.size(); i += 1) {
-        QString name = convo_name(conversations_[i]);
-        if (conversations_[i].unread > 0) {
-            name += QStringLiteral(" (%1)").arg(conversations_[i].unread);
+    const std::string cid = open_convo_;
+    const bool need_key =
+        !cid.empty() && !conversation_keys_.contains(cid) && !key_failed_.contains(cid);
+    bg_post([this, cid, need_key] {
+        RefreshResult result;
+        result.cid = cid;
+        try {
+            result.conversations = bg_->list_conversations();
+            result.ok = true;
+        } catch (const std::exception&) {
+            // transient: the next poll or push retries
         }
-        if (conversations_[i].id == selected) {
-            selected_row = static_cast<int>(i);
+        if (!cid.empty()) {
+            if (need_key) {
+                try {
+                    result.bags = bg_->conversation_key_bags(cid);
+                    result.members = bg_->conversation_member_keys(cid);
+                    result.have_key_material = true;
+                } catch (const std::exception&) {
+                }
+            }
+            try {
+                result.messages = bg_->conversation_messages(cid);
+                result.messages_ok = true;
+                (void)bg_->mark_conversation_read(cid);
+            } catch (const std::exception&) {
+            }
         }
-        convo_list_->addItem(name);
+        QMetaObject::invokeMethod(
+            this, [this, result] { apply_refresh(result); }, Qt::QueuedConnection);
+    });
+}
+
+// GUI thread: apply one job's results. Kept in this order — key material
+// first (message decryption needs it), then list, then bubbles.
+void ChatDialog::apply_refresh(const RefreshResult& result) {
+    bg_busy_ = false;
+    apply_key_material(result.cid, result);
+    if (result.ok) {
+        conversations_ = result.conversations;
+        // Keep the selection aligned with the refreshed list.
+        const std::string selected = open_convo_;
+        int selected_row = -1;
+        convo_list_->blockSignals(true);
+        convo_list_->clear();
+        for (std::size_t i = 0; i < conversations_.size(); i += 1) {
+            QString name = convo_name(conversations_[i]);
+            if (conversations_[i].unread > 0) {
+                name += QStringLiteral(" (%1)").arg(conversations_[i].unread);
+            }
+            if (conversations_[i].id == selected) {
+                selected_row = static_cast<int>(i);
+            }
+            convo_list_->addItem(name);
+        }
+        if (selected_row >= 0) {
+            convo_list_->setCurrentRow(selected_row);
+        }
+        convo_list_->blockSignals(false);
     }
-    if (selected_row >= 0) {
-        convo_list_->setCurrentRow(selected_row);
+    // Bubbles only for the conversation still open; a switched selection
+    // already spawned its own job.
+    if (result.cid == open_convo_ && result.messages_ok) {
+        apply_messages(result.cid, result.messages);
     }
-    convo_list_->blockSignals(false);
-    if (!open_convo_.empty()) {
-        refresh_messages();
+    if (pending_refresh_.exchange(false)) {
+        refresh();
     }
 }
 
 // One bubble row: mine right-aligned, theirs left, colors per the web theme.
 // The sender line only appears for other people in group conversations, like
 // the web's dm-pane.
-void ChatDialog::refresh_messages() {
-    if (open_convo_.empty()) {
-        return;
-    }
-    ensure_key(open_convo_);
-    try {
-        message_rows_ = api_.conversation_messages(open_convo_);
-        api_.mark_conversation_read(open_convo_);
-    } catch (const std::exception&) {
-        return;
-    }
+void ChatDialog::apply_messages(const std::string& cid,
+                                const std::vector<ether::client::chat_message>& rows) {
+    message_rows_ = rows;
     QString render_key;
     for (const auto& message : message_rows_) {
         render_key += QString::fromStdString(message.id) + QLatin1Char('|');
@@ -420,10 +508,10 @@ void ChatDialog::refresh_messages() {
     }
     rendered_key_ = render_key;
 
-    const bool have_key = conversation_keys_.contains(open_convo_);
+    const bool have_key = conversation_keys_.contains(cid);
     bool is_group = false;
     for (const auto& convo : conversations_) {
-        if (convo.id == open_convo_) {
+        if (convo.id == cid) {
             is_group = convo.kind == "group";
             break;
         }
@@ -445,7 +533,7 @@ void ChatDialog::refresh_messages() {
         } else if (have_key) {
             try {
                 body = QString::fromStdString(ether::client::open_chat_message(
-                    conversation_keys_.at(open_convo_), open_convo_, message.body, message.iv));
+                    conversation_keys_.at(cid), cid, message.body, message.iv));
             } catch (const std::exception&) {
                 body = tr("🔒 sealed — this key cannot read it");
             }
@@ -500,13 +588,13 @@ void ChatDialog::send() {
     try {
         const auto sealed = ether::client::seal_chat_message(conversation_keys_.at(open_convo_),
                                                              open_convo_, text.toStdString());
-        api_.send_chat_message(open_convo_, sealed.blob, sealed.iv);
+        api_->send_chat_message(open_convo_, sealed.blob, sealed.iv);
         input_->clear();
         // The keys PUT replaces the whole bag set, so post the full merged
         // set: every existing bag (re-stored as-is) plus wraps for any member
         // the set does not cover yet.
-        const auto members = api_.conversation_member_keys(open_convo_);
-        const auto bags = api_.conversation_key_bags(open_convo_);
+        const auto members = api_->conversation_member_keys(open_convo_);
+        const auto bags = api_->conversation_key_bags(open_convo_);
         std::vector<ether::client::chat_key_bag> full = bags;
         for (const auto& member : members) {
             bool covered = false;
@@ -526,8 +614,8 @@ void ChatDialog::send() {
                                                        .blob = sealed_bag.blob,
                                                        .iv = sealed_bag.iv});
         }
-        api_.put_conversation_key_bags(open_convo_, full);
-        refresh_messages();
+        api_->put_conversation_key_bags(open_convo_, full);
+        refresh();
     } catch (const std::exception& err) {
         show_send_error(err.what());
     }
@@ -542,7 +630,7 @@ void ChatDialog::create_chat() {
     }
     std::vector<ether::client::chat_domain> domains;
     try {
-        domains = api_.chat_domains();
+        domains = api_->chat_domains();
     } catch (const std::exception& err) {
         show_send_error(err.what());
         return;
@@ -589,14 +677,14 @@ void ChatDialog::create_chat() {
         try {
             if (domain.isEmpty()) {
                 // Local users arrive with their member ids already attached.
-                for (const auto& person : api_.list_chat_users()) {
+                for (const auto& person : api_->list_chat_users()) {
                     auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
                     item->setData(Qt::UserRole, QString::fromStdString(person.id));
                 }
             } else {
                 // Friend-domain people are handles; resolving happens on
                 // create (it also creates the shadow user server-side).
-                for (const auto& person : api_.chat_people(domain.toStdString())) {
+                for (const auto& person : api_->chat_people(domain.toStdString())) {
                     auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
                     item->setData(Qt::UserRole,
                                   QStringLiteral("@") + QString::fromStdString(person.handle));
@@ -617,20 +705,20 @@ void ChatDialog::create_chat() {
         for (auto* item : people->selectedItems()) {
             const QString marker = item->data(Qt::UserRole).toString();
             if (marker.startsWith(QLatin1Char('@'))) {
-                member_ids.push_back(api_.resolve_chat_handle(marker.mid(1).toStdString()).id);
+                member_ids.push_back(api_->resolve_chat_handle(marker.mid(1).toStdString()).id);
             } else {
                 member_ids.push_back(marker.toStdString());
             }
         }
         try {
             const ether::client::chat_conversation convo =
-                api_.create_conversation(member_ids, title->text().trimmed().toStdString());
+                api_->create_conversation(member_ids, title->text().trimmed().toStdString());
             // A brand-new conversation has no key bags at all: make a key and
             // wrap it for every member now (myself included).
             if (!conversation_keys_.contains(convo.id)) {
                 const auto fresh = random_conversation_key();
                 std::vector<ether::client::chat_key_bag> bags;
-                for (const auto& member : api_.conversation_member_keys(convo.id)) {
+                for (const auto& member : api_->conversation_member_keys(convo.id)) {
                     const auto sealed_bag = ether::client::wrap_conversation_key(
                         identity_key_, member.public_key, fresh, convo.id);
                     bags.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
@@ -638,14 +726,14 @@ void ChatDialog::create_chat() {
                                                                .blob = sealed_bag.blob,
                                                                .iv = sealed_bag.iv});
                 }
-                api_.put_conversation_key_bags(convo.id, bags);
+                api_->put_conversation_key_bags(convo.id, bags);
                 conversation_keys_[convo.id] = fresh;
             }
             open_convo_ = convo.id;
             rendered_key_.clear();
             dialog.accept();
             refresh();
-            refresh_messages();
+            refresh();
             input_->setFocus();
         } catch (const std::exception& err) {
             error->setText(QString::fromUtf8(err.what()));

@@ -58,6 +58,7 @@ class MainWindow : public QMainWindow {
     std::unique_ptr<ether::client::api_client> vault_api_;
     VaultDialog* vault_dialog_{nullptr};
     std::unique_ptr<ether::client::api_client> chat_api_;
+    std::unique_ptr<ether::client::api_client> chat_bg_api_;
     ChatDialog* chat_dialog_{nullptr};
     bool page_loaded_{false};
     QWebSocket events_;

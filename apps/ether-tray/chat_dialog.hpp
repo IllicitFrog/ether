@@ -13,10 +13,16 @@
 #include <ether/client/api.hpp>
 #include <ether/client/chat_crypto.hpp>
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 class QLineEdit;
@@ -31,9 +37,15 @@ class ChatDialog : public QWidget {
     Q_OBJECT
 
   public:
-    ChatDialog(ether::client::api_client& api, const QString& username, QWidget* parent = nullptr);
+    ChatDialog(std::unique_ptr<ether::client::api_client> api,
+               std::unique_ptr<ether::client::api_client> bg, const QString& username,
+               QWidget* parent = nullptr);
+    ~ChatDialog() override;
     // A server push pinged this dialog's conversation set (events socket).
     void push_refresh();
+    // Whether the events socket is connected: live push means the fallback
+    // poll can idle at 30s; without it the poll stays the liveness path.
+    void set_push_live(bool live);
 
   protected:
     void showEvent(QShowEvent* event) override;
@@ -44,10 +56,27 @@ class ChatDialog : public QWidget {
     void load_identity(const QString& password);
     void render_chat();
     void refresh();
-    void refresh_messages();
     void send();
     QString convo_name(const ether::client::chat_conversation& convo) const;
-    void ensure_key(const std::string& cid);
+
+    // Fetches run on one background thread against bg_; results come back
+    // through queued invocations and the GUI thread only ever applies them.
+    struct RefreshResult {
+        bool ok = false;
+        std::vector<ether::client::chat_conversation> conversations;
+        std::string cid; // the open conversation the job targeted
+        bool have_key_material = false;
+        std::vector<ether::client::chat_key_bag> bags;
+        std::vector<ether::client::chat_member_key> members;
+        bool messages_ok = false;
+        std::vector<ether::client::chat_message> messages;
+    };
+    void apply_refresh(const RefreshResult& result);
+    void apply_key_material(const std::string& cid, const RefreshResult& result);
+    void apply_messages(const std::string& cid,
+                        const std::vector<ether::client::chat_message>& rows);
+    void bg_run();
+    void bg_post(std::function<void()> job);
     void arm_poll();
     void check_chat_state();
     void show_send_error(const std::string& what);
@@ -55,7 +84,10 @@ class ChatDialog : public QWidget {
     // conversation key for every member.
     void create_chat();
 
-    ether::client::api_client& api_;
+    // Owned here so the background thread (joined in the destructor) cannot
+    // outlive the clients it uses.
+    std::unique_ptr<ether::client::api_client> api_;
+    std::unique_ptr<ether::client::api_client> bg_;
     QString username_;
     std::string me_id_;
     std::optional<ether::client::chat_identity_row> identity_row_;
@@ -63,6 +95,7 @@ class ChatDialog : public QWidget {
     std::vector<std::byte> identity_key_; // ECDH private key, PKCS8 DER
     bool identity_loaded_{false};
     bool refreshing_{false};
+    bool push_live_{false};
     std::vector<ether::client::chat_conversation> conversations_;
     std::string open_convo_;
     std::vector<ether::client::chat_message> message_rows_;
@@ -73,6 +106,14 @@ class ChatDialog : public QWidget {
     // so the five-second poll does not reset bubble scrolling.
     QString rendered_key_;
     QTimer poll_;
+    // background fetch plumbing
+    std::thread bg_thread_;
+    std::mutex bg_mu_;
+    std::condition_variable bg_cv_;
+    std::deque<std::function<void()>> bg_jobs_;
+    bool bg_stop_{false};
+    std::atomic<bool> bg_busy_{false};
+    std::atomic<bool> pending_refresh_{false};
     // widgets
     QWidget* locked_view_{nullptr};
     QWidget* chat_view_{nullptr};
