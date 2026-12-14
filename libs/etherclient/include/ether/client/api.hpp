@@ -73,6 +73,14 @@ struct vault_meta {
     std::string check_blob;
 };
 
+// Folder names travel sealed under the vault key, like entry bodies.
+struct vault_folder {
+    std::string id;
+    std::string name_blob;
+    std::string name_iv;
+    std::int64_t position{0};
+};
+
 struct chat_member_key {
     std::string user_id;
     std::string username;
@@ -184,10 +192,22 @@ class api_client {
     std::optional<vault_meta> vault();
     struct vault_item {
         std::string id;
-        std::string blob; // base64 ciphertext||tag
-        std::string iv;   // base64 12-byte nonce
+        std::string blob;      // base64 ciphertext||tag
+        std::string iv;        // base64 12-byte nonce
+        std::string folder_id; // '' when unfiled
     };
     std::vector<vault_item> vault_items();
+    // Reparents an entry between folders (nullopt = unfile). blob/iv are
+    // passed through: the route rewrites them, so callers echo what they hold.
+    void move_vault_item(std::string_view id, std::string_view blob, std::string_view iv,
+                         const std::optional<std::string>& folder_id);
+    void delete_vault_item(std::string_view id);
+
+    std::vector<vault_folder> vault_folders();
+    std::string create_vault_folder(std::string_view name_blob, std::string_view name_iv);
+    void rename_vault_folder(std::string_view id, std::string_view name_blob,
+                             std::string_view name_iv);
+    void delete_vault_folder(std::string_view id);
 
     // Chat (end-to-end encrypted; bodies travel as sealed blobs).
     std::string me_id();                              // own user id from /api/v1/me

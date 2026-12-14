@@ -1613,6 +1613,56 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .as_array()
                   .empty());
 
+        // Folders: sealed names the server never sees, entries assigned to
+        // them, rename, and a delete that unfiles its entries.
+        const auto folder =
+            send(s.port, http::verb::post, "/api/v1/vault/folders", vid,
+                 json::serialize(json::object{{"name_blob", "TmFtZTE="}, {"name_iv", "Zm92"}}));
+        REQUIRE(folder.result_int() == 201);
+        const std::string folder_id =
+            std::string{json::parse(folder.body()).as_object().at("id").as_string()};
+        CHECK(send(s.port, http::verb::post, "/api/v1/vault/folders", token,
+                   json::serialize(json::object{{"name_blob", "Tg=="}, {"name_iv", "eA=="}}))
+                  .result_int() == 404); // stranger has no vault
+        CHECK(
+            send(s.port, http::verb::put, "/api/v1/vault/folders/" + folder_id, vid,
+                 json::serialize(json::object{{"name_blob", "UmVuYW1lZA=="}, {"name_iv", "Zm92"}}))
+                .result_int() == 200);
+        CHECK(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, vid,
+                   json::serialize(json::object{
+                       {"blob", "YmxvYjI="}, {"iv", "aXZ2"}, {"folder_id", folder_id}}))
+                  .result_int() == 200);
+        CHECK(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, vid,
+                   json::serialize(
+                       json::object{{"blob", "YmxvYjI="},
+                                    {"iv", "aXZ2"},
+                                    {"folder_id", "00000000-0000-0000-0000-000000000000"}}))
+                  .result_int() == 400); // folder from another vault
+        const auto filed = send(s.port, http::verb::get, "/api/v1/vault/items", vid);
+        CHECK(json::parse(filed.body()).as_array().at(0).as_object().at("folder_id").as_string() ==
+              folder_id);
+        // An item update without folder_id leaves the folder untouched.
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, vid,
+                     json::serialize(json::object{{"blob", "YmxvYjI="}, {"iv", "aXZ2"}}))
+                    .result_int() == 200);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
+                  .as_array()
+                  .at(0)
+                  .as_object()
+                  .at("folder_id")
+                  .as_string() == folder_id);
+        // Deleting the folder keeps the entry — it becomes unfiled.
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/vault/folders/" + folder_id, vid)
+                    .result_int() == 204);
+        CHECK(send(s.port, http::verb::delete_, "/api/v1/vault/folders/" + folder_id, vid)
+                  .result_int() == 404);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
+                  .as_array()
+                  .at(0)
+                  .as_object()
+                  .at("folder_id")
+                  .is_null());
+
         REQUIRE(send(s.port, http::verb::put, "/api/v1/vault/items/" + item_id, vid,
                      json::serialize(json::object{{"blob", "YmxvYjI="}, {"iv", "aXZ2"}}))
                     .result_int() == 200);
@@ -1620,7 +1670,41 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"blob", "eA=="}, {"iv", "aXZ2"}}))
                   .result_int() == 404);
 
-        // Rekey swaps the KDF params and item blobs atomically.
+        // Rekey swaps the KDF params and item blobs atomically — and folder
+        // names, sealed under the same key, travel in the same shot (a
+        // foreign folder id in the array is a no-op, not an error).
+        const auto folder2 =
+            send(s.port, http::verb::post, "/api/v1/vault/folders", vid,
+                 json::serialize(json::object{{"name_blob", "Rm9sZDE="}, {"name_iv", "ZnY="}}));
+        REQUIRE(folder2.result_int() == 201);
+        const std::string folder2_id =
+            std::string{json::parse(folder2.body()).as_object().at("id").as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                     json::serialize(json::object{
+                         {"salt", "1122"},
+                         {"iterations", 600000},
+                         {"check_blob", "new"},
+                         {"recovery_salt", "44556677"},
+                         {"recovery_blob", R"({"blob":"cjI=","iv":"cnI="})"},
+                         {"items", json::array{json::object{
+                                       {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}},
+                         {"folders",
+                          json::array{json::object{{"id", folder2_id},
+                                                   {"name_blob", "Rm9sZDI="},
+                                                   {"name_iv", "ZnYy"}},
+                                      json::object{{"id", "00000000-0000-0000-0000-000000000000"},
+                                                   {"name_blob", "eA=="},
+                                                   {"name_iv", "eXk="}}}}}))
+                    .result_int() == 200);
+        {
+            const auto folders_after =
+                json::parse(send(s.port, http::verb::get, "/api/v1/vault/folders", vid).body())
+                    .as_array();
+            REQUIRE(folders_after.size() == 1);
+            CHECK(folders_after.at(0).as_object().at("id").as_string() == folder2_id);
+            CHECK(folders_after.at(0).as_object().at("name_blob").as_string() == "Rm9sZDI=");
+        }
+
         REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
                      json::serialize(json::object{
                          {"salt", "1122"},

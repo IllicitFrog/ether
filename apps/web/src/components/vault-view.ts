@@ -30,6 +30,13 @@ interface DecryptedItem {
   id: string;
   entry: VaultEntry;
   updated_at: string;
+  /** Folder id, '' when unfiled. */
+  folder_id: string;
+}
+
+interface DecryptedFolder {
+  id: string;
+  name: string;
 }
 
 const AUTO_LOCK_MS = 5 * 60 * 1000;
@@ -45,7 +52,48 @@ function copySecret(text: string, what: string): void {
   );
 }
 
-function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
+// Single text field in a modal (folder names). Returns null on cancel.
+function textPromptDialog(
+  heading: string, label: string, initial = '',
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    const field = h('input', { type: 'text', value: initial }) as HTMLInputElement;
+    const errorBox = h('div', { class: 'form-error' });
+    const done = (value: string | null): void => {
+      backdrop.remove();
+      resolve(value);
+    };
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const form = h('form', {
+      onSubmit: (event: Event) => {
+        event.preventDefault();
+        if (field.value.trim() === '') {
+          errorBox.textContent = 'Name is required.';
+          return;
+        }
+        done(field.value.trim());
+      },
+    },
+      h('div', { class: 'field' }, h('label', null, label), field),
+      errorBox,
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
+        h('button', { class: 'btn primary', type: 'submit' }, 'Save')));
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, heading)),
+      form));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done(null);
+    });
+    document.body.append(backdrop);
+    field.focus();
+    field.select();
+  });
+}
+
+function entryDialog(
+  existing?: VaultEntry, folderId = '', folders: DecryptedFolder[] = [],
+): Promise<{ entry: VaultEntry; folderId: string } | null> {
   return new Promise((resolve) => {
     const title = h('input', {
       type: 'text', placeholder: 'Example site', value: existing?.title ?? '',
@@ -80,6 +128,13 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
     const notes = h('textarea', {
       rows: '2', placeholder: 'Notes (encrypted)', value: existing?.notes ?? '',
     }) as HTMLTextAreaElement;
+    // Native select: dialogs elsewhere (share-dialog) use it too, and the
+    // option list stays readable with many folders.
+    const folderPick = h('select', null,
+      h('option', { value: '' }, 'No folder'),
+      ...folders.map((folder) => h('option', { value: folder.id }, folder.name)),
+    ) as HTMLSelectElement;
+    folderPick.value = folderId;
     const errorBox = h('div', { class: 'form-error' });
     const lengthPick = dropdown({
       value: String(genPrefs.length),
@@ -101,7 +156,7 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
     gen.addEventListener('click', () => {
       secret.value = generatePassword(genPrefs.length, genPrefs.symbols);
     });
-    const done = (value: VaultEntry | null) => {
+    const done = (value: { entry: VaultEntry; folderId: string } | null) => {
       backdrop.remove();
       resolve(value);
     };
@@ -114,11 +169,14 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
           return;
         }
         done({
-          title: title.value.trim(),
-          url: url.value.trim(),
-          username: username.value.trim(),
-          secret: secret.value,
-          notes: notes.value.trim(),
+          entry: {
+            title: title.value.trim(),
+            url: url.value.trim(),
+            username: username.value.trim(),
+            secret: secret.value,
+            notes: notes.value.trim(),
+          },
+          folderId: folderPick.value,
         });
       },
     },
@@ -129,6 +187,9 @@ function entryDialog(existing?: VaultEntry): Promise<VaultEntry | null> {
         h('div', { class: 'vault-secret-actions' }, lengthPick,
           h('label', { class: 'vault-gen-symbols' }, symbolsCheck, 'Symbols'), gen)),
       h('div', { class: 'field' }, h('label', null, 'Notes'), notes),
+      folders.length > 0
+        ? h('div', { class: 'field' }, h('label', null, 'Folder'), folderPick)
+        : null,
       errorBox,
       h('div', { class: 'row-between' },
         h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
@@ -268,6 +329,9 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   const body = h('div', { class: 'vault' });
   let key: CryptoKey | null = null;
   let items: DecryptedItem[] = [];
+  let folders: DecryptedFolder[] = [];
+  // Selected folder: null = all entries, '' = unfiled, else the folder id.
+  let folderSel: string | null = null;
   // Ciphertext as it came from the server: undecryptable rows must survive
   // a rekey untouched instead of being sealed over with their placeholder.
   let rawRows = new Map<string, { blob: string; iv: string }>();
@@ -276,6 +340,8 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   const lock = (): void => {
     key = null;
     items = [];
+    folders = [];
+    folderSel = null;
     render();
   };
   const armAutoLock = (): void => {
@@ -457,7 +523,9 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             for (const row of rows) {
               const entry =
                 JSON.parse(await open(recovered, { blob: row.blob, iv: row.iv })) as VaultEntry;
-              loaded.push({ id: row.id, entry, updated_at: row.updated_at });
+              loaded.push({
+                id: row.id, entry, updated_at: row.updated_at, folder_id: row.folder_id,
+              });
             }
             const salt = randomSaltHex();
             const newKey = await deriveKey(master.value, salt, true);
@@ -465,6 +533,16 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             const newCode = generateRecoveryCode();
             const recoverySalt = randomSaltHex();
             const wrapped = await wrapVaultKey(newKey, newCode, recoverySalt);
+            // Folder names are sealed under the same key: re-seal them in the
+            // same rekey shot or they become unreadable.
+            const loadedFolders: DecryptedFolder[] = [];
+            const folderSeals = [];
+            for (const row of await api.listVaultFolders()) {
+              const name = await open(recovered, { blob: row.name_blob, iv: row.name_iv });
+              loadedFolders.push({ id: row.id, name });
+              const sealed = await seal(newKey, name);
+              folderSeals.push({ id: row.id, name_blob: sealed.blob, name_iv: sealed.iv });
+            }
             const resealed = [];
             for (const item of loaded) {
               const sealed = await seal(newKey, JSON.stringify(item.entry));
@@ -477,9 +555,11 @@ export async function vaultView(main: HTMLElement): Promise<void> {
               recovery_salt: recoverySalt,
               recovery_blob: JSON.stringify(wrapped),
               items: resealed,
+              folders: folderSeals,
             });
             key = newKey;
             items = loaded;
+            folders = loadedFolders;
             // The chat identity is sealed under the vault key: follow the
             // rekey so other devices can still load it. Best-effort — a
             // missing identity must not block vault recovery.
@@ -519,21 +599,32 @@ export async function vaultView(main: HTMLElement): Promise<void> {
 
   const loadItems = async (): Promise<void> => {
     if (key == null) return;
-    const rows = await api.listVaultItems();
+    const [rows, folderRows] = await Promise.all([api.listVaultItems(), api.listVaultFolders()]);
     rawRows = new Map(rows.map(r => [r.id, { blob: r.blob, iv: r.iv }]));
     items = [];
     for (const row of rows) {
       try {
         const entry = JSON.parse(await open(key, { blob: row.blob, iv: row.iv })) as VaultEntry;
-        items.push({ id: row.id, entry, updated_at: row.updated_at });
+        items.push({ id: row.id, entry, updated_at: row.updated_at, folder_id: row.folder_id });
       } catch {
         // Undecryptable row (corrupt or from an old key): keep it visible.
         items.push({
           id: row.id,
           entry: { title: '⚠ Undecryptable entry', url: '', username: '', secret: '', notes: '' },
           updated_at: row.updated_at,
+          folder_id: row.folder_id,
         });
       }
+    }
+    folders = [];
+    for (const row of folderRows) {
+      let name: string;
+      try {
+        name = await open(key, { blob: row.name_blob, iv: row.name_iv });
+      } catch {
+        name = '⚠ unreadable folder';
+      }
+      folders.push({ id: row.id, name });
     }
   };
 
@@ -544,20 +635,117 @@ export async function vaultView(main: HTMLElement): Promise<void> {
     const search = (): void => renderList();
     query.addEventListener('input', search);
     const list = h('div', { class: 'vault-list' });
+    const rail = h('div', { class: 'vault-rail' });
+
+    // Folder rail: All entries / each folder in position order / Unfiled.
+    // Folder ops refresh the rail and list in place — no full re-render,
+    // which would blank the page and drop the search box mid-typing.
+    const refreshFolders = async (): Promise<void> => {
+      if (key == null) return;
+      folders = [];
+      for (const row of await api.listVaultFolders()) {
+        let name: string;
+        try {
+          name = await open(key, { blob: row.name_blob, iv: row.name_iv });
+        } catch {
+          name = '⚠ unreadable folder';
+        }
+        folders.push({ id: row.id, name });
+      }
+      // A just-deleted selection falls back to All.
+      if (folderSel !== null && folderSel !== '' && !folders.some((f) => f.id === folderSel)) {
+        folderSel = null;
+      }
+      renderRail();
+      renderList();
+    };
+
+    const renderRail = (): void => {
+      clear(rail);
+      const countIn = (match: (item: DecryptedItem) => boolean): number =>
+        items.filter(match).length;
+      const pick = (sel: string | null): void => {
+        folderSel = sel;
+        renderRail();
+        renderList();
+      };
+      const mkRow = (label: string, sel: string | null, count: number): HTMLElement => {
+        const row = h('button', { class: `vault-rail-row${folderSel === sel ? ' on' : ''}` },
+          h('span', { class: 'vault-rail-label' }, label),
+          h('span', { class: 'vault-rail-count' }, String(count)));
+        row.addEventListener('click', () => pick(sel));
+        return row;
+      };
+      rail.append(mkRow('All entries', null, items.length));
+      for (const folder of folders) {
+        const count = countIn((item) => item.folder_id === folder.id);
+        const row = h('div', { class: `vault-rail-row${folderSel === folder.id ? ' on' : ''}` });
+        const label = h('button', { class: 'vault-rail-label' }, folder.name);
+        label.addEventListener('click', () => pick(folder.id));
+        const acts = h('span', { class: 'vault-rail-acts' });
+        const ren = h('button', { class: 'icon-btn', title: 'Rename folder' }, icon('restore'));
+        ren.addEventListener('click', () => {
+          void (async () => {
+            const name = await textPromptDialog('Rename folder', 'Folder name', folder.name);
+            if (name == null || name === folder.name || key == null) return;
+            const sealed = await seal(key, name);
+            await api.renameVaultFolder(folder.id, sealed.blob, sealed.iv);
+            toast('Folder renamed', 'success');
+            await refreshFolders();
+          })();
+        });
+        const del = h('button', { class: 'icon-btn danger', title: 'Delete folder' }, icon('trash'));
+        del.addEventListener('click', () => {
+          void (async () => {
+            const ok = await confirmDialog('Delete folder',
+              `“${folder.name}” will be removed. Its ${count} ` +
+              `entr${count === 1 ? 'y' : 'ies'} ${count === 1 ? 'stays' : 'stay'} in the ` +
+              'vault — unfiled.', 'Delete folder');
+            if (!ok) return;
+            await api.deleteVaultFolder(folder.id);
+            toast('Folder deleted', 'success');
+            await refreshFolders();
+          })();
+        });
+        acts.append(ren, del);
+        row.append(label, acts, h('span', { class: 'vault-rail-count' }, String(count)));
+        rail.append(row);
+      }
+      if (folders.length > 0) {
+        rail.append(mkRow('Unfiled', '', countIn((item) => item.folder_id === '')));
+      }
+      const addFolder = h('button', { class: 'btn ghost vault-rail-new' }, icon('plus'), 'New folder');
+      addFolder.addEventListener('click', () => {
+        void (async () => {
+          if (key == null) return;
+          const name = await textPromptDialog('New folder', 'Folder name');
+          if (name == null) return;
+          const sealed = await seal(key, name);
+          await api.createVaultFolder(sealed.blob, sealed.iv);
+          toast('Folder created', 'success');
+          await refreshFolders();
+        })();
+      });
+      rail.append(addFolder);
+    };
 
     const renderList = (): void => {
       clear(list);
       const needle = query.value.trim().toLowerCase();
-      const shown = items.filter((item) =>
-        needle === '' ||
-        [item.entry.title, item.entry.url, item.entry.username]
-          .some((field) => field.toLowerCase().includes(needle)));
+      const shown = items.filter((item) => {
+        if (folderSel !== null && item.folder_id !== folderSel) return false;
+        return needle === '' ||
+          [item.entry.title, item.entry.url, item.entry.username]
+            .some((field) => field.toLowerCase().includes(needle));
+      });
       if (shown.length === 0) {
         list.append(h('div', { class: 'empty-state' }, icon('key'),
           h('strong', null, items.length === 0 ? 'No entries yet' : 'Nothing matches'),
           h('span', { class: 'drop-hint' },
             items.length === 0 ? 'Add your first password below.' : 'Try a different search.')));
       }
+      const folderName = (id: string): string =>
+        folders.find((folder) => folder.id === id)?.name ?? '';
       for (const item of shown) {
         const secretShown = { on: false };
         const secretText = h('code', { class: 'vault-secret' }, '••••••••••');
@@ -573,11 +761,12 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         copyUser.addEventListener('click', () => copySecret(item.entry.username, 'Username'));
         const edit = h('button', { class: 'icon-btn', title: 'Edit' }, icon('restore'));
         edit.addEventListener('click', async () => {
-          const updated = await entryDialog(item.entry);
-          if (updated == null || key == null) return;
-          const sealed = await seal(key, JSON.stringify(updated));
-          await api.updateVaultItem(item.id, sealed.blob, sealed.iv);
+          const result = await entryDialog(item.entry, item.folder_id, folders);
+          if (result == null || key == null) return;
+          const sealed = await seal(key, JSON.stringify(result.entry));
+          await api.updateVaultItem(item.id, sealed.blob, sealed.iv, result.folderId);
           await loadItems();
+          renderRail();
           renderList();
         });
         const del = h('button', { class: 'icon-btn danger', title: 'Delete' }, icon('trash'));
@@ -598,6 +787,10 @@ export async function vaultView(main: HTMLElement): Promise<void> {
                     href: safeUrl(item.entry.url), target: '_blank', rel: 'noopener noreferrer',
                     class: 'vault-item-url',
                   }, item.entry.url.replace(/^https?:\/\//, '').split('/')[0])
+                : null,
+              // Folder tag only in the All view — inside a folder it is noise.
+              folderSel === null && item.folder_id !== ''
+                ? h('span', { class: 'vault-item-folder' }, folderName(item.folder_id))
                 : null),
             h('div', { class: 'vault-item-user' },
               h('span', { class: 'p-muted' }, item.entry.username || '—'),
@@ -608,11 +801,13 @@ export async function vaultView(main: HTMLElement): Promise<void> {
 
     const addBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New entry');
     addBtn.addEventListener('click', async () => {
-      const entry = await entryDialog();
-      if (entry == null || key == null) return;
-      const sealed = await seal(key, JSON.stringify(entry));
-      await api.addVaultItem(sealed.blob, sealed.iv);
+      // Creating while a folder is selected files the entry there.
+      const result = await entryDialog(undefined, folderSel ?? '', folders);
+      if (result == null || key == null) return;
+      const sealed = await seal(key, JSON.stringify(result.entry));
+      await api.addVaultItem(sealed.blob, sealed.iv, result.folderId);
       await loadItems();
+      renderRail();
       renderList();
     });
 
@@ -649,9 +844,18 @@ export async function vaultView(main: HTMLElement): Promise<void> {
           const sealed = await seal(newKey, JSON.stringify(item.entry));
           resealed.push({ id: item.id, blob: sealed.blob, iv: sealed.iv });
         }
+        // Folder names live under the same key. Undecryptable names keep
+        // their old ciphertext (already unreadable; re-sealing a placeholder
+        // would only destroy whatever might still be recovered).
+        const folderSeals = [];
+        for (const folder of folders) {
+          if (folder.name.startsWith('⚠ unreadable')) continue;
+          const sealedName = await seal(newKey, folder.name);
+          folderSeals.push({ id: folder.id, name_blob: sealedName.blob, name_iv: sealedName.iv });
+        }
         await api.rekeyVault({
           salt, iterations: 600000,
-          check_blob: JSON.stringify(check), items: resealed,
+          check_blob: JSON.stringify(check), items: resealed, folders: folderSeals,
           recovery_salt: recoverySalt, recovery_blob: JSON.stringify(wrapped),
         });
         key = newKey;
@@ -712,11 +916,15 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         h('span', { class: 'spacer' }),
         h('div', { class: 'recipe-search' }, icon('search'), query),
         lockBtn, addBtn),
-      list,
-      h('div', { class: 'vault-foot' },
-        h('span', { class: 'p-muted' },
-          `${items.length} entr${items.length === 1 ? 'y' : 'ies'} · auto-locks after 5 min idle`),
-        setUpRecovery, changeMaster));
+      h('div', { class: 'vault-body' },
+        rail,
+        h('div', { class: 'vault-main' },
+          list,
+          h('div', { class: 'vault-foot' },
+            h('span', { class: 'p-muted' },
+              `${items.length} entr${items.length === 1 ? 'y' : 'ies'} · auto-locks after 5 min idle`),
+            setUpRecovery, changeMaster))));
+    renderRail();
     renderList();
     armAutoLock();
   };

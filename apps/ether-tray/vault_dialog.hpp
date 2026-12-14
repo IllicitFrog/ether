@@ -1,12 +1,16 @@
 #pragma once
 
-// Native vault window: unlock with the master password, search entries, copy
-// username/password. The key never leaves this process; the dialog re-derives
-// it from the password and auto-locks after five idle minutes, like the web.
+// Native vault window: unlock with the master password, browse entries inside
+// encrypted folders, copy username/password. The key never leaves this
+// process; the dialog re-derives it from the password and auto-locks after
+// five idle minutes, like the web. Folder names are sealed under the vault
+// key exactly like entries, so the server still learns nothing.
 // Crypto lives in ether/client/vault_crypto.hpp (same format as the web).
 
+#include <QMenu>
 #include <QString>
 #include <QTimer>
+#include <QToolButton>
 #include <QWidget>
 
 #include <ether/client/api.hpp>
@@ -17,14 +21,24 @@
 
 class QLineEdit;
 class QLabel;
+class QPushButton;
 class QTreeWidget;
 
 struct VaultEntry {
+    QString item_id;   // server uuid — the handle for moves
+    QString folder_id; // '' when unfiled
     QString title;
     QString url;
     QString username;
     QString secret;
     QString notes;
+    QString sealed_blob; // echoed back on move; the route rewrites them
+    QString sealed_iv;
+};
+
+struct VaultFolder {
+    QString id;
+    QString name;
 };
 
 class VaultDialog : public QWidget {
@@ -41,23 +55,41 @@ class VaultDialog : public QWidget {
     void render_locked();
     void unlock(const QString& password);
     void render_unlocked();
+    void load_vault_data();
     void rebuild_rows();
+    int selected_entry_index() const;
+    QString selected_folder_id() const;
+    void restore_selection(const QString& entry_id, const QString& folder_id);
+    void create_folder();
+    void rename_folder();
+    void delete_folder();
+    void move_selected(const QString& folder_id);
     void copy(const QString& text, const QString& what);
     void arm_auto_lock();
+    void check_vault_state();
 
     ether::client::api_client& api_;
     QString username_;
     std::optional<ether::client::vault_meta> meta_;
     std::vector<std::byte> key_;
+    std::vector<VaultFolder> folders_;
     std::vector<VaultEntry> entries_;
     QTimer auto_lock_;
     // widgets
     QWidget* locked_view_{nullptr};
     QWidget* unlocked_view_{nullptr};
     QLineEdit* password_{nullptr};
+    QPushButton* unlock_btn_{nullptr};
     QLineEdit* search_{nullptr};
     QTreeWidget* rows_{nullptr};
     QLabel* error_{nullptr};
     QLabel* status_{nullptr};
     QLabel* reveal_{nullptr};
+    QPushButton* copy_user_btn_{nullptr};
+    QPushButton* copy_secret_btn_{nullptr};
+    QPushButton* reveal_btn_{nullptr};
+    QPushButton* rename_folder_btn_{nullptr};
+    QPushButton* delete_folder_btn_{nullptr};
+    QToolButton* move_btn_{nullptr};
+    QMenu* move_menu_{nullptr};
 };

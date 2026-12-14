@@ -440,9 +440,69 @@ std::vector<api_client::vault_item> api_client::vault_items() {
         const auto obj = item.as_object();
         out.push_back(vault_item{.id = opt_string(obj, "id"),
                                  .blob = opt_string(obj, "blob"),
-                                 .iv = opt_string(obj, "iv")});
+                                 .iv = opt_string(obj, "iv"),
+                                 .folder_id = opt_string(obj, "folder_id")});
     }
     return out;
+}
+
+void api_client::move_vault_item(std::string_view id, std::string_view blob, std::string_view iv,
+                                 const std::optional<std::string>& folder_id) {
+    const json::object body{{"blob", blob},
+                            {"iv", iv},
+                            {"folder_id", folder_id ? json::value{*folder_id} : json::value{}}};
+    const std::string text = json::serialize(body);
+    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(text.data()),
+                                           text.size()};
+    const auto res =
+        send("PUT", "/api/v1/vault/items/" + std::string{id}, bytes, "application/json");
+    check(res);
+}
+
+void api_client::delete_vault_item(std::string_view id) {
+    const auto res = send("DELETE", "/api/v1/vault/items/" + std::string{id}, {}, "");
+    check(res);
+}
+
+std::vector<vault_folder> api_client::vault_folders() {
+    const auto res = send("GET", "/api/v1/vault/folders", {}, "");
+    check(res);
+    std::vector<vault_folder> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        const auto obj = item.as_object();
+        vault_folder folder;
+        folder.id = opt_string(obj, "id");
+        folder.name_blob = opt_string(obj, "name_blob");
+        folder.name_iv = opt_string(obj, "name_iv");
+        if (const auto& pos = field(obj, "position"); pos.is_string()) {
+            folder.position = std::stoll(std::string{pos.as_string()});
+        }
+        out.push_back(std::move(folder));
+    }
+    return out;
+}
+
+std::string api_client::create_vault_folder(std::string_view name_blob, std::string_view name_iv) {
+    const json::object body{{"name_blob", name_blob}, {"name_iv", name_iv}};
+    const auto res = send_json("/api/v1/vault/folders", json::serialize(body));
+    check(res);
+    return opt_string(json::parse(res.body).as_object(), "id");
+}
+
+void api_client::rename_vault_folder(std::string_view id, std::string_view name_blob,
+                                     std::string_view name_iv) {
+    const json::object body{{"name_blob", name_blob}, {"name_iv", name_iv}};
+    const std::string text = json::serialize(body);
+    const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(text.data()),
+                                           text.size()};
+    const auto res =
+        send("PUT", "/api/v1/vault/folders/" + std::string{id}, bytes, "application/json");
+    check(res);
+}
+
+void api_client::delete_vault_folder(std::string_view id) {
+    const auto res = send("DELETE", "/api/v1/vault/folders/" + std::string{id}, {}, "");
+    check(res);
 }
 
 std::string api_client::me_id() {

@@ -105,16 +105,20 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    auto rows =
-                       co_await pool.query("SELECT i.id::text, i.blob, i.iv, i.updated_at::text "
+                       co_await pool.query("SELECT i.id::text, i.blob, i.iv, i.updated_at::text, "
+                                           "i.folder_id::text "
                                            "FROM vault_items i JOIN vaults v ON v.id = i.vault_id "
                                            "WHERE v.user_id = $1::uuid ORDER BY i.updated_at DESC",
                                            {actor.id});
                    json::array out;
                    for (const auto& row : rows.rows) {
-                       out.push_back(json::object{{"id", *row.cells[0]},
-                                                  {"blob", *row.cells[1]},
-                                                  {"iv", *row.cells[2]},
-                                                  {"updated_at", *row.cells[3]}});
+                       json::object item{{"id", *row.cells[0]},
+                                         {"blob", *row.cells[1]},
+                                         {"iv", *row.cells[2]},
+                                         {"updated_at", *row.cells[3]}};
+                       item["folder_id"] =
+                           row.cells[4].has_value() ? json::value{*row.cells[4]} : json::value{};
+                       out.push_back(std::move(item));
                    }
                    co_return http::make_json(http::status::ok, out);
                });
@@ -128,33 +132,146 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                    if (vault.rows.empty()) {
                        co_return http::make_problem(http::status::not_found, "No vault");
                    }
+                   std::optional<std::string> folder_id;
+                   if (const auto* value = body.if_contains("folder_id");
+                       value != nullptr && value->is_string() && !value->get_string().empty()) {
+                       folder_id = std::string{value->get_string()};
+                       auto folder = co_await pool.query(
+                           "SELECT 1 FROM vault_folders f JOIN vaults v ON v.id = f.vault_id "
+                           "WHERE f.id = $2::uuid AND v.user_id = $1::uuid",
+                           {actor.id, *folder_id});
+                       if (folder.rows.empty()) {
+                           co_return http::make_problem(http::status::bad_request, "Invalid folder",
+                                                        "folder is not in this vault");
+                       }
+                   }
                    auto inserted = co_await pool.query(
-                       "INSERT INTO vault_items (vault_id, blob, iv) VALUES ($1::uuid, $2, $3) "
+                       "INSERT INTO vault_items (vault_id, blob, iv, folder_id) "
+                       "VALUES ($1::uuid, $2, $3, $4::uuid) "
                        "RETURNING id::text, updated_at::text",
                        {*vault.rows[0].cells[0], http::require_string(body, "blob"),
-                        http::require_string(body, "iv")});
+                        http::require_string(body, "iv"), folder_id});
                    const auto& c = inserted.rows[0].cells;
                    co_return http::make_json(http::status::created,
                                              json::object{{"id", *c[0]}, {"updated_at", *c[1]}});
                });
 
-    routes.add(http::verb::put, "/api/v1/vault/items/{iid}",
+    // ---- folders: sealed names, organized client-side ---------------------------
+    routes.add(http::verb::get, "/api/v1/vault/folders",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   auto rows = co_await pool.query(
+                       "SELECT f.id::text, f.name_blob, f.name_iv, f.position::text "
+                       "FROM vault_folders f JOIN vaults v ON v.id = f.vault_id "
+                       "WHERE v.user_id = $1::uuid ORDER BY f.position, f.created_at",
+                       {actor.id});
+                   json::array out;
+                   for (const auto& row : rows.rows) {
+                       out.push_back(json::object{{"id", *row.cells[0]},
+                                                  {"name_blob", *row.cells[1]},
+                                                  {"name_iv", *row.cells[2]},
+                                                  {"position", *row.cells[3]}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
+
+    routes.add(http::verb::post, "/api/v1/vault/folders",
+               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   auto vault = co_await pool.query(
+                       "SELECT id::text FROM vaults WHERE user_id = $1::uuid", {actor.id});
+                   if (vault.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "No vault");
+                   }
+                   auto inserted = co_await pool.query(
+                       "INSERT INTO vault_folders (vault_id, name_blob, name_iv, position) "
+                       "VALUES ($1::uuid, $2, $3, "
+                       "        (SELECT COALESCE(MAX(position), 0) + 1 FROM vault_folders "
+                       "         WHERE vault_id = $1::uuid)) "
+                       "RETURNING id::text, position::text",
+                       {*vault.rows[0].cells[0], http::require_string(body, "name_blob"),
+                        http::require_string(body, "name_iv")});
+                   const auto& c = inserted.rows[0].cells;
+                   co_return http::make_json(http::status::created,
+                                             json::object{{"id", *c[0]}, {"position", *c[1]}});
+               });
+
+    routes.add(http::verb::put, "/api/v1/vault/folders/{fid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    auto rows = co_await pool.query(
-                       "UPDATE vault_items i SET blob = $3, iv = $4, updated_at = now() "
-                       "FROM vaults v WHERE i.vault_id = v.id AND v.user_id = $1::uuid "
-                       "AND i.id = $2::uuid RETURNING i.id::text, i.updated_at::text",
-                       {actor.id, p.at("iid"), http::require_string(body, "blob"),
-                        http::require_string(body, "iv")});
+                       "UPDATE vault_folders f SET name_blob = $3, name_iv = $4 "
+                       "FROM vaults v WHERE f.vault_id = v.id AND v.user_id = $1::uuid "
+                       "AND f.id = $2::uuid RETURNING f.id::text",
+                       {actor.id, p.at("fid"), http::require_string(body, "name_blob"),
+                        http::require_string(body, "name_iv")});
                    if (rows.rows.empty()) {
-                       co_return http::make_problem(http::status::not_found, "Item not found");
+                       co_return http::make_problem(http::status::not_found, "Folder not found");
                    }
-                   const auto& c = rows.rows[0].cells;
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"id", *c[0]}, {"updated_at", *c[1]}});
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
+
+    routes.add(http::verb::delete_, "/api/v1/vault/folders/{fid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   // Entries survive: their folder_id is set to NULL (unfiled).
+                   auto rows = co_await pool.query(
+                       "DELETE FROM vault_folders f USING vaults v "
+                       "WHERE f.vault_id = v.id AND v.user_id = $1::uuid AND f.id = $2::uuid "
+                       "RETURNING f.id::text",
+                       {actor.id, p.at("fid")});
+                   if (rows.rows.empty()) {
+                       co_return http::make_problem(http::status::not_found, "Folder not found");
+                   }
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
+
+    routes.add(
+        http::verb::put, "/api/v1/vault/items/{iid}",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            // folder_id in the body assigns (uuid) or clears (null); an
+            // absent key leaves the entry's folder untouched. A folder
+            // from another vault is refused.
+            bool set_folder = body.if_contains("folder_id") != nullptr;
+            std::optional<std::string> folder_id;
+            if (set_folder) {
+                const auto& value = body.at("folder_id");
+                if (value.is_string() && !value.get_string().empty()) {
+                    folder_id = std::string{value.get_string()};
+                    auto folder = co_await pool.query(
+                        "SELECT 1 FROM vault_folders f JOIN vaults v ON v.id = f.vault_id "
+                        "WHERE f.id = $2::uuid AND v.user_id = $1::uuid",
+                        {actor.id, *folder_id});
+                    if (folder.rows.empty()) {
+                        co_return http::make_problem(http::status::bad_request, "Invalid folder",
+                                                     "folder is not in this vault");
+                    }
+                }
+            }
+            std::string sql = "UPDATE vault_items i SET blob = $3, iv = $4, updated_at = now() ";
+            std::vector<std::optional<std::string>> params{actor.id, p.at("iid"),
+                                                           http::require_string(body, "blob"),
+                                                           http::require_string(body, "iv")};
+            if (set_folder) {
+                sql += ", folder_id = $5::uuid";
+                params.push_back(folder_id);
+            }
+            sql += " FROM vaults v WHERE i.vault_id = v.id AND v.user_id = $1::uuid "
+                   "AND i.id = $2::uuid RETURNING i.id::text, i.updated_at::text";
+            auto rows = co_await pool.query(sql, params);
+            if (rows.rows.empty()) {
+                co_return http::make_problem(http::status::not_found, "Item not found");
+            }
+            const auto& c = rows.rows[0].cells;
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"id", *c[0]}, {"updated_at", *c[1]}});
+        });
 
     routes.add(http::verb::delete_, "/api/v1/vault/items/{iid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -173,56 +290,82 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                });
 
     // Master-password change: swap KDF params and every item blob in one shot.
-    routes.add(http::verb::post, "/api/v1/vault/rekey",
-               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   const auto* items = body.if_contains("items");
-                   if (items == nullptr || !items->is_array() || items->as_array().size() > 10000) {
-                       co_return http::make_problem(http::status::bad_request, "Invalid request",
-                                                    "items must be an array of re-encrypted "
-                                                    "blobs (max 10000)");
-                   }
-                   co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-                       // A rekey rotates the key, so the old recovery wrap would
-                       // point at a dead key; absent fields clear it.
-                       auto vault = co_await tx.query(
-                           "UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
-                           "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
-                           "updated_at = now() WHERE user_id = $1::uuid "
-                           "RETURNING id::text",
-                           {actor.id, opt_string(body, "kdf", "pbkdf2-sha256"),
-                            http::require_string(body, "salt"),
-                            std::to_string(static_cast<long long>(
-                                body.if_contains("iterations") != nullptr &&
-                                        body.at("iterations").is_int64()
-                                    ? std::clamp<std::int64_t>(body.at("iterations").as_int64(),
-                                                               100000, 10000000)
-                                    : 600000)),
-                            http::require_string(body, "check_blob"),
-                            opt_string(body, "recovery_salt"), opt_string(body, "recovery_blob")});
-                       if (vault.rows.empty()) {
-                           throw http::http_error{http::status::not_found, "No vault"};
-                       }
-                       const std::string vault_id = *vault.rows[0].cells[0];
-                       for (const auto& item : items->as_array()) {
-                           if (!item.is_object()) {
-                               throw http::http_error{http::status::bad_request, "Invalid item"};
-                           }
-                           const auto& obj = item.as_object();
-                           const std::vector<std::optional<std::string>> item_params{
-                               std::string{obj.at("id").as_string()}, vault_id,
-                               std::string{obj.at("blob").as_string()},
-                               std::string{obj.at("iv").as_string()}};
-                           co_await tx.query(
-                               "UPDATE vault_items SET blob = $3, iv = $4, updated_at = now() "
-                               "WHERE id = $1::uuid AND vault_id = $2::uuid",
-                               item_params);
-                       }
-                       co_return;
-                   });
-                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
-               });
+    // Folder names are sealed under the same key, so they travel here too
+    // (optional `folders` array) — otherwise they would be unreadable after
+    // the rotation.
+    routes.add(
+        http::verb::post, "/api/v1/vault/rekey",
+        [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto* items = body.if_contains("items");
+            if (items == nullptr || !items->is_array() || items->as_array().size() > 10000) {
+                co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                             "items must be an array of re-encrypted "
+                                             "blobs (max 10000)");
+            }
+            const auto* folders = body.if_contains("folders");
+            if (folders != nullptr &&
+                (!folders->is_array() || folders->as_array().size() > 10000)) {
+                co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                             "folders must be an array of re-encrypted "
+                                             "names (max 10000)");
+            }
+            co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+                // A rekey rotates the key, so the old recovery wrap would
+                // point at a dead key; absent fields clear it.
+                auto vault = co_await tx.query(
+                    "UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
+                    "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
+                    "updated_at = now() WHERE user_id = $1::uuid "
+                    "RETURNING id::text",
+                    {actor.id, opt_string(body, "kdf", "pbkdf2-sha256"),
+                     http::require_string(body, "salt"),
+                     std::to_string(static_cast<long long>(
+                         body.if_contains("iterations") != nullptr &&
+                                 body.at("iterations").is_int64()
+                             ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
+                                                        10000000)
+                             : 600000)),
+                     http::require_string(body, "check_blob"), opt_string(body, "recovery_salt"),
+                     opt_string(body, "recovery_blob")});
+                if (vault.rows.empty()) {
+                    throw http::http_error{http::status::not_found, "No vault"};
+                }
+                const std::string vault_id = *vault.rows[0].cells[0];
+                for (const auto& item : items->as_array()) {
+                    if (!item.is_object()) {
+                        throw http::http_error{http::status::bad_request, "Invalid item"};
+                    }
+                    const auto& obj = item.as_object();
+                    const std::vector<std::optional<std::string>> item_params{
+                        std::string{obj.at("id").as_string()}, vault_id,
+                        std::string{obj.at("blob").as_string()},
+                        std::string{obj.at("iv").as_string()}};
+                    co_await tx.query(
+                        "UPDATE vault_items SET blob = $3, iv = $4, updated_at = now() "
+                        "WHERE id = $1::uuid AND vault_id = $2::uuid",
+                        item_params);
+                }
+                if (folders != nullptr) {
+                    for (const auto& folder : folders->as_array()) {
+                        if (!folder.is_object()) {
+                            throw http::http_error{http::status::bad_request, "Invalid folder"};
+                        }
+                        const auto& obj = folder.as_object();
+                        const std::vector<std::optional<std::string>> folder_params{
+                            std::string{obj.at("id").as_string()}, vault_id,
+                            std::string{obj.at("name_blob").as_string()},
+                            std::string{obj.at("name_iv").as_string()}};
+                        co_await tx.query("UPDATE vault_folders SET name_blob = $3, name_iv = $4 "
+                                          "WHERE id = $1::uuid AND vault_id = $2::uuid",
+                                          folder_params);
+                    }
+                }
+                co_return;
+            });
+            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+        });
 
     routes.add(http::verb::delete_, "/api/v1/vault",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
