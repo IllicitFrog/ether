@@ -34,6 +34,28 @@
 #include <filesystem>
 #include <memory>
 
+#ifdef _WIN32
+#include <dbghelp.h>
+#include <windows.h>
+
+// No console on windows: crashes would just vanish — write a minidump next
+// to the exe (symbolized by the shipped .pdb) before WER takes over.
+LONG WINAPI write_crash_dump(EXCEPTION_POINTERS* info) {
+    char exe_path[MAX_PATH];
+    GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+    const std::filesystem::path dump = std::filesystem::path{exe_path}.replace_extension(".dmp");
+    HANDLE file = CreateFileA(dump.string().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mei{GetCurrentThreadId(), info, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, MiniDumpNormal, &mei,
+                          nullptr, nullptr);
+        CloseHandle(file);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 namespace {
 
 QIcon tray_icon(bool dot) {
@@ -219,6 +241,9 @@ bool sign_in(QWidget* parent, Connection& conn) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(write_crash_dump);
+#endif
     // WebEngine hard requirement: shared GL contexts must be set up before
     // the application object exists.
     QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);

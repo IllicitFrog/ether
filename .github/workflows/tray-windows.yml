@@ -76,7 +76,8 @@ jobs:
           )
           cmake -S $probe -B "$probe\build" -G Ninja "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"
           if ($LASTEXITCODE -ne 0) { throw "Qt6 probe failed — see the lines above for the missing module" }
-          cmake --preset ci-release "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"
+          cmake --preset ci-release "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd" `
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
       - name: Build the tray target
         run: cmake --build --preset ci-release --target ether_tray
       - name: Stage the deployed bundle
@@ -85,6 +86,7 @@ jobs:
           $dist = "build\ci-release\apps\ether-tray\dist\ether-tray"
           New-Item -ItemType Directory -Force $dist | Out-Null
           Copy-Item $app $dist
+          Copy-Item build\ci-release\apps\ether-tray\ether_tray.pdb $dist
           # windeployqt only knows Qt's own binaries — the vcpkg runtime DLLs
           # (openssl, boost_json, zstd, ...) must come along too. The preset's
           # toolchain installs the manifest into the build dir, not the source

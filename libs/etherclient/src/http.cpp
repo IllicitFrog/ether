@@ -45,8 +45,9 @@ struct phase_result {
     bool done = false;
 };
 
-template <typename Op>
-void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_view what) {
+template <typename Op, typename Cancel>
+void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_view what,
+                 Cancel&& cancel) {
     auto result = std::make_shared<phase_result>();
     std::forward<Op>(op)([result](const boost::system::error_code& err) {
         std::lock_guard lock{result->m};
@@ -56,6 +57,11 @@ void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_
     io.restart();
     io.run_for(budget);
     if (!result->done) {
+        // Destroying an io_context with ops still registered is UB — cancel
+        // and drain first so the throw unwinds a fully quiesced context.
+        std::forward<Cancel>(cancel)();
+        io.restart();
+        io.run_for(phase_budget{1});
         throw std::runtime_error{std::string{what} + " timed out — the server did not answer"};
     }
     if (result->ec) {
@@ -63,11 +69,11 @@ void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_
     }
 }
 
-template <typename Stream>
+template <typename Stream, typename Cancel>
 http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                    const std::string& port, std::string_view method, std::string_view target,
                    std::span<const std::byte> body, std::string_view content_type,
-                   const std::map<std::string, std::string>& headers) {
+                   const std::map<std::string, std::string>& headers, Cancel&& cancel) {
     http::request<http::vector_body<std::byte>> req{http::string_to_verb(std::string{method}),
                                                     std::string{target}, 11};
     req.set(http::field::host, host + ":" + port);
@@ -87,7 +93,7 @@ http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                 handler(ec);
             });
         },
-        kIoBudget, "sending the request");
+        kIoBudget, "sending the request", std::forward<Cancel>(cancel));
 
     beast::flat_buffer buffer;
     http::response_parser<http::vector_body<std::byte>> parser;
@@ -99,7 +105,7 @@ http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                 stream, buffer, parser,
                 [&](const boost::system::error_code& ec, std::size_t) { handler(ec); });
         },
-        kIoBudget, "reading the response");
+        kIoBudget, "reading the response", std::forward<Cancel>(cancel));
     http::response<http::vector_body<std::byte>> res = parser.release();
 
     http_response out;
@@ -197,6 +203,7 @@ http_response http_transport::request(std::string_view method, std::string_view 
 
     if (!tls_) {
         beast::tcp_stream stream{io};
+        const auto cancel = [&] { stream.cancel(); };
         run_bounded(
             io,
             [&](auto&& handler) {
@@ -205,9 +212,9 @@ http_response http_transport::request(std::string_view method, std::string_view 
                     [&](const boost::system::error_code& ec,
                         const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
             },
-            kConnectBudget, "connecting");
+            kConnectBudget, "connecting", cancel);
         http_response out =
-            talk(io, stream, host_, port_, method, target, body, content_type, headers);
+            talk(io, stream, host_, port_, method, target, body, content_type, headers, cancel);
         boost::system::error_code ec;
         stream.socket().shutdown(tcp::socket::shutdown_both, ec);
         return out;
@@ -239,6 +246,7 @@ http_response http_transport::request(std::string_view method, std::string_view 
         SSL_set1_host(stream.native_handle(), host_.c_str());
     }
 #pragma GCC diagnostic pop
+    const auto cancel = [&] { stream.next_layer().cancel(); };
     run_bounded(
         io,
         [&](auto&& handler) {
@@ -246,20 +254,21 @@ http_response http_transport::request(std::string_view method, std::string_view 
                 endpoints, [&](const boost::system::error_code& ec,
                                const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
         },
-        kConnectBudget, "connecting");
+        kConnectBudget, "connecting", cancel);
     run_bounded(
         io,
         [&](auto&& handler) {
             stream.async_handshake(ssl::stream_base::client,
                                    [&](const boost::system::error_code& ec) { handler(ec); });
         },
-        kHandshakeBudget, "securing the connection");
+        kHandshakeBudget, "securing the connection", cancel);
     fingerprint_ = cert_fingerprint(SSL_get1_peer_certificate(stream.native_handle()));
     if (pinned_mode && fingerprint_ != pinned_) {
         throw std::runtime_error{"certificate pin mismatch — the server certificate changed; "
                                  "delete the stored pin and sign in again"};
     }
-    http_response out = talk(io, stream, host_, port_, method, target, body, content_type, headers);
+    http_response out =
+        talk(io, stream, host_, port_, method, target, body, content_type, headers, cancel);
     boost::system::error_code ec;
     stream.shutdown(ec); // server may close without a clean TLS shutdown
     return out;
