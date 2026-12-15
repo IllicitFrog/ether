@@ -455,12 +455,10 @@ int main(int argc, char** argv) {
     load_bindings();
     rebind_watches();
 
-    // open the webview window when asked (or first run: nothing bound yet)
+    // start in the tray; the webview opens only when asked (--show, tray
+    // click, menu) — never on its own at launch
     const bool want_window = (argc > 1 && qstrcmp(argv[1], "--show") == 0);
-    settings.beginGroup("bindings");
-    const bool first_run = settings.childGroups().isEmpty();
-    settings.endGroup();
-    if (want_window || first_run) {
+    if (want_window) {
         window.show();
     }
     if (qEnvironmentVariableIsSet("ETHER_TRAY_SNAPSHOT")) {
