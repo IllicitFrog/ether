@@ -7,6 +7,9 @@ const ICONS = {
   upload: `<svg viewBox="0 0 24 24" ${stroke}><path d="M12 16V4"/><path d="m6 10 6-6 6 6"/><path d="M4 20h16"/></svg>`,
   send: `<svg viewBox="0 0 24 24" ${stroke}><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`,
   download: `<svg viewBox="0 0 24 24" ${stroke}><path d="M12 4v12"/><path d="m6 10 6 6 6-6"/><path d="M4 20h16"/></svg>`,
+  // The brand gradient with a download glyph: the app-download button reads
+  // as "get the client" and matches the badge the installer's exe carries.
+  etherBadge: `<svg viewBox="0 0 64 64"><defs><linearGradient id="ether-badge-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#E35336"/><stop offset="0.55" stop-color="#FF8340"/><stop offset="1" stop-color="#E3328A"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="14" fill="url(#ether-badge-g)"/><g fill="none" stroke="#FBF6F1" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"><path d="M32 20v15"/><path d="m25.5 29 6.5 6.5 6.5-6.5"/><path d="M23 44h18"/></g></svg>`,
   share: `<svg viewBox="0 0 24 24" ${stroke}><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4"/><path d="m15.4 6.5-6.8 4"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" ${stroke}><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`,
   pin: `<svg viewBox="0 0 24 24" ${stroke}><path d="M12 17v5"/><path d="M9 3h6l1 7 2.5 2.5a1 1 0 0 1-.7 1.7H6.2a1 1 0 0 1-.7-1.7L8 10z"/></svg>`,

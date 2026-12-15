@@ -213,11 +213,9 @@ export function appShell(
             { class: 'user-chip' },
             h('span', { class: 'avatar' }, user ? (user.username || user.email).slice(0, 2) : '?'),
             h('span', null, user?.username || user?.email || ''),
-          ),
-          h('div', { class: 'user-actions' },
-            // Windows browsers get the tray installer one click away; the
-            // exe is served from the web root next to dist (operators drop
-            // ether-tray-setup-x64.exe there when they publish a build).
+            // Windows browsers get the tray installer right beside the name;
+            // the exe is served from the web root next to dist (operators
+            // drop ether-tray-setup-x64.exe there when they publish a build).
             ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Windows')
               ? [h('a', {
                   class: 'icon-btn',
@@ -225,8 +223,10 @@ export function appShell(
                   download: 'ether-tray-setup-x64.exe',
                   title: 'Download the Windows tray app',
                   'aria-label': 'Download the Windows tray app',
-                }, icon('download'))]
+                }, icon('etherBadge'))]
               : []),
+          ),
+          h('div', { class: 'user-actions' },
             notificationBell(),
             h('button', {
               class: 'icon-btn',

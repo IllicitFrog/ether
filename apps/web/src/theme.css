@@ -255,6 +255,14 @@ button {
   text-overflow: ellipsis;
 }
 
+/* the app-download button hugs the chip's right edge, clear of the name */
+.user-chip .icon-btn {
+  margin-left: auto;
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
 .avatar {
   width: 28px;
   height: 28px;
