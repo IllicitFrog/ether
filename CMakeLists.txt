@@ -15,6 +15,9 @@ set(BUILD_SHARED_LIBS OFF)
 option(ETHER_BUILD_TESTS "Build the test suite" ON)
 
 enable_language(C) # vendored blake3 is C
+if(WIN32)
+  enable_language(RC) # ether_tray.rc embeds the exe icon
+endif()
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(ether-compiler-warnings)

@@ -11,6 +11,11 @@ qt_add_executable(ether_tray
   worker.cpp
   worker.hpp)
 set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
+if(WIN32)
+  # GUI subsystem (no console window behind the tray) plus the embedded icon.
+  set_target_properties(ether_tray PROPERTIES WIN32_EXECUTABLE TRUE)
+  target_sources(ether_tray PRIVATE ether_tray.rc)
+endif()
 target_link_libraries(ether_tray PRIVATE ether::client Qt6::Widgets Qt6::WebEngineWidgets
                                             Qt6::WebSockets)
 ether_enable_warnings(ether_tray)

@@ -1,0 +1,116 @@
+name: tray-windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tray-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tray-windows:
+    name: tray (windows msvc)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      # vcpkg removed the x-gha backend and the NuGet replacement never
+      # uploaded (rounds 5-7 logs: restores attempted, zero submissions) —
+      # the files backend plus actions/cache is dependency-free and verified
+      # to write and restore; vcpkg keys every zip by ABI hash itself.
+      VCPKG_BINARY_SOURCES: 'clear;files,C:/vcpkg-bincache,readwrite'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:/vcpkg-bincache
+          key: vcpkg-bincache-x64-windows-${{ hashFiles('vcpkg.json') }}-${{ github.run_number }}
+          restore-keys: |
+            vcpkg-bincache-x64-windows-${{ hashFiles('vcpkg.json') }}-
+            vcpkg-bincache-x64-windows-
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Ninja and Inno Setup
+        run: choco install -y ninja innosetup
+      - name: Re-point VCPKG_ROOT at our vcpkg clone
+        # msvc-dev-cmd exports the VS-bundled vcpkg over this job's VCPKG_ROOT.
+        run: '"VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" >> $env:GITHUB_ENV'
+      - name: Bootstrap vcpkg
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+          & $env:VCPKG_ROOT/bootstrap-vcpkg.bat -disableMetrics
+      - name: Install Qt 6 (MSVC, WebEngine)
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          # aqt resolves no module dependencies (apt does this on linux):
+          # WebEngineWidgets needs webchannel and positioning listed
+          # explicitly. QML/Quick are NOT addons — they ship in the base
+          # install, and asking for 'qtdeclarative' fails the aqt install.
+          modules: qtwebengine qtwebchannel qtpositioning qtwebsockets
+      - name: Read the project version
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'VERSION\s+(\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
+          "ETHER_VERSION=$version" >> $env:GITHUB_ENV
+      - name: Configure
+        # The explicit prefix is still needed — the PATH-derived search alone
+        # never found aqt's Qt on the runner (round 2/3 logs). The probe is
+        # non-quiet and exit-checked: a missing Qt module prints its name and
+        # fails the step instead of dying silently under QUIET.
+        run: |
+          $qtFwd = "$env:QT_ROOT_DIR\lib\cmake\Qt6" -replace '\\', '/'
+          $prefixFwd = $env:QT_ROOT_DIR -replace '\\', '/'
+          $probe = "$env:RUNNER_TEMP\qt-probe"
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          Set-Content -Path "$probe\CMakeLists.txt" -Value @(
+            'cmake_minimum_required(VERSION 3.28)',
+            'project(qtprobe LANGUAGES CXX)',
+            'find_package(Qt6 COMPONENTS Widgets WebEngineWidgets WebSockets)',
+            'message(STATUS "PROBE-RESULT: Qt6 FOUND at ${Qt6_DIR}")'
+          )
+          cmake -S $probe -B "$probe\build" -G Ninja "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"
+          if ($LASTEXITCODE -ne 0) { throw "Qt6 probe failed — see the lines above for the missing module" }
+          cmake --preset ci-release "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"
+      - name: Build the tray target
+        run: cmake --build --preset ci-release --target ether_tray
+      - name: Stage the deployed bundle
+        run: |
+          $app = "build\ci-release\apps\ether-tray\ether_tray.exe"
+          $dist = "build\ci-release\apps\ether-tray\dist\ether-tray"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item $app $dist
+          # windeployqt only knows Qt's own binaries — the vcpkg runtime DLLs
+          # (openssl, boost_json, zstd, ...) must come along too. The preset's
+          # toolchain installs the manifest into the build dir, not the source
+          # root (round 11: path not found).
+          Copy-Item build\ci-release\vcpkg_installed\x64-windows\bin\*.dll $dist
+          windeployqt --release --compiler-runtime "$dist\ether_tray.exe"
+      - name: Portable zip
+        run: Compress-Archive -Path build\ci-release\apps\ether-tray\dist\ether-tray -DestinationPath ether-tray-windows-x64.zip
+      - name: Build the installer
+        run: >
+          iscc /DEtherVersion=$env:ETHER_VERSION
+          "/DEtherSource=$env:GITHUB_WORKSPACE\build\ci-release\apps\ether-tray\dist\ether-tray"
+          "/DEtherOutput=$env:GITHUB_WORKSPACE\build\ci-release\apps\ether-tray\installer"
+          packaging\windows\ether-tray.iss
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ether-tray-windows-x64
+          path: |
+            ether-tray-windows-x64.zip
+            build/ci-release/apps/ether-tray/installer/*.exe
+          if-no-files-found: error
+      - name: Save the vcpkg binary cache
+        # Runs even when the build failed, so iteration rounds keep their work.
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: C:/vcpkg-bincache
+          key: vcpkg-bincache-x64-windows-${{ hashFiles('vcpkg.json') }}-${{ github.run_number }}

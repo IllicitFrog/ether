@@ -1,0 +1,3 @@
+// Embeds the brand icon into ether_tray.exe so Explorer, the taskbar and the
+// installer shortcuts show the mark instead of a generic executable.
+IDI_ICON1 ICON "../../packaging/windows/ether.ico"
