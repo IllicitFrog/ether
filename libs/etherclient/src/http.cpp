@@ -5,10 +5,13 @@
 #include <boost/asio/ssl/verify_context.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace ether::client {
@@ -140,19 +143,50 @@ http_response http_transport::request(std::string_view method, std::string_view 
                                       std::string_view content_type,
                                       const std::map<std::string, std::string>& headers) {
     net::io_context io;
-    tcp::resolver resolver{io};
     tcp::resolver::results_type endpoints;
-    run_bounded(
-        io,
-        [&](auto&& handler) {
-            resolver.async_resolve(host_, port_,
-                                   [&](const boost::system::error_code& ec,
-                                       const tcp::resolver::results_type& results) {
-                                       endpoints = results;
-                                       handler(ec);
-                                   });
-        },
-        kResolveBudget, "resolving the server");
+    // async_resolve's helper thread can outlive a timed-out frame and write
+    // through dead stack (the windows post-login crash) — resolve instead on
+    // a self-owning thread, abandoned by flag rather than unwound under.
+    {
+        enum class resolve_state { waiting, done, abandoned };
+        std::mutex m;
+        std::condition_variable cv;
+        resolve_state st = resolve_state::waiting;
+        boost::system::error_code resolve_ec;
+        std::thread resolver_thread{
+            [host = host_, port = port_, &m, &cv, &st, &resolve_ec, &endpoints] {
+                net::io_context thread_io;
+                tcp::resolver resolver{thread_io};
+                boost::system::error_code ec;
+                auto results = resolver.resolve(host, port, ec);
+                {
+                    std::lock_guard lock{m};
+                    if (st == resolve_state::waiting) {
+                        resolve_ec = ec;
+                        endpoints = std::move(results);
+                        st = resolve_state::done;
+                    } // else abandoned: the waiter is gone, drop the result
+                }
+                cv.notify_one();
+            }};
+        bool ready = false;
+        {
+            std::unique_lock lock{m};
+            ready = cv.wait_for(lock, kResolveBudget, [&] { return st == resolve_state::done; });
+        }
+        if (!ready) {
+            {
+                std::lock_guard lock{m};
+                st = resolve_state::abandoned;
+            }
+            resolver_thread.detach();
+            throw std::runtime_error{"resolving the server timed out — the server did not answer"};
+        }
+        resolver_thread.join();
+        if (resolve_ec) {
+            throw boost::system::system_error{resolve_ec};
+        }
+    }
 
     if (!tls_) {
         beast::tcp_stream stream{io};
