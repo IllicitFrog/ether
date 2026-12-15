@@ -7,6 +7,7 @@
 #include <boost/beast/ssl.hpp>
 #include <condition_variable>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -36,23 +37,29 @@ constexpr phase_budget kConnectBudget{5};
 constexpr phase_budget kHandshakeBudget{15};
 constexpr phase_budget kIoBudget{60};
 
-// run_for returns on completion OR deadline; the completion flag separates
-// them, and a timed-out op dies with the io_context/stream scopes.
+// Completion state is heap-shared with the op's handler: a timed-out phase
+// unwinds its frame, but a late (cancelled) delivery must never land in it.
+struct phase_result {
+    std::mutex m;
+    boost::system::error_code ec;
+    bool done = false;
+};
+
 template <typename Op>
 void run_bounded(net::io_context& io, Op&& op, phase_budget budget, std::string_view what) {
-    bool done = false;
-    boost::system::error_code ec;
-    std::forward<Op>(op)([&](const boost::system::error_code& err) {
-        ec = err;
-        done = true;
+    auto result = std::make_shared<phase_result>();
+    std::forward<Op>(op)([result](const boost::system::error_code& err) {
+        std::lock_guard lock{result->m};
+        result->ec = err;
+        result->done = true;
     });
     io.restart();
     io.run_for(budget);
-    if (!done) {
+    if (!result->done) {
         throw std::runtime_error{std::string{what} + " timed out — the server did not answer"};
     }
-    if (ec) {
-        throw boost::system::system_error{ec};
+    if (result->ec) {
+        throw boost::system::system_error{result->ec};
     }
 }
 
