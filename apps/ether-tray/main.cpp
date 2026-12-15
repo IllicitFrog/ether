@@ -35,8 +35,10 @@
 #include <memory>
 
 #ifdef _WIN32
-#include <dbghelp.h>
+// windows.h first: dbghelp.h uses its types without including it.
 #include <windows.h>
+
+#include <dbghelp.h>
 
 // No console on windows: crashes would just vanish — write a minidump next
 // to the exe (symbolized by the shipped .pdb) before WER takes over.
