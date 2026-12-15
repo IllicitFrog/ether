@@ -101,13 +101,17 @@ jobs:
           "/DEtherSource=$env:GITHUB_WORKSPACE\build\ci-release\apps\ether-tray\dist\ether-tray"
           "/DEtherOutput=$env:GITHUB_WORKSPACE\build\ci-release\apps\ether-tray\installer"
           packaging\windows\ether-tray.iss
+      - name: Stable-named copy for the web download button
+        # The web UI links to ether-tray-setup-x64.exe (Windows browsers only);
+        # operators drop this file into the server's web root next to dist.
+        run: Copy-Item build\ci-release\apps\ether-tray\installer\*.exe ether-tray-setup-x64.exe
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ether-tray-windows-x64
           path: |
             ether-tray-windows-x64.zip
-            build/ci-release/apps/ether-tray/installer/*.exe
+            ether-tray-setup-x64.exe
           if-no-files-found: error
       - name: Save the vcpkg binary cache
         # Runs even when the build failed, so iteration rounds keep their work.
