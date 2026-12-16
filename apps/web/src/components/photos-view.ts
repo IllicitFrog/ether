@@ -1,6 +1,6 @@
 // Native media view for gallery spaces: folder navigation over the node tree,
 // a responsive thumbnail grid (photos + videos), and a click-to-enlarge
-// lightbox — <img> for photos, <video> for videos — with EXIF details.
+// lightbox — <img> for photos, <video> for videos — with a rotate/crop editor.
 
 import { api, getToken, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
@@ -11,6 +11,7 @@ import { downloadNode, sharedTag } from './app-shell';
 import { canWriteIn } from './browser-view';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
+import { openImageEditor } from './image-editor';
 import { dropdown } from './dropdown';
 import { shareDialog } from './share-dialog';
 import { toast } from './toast';
@@ -20,6 +21,9 @@ const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv)$/i;
 const isPhoto = (n: NodeInfo) => !n.is_dir && IMAGE_EXT.test(n.name);
 const isVideo = (n:NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
 const isMedia = (n: NodeInfo) => isPhoto(n) || isVideo(n);
+// The server-side edit path only decodes JPEG and PNG (stb cannot re-encode
+// WebP, and a re-encode would destroy GIF animation).
+const isEditablePhoto = (n: NodeInfo) => isPhoto(n) && /\.(jpe?g|png)$/i.test(n.name);
 
 type SortMode = 'name' | 'date-desc' | 'date-asc' | 'device' | 'location';
 
@@ -159,7 +163,7 @@ export async function photosView(
       class: 'photo-tile',
       title: `${photo.name} — click to enlarge`,
     }, h('img', {
-      src: api.thumbUrl(photo.id, getToken()),
+      src: api.thumbUrl(photo.id, getToken(), 256, photo.current_version_id),
       alt: photo.name,
       loading: 'lazy',
     }));
@@ -184,13 +188,14 @@ export async function photosView(
     let index = order.findIndex((n) => n.id === start.id);
 
     const stage = h('div', { class: 'lightbox-stage' });
-    const meta = h('div', { class: 'lightbox-meta p-muted' });
+    const title = h('div', { class: 'lightbox-title' });
     const counter = h('span', { class: 'lightbox-counter' }, `${index + 1} / ${order.length}`);
 
     const show = () => {
       const current = order[index];
       stage.replaceChildren();
       counter.textContent = `${index + 1} / ${order.length}`;
+      title.textContent = current.name;
       if (isVideo(current)) {
         stage.append(h('video', {
           class: 'lightbox-video',
@@ -198,31 +203,11 @@ export async function photosView(
           preload: 'metadata',
           src: contentUrl(current.id),
         }));
-        meta.replaceChildren(h('span', null, current.name));
         return;
       }
       const img = h('img', { class: 'lightbox-img', alt: current.name }) as HTMLImageElement;
-      img.src = api.thumbUrl(current.id, getToken(), 1024);
+      img.src = api.thumbUrl(current.id, getToken(), 1024, current.current_version_id);
       stage.append(img);
-      meta.replaceChildren(h('span', null, '…'));
-      api.photoMeta(current.id)
-        .then((info) => {
-          if (order[index].id !== current.id) return;
-          // EXIF strings can be empty or carry control characters (synthetic
-          // or damaged files): only show printable, plausible values.
-          const printable = (v: string) =>
-            v.trim().length > 0 && /^[ -~]+$/.test(v.trim()) ? v.trim() : null;
-          const bits = [
-            printable(info.taken_at) && `Taken ${printable(info.taken_at)}`,
-            (printable(info.make) || printable(info.model)) &&
-              `Camera ${[printable(info.make), printable(info.model)].filter(Boolean).join(' ')}`,
-            (info.width > 0 || info.height > 0) && `${info.width} × ${info.height}`,
-            info.lat != null && info.lon != null &&
-              `Location ${info.lat.toFixed(4)}, ${info.lon.toFixed(4)}`,
-          ].filter(Boolean);
-          meta.replaceChildren(bits.length > 0 ? bits.join(' · ') : 'No metadata for this photo.');
-        })
-        .catch(() => meta.replaceChildren(h('span', null, 'No metadata for this photo.')));
     };
 
     const close = () => {
@@ -234,8 +219,8 @@ export async function photosView(
       show();
     };
 
-    const prev = h('button', { class: 'btn soft', title: 'Previous' }, '‹');
-    const next = h('button', { class: 'btn soft', title: 'Next' }, '›');
+    const prev = h('button', { class: 'lightbox-step', title: 'Previous' }, icon('chevronLeft'));
+    const next = h('button', { class: 'lightbox-step', title: 'Next' }, icon('chevron'));
     const rename = writable ? h('button', { class: 'btn soft' }, icon('pencil'), 'Rename') : null;
     rename?.addEventListener('click', async () => {
       const current = order[index];
@@ -256,6 +241,19 @@ export async function photosView(
     const share = h('button', { class: 'btn soft' }, icon('share'), 'Share');
     share.addEventListener('click', () => {
       void shareDialog(order[index]);
+    });
+    const edit = writable ? h('button', { class: 'btn soft' }, icon('crop'), 'Edit') : null;
+    edit?.addEventListener('click', () => {
+      const current = order[index];
+      if (!isEditablePhoto(current)) {
+        toast('Only JPEG and PNG photos can be edited', 'error');
+        return;
+      }
+      openImageEditor(current, async (updated) => {
+        order[index] = updated;
+        show();
+        await refresh();
+      });
     });
     const move = writable ? h('button', { class: 'btn soft' }, icon('folder'), 'Move') : null;
     move?.addEventListener('click', async () => {
@@ -286,6 +284,10 @@ export async function photosView(
     });
 
     const onKey = (ev: KeyboardEvent) => {
+      // The image editor sits above the lightbox and handles its own keys;
+      // stepping or closing underneath it would corrupt the slot the editor
+      // writes back into on save.
+      if (document.querySelector('.image-editor')) return;
       if (ev.key === 'Escape') close();
       if (ev.key === 'ArrowLeft') step(-1);
       if (ev.key === 'ArrowRight') step(1);
@@ -293,11 +295,13 @@ export async function photosView(
     const closer = h('button', { class: 'lightbox-close', title: 'Close' }, icon('close'));
     closer.addEventListener('click', close);
     const overlay = h('div', { class: 'lightbox' },
+      title,
       stage,
       h('div', { class: 'lightbox-bar' },
-        prev, counter, next, download, share, rename, move, del),
-      closer,
-      meta);
+        download, share, edit, rename, move, del),
+      h('div', { class: 'lightbox-nav' },
+        prev, counter, next),
+      closer);
     overlay.addEventListener('click', (ev) => {
       if (ev.target === overlay) close();
     });

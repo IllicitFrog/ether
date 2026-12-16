@@ -1,5 +1,7 @@
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <cstdlib>
 #include <vector>
 
 #include <ether/image/image.hpp>
@@ -16,6 +18,44 @@
 namespace image = ether::image;
 using image_fixture::b;
 using image_fixture::Byte;
+
+namespace {
+
+// Decodes as RGB and samples by pixel — geometric tests trace corners, with a
+// tolerance for JPEG lossiness on smooth gradients.
+struct decoded {
+    std::vector<unsigned char> pixels;
+    int w{0};
+    int h{0};
+};
+
+decoded decode_rgb(const std::vector<Byte>& bytes) {
+    int w = 0;
+    int h = 0;
+    int comp = 0;
+    stbi_uc* raw = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),
+                                         static_cast<int>(bytes.size()), &w, &h, &comp, 3);
+    REQUIRE(raw != nullptr);
+    decoded d;
+    d.w = w;
+    d.h = h;
+    d.pixels.assign(raw, raw + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
+    stbi_image_free(raw);
+    return d;
+}
+
+std::array<int, 3> at(const decoded& d, int x, int y) {
+    const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(d.w) +
+                           static_cast<std::size_t>(x)) *
+                          3U;
+    return {d.pixels[i], d.pixels[i + 1], d.pixels[i + 2]};
+}
+
+bool near(int actual, int expected) {
+    return std::abs(actual - expected) <= 16;
+}
+
+} // namespace
 TEST_CASE("exif metadata extraction") {
     SECTION("reads make, model, date and gps") {
         const auto jpeg =
@@ -102,5 +142,174 @@ TEST_CASE("thumbnail generation") {
         png.push_back(b(0)); // interlace
         put32(crc32(png.data() + type_at, 17));
         CHECK_FALSE(image::make_thumbnail({png.data(), png.size()}, 32).has_value());
+    }
+
+    SECTION("exif orientation bakes sideways pixels upright") {
+        // Stored 32x64 with orientation 6 (rotate 90° CW to display): the
+        // thumb must come out landscape, not sideways-portrait.
+        const auto sideways = image_fixture::oriented_jpeg(32, 64, 6);
+        const auto thumb = image::make_thumbnail(sideways, 256);
+        REQUIRE(thumb.has_value());
+        int w = 0;
+        int h = 0;
+        int comp = 0;
+        REQUIRE(stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(thumb->data()),
+                                      static_cast<int>(thumb->size()), &w, &h, &comp) != 0);
+        CHECK(w > h);
+        // Same image without the tag stays portrait.
+        const auto upright = image::make_thumbnail(image_fixture::rect_jpeg(32, 64), 256);
+        REQUIRE(upright.has_value());
+        REQUIRE(stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(upright->data()),
+                                      static_cast<int>(upright->size()), &w, &h, &comp) != 0);
+        CHECK(h > w);
+    }
+}
+
+TEST_CASE("exif orientation parsing") {
+    SECTION("absent tag reads as upright") {
+        CHECK(image::exif_orientation(image_fixture::tiny_jpeg()) == 1);
+        CHECK(image::exif_orientation(
+                  image_fixture::exif_jpeg("C", "M", "2026:01:01 00:00:00", false, false)) == 1);
+    }
+
+    SECTION("orientation tag is read") {
+        const auto jpeg = image_fixture::oriented_jpeg(32, 64, 8);
+        CHECK(image::exif_orientation(jpeg) == 8);
+    }
+
+    SECTION("extract_meta reports displayed dimensions for sideways photos") {
+        const auto meta = image::extract_meta(image_fixture::oriented_jpeg(32, 64, 6));
+        REQUIRE(meta.has_value());
+        CHECK(meta->width == 64);
+        CHECK(meta->height == 32);
+    }
+
+    SECTION("real-pixel jpeg keeps capture data readable") {
+        // exif_photo_jpeg splices the EXIF segment after a real JFIF body —
+        // the walk must still find it past the APP0 the encoder writes.
+        const auto meta = image::extract_meta(image_fixture::exif_photo_jpeg(
+            32, 64, "TestCam", "X-100", "2026:12:08 09:30:00", false, false));
+        REQUIRE(meta.has_value());
+        CHECK(meta->taken_at == "2026:12:08 09:30:00");
+        CHECK(meta->make == "TestCam");
+        CHECK(meta->width == 32);
+        CHECK(meta->height == 64);
+    }
+}
+
+TEST_CASE("image editing (rotate and crop)") {
+    SECTION("one quarter turn rotates the gradient clockwise") {
+        const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 64);
+        CHECK(edited->height == 32);
+        const auto img = decode_rgb(edited->bytes);
+        CHECK(img.w == 64);
+        CHECK(img.h == 32);
+        // dst(dx,dy) = src(dy, 63-dx): the top row carries the bottom source row.
+        const auto top_left = at(img, 0, 0);       // src(0,63): red 0, green 252
+        const auto top_right = at(img, 63, 0);     // src(0,0): red 0, green 0
+        const auto bottom_right = at(img, 63, 31); // src(31,0): red 124, green 0
+        CHECK(near(top_left[0], 0));
+        CHECK(near(top_left[1], 252));
+        CHECK(near(top_right[1], 0));
+        CHECK(near(bottom_right[0], 124));
+        CHECK(near(bottom_right[1], 0));
+    }
+
+    SECTION("two quarter turns flip both axes") {
+        const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 2, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 32);
+        CHECK(edited->height == 64);
+        const auto img = decode_rgb(edited->bytes);
+        const auto bottom_right = at(img, 31, 63); // src(0,0)
+        CHECK(near(bottom_right[0], 0));
+        CHECK(near(bottom_right[1], 0));
+    }
+
+    SECTION("four turns wrap to none") {
+        const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 4, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 32);
+        CHECK(edited->height == 64);
+        const auto img = decode_rgb(edited->bytes);
+        const auto top_left = at(img, 0, 0); // src(0,0)
+        CHECK(near(top_left[0], 0));
+        CHECK(near(top_left[1], 0));
+    }
+
+    SECTION("crop cuts the requested window") {
+        const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 0,
+                                              image::crop_rect{.x = 8, .y = 16, .w = 16, .h = 16});
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 16);
+        CHECK(edited->height == 16);
+        const auto img = decode_rgb(edited->bytes);
+        const auto top_left = at(img, 0, 0);       // src(8,16): red 32, green 64
+        const auto bottom_right = at(img, 15, 15); // src(23,31): red 92, green 124
+        CHECK(near(top_left[0], 32));
+        CHECK(near(top_left[1], 64));
+        CHECK(near(bottom_right[0], 92));
+        CHECK(near(bottom_right[1], 124));
+    }
+
+    SECTION("an out-of-bounds crop clamps instead of failing") {
+        const auto edited =
+            image::edit_image(image_fixture::rect_jpeg(32, 64), 0,
+                              image::crop_rect{.x = 30, .y = 60, .w = 100, .h = 100});
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 2);
+        CHECK(edited->height == 4);
+    }
+
+    SECTION("rotation and crop compose") {
+        // Rotate 90° CW (64x32), then crop the middle square-ish band.
+        const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 1,
+                                              image::crop_rect{.x = 0, .y = 0, .w = 32, .h = 32});
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 32);
+        CHECK(edited->height == 32);
+        const auto img = decode_rgb(edited->bytes);
+        // dst(0,0) = src(0, 63): green 252 — the bottom source row is now the top.
+        CHECK(near(at(img, 0, 0)[1], 252));
+    }
+
+    SECTION("orientation 6 comes out upright without user rotation") {
+        const auto edited =
+            image::edit_image(image_fixture::oriented_jpeg(32, 64, 6), 0, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 64);
+        CHECK(edited->height == 32);
+        const auto img = decode_rgb(edited->bytes);
+        CHECK(near(at(img, 0, 0)[1], 252)); // same trace as the plain quarter turn
+    }
+
+    SECTION("png keeps alpha through a rotation") {
+        const auto edited = image::edit_image(image_fixture::tiny_png(), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 16);
+        CHECK(edited->height == 32);
+        int w = 0;
+        int h = 0;
+        int comp = 0;
+        stbi_uc* raw =
+            stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(edited->bytes.data()),
+                                  static_cast<int>(edited->bytes.size()), &w, &h, &comp, 4);
+        REQUIRE(raw != nullptr);
+        // dst(dx,dy) = src(dy, 15-dx): output (10,10) maps to src(10,5) — the
+        // translucent band; output (5,5) maps to src(5,10) — opaque.
+        const std::size_t i = (static_cast<std::size_t>(10) * 16U + 10U) * 4U; // (10,10)
+        CHECK(raw[i + 3] == 128); // translucent band; lossless format, exact
+        const std::size_t j = (static_cast<std::size_t>(5) * 16U + 5U) * 4U; // (5,5)
+        CHECK(raw[j + 3] == 255);                                            // opaque square
+        stbi_image_free(raw);
+    }
+
+    SECTION("formats stb cannot re-encode are refused") {
+        const std::vector<Byte> bmp(64, b(0x42)); // 'B' 'M' …
+        CHECK_FALSE(image::edit_image(bmp, 1, std::nullopt).has_value());
+        const std::vector<Byte> noise(64, b(0xAB));
+        CHECK_FALSE(image::edit_image(noise, 1, std::nullopt).has_value());
     }
 }

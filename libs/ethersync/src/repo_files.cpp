@@ -802,6 +802,10 @@ net::awaitable<std::uint64_t> enforce_retention_all(db::pool& pool, store::store
             ++removed;
         }
     }
+    // Thumbnail rows are keyed by version id and only die with it; sweep
+    // anything left behind by pruning, hard deletes or space deletes.
+    co_await pool.query("DELETE FROM photo_thumbnails WHERE NOT EXISTS "
+                        "(SELECT 1 FROM versions v WHERE v.id = photo_thumbnails.version_id)");
     co_await storage.gc();
     co_return removed;
 }

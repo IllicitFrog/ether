@@ -26,8 +26,32 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes);
 // True when the extension looks like an image this library can handle.
 bool image_extension(std::string_view name);
 
-// Decodes, box-resizes to fit `target` on the long edge and re-encodes as
-// JPEG. Returns nullopt when the bytes are not a decodable image.
+// Decodes, applies the EXIF orientation, box-resizes to fit `target` on the
+// long edge and re-encodes as JPEG. Returns nullopt when the bytes are not a
+// decodable image.
 std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> bytes, int target);
+
+// EXIF orientation (tag 0x0112), 1–8; 1 when absent or unparseable.
+int exif_orientation(std::span<const std::byte> bytes);
+
+struct crop_rect {
+    int x{0};
+    int y{0};
+    int w{0};
+    int h{0};
+};
+
+struct edit_result {
+    std::vector<std::byte> bytes;
+    int width{0};
+    int height{0};
+};
+
+// Decodes, bakes the EXIF orientation into the pixels, rotates `turns`
+// quarter-turns clockwise, then crops (`crop` coordinates are in the final
+// displayed image). JPEG in re-encodes as JPEG, PNG in as PNG with alpha;
+// anything else is nullopt. The caller clamps/validates the crop.
+std::optional<edit_result> edit_image(std::span<const std::byte> bytes, int turns,
+                                      const std::optional<crop_rect>& crop);
 
 } // namespace ether::image

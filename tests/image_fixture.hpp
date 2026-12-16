@@ -1,7 +1,8 @@
 #pragma once
 
-// Hand-built JPEG fixtures: an EXIF-only image (date + GPS, no pixels) and
-// a real 64x64 gradient, shared by the image and plugin test suites.
+// Hand-built image fixtures for the parser/transform tests and the
+// native-spaces e2e suite: EXIF blocks (capture data, optional orientation),
+// gradient JPEGs in several shapes, and a semi-transparent PNG.
 #include <string>
 #include <vector>
 
@@ -53,15 +54,20 @@ struct blob {
     }
 };
 
-// Little-endian TIFF/EXIF block wrapped in a JPEG APP1 segment. Offsets are
-// computed from the actual string widths (EXIF strings carry their own
-// nul-terminated lengths, not a fixed 12).
-std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
-                            const std::string& taken, bool south, bool west) {
+// The TIFF/EXIF payload: Make/Model, DateTime, DateTimeOriginal, GPS lat/lon
+// and an optional orientation (EXIF tag 0x0112; 1 = upright, 6 = rotate 90°
+// CW to display, …). Offsets are computed from the actual string widths (EXIF
+// strings carry their own nul-terminated lengths, not a fixed 12).
+blob exif_tiff(const std::string& make, const std::string& model, const std::string& taken,
+               bool south, bool west, int orientation = 1) {
     const auto width = [](const std::string& s) { return std::max<std::size_t>(s.size() + 1, 8); };
     const std::size_t make_w = width(make), model_w = width(model), taken_w = width(taken);
+    const bool has_orient = orientation >= 1 && orientation <= 8;
 
-    const std::uint32_t kMake = 74;
+    // IFD0 lives at TIFF offset 8; its data area starts after the entry table
+    // (2 + entries*12 + 4), which grows when the orientation tag is present.
+    const std::uint32_t ifd0_entries = 5 + (has_orient ? 1U : 0U);
+    const std::uint32_t kMake = 8 + 2 + ifd0_entries * 12 + 4;
     const std::uint32_t kModel = kMake + static_cast<std::uint32_t>(make_w);
     const std::uint32_t kDateTime = kModel + static_cast<std::uint32_t>(model_w);
     const std::uint32_t kExifIfd = kDateTime + 20; // 2 + 1*12 + 4
@@ -76,13 +82,16 @@ std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
     tiff.u16(42);
     tiff.u32(8);
 
-    tiff.u16(5);                                                      // IFD0 entries
+    tiff.u16(static_cast<std::uint16_t>(ifd0_entries));               // IFD0 entries
     tiff.tag(0x010F, 2, static_cast<std::uint32_t>(make_w), kMake);   // Make
     tiff.tag(0x0110, 2, static_cast<std::uint32_t>(model_w), kModel); // Model
     tiff.tag(0x8769, 4, 1, kExifIfd);                                 // Exif IFD pointer
     tiff.tag(0x8825, 4, 1, kGpsIfd);                                  // GPS IFD pointer
     tiff.tag(0x0132, 2, 20, kDateTime);                               // DateTime
-    tiff.u32(0);                                                      // no next IFD
+    if (has_orient) {
+        tiff.tag(0x0112, 3, 1, static_cast<std::uint32_t>(orientation)); // Orientation
+    }
+    tiff.u32(0); // no next IFD
     tiff.padded(make, make_w);
     tiff.padded(model, model_w);
     tiff.padded("2020:01:01 00:00:00", 20);
@@ -104,31 +113,44 @@ std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
     tiff.rational(84, 1);
     tiff.rational(23, 1);
     tiff.rational(30, 1);
+    return tiff;
+}
 
-    std::vector<Byte> jpeg;
-    jpeg.push_back(b(0xFF));
-    jpeg.push_back(b(0xD8));
+// Appends the APP1 segment that carries a TIFF/EXIF payload inside a JPEG;
+// callers put it right after the SOI marker.
+void append_exif_segment(std::vector<Byte>& jpeg, const std::vector<Byte>& tiff_data) {
     jpeg.push_back(b(0xFF));
     jpeg.push_back(b(0xE1));
-    const auto seg_len = static_cast<std::uint16_t>(tiff.data.size() + 8);
+    const auto seg_len = static_cast<std::uint16_t>(tiff_data.size() + 8);
     jpeg.push_back(b(static_cast<unsigned char>(seg_len >> 8)));
     jpeg.push_back(b(static_cast<unsigned char>(seg_len & 0xFF)));
     for (char c : std::string{"Exif\0\0", 6}) {
         jpeg.push_back(b(static_cast<unsigned char>(c)));
     }
-    jpeg.insert(jpeg.end(), tiff.data.begin(), tiff.data.end());
+    jpeg.insert(jpeg.end(), tiff_data.begin(), tiff_data.end());
+}
+
+std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
+                            const std::string& taken, bool south, bool west, int orientation = 1) {
+    std::vector<Byte> jpeg;
+    jpeg.push_back(b(0xFF));
+    jpeg.push_back(b(0xD8));
+    append_exif_segment(jpeg, exif_tiff(make, model, taken, south, west, orientation).data);
     jpeg.push_back(b(0xFF));
     jpeg.push_back(b(0xD9));
     return jpeg;
 }
 
-// 64x64 gradient JPEG via the same stb the server links.
-std::vector<Byte> tiny_jpeg() {
-    std::vector<unsigned char> pixels(64 * 64 * 3);
-    for (int y = 0; y < 64; ++y) {
-        for (int x = 0; x < 64; ++x) {
-            const std::size_t i =
-                (static_cast<std::size_t>(y) * 64U + static_cast<std::size_t>(x)) * 3U;
+// Gradient JPEG via the same stb the server links; the corner pixel carries a
+// distinctive colour so geometric tests can trace where it lands.
+std::vector<Byte> rect_jpeg(int width, int height) {
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) *
+                                      static_cast<std::size_t>(height) * 3);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                   static_cast<std::size_t>(x)) *
+                                  3U;
             pixels[i] = static_cast<unsigned char>(x * 4);
             pixels[i + 1] = static_cast<unsigned char>(y * 4);
             pixels[i + 2] = 0xE3;
@@ -140,7 +162,78 @@ std::vector<Byte> tiny_jpeg() {
         target->insert(target->end(), bytes, bytes + static_cast<std::size_t>(size));
     };
     std::vector<Byte> out;
-    stbi_write_jpg_to_func(sink, &out, 64, 64, 3, pixels.data(), 90);
+    stbi_write_jpg_to_func(sink, &out, width, height, 3, pixels.data(), 90);
+    return out;
+}
+
+// The historical 64x64 case, kept for the thumbnail tests.
+std::vector<Byte> tiny_jpeg() {
+    return rect_jpeg(64, 64);
+}
+
+// A real-pixel rect_jpeg carrying the full EXIF block: capture metadata that
+// must survive a server-side photo transform.
+std::vector<Byte> exif_photo_jpeg(int width, int height, const std::string& make,
+                                  const std::string& model, const std::string& taken, bool south,
+                                  bool west, int orientation = 1) {
+    auto body = rect_jpeg(width, height);
+    std::vector<Byte> out(body.begin(), body.begin() + 2); // SOI
+    append_exif_segment(out, exif_tiff(make, model, taken, south, west, orientation).data);
+    out.insert(out.end(), body.begin() + 2, body.end());
+    return out;
+}
+
+// A real rect_jpeg with a minimal EXIF orientation spliced in after SOI: the
+// decoder sees the tag, and the pixels stay traceable for geometric tests.
+std::vector<Byte> oriented_jpeg(int width, int height, int orientation) {
+    blob tiff;
+    tiff.data.push_back(b('I'));
+    tiff.data.push_back(b('I'));
+    tiff.u16(42);
+    tiff.u32(8);
+    tiff.u16(1);
+    tiff.tag(0x0112, 3, 1, static_cast<std::uint32_t>(orientation));
+    tiff.u32(0);
+
+    auto body = rect_jpeg(width, height);
+    std::vector<Byte> out;
+    out.push_back(b(0xFF));
+    out.push_back(b(0xD8));
+    out.push_back(b(0xFF));
+    out.push_back(b(0xE1));
+    const auto seg_len = static_cast<std::uint16_t>(tiff.data.size() + 8);
+    out.push_back(b(static_cast<unsigned char>(seg_len >> 8)));
+    out.push_back(b(static_cast<unsigned char>(seg_len & 0xFF)));
+    for (const char c : std::string{"Exif\0\0", 6}) {
+        out.push_back(b(static_cast<unsigned char>(c)));
+    }
+    out.insert(out.end(), tiff.data.begin(), tiff.data.end());
+    // body already starts with SOI — splice in after ours
+    out.insert(out.end(), body.begin() + 2, body.end());
+    return out;
+}
+
+// Semi-transparent 32x16 PNG: two fully-opaque squares at the ends, a
+// translucent band in the middle, so alpha preservation is checkable.
+std::vector<Byte> tiny_png() {
+    std::vector<unsigned char> pixels(32 * 16 * 4);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            const std::size_t i =
+                (static_cast<std::size_t>(y) * 32U + static_cast<std::size_t>(x)) * 4U;
+            pixels[i] = static_cast<unsigned char>(x * 8);
+            pixels[i + 1] = static_cast<unsigned char>(y * 16);
+            pixels[i + 2] = 0x40;
+            pixels[i + 3] = x < 8 || x >= 24 ? 255 : 128;
+        }
+    }
+    const auto sink = [](void* context, void* data, int size) {
+        auto* target = static_cast<std::vector<Byte>*>(context);
+        const auto* bytes = static_cast<const Byte*>(data);
+        target->insert(target->end(), bytes, bytes + static_cast<std::size_t>(size));
+    };
+    std::vector<Byte> out;
+    stbi_write_png_to_func(sink, &out, 32, 16, 4, pixels.data(), 0);
     return out;
 }
 

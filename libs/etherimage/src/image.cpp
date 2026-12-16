@@ -1,7 +1,6 @@
 #include "ether/image/image.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 
 #pragma GCC diagnostic push
@@ -112,6 +111,152 @@ const ifd_entry* find(const std::vector<ifd_entry>& entries, std::uint16_t tag) 
     return nullptr;
 }
 
+// Walks the JPEG segment list to the first APP1/Exif block and hands back a
+// TIFF reader over it.
+std::optional<tiff_reader> find_exif(std::span<const std::byte> bytes) {
+    std::size_t cursor = 2;
+    while (cursor + 4 <= bytes.size()) {
+        const unsigned char* p = u8(bytes) + cursor;
+        if (p[0] != 0xFF) {
+            break;
+        }
+        const unsigned char marker = p[1];
+        if (marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
+            cursor += 2;
+            continue;
+        }
+        if (marker == 0xDA || marker == 0xD9) {
+            break; // start of scan: no APP1 ahead of it
+        }
+        const std::size_t seg_len = be16(p + 2);
+        const bool is_exif = marker == 0xE1 && cursor + 4 + 6 <= bytes.size() &&
+                             std::memcmp(p + 4, "Exif\0\0", 6) == 0;
+        if (is_exif) {
+            const std::size_t tiff_off = cursor + 4 + 6;
+            if (tiff_off + 8 <= bytes.size()) {
+                const unsigned char* t = u8(bytes) + tiff_off;
+                const bool little = t[0] == 'I' && t[1] == 'I';
+                if (little || (t[0] == 'M' && t[1] == 'M')) {
+                    // offsets inside the TIFF block are relative to it
+                    return tiff_reader{u8(bytes) + tiff_off, bytes.size() - tiff_off, little};
+                }
+            }
+        }
+        cursor += 2 + seg_len;
+    }
+    return std::nullopt;
+}
+
+// One geometric pass over pixels: identity, flips, quarter turns or diagonal
+// mirrors (the EXIF orientation family). Always returns a fresh buffer.
+enum class geo { identity, flip_h, flip_v, rot180, rot90_cw, rot90_ccw, transpose, transverse };
+
+geo orientation_geo(int orientation) {
+    switch (orientation) {
+    case 2:
+        return geo::flip_h;
+    case 3:
+        return geo::rot180;
+    case 4:
+        return geo::flip_v;
+    case 5:
+        return geo::transpose;
+    case 6:
+        return geo::rot90_cw;
+    case 7:
+        return geo::transverse;
+    case 8:
+        return geo::rot90_ccw;
+    default:
+        return geo::identity;
+    }
+}
+
+struct remapped {
+    std::vector<unsigned char> pixels;
+    int width{0};
+    int height{0};
+};
+
+remapped rearrange(const unsigned char* src, int w, int h, int comp, geo g) {
+    const bool swap =
+        g == geo::rot90_cw || g == geo::rot90_ccw || g == geo::transpose || g == geo::transverse;
+    remapped out;
+    out.width = swap ? h : w;
+    out.height = swap ? w : h;
+    out.pixels.resize(static_cast<std::size_t>(out.width) * static_cast<std::size_t>(out.height) *
+                      static_cast<std::size_t>(comp));
+    for (int dy = 0; dy < out.height; ++dy) {
+        for (int dx = 0; dx < out.width; ++dx) {
+            int sx = dx;
+            int sy = dy;
+            switch (g) {
+            case geo::identity:
+                break;
+            case geo::flip_h:
+                sx = w - 1 - dx;
+                break;
+            case geo::flip_v:
+                sy = h - 1 - dy;
+                break;
+            case geo::rot180:
+                sx = w - 1 - dx;
+                sy = h - 1 - dy;
+                break;
+            case geo::rot90_cw:
+                sx = dy;
+                sy = h - 1 - dx;
+                break;
+            case geo::rot90_ccw:
+                sx = w - 1 - dy;
+                sy = dx;
+                break;
+            case geo::transpose:
+                sx = dy;
+                sy = dx;
+                break;
+            case geo::transverse:
+                sx = w - 1 - dy;
+                sy = h - 1 - dx;
+                break;
+            }
+            const unsigned char* s =
+                src + (static_cast<std::size_t>(sy) * static_cast<std::size_t>(w) +
+                       static_cast<std::size_t>(sx)) *
+                          static_cast<std::size_t>(comp);
+            unsigned char* d = out.pixels.data() +
+                               (static_cast<std::size_t>(dy) * static_cast<std::size_t>(out.width) +
+                                static_cast<std::size_t>(dx)) *
+                                   static_cast<std::size_t>(comp);
+            std::memcpy(d, s, static_cast<std::size_t>(comp));
+        }
+    }
+    return out;
+}
+
+// Box-resizes to fit `target` on the long edge and encodes as JPEG q85.
+std::optional<std::vector<std::byte>> box_encode(const unsigned char* pixels, int w, int h,
+                                                 int comp, int target) {
+    const double scale = std::min(1.0, static_cast<double>(target) / std::max(w, h));
+    const int tw = std::max(1, static_cast<int>(w * scale));
+    const int th = std::max(1, static_cast<int>(h * scale));
+    std::vector<unsigned char> resized(static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) *
+                                       static_cast<std::size_t>(comp));
+    if (stbir_resize_uint8(pixels, w, h, 0, resized.data(), tw, th, 0, comp) == 0) {
+        return std::nullopt;
+    }
+    std::vector<std::byte> out;
+    const auto sink = [](void* context, void* data, int size) {
+        auto* dest = static_cast<std::vector<std::byte>*>(context);
+        const auto* chunk = static_cast<const std::byte*>(data);
+        dest->insert(dest->end(), chunk, chunk + static_cast<std::size_t>(size));
+    };
+    if (stbi_write_jpg_to_func(sink, &out, tw, th, comp, resized.data(), 85) == 0) {
+        return std::nullopt;
+    }
+    return out;
+}
+
 } // namespace
 
 bool image_extension(std::string_view name) {
@@ -137,42 +282,7 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
         return std::nullopt; // not JPEG and not decodable header info
     }
 
-    // JPEG segment walk to the first APP1/Exif block.
-    std::size_t cursor = 2;
-    std::optional<tiff_reader> exif;
-    while (cursor + 4 <= bytes.size()) {
-        const unsigned char* p = u8(bytes) + cursor;
-        if (p[0] != 0xFF) {
-            break;
-        }
-        const unsigned char marker = p[1];
-        if (marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
-            cursor += 2;
-            continue;
-        }
-        if (marker == 0xDA || marker == 0xD9) {
-            break; // start of scan: no APP1 ahead of it
-        }
-        const std::size_t seg_len = be16(p + 2);
-        const bool is_exif = marker == 0xE1 && cursor + 4 + 6 <= bytes.size() &&
-                             std::memcmp(p + 4, "Exif\0\0", 6) == 0;
-        if (is_exif) {
-            const std::size_t tiff_off = cursor + 4 + 6;
-            if (tiff_off + 8 <= bytes.size()) {
-                const unsigned char* t = u8(bytes) + tiff_off;
-                const bool little = t[0] == 'I' && t[1] == 'I';
-                if (little || (t[0] == 'M' && t[1] == 'M')) {
-                    exif = tiff_reader{u8(bytes) + tiff_off, bytes.size() - tiff_off, little};
-                    // offsets inside the TIFF block are relative to it
-                    exif->base = u8(bytes) + tiff_off;
-                    exif->size = bytes.size() - tiff_off;
-                    break;
-                }
-            }
-        }
-        cursor += 2 + seg_len;
-    }
-
+    const auto exif = find_exif(bytes);
     if (exif.has_value()) {
         const std::size_t ifd0 = exif->u32_at(4);
         const auto root = read_ifd(*exif, ifd0);
@@ -226,10 +336,34 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
         }
     }
 
+    // Orientations 5–8 store the pixels sideways; report the dims a viewer
+    // shows after applying the orientation.
+    if (const int orientation = exif_orientation(bytes); orientation >= 5) {
+        std::swap(meta.width, meta.height);
+    }
+
     if (meta.width == 0 || meta.height == 0) {
         return meta; // decoded header at least; may lack EXIF details
     }
     return meta;
+}
+
+int exif_orientation(std::span<const std::byte> bytes) {
+    if (bytes.size() < 4 || bytes[0] != std::byte{0xFF} || bytes[1] != std::byte{0xD8}) {
+        return 1; // not JPEG
+    }
+    const auto exif = find_exif(bytes);
+    if (!exif.has_value()) {
+        return 1;
+    }
+    const auto root = read_ifd(*exif, exif->u32_at(4));
+    if (const ifd_entry* entry = find(root, 0x0112); entry != nullptr) {
+        const int value = static_cast<int>(exif->u16_at(entry->value_off));
+        if (value >= 1 && value <= 8) {
+            return value;
+        }
+    }
+    return 1;
 }
 
 std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> bytes, int target) {
@@ -251,16 +385,86 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
     if (pixels == nullptr) {
         return std::nullopt;
     }
-    const double scale = std::min(1.0, static_cast<double>(target) / std::max(w, h));
-    const int tw = std::max(1, static_cast<int>(w * scale));
-    const int th = std::max(1, static_cast<int>(h * scale));
-    std::vector<unsigned char> resized(static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) *
-                                       3);
-    if (stbir_resize_uint8(pixels, w, h, 0, resized.data(), tw, th, 0, 3) == 0) {
-        stbi_image_free(pixels);
-        return std::nullopt;
+    // The re-encode below drops the EXIF block, so bake the orientation into
+    // the pixels: portrait phone photos must not come out sideways. Most
+    // photos carry no orientation — skip the full-image copy for them.
+    const int orientation = exif_orientation(bytes);
+    std::optional<std::vector<std::byte>> thumb;
+    if (orientation == 1) {
+        thumb = box_encode(pixels, w, h, 3, target);
+    } else {
+        const remapped upright = rearrange(pixels, w, h, 3, orientation_geo(orientation));
+        thumb = box_encode(upright.pixels.data(), upright.width, upright.height, 3, target);
     }
     stbi_image_free(pixels);
+    return thumb;
+}
+
+std::optional<edit_result> edit_image(std::span<const std::byte> bytes, int turns,
+                                      const std::optional<crop_rect>& crop) {
+    // JPEG and PNG only: stb cannot encode WebP, and a re-encode would destroy
+    // GIF animation. Callers reject other formats before decoding.
+    const bool jpeg =
+        bytes.size() >= 2 && bytes[0] == std::byte{0xFF} && bytes[1] == std::byte{0xD8};
+    const bool png = bytes.size() >= 8 && std::memcmp(u8(bytes), "\x89PNG", 4) == 0;
+    if (!jpeg && !png) {
+        return std::nullopt;
+    }
+    int w = 0;
+    int h = 0;
+    int comp = 0;
+    // Header first, same decode ceiling as make_thumbnail: stbi_load allocates
+    // w*h*channels up front.
+    if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) == 0) {
+        return std::nullopt;
+    }
+    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
+    if (w <= 0 || h <= 0 || static_cast<std::int64_t>(w) * h > kMaxPixels) {
+        return std::nullopt;
+    }
+    const int channels = png ? 4 : 3; // PNG keeps its alpha; JPEG has none
+    stbi_uc* pixels =
+        stbi_load_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp, channels);
+    if (pixels == nullptr) {
+        return std::nullopt;
+    }
+    remapped current = rearrange(pixels, w, h, channels, orientation_geo(exif_orientation(bytes)));
+    stbi_image_free(pixels);
+    const int quarter = ((turns % 4) + 4) % 4;
+    if (quarter == 1) {
+        current = rearrange(current.pixels.data(), current.width, current.height, channels,
+                            geo::rot90_cw);
+    } else if (quarter == 2) {
+        current =
+            rearrange(current.pixels.data(), current.width, current.height, channels, geo::rot180);
+    } else if (quarter == 3) {
+        current = rearrange(current.pixels.data(), current.width, current.height, channels,
+                            geo::rot90_ccw);
+    }
+
+    // Crop in final displayed coordinates, clamped defensively to the image.
+    int cx = 0;
+    int cy = 0;
+    int cw = current.width;
+    int ch = current.height;
+    if (crop.has_value()) {
+        cx = std::clamp(crop->x, 0, current.width - 1);
+        cy = std::clamp(crop->y, 0, current.height - 1);
+        cw = std::clamp(crop->w, 1, current.width - cx);
+        ch = std::clamp(crop->h, 1, current.height - cy);
+    }
+    std::vector<unsigned char> cropped(static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch) *
+                                       static_cast<std::size_t>(channels));
+    for (int row = 0; row < ch; ++row) {
+        const unsigned char* src =
+            current.pixels.data() +
+            (static_cast<std::size_t>(cy + row) * static_cast<std::size_t>(current.width) +
+             static_cast<std::size_t>(cx)) *
+                static_cast<std::size_t>(channels);
+        std::memcpy(cropped.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(cw) *
+                                         static_cast<std::size_t>(channels),
+                    src, static_cast<std::size_t>(cw) * static_cast<std::size_t>(channels));
+    }
 
     std::vector<std::byte> out;
     const auto sink = [](void* context, void* data, int size) {
@@ -268,10 +472,13 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
         const auto* chunk = static_cast<const std::byte*>(data);
         dest->insert(dest->end(), chunk, chunk + static_cast<std::size_t>(size));
     };
-    if (stbi_write_jpg_to_func(sink, &out, tw, th, 3, resized.data(), 85) == 0) {
+    const bool encoded =
+        png ? stbi_write_png_to_func(sink, &out, cw, ch, channels, cropped.data(), 0) != 0
+            : stbi_write_jpg_to_func(sink, &out, cw, ch, channels, cropped.data(), 90) != 0;
+    if (!encoded) {
         return std::nullopt;
     }
-    return out;
+    return edit_result{std::move(out), cw, ch};
 }
 
 } // namespace ether::image

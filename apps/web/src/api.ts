@@ -342,16 +342,6 @@ export interface OfficeEditorConfig {
   token?: string;
 }
 
-interface PhotoMeta {
-  taken_at: string;
-  lat: number | null;
-  lon: number | null;
-  make: string;
-  model: string;
-  width: number;
-  height: number;
-}
-
 export interface ShareInfo {
   id: string;
   node_id: string;
@@ -721,20 +711,11 @@ export const api = {
       };
     });
   },
-  thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256): string {
-    return `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;
-  },
-  async photoMeta(nodeId: string): Promise<PhotoMeta> {
-    const o = asObj(await req('GET', `/api/v1/nodes/${nodeId}/photo-meta`));
-    return {
-      taken_at: String(o.taken_at ?? ''),
-      lat: typeof o.lat === 'number' ? o.lat : null,
-      lon: typeof o.lon === 'number' ? o.lon : null,
-      make: String(o.make ?? ''),
-      model: String(o.model ?? ''),
-      width: Number(o.width ?? 0),
-      height: Number(o.height ?? 0),
-    };
+  // `version` rides along as a cache-buster: thumbs serve with a 24h
+  // Cache-Control, so a new version must change the URL to be seen at once.
+  thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256, version?: string | null): string {
+    const base = `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;
+    return version ? `${base}&v=${encodeURIComponent(version)}` : base;
   },
   async listPosts(spaceId: string): Promise<BoardPost[]> {
     return asArr(await req('GET', `/api/v1/spaces/${spaceId}/posts`)).map(boardPost);
@@ -1319,6 +1300,17 @@ export const api = {
     const body: Record<string, unknown> = { size: file.size, chunks };
     if (baseVersion) body.base_version = baseVersion;
     const out = asObj(await req('POST', `/api/v1/nodes/${nodeId}/versions`, body));
+    return node(out.node);
+  },
+  // Server-side photo edit: rotate in quarter-turns and/or crop, committed as
+  // a new version. Only JPEG/PNG nodes are accepted by the route.
+  async transformImage(
+    nodeId: string,
+    body: { rotate: number; crop?: { x: number; y: number; w: number; h: number } | null },
+  ): Promise<NodeInfo> {
+    const payload: Record<string, unknown> = { rotate: body.rotate };
+    if (body.crop) payload.crop = body.crop;
+    const out = asObj(await req('POST', `/api/v1/nodes/${nodeId}/transform`, payload));
     return node(out.node);
   },
   async download(nodeId: string): Promise<Blob> {

@@ -654,6 +654,9 @@ net::awaitable<std::map<std::string, stored_photo_meta>>
 read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<node_info>& nodes);
 net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std::string_view sid,
                                        const image::photo_meta meta);
+// Edits re-encode without EXIF, so dims move but capture data must stay.
+net::awaitable<void> update_photo_meta_dims(db::pool& pool, std::string_view nid,
+                                            std::string_view sid, int width, int height);
 
 // ---- collaboration: grants, groups, shared-with-me ---------------------------
 

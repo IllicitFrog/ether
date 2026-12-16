@@ -402,4 +402,14 @@ net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std
     co_return;
 }
 
+net::awaitable<void> update_photo_meta_dims(db::pool& pool, std::string_view nid,
+                                            std::string_view sid, int width, int height) {
+    // No row is fine: photos that never had EXIF get nothing to preserve.
+    co_await pool.query(
+        "UPDATE photo_meta SET width = $3::int, height = $4::int, updated_at = now() "
+        "WHERE node_id = $1::uuid AND space_id = $2::uuid",
+        {std::string{nid}, std::string{sid}, std::to_string(width), std::to_string(height)});
+    co_return;
+}
+
 } // namespace ether::sync

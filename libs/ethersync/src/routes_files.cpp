@@ -2,6 +2,7 @@
 
 #include <boost/json.hpp>
 #include <boost/url.hpp>
+#include <cctype>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -332,6 +333,106 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                       json::object{{"node", node_json(result.node)},
                                                    {"version_id", result.version_id},
                                                    {"conflict_copied", result.conflict_copied}});
+        });
+
+    // Server-side photo edit: rotate in quarter-turns and/or crop, committed
+    // as a new version exactly like the WOPI PutFile path. The re-encode
+    // carries no EXIF, so capture metadata must survive via a dims-only
+    // photo-meta update instead of the usual commit-time re-index.
+    routes.add(
+        http::verb::post, "/api/v1/nodes/{nid}/transform",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            constexpr std::int64_t kMaxEditSourceBytes = 32 * 1024 * 1024;
+            const auto actor = co_await auth::require_user(pool, req);
+            const node_info node = co_await get_node(pool, actor, p.at("nid"));
+            if (node.is_dir || !node.current_version_id.has_value()) {
+                co_return http::make_problem(http::status::bad_request, "Not an editable image",
+                                             "the node has no file content");
+            }
+            if (node.size > kMaxEditSourceBytes) {
+                co_return http::make_problem(http::status::payload_too_large,
+                                             "Image too large to edit");
+            }
+            const std::string lower = [&name = node.name] {
+                std::string out{name};
+                for (char& c : out) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+                return out;
+            }();
+            if (!lower.ends_with(".jpg") && !lower.ends_with(".jpeg") && !lower.ends_with(".png")) {
+                co_return http::make_problem(http::status::unsupported_media_type,
+                                             "Only JPEG and PNG photos can be edited");
+            }
+            if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+                co_return http::make_problem(http::status::forbidden, "Forbidden",
+                                             "editor access required");
+            }
+
+            const auto body = http::require_object(req);
+            int turns = 0;
+            if (const auto* rotate = body.if_contains("rotate"); rotate != nullptr) {
+                if (!rotate->is_int64()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid rotate",
+                                                 "rotate must be an integer");
+                }
+                const auto degrees = rotate->get_int64();
+                if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid rotate",
+                                                 "rotate must be 0, 90, 180 or 270");
+                }
+                turns = static_cast<int>(degrees / 90);
+            }
+            std::optional<image::crop_rect> crop;
+            if (const auto* rect = body.if_contains("crop"); rect != nullptr) {
+                if (!rect->is_object()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid crop",
+                                                 "crop must be {x, y, w, h}");
+                }
+                const auto& fields = rect->as_object();
+                std::int64_t values[4] = {0, 0, 0, 0};
+                const char* names[4] = {"x", "y", "w", "h"};
+                for (int i = 0; i < 4; ++i) {
+                    const auto* value = fields.if_contains(names[i]);
+                    if (value == nullptr || !value->is_int64()) {
+                        co_return http::make_problem(http::status::bad_request, "Invalid crop",
+                                                     std::string{"crop."} + names[i] +
+                                                         " must be an integer");
+                    }
+                    values[i] = value->get_int64();
+                }
+                if (values[0] < 0 || values[1] < 0 || values[2] < 1 || values[3] < 1) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid crop",
+                                                 "crop must be inside the image");
+                }
+                crop = image::crop_rect{static_cast<int>(values[0]), static_cast<int>(values[1]),
+                                        static_cast<int>(values[2]), static_cast<int>(values[3])};
+            }
+
+            const auto content = co_await node_content(pool, storage, actor, node.id);
+            const auto edited = image::edit_image(content, turns, crop);
+            if (!edited.has_value()) {
+                co_return http::make_problem(http::status::bad_request, "Not an editable image",
+                                             "the file did not decode as a JPEG or PNG image");
+            }
+            const auto hash = co_await storage.ingest_plain(edited->bytes);
+            commit_request commit_req;
+            commit_req.node_id = node.id;
+            commit_req.chunks.push_back(
+                manifest_chunk{.hash_hex = hash, .size = edited->bytes.size(), .offset = 0});
+            commit_req.size = edited->bytes.size();
+            const auto result = co_await commit(pool, actor, "", commit_req);
+            // The version is already committed — a metadata hiccup must not
+            // report the edit as failed.
+            try {
+                co_await update_photo_meta_dims(pool, node.id, node.space_id, edited->width,
+                                                edited->height);
+            } catch (const std::exception& err) {
+                spdlog::warn("photo dims update failed for {}: {}", node.name, err.what());
+            }
+            co_return http::make_json(
+                http::status::created,
+                json::object{{"node", node_json(result.node)}, {"version_id", result.version_id}});
         });
 
     routes.add(http::verb::get, "/api/v1/nodes/{nid}/versions",
