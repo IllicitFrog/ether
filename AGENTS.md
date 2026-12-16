@@ -70,4 +70,7 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
 - Security-sensitive invariants: auth gates match the NORMALIZED request
   path (`router::normalized_path`), never the raw target; quota charges and
   refunds both count CURRENT versions only; chunk refcounts count
-  chunk_refs rows; restore manifests may not lie about chunk sizes.
+  chunk_refs rows; restore manifests may not lie about chunk sizes; chat
+  sends are accepted only under the conversation's CURRENT key era (a stale
+  era would be unreadable forever), and a chat-key replace cuts every prior
+  era on the home server and mirrors alike.

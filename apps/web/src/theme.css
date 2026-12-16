@@ -3297,6 +3297,43 @@ button {
   height: 13px;
 }
 
+/* Key-era cut: one divider above the sealed prefix, then muted bubbles for
+   bodies this session holds no era wrap for. */
+.dm-era-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+  color: #9e8a7c;
+  font-size: 11.5px;
+}
+
+.dm-era-divider::before,
+.dm-era-divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed #dccfc4;
+}
+
+.dm-era-divider .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.dm-sealed {
+  color: #9e8a7c;
+  font-style: italic;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dm-sealed .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .dm-empty {
   margin: auto;
   text-align: center;

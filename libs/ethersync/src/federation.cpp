@@ -513,17 +513,22 @@ net::awaitable<bool> is_member(db::pool& pool, const std::string& conversation_i
 
 // Installs (or repairs) a replicated key bag. wrapped_by is the principal
 // that actually sealed it — writing the recipient here would make the SPA
-// unwrap against the wrong public key and lock the member out.
+// unwrap against the wrong public key and lock the member out. Eras ride
+// along; an emitter that predates them lands on era 0.
 net::awaitable<void> install_bag(db::pool& pool, const std::string& local_id,
                                  const std::string& user_id, const std::string& wrapped_by,
                                  const json::object& bag) {
+    const int generation = bag.contains("generation") && bag.at("generation").is_number()
+                               ? static_cast<int>(bag.at("generation").as_int64())
+                               : 0;
     co_await pool.query(
-        "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
-        "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5) "
-        "ON CONFLICT (conversation_id, user_id) DO UPDATE SET wrapped_by = $3::uuid, "
+        "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv, "
+        "generation) "
+        "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6) "
+        "ON CONFLICT (conversation_id, user_id, generation) DO UPDATE SET wrapped_by = $3::uuid, "
         "blob = $4, iv = $5",
         params_of(local_id, user_id, wrapped_by, std::string{bag.at("blob").as_string()},
-                  std::string{bag.at("iv").as_string()}));
+                  std::string{bag.at("iv").as_string()}, std::to_string(generation)));
 }
 
 } // namespace
@@ -614,8 +619,13 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
                 if (payload.at("action") == "remove") {
+                    // The leaver's wraps go with them, mirroring the home side.
                     co_await pool.query(
                         "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND "
+                        "user_id = $2::uuid",
+                        params_of(locus->id, user_id));
+                    co_await pool.query(
+                        "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid AND "
                         "user_id = $2::uuid",
                         params_of(locus->id, user_id));
                     continue;
@@ -631,9 +641,24 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 if (auto* wrapped = payload.if_contains("wrapped");
                     wrapped != nullptr && wrapped->is_object() &&
                     (co_await is_member(pool, locus->id, user_id))) {
+                    const json::object& bag = wrapped->as_object();
+                    const int generation =
+                        bag.contains("generation") && bag.at("generation").is_number()
+                            ? static_cast<int>(bag.at("generation").as_int64())
+                            : 0;
+                    // A replace event is the home's hard cut: eras below the
+                    // new one are gone here too, or this server would keep
+                    // decrypting messages the home has already sealed away.
+                    if (payload.contains("mode") && payload.at("mode").is_string() &&
+                        payload.at("mode").as_string() == "replace") {
+                        co_await pool.query(
+                            "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid "
+                            "AND generation < $2",
+                            params_of(locus->id, std::to_string(generation)));
+                    }
                     const std::string wrapper = co_await resolve_principal(
-                        pool, my_domain, principal_part(wrapped->as_object().at("wrapped_by")));
-                    co_await install_bag(pool, locus->id, user_id, wrapper, wrapped->as_object());
+                        pool, my_domain, principal_part(bag.at("wrapped_by")));
+                    co_await install_bag(pool, locus->id, user_id, wrapper, bag);
                 }
             } else if (kind == "message") {
                 const std::string origin{principal_part(payload.at("origin_uuid"))};
@@ -649,14 +674,20 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string sender =
                     co_await resolve_principal(pool, my_domain, sender_principal);
+                const int key_generation =
+                    payload.contains("key_generation") && payload.at("key_generation").is_number()
+                        ? static_cast<int>(payload.at("key_generation").as_int64())
+                        : 0;
                 const auto inserted = co_await pool.query(
-                    "INSERT INTO messages (id, conversation_id, sender_id, body, iv, created_at) "
-                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::timestamptz) "
+                    "INSERT INTO messages (id, conversation_id, sender_id, body, iv, created_at, "
+                    "key_generation) "
+                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::timestamptz, $7) "
                     "ON CONFLICT (id) DO NOTHING RETURNING id::text",
                     params_of(principal_part(payload.at("uuid")), locus->id, sender,
                               std::string{payload.at("body").as_string()},
                               std::string{payload.at("iv").as_string()},
-                              std::string{payload.at("created_at").as_string()}));
+                              std::string{payload.at("created_at").as_string()},
+                              std::to_string(key_generation)));
                 // Unread badges for LOCAL members, only when the message was
                 // actually new: redelivery (at-least-once, crash between apply
                 // and cursor persist) must not duplicate notifications.

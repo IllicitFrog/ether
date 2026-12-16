@@ -19,23 +19,16 @@ struct chat_sealed {
     std::string iv;   // base64 12-byte nonce
 };
 
-// ECDH(my private key, peer public key) shared secret, 32 bytes.
-std::vector<std::byte> ecdh_shared(const std::vector<std::byte>& my_private_pkcs8,
-                                   std::string_view peer_spki_b64);
-
-// HKDF-SHA-256 expand over the ECDH secret: 32-byte conversation wrap key.
-std::vector<std::byte> chat_wrap_key(const std::vector<std::byte>& ecdh_secret,
-                                     std::string_view conversation_id);
-
 // Unwraps a key bag addressed to this user: returns the raw 32-byte
-// conversation key. Throws on mismatch — a bag wrapped for a key the caller
-// does not hold cannot be opened.
+// conversation key for the bag's era. Throws on mismatch — a bag wrapped for
+// a key the caller does not hold cannot be opened.
 std::vector<std::byte> unwrap_conversation_key(const std::vector<std::byte>& my_private_pkcs8,
                                                std::string_view wrapped_by_spki_b64,
                                                std::string_view blob_b64, std::string_view iv_b64,
                                                std::string_view conversation_id);
 
-// Wraps the raw conversation key for a peer (bag top-ups on send).
+// Wraps the raw conversation key for a peer's current public key — how an
+// era's key reaches every member.
 chat_sealed wrap_conversation_key(const std::vector<std::byte>& my_private_pkcs8,
                                   std::string_view peer_spki_b64,
                                   const std::vector<std::byte>& conversation_key,

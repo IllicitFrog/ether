@@ -2,13 +2,11 @@
 // (soft delete with a recoverable grace window, restore).
 
 import { api, type BlockEntry, type SharedEntry, type SpaceInfo } from '../api';
-import { fingerprint, loadLocalIdentity } from '../chat-crypto';
+import { fingerprint } from '../chat-crypto';
+import { createChatIdentity, newChatKey } from '../chat-session';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit } from '../state';
-import {
-  ensureChatIdentity, newChatKey, reloadChatIdentityFromVault, syncChatIdentityToVault,
-} from './chat-identity';
 import { confirmDialog, promptDialog } from './dialog';
 import { toast } from './toast';
 
@@ -354,11 +352,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
           })));
     })();
     void (async () => {
-      const [local, row, vault] = await Promise.all([
-        loadLocalIdentity(me.id).catch(() => null),
-        api.getChatIdentity(),
-        api.getVault(),
-      ]);
+      const [row, vault] = await Promise.all([api.getChatIdentity(), api.getVault()]);
       if (vault == null) {
         // No vault: no chat key, no chat — that is the whole model.
         keyBox.replaceChildren(h('div', { class: 'settings-row' },
@@ -369,13 +363,11 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
           h('span', { class: 'admin-actions' })));
         return;
       }
-      if (local == null && (row == null || row.blob === '')) {
-        // Empty blob = a device-only key from before vault-required keys;
-        // there is nothing stored to load, only a new key to mint.
+      if (row == null) {
         const create = h('button', { class: 'btn primary' }, 'Create chat key');
         create.addEventListener('click', async () => {
           try {
-            const identity = await ensureChatIdentity(me.id);
+            const identity = await createChatIdentity(me.id);
             if (identity == null) return;
             toast('Chat key created', 'success');
             await render();
@@ -385,87 +377,37 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
         });
         keyBox.replaceChildren(h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
-            h('span', null, row == null ? 'No chat key yet' : 'Chat key not synced from any device'),
+            h('span', null, 'No chat key yet'),
             h('span', { class: 'p-muted' }, 'Needed to read and send encrypted messages')),
           h('span', { class: 'admin-actions' }, create)));
         return;
       }
-      let status: string;
-      let action: HTMLElement | null = null;
-      if (local == null) {
-        status = 'Stored in your vault — load it to use chat here';
-        const load = h('button', { class: 'btn primary' }, 'Load on this device');
-        load.addEventListener('click', async () => {
+      // Key exists: the session loads it from the vault seal on demand, so
+      // the only action left is the explicit replacement — a new identity
+      // that hard-cuts every conversation at the change point.
+      const replace = h('button', {
+        class: 'btn soft danger-hover',
+        onClick: async () => {
+          const ok = await confirmDialog('New chat key?',
+            'A new key starts a fresh era in every conversation you are in: messages sent before it become sealed for everyone, including you. Continue?',
+            'New chat key');
+          if (!ok) return;
           try {
-            const identity = await ensureChatIdentity(me.id);
+            const identity = await newChatKey(me.id);
             if (identity == null) return;
-            toast('Chat key loaded', 'success');
+            toast('New chat key created', 'success');
             await render();
           } catch (err) {
             toast((err as Error).message, 'error');
           }
-        });
-        action = load;
-      } else {
-        // Key in hand: offer the explicit replacement (old conversations
-        // wrapped for the previous key go stale) plus a vault re-sync when
-        // the server copy is missing or was sealed pre-simplification.
-        status = row != null && row.blob !== '' ? 'Synced via your vault' : 'Not synced to your vault';
-        const actions = [h('button', {
-          class: 'btn soft danger-hover',
-          onClick: async () => {
-            const ok = await confirmDialog('New chat key?',
-              'A new key cannot read conversations wrapped for the old one — they stay unreadable unless a member who still holds them re-wraps. Continue?',
-              'New chat key');
-            if (!ok) return;
-            try {
-              const identity = await newChatKey(me.id);
-              if (identity == null) return;
-              toast('New chat key created', 'success');
-              await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          },
-        }, icon('key'), 'New chat key')];
-        if (row != null && row.blob !== '') {
-          // A stale local key can shadow a good vault copy; this replaces
-          // the device copy from the seal without minting anything.
-          const reload = h('button', { class: 'btn soft' }, 'Reload from vault');
-          reload.addEventListener('click', async () => {
-            try {
-              const identity = await reloadChatIdentityFromVault(me.id);
-              if (identity == null) return;
-              toast('Chat key reloaded from your vault', 'success');
-              await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          });
-          actions.push(reload);
-        }
-        if (row == null || row.blob === '') {
-          const sync = h('button', { class: 'btn soft' }, 'Sync to vault');
-          sync.addEventListener('click', async () => {
-            try {
-              const ok = await syncChatIdentityToVault(local);
-              toast(ok ? 'Chat key synced to your vault' : 'Could not sync the chat key',
-                ok ? 'success' : 'error');
-              if (ok) await render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          });
-          actions.push(sync);
-        }
-        action = h('span', { class: 'admin-actions' }, ...actions);
-      }
-      const fp = await fingerprint(local?.publicKeySpki ?? row?.public_key ?? '');
+        },
+      }, icon('key'), 'New chat key');
+      const fp = await fingerprint(row.public_key);
       keyBox.replaceChildren(h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' }, icon('key'),
           h('code', { class: 'p-muted' }, fp),
-          h('span', { class: 'p-muted' }, status)),
-        h('span', { class: 'admin-actions' }, action)));
+          h('span', { class: 'p-muted' }, 'Sealed in your vault')),
+        h('span', { class: 'admin-actions' }, replace)));
     })().catch(() => {
       keyBox.replaceChildren(
         h('p', { class: 'p-muted' }, 'Could not load the chat identity.'));

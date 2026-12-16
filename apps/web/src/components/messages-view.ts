@@ -1,7 +1,12 @@
 // Private messages: text-app-style DMs and group chats, end-to-end encrypted
 // (see chat-crypto.ts — the server stores only opaque ciphertext and wrapped
-// conversation keys). Two panes with bubbles, emoji picker, and light polling
-// so new messages arrive without a websocket client.
+// conversation keys). Conversation keys live in eras: every bag write mints
+// the next era; membership additions extend (old eras stay), a member's new
+// chat key replaces (the hard cut — messages sealed under earlier eras lock
+// for everyone). A reader decrypts exactly the eras it holds wraps for;
+// anything else renders as a sealed placeholder with a divider above. The
+// composer never locks: a session that cannot unwrap the newest era mints the
+// replacement itself.
 
 import { api, ApiError, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
 import {
@@ -9,11 +14,11 @@ import {
   wrapConversationKey,
 } from '../chat-crypto';
 import type { ChatIdentity } from '../chat-crypto';
+import { createChatIdentity, getChatSession } from '../chat-session';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { watchUser } from '../ws';
-import { ensureChatIdentity } from './chat-identity';
 import { presenceDot } from './presence';
 import { toast } from './toast';
 
@@ -269,161 +274,93 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let texts = new Map<string, string>(); // message id -> decrypted plaintext
   let focusedFor: string | null = null; // conversation the input last focused on
   let identity: ChatIdentity | null = null;
-  let lockedOut = false; // active conversation has no usable key here
-  let vaultPresent = false;
+  let needsKey = false; // the account has no chat key yet
   let pollTimer = 0;
-  const ckCache = new Map<string, CryptoKey>();
-  // Bag blob per user, as last seen — detects rotations by other members.
-  let bagState = new Map<string, string>();
+  // Unwrapped conversation keys, per conversation id and key era. Sends go
+  // out under the newest era held; readers decrypt per message era.
+  const eraKeys = new Map<string, Map<number, CryptoKey>>();
 
   // ---- key management ------------------------------------------------------------
 
-  const myBagOf = (bags: KeyBagRow[]): KeyBagRow | undefined =>
-    bags.find((bag) => bag.user_id === me);
+  const myBagsOf = (bags: KeyBagRow[]): KeyBagRow[] =>
+    bags.filter((bag) => bag.user_id === me);
 
-  async function unwrapBag(cid: string, bag: KeyBagRow): Promise<CryptoKey | null> {
-    if (identity == null) return null;
+  // Unwraps every bag addressed to me into the era map. False when none of
+  // them opens with this session's identity.
+  async function unwrapMyEras(cid: string, bags: KeyBagRow[]): Promise<boolean> {
+    if (identity == null) return false;
     const memberKeys = await api.listMemberKeys(cid);
-    const wrapper = memberKeys.find((key) => key.user_id === bag.wrapped_by);
-    if (wrapper == null) return null;
-    try {
-      return await unwrapConversationKey(
-        { blob: bag.blob, iv: bag.iv }, wrapper.public_key, identity.privateKey, cid);
-    } catch {
-      return null;
+    const byUser = new Map(memberKeys.map((key) => [key.user_id, key] as const));
+    const mine = myBagsOf(bags);
+    const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
+    let any = eras.size > 0;
+    for (const bag of mine) {
+      if (eras.has(bag.generation)) {
+        continue;
+      }
+      const wrapper = byUser.get(bag.wrapped_by);
+      if (wrapper == null) continue;
+      try {
+        eras.set(bag.generation, await unwrapConversationKey(
+          { blob: bag.blob, iv: bag.iv }, wrapper.public_key, identity.privateKey, cid));
+        any = true;
+      } catch {
+        // A wrap sealed by a since-rotated identity is gone for good.
+      }
     }
+    eraKeys.set(cid, eras);
+    return any;
   }
 
-  // Wraps `ck` for every member identity and swaps the bag set in. Pass the
-  // member set the current bags cover so concurrent rotators get a 409
-  // instead of silently replacing each other's differently keyed wraps.
-  async function rotateBags(cid: string, ck: CryptoKey, expected: string[] | null): Promise<boolean> {
-    if (identity == null) return false;
+  // Wraps `ck` for every member identity and writes it as a new era,
+  // replacing whatever is there. Returns the era the server assigned (null
+  // when another writer landed first). Membership 'extend' has no web
+  // caller yet — the web only seeds fresh conversations and self-heals.
+  async function writeEra(cid: string, ck: CryptoKey): Promise<number | null> {
+    if (identity == null) return null;
     try {
       const memberKeys = await api.listMemberKeys(cid);
-      if (memberKeys.length === 0) return false;
+      if (memberKeys.length === 0) return null;
       const bags = [];
       for (const member of memberKeys) {
         const sealed = await wrapConversationKey(ck, member.public_key, identity.privateKey, cid);
         bags.push({ user_id: member.user_id, blob: sealed.blob, iv: sealed.iv });
       }
-      await api.putConversationKeys(cid, bags, expected ?? undefined);
-      return true;
+      return await api.putConversationKeys(cid, bags, 'replace');
     } catch (err) {
-      if ((err as { status?: number }).status === 409) return false; // someone else rotated
+      if ((err as { status?: number }).status === 409) return null; // another era landed first
       throw err;
     }
   }
 
-  // Acquires the conversation key: unwrap my bag, or bootstrap (seed a key
-  // for a fresh conversation, import a legacy plaintext one).
-  async function acquireKey(cid: string): Promise<CryptoKey | null> {
-    const cached = ckCache.get(cid);
+  // The conversation key for the newest era this session holds, recovering
+  // the wraps once per activation. When nothing opens, this session mints
+  // the replacement era itself: someone changed their chat key, or the
+  // conversation gained a member no holder wrapped yet. One rule, no
+  // lockout: the composer is always live.
+  async function ensureConversationKey(cid: string): Promise<CryptoKey | null> {
     if (identity == null) return null;
+    const held = eraKeys.get(cid);
+    if (held != null && held.size > 0) return held.get(Math.max(...held.keys())) ?? null;
     const bags = await api.listConversationKeys(cid);
-    const seen = new Map(bags.map((bag) => [bag.user_id, bag.blob] as const));
-
-    // Cached-key fast path still runs the top-up: a member bag can go
-    // missing (a rotation posted a partial set, a remote member resolved
-    // late) — the key-holder re-wraps for them here.
-    if (cached != null) {
-      const memberKeys = await api.listMemberKeys(cid);
-      const missing = memberKeys.filter((key) => !seen.has(key.user_id));
-      if (missing.length > 0) {
-        await rotateBags(cid, cached, [...seen.keys()]);
-      }
-      bagState = seen;
-      return cached;
-    }
-
-    if (bags.length === 0) {
-      // No bags yet: either a brand-new conversation (seed) or a legacy
-      // plaintext one (import), depending on whether messages exist.
-      const legacy = await api.listLegacyMessages(cid).catch(() => [] as ChatMessage[]);
-      if (legacy.length > 0) {
-        return importLegacy(cid, legacy);
-      }
+    await unwrapMyEras(cid, bags);
+    const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
+    if (eras.size > 0) return eras.get(Math.max(...eras.keys())) ?? null;
+    // Nobody's wraps speak to this session: replace with a fresh era.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       const ck = await makeConversationKey();
-      if (await rotateBags(cid, ck, [])) {
-        ckCache.set(cid, ck);
-        bagState = seen;
+      const era = await writeEra(cid, ck);
+      if (era != null) {
+        eraKeys.set(cid, new Map([[era, ck]]));
         return ck;
       }
-      return recheckAfterConflict(cid);
+      // Another member wrote the era first: fetch and adopt it.
+      const fresh = await api.listConversationKeys(cid);
+      await unwrapMyEras(cid, fresh);
+      const adopted = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
+      if (adopted.size > 0) return adopted.get(Math.max(...adopted.keys())) ?? null;
     }
-
-    const mine = myBagOf(bags);
-    if (mine == null) {
-      // Another member's identity was registered after the last rotation;
-      // whoever holds the key will re-wrap on their next poll.
-      bagState = seen;
-      return null;
-    }
-    // A changed blob for my row means someone rotated: drop stale plaintext.
-    if (bagState.get(me) != null && bagState.get(me) !== mine.blob) {
-      texts = new Map();
-    }
-    const ck = await unwrapBag(cid, mine);
-    if (ck == null) {
-      bagState = seen;
-      return null;
-    }
-    ckCache.set(cid, ck);
-    bagState = seen;
-
-    // Top up wraps for member identities that appeared since (mine included).
-    const memberKeys = await api.listMemberKeys(cid);
-    const missing = memberKeys.filter((key) => !seen.has(key.user_id));
-    if (missing.length > 0) {
-      await rotateBags(cid, ck, [...seen.keys()]);
-    }
-    return ck;
-  }
-
-  async function recheckAfterConflict(cid: string): Promise<CryptoKey | null> {
-    ckCache.delete(cid);
-    const bags = await api.listConversationKeys(cid);
-    const mine = myBagOf(bags);
-    if (mine == null) return null;
-    return unwrapBag(cid, mine);
-  }
-
-  // Legacy import: seal every plaintext row under a fresh key, one-shot.
-  // Crypto failures fall back to locked-out rather than killing the app.
-  async function importLegacy(cid: string, legacy: ChatMessage[]): Promise<CryptoKey | null> {
-    try {
-      return await importLegacyInner(cid, legacy);
-    } catch {
-      return null;
-    }
-  }
-
-  async function importLegacyInner(cid: string, legacy: ChatMessage[]): Promise<CryptoKey | null> {
-    if (identity == null) return null;
-    const ck = await makeConversationKey();
-    const memberKeys = await api.listMemberKeys(cid);
-    const bags = [];
-    for (const member of memberKeys) {
-      const sealed = await wrapConversationKey(ck, member.public_key, identity.privateKey, cid);
-      bags.push({ user_id: member.user_id, blob: sealed.blob, iv: sealed.iv });
-    }
-    const sealedMessages = [];
-    for (const message of legacy) {
-      const sealed = await sealMessage(ck, cid, message.body);
-      sealedMessages.push({ id: message.id, body: sealed.blob, iv: sealed.iv });
-    }
-    try {
-      await api.reseedConversation(cid, sealedMessages, bags);
-    } catch (err) {
-      if ((err as { status?: number }).status === 409) {
-        // Another member imported first: adopt their key.
-        return recheckAfterConflict(cid);
-      }
-      throw err;
-    }
-    ckCache.set(cid, ck);
-    toast('Conversation history encrypted', 'success');
-    return ck;
+    return null;
   }
 
   // ---- view ----------------------------------------------------------------------
@@ -433,17 +370,45 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   }) as HTMLInputElement;
   const send = (): void => {
     const text = input.value.trim();
-    if (!text || !active || text.length > 8192) return;
-    const ck = ckCache.get(active);
+    const cid = active;
+    if (!cid || text.length > 8192) return;
+    const eras = eraKeys.get(cid);
+    if (eras == null || eras.size === 0) return;
+    const era = Math.max(...eras.keys());
+    const ck = eras.get(era);
     if (ck == null) return;
     // Clear the input only once the send landed: a failed request must not
     // eat the user's text.
     void (async () => {
+      const land = async (key: CryptoKey, gen: number): Promise<boolean> => {
+        try {
+          const sealed = await sealMessage(key, cid, text);
+          await api.sendMessage(cid, sealed.blob, sealed.iv, gen);
+          return true;
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 400)) throw err;
+          return false; // the era moved under us: caller retries on the new one
+        }
+      };
       try {
-        const sealed = await sealMessage(ck, active, text);
-        await api.sendMessage(active, sealed.blob, sealed.iv);
-        input.value = '';
-        await refresh(true);
+        if (await land(ck, era)) {
+          input.value = '';
+          await refresh(true);
+          return;
+        }
+        // Someone cut or extended while we typed: the server refuses the
+        // stale era. Adopt the current one and send once more.
+        eraKeys.delete(cid);
+        const fresh = await ensureConversationKey(cid);
+        const eras2 = eraKeys.get(cid);
+        const era2 = eras2 != null && eras2.size > 0 ? Math.max(...eras2.keys()) : null;
+        if (fresh == null || era2 == null) throw new Error('chat key unavailable');
+        if (await land(fresh, era2)) {
+          input.value = '';
+          await refresh(true);
+          return;
+        }
+        toast('The chat key changed — try again', 'error');
       } catch (err) {
         toast((err as Error).message, 'error');
       }
@@ -484,7 +449,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       h('p', null, 'Pick a conversation',
         h('span', { class: 'p-muted' }, ' or start a new one.'))));
   let paneFor: string | null = null;
-  let paneLocked = false;
+  let paneEras = -1;
   let scrollEl: HTMLElement | null = null;
 
   const paintMessages = () => {
@@ -502,27 +467,50 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         return !Number.isNaN(read) && read >= at;
       });
     };
-    const messageRow = (message: ChatMessage) => h('div', {
-      class: `dm-row${message.sender_id === me ? ' mine' : ''}`,
-    },
-      h('div', { class: 'dm-bubble' },
+    // Sealed: eras this session holds no wrap for. They always form the top
+    // prefix (eras only move forward), so one divider above the locked run
+    // tells the whole story.
+    let firstSealed = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+      if (texts.get(messages[i].id) == null) {
+        firstSealed = i;
+        break;
+      }
+    }
+    const messageRow = (message: ChatMessage) => {
+      const text = texts.get(message.id);
+      const bubble = h('div', { class: 'dm-bubble' },
         isGroup && message.sender_id !== me
           ? h('span', { class: 'dm-sender' }, message.sender_username ?? '')
           : null,
-        h('span', { class: 'dm-text' }, texts.get(message.id) ?? '••••••'),
+        text != null
+          ? h('span', { class: 'dm-text' }, text)
+          : h('span', { class: 'dm-text dm-sealed' }, icon('lock'), ' Sealed'),
         h('span', { class: 'dm-time' }, timeShort(message.created_at)),
-        message.sender_id === me && seen(message.created_at)
+        message.sender_id === me && text != null && seen(message.created_at)
           ? h('span', { class: 'dm-seen', title: 'Seen' }, icon('check'))
-          : null));
+          : null);
+      return h('div', { class: `dm-row${message.sender_id === me ? ' mine' : ''}` }, bubble);
+    };
     // Autoscroll only pins the view when the reader is already at (or near)
     // the bottom — yanking to the end on every tick fought anyone reading
     // history. Typing always counts as being at the bottom.
     const typing = document.activeElement === input;
     const nearBottom =
       typing || scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
-    const rows = messages.map(messageRow);
+    const rows: HTMLElement[] = [];
     if (messages.length === 0) {
       rows.push(h('div', { class: 'dm-empty p-muted' }, 'No messages yet — say hi 👋'));
+    } else {
+      if (firstSealed >= 0) {
+        rows.push(h('div', { class: 'dm-era-divider' },
+          icon('lock'),
+          h('span', null,
+            'Earlier messages are sealed — the chat key changed')));
+      }
+      for (let i = firstSealed < 0 ? 0 : firstSealed; i < messages.length; i += 1) {
+        rows.push(messageRow(messages[i]));
+      }
     }
     scrollEl.replaceChildren(...rows);
     if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -536,14 +524,8 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }, icon('trash'));
     leave.addEventListener('click', async () => {
       try {
-        // Rotate the leaver out of the wraps first (a full replace by design)
-        // — best-effort, leaving must not be hostage to a wrap failure.
-        const ck = ckCache.get(convo.id);
-        if (ck != null) {
-          await rotateBags(convo.id, ck, null).catch(() => undefined);
-        }
         await api.leaveConversation(convo.id);
-        ckCache.delete(convo.id);
+        eraKeys.delete(convo.id);
         toast('Left the conversation', 'success');
         active = null;
         refreshEpoch += 1;
@@ -552,25 +534,11 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         toast((err as Error).message, 'error');
       }
     });
-    const loadKeyBtn = lockedOut
-      ? h('button', {
-          class: 'btn primary', type: 'button',
-          onClick: async () => {
-            identity = await ensureChatIdentity(me).catch(() => null);
-            if (identity != null) await refresh();
-            else render();
-          },
-        }, 'Load chat key')
-      : null;
-    const composer = lockedOut
-      ? h('div', { class: 'dm-input-row dm-locked p-muted' },
-          'This conversation is sealed under a key this device does not hold. ',
-          'Unlock your vault or load an existing key — messages become readable ',
-          'as soon as a member who holds them re-wraps for it. ', loadKeyBtn)
-      : h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
+    const composer = h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
     scrollEl = h('div', { class: 'dm-scroll' });
     paneFor = convo.id;
-    paneLocked = lockedOut;
+    const eras = eraKeys.get(convo.id);
+    paneEras = eras?.size ?? 0;
     const pane = h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
@@ -589,7 +557,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
 
   const emptyPane = () => {
     paneFor = null;
-    paneLocked = lockedOut;
+    paneEras = -1;
     scrollEl = null;
     return h('div', { class: 'dm-pane empty' },
       h('div', { class: 'dm-empty' }, icon('ether'),
@@ -615,11 +583,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       try {
         const convo = await api.createConversation(picked.memberIds, '');
         const ck = await makeConversationKey();
-        // A 409 means the server deduped to an existing conversation with
-        // its own key: do NOT cache the fresh one — messages sealed with it
-        // would be unreadable to everyone, sender included.
-        if (await rotateBags(convo.id, ck, [])) {
-          ckCache.set(convo.id, ck);
+        // The seed lands on era 0. A null era means the server deduped to an
+        // existing conversation — its own eras stand; do not cache the
+        // fresh key.
+        const era = await writeEra(convo.id, ck);
+        if (era != null) {
+          eraKeys.set(convo.id, new Map([[era, ck]]));
         }
         active = convo.id;
         refreshEpoch += 1;
@@ -630,21 +599,31 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     });
     list.append(h('div', { class: 'dm-list-head' },
       h('h1', { class: 'page-title' }, 'Messages'), identity != null ? newBtn : null));
-    if (identity == null) {
-      const loadKey = h('button', { class: 'btn primary' }, 'Load chat key');
-      loadKey.addEventListener('click', async () => {
-        identity = await ensureChatIdentity(me).catch(() => null);
-        if (identity != null) await refresh();
-        else render();
+    if (needsKey) {
+      const createBtn = h('button', { class: 'btn primary' }, 'Create your chat key');
+      createBtn.addEventListener('click', async () => {
+        identity = await createChatIdentity(me).catch(() => null);
+        needsKey = identity == null;
+        await refresh();
       });
-      // No vault — no chat key — no chat: point at the vault instead.
-      const hint = vaultPresent
-        ? 'Unlock your vault once to load your chat encryption key.'
-        : 'Create a password vault first — the chat encryption key lives inside it.';
       list.append(h('div', { class: 'empty-state' }, icon('lock'),
-        h('strong', null, 'Chat key needed'),
-        h('span', { class: 'drop-hint' }, hint),
-        vaultPresent ? loadKey : null));
+        h('strong', null, 'Create your chat key'),
+        h('span', { class: 'drop-hint' },
+          'One ECDH key seals your chats end-to-end. Generate it from your vault once — ',
+          'nobody can message this account until it exists.'),
+        createBtn));
+    } else if (identity == null) {
+      // The session prompt was dismissed; chat stays gated on the vault.
+      const unlockBtn = h('button', { class: 'btn primary' }, 'Unlock chat');
+      unlockBtn.addEventListener('click', async () => {
+        await loadIdentity();
+        await refresh();
+      });
+      list.append(h('div', { class: 'empty-state' }, icon('lock'),
+        h('strong', null, 'Chat is locked'),
+        h('span', { class: 'drop-hint' },
+          'Unlock your vault to load your chat key for this session.'),
+        unlockBtn));
     }
     if (identity != null && conversations.length === 0) {
       list.append(h('div', { class: 'empty-state' }, icon('ether'),
@@ -652,7 +631,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         h('span', { class: 'drop-hint' }, 'Start a direct message or a group chat.')));
     }
     const snippets = identity != null ? readSnippets() : {};
-    // Without a chat key the list stops here: the guidance above replaces it.
+    // Without a session the list stops here: the guidance above replaces it.
     if (identity == null) {
       splitEl.replaceChildren(list, emptyPane());
       return;
@@ -682,13 +661,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           : h('span', { class: 'p-muted dm-item-time' }, timeShort(convo.last_at)));
       list.append(row);
     }
-    // The pane is rebuilt only when the conversation (or lock state) changes;
-    // a poll repaints the messages region in place, so the composer element
+    // The pane is rebuilt only when the conversation (or its held eras)
+    // changes; a poll repaints the messages region in place, so the composer
     // never detaches and typing focus survives every tick.
-    // A locked conversation still builds its pane: the composer explains
-    // what this device is missing, instead of collapsing to the placeholder.
-    const wantPaneFor = identity != null && active != null ? active : null;
-    if (paneFor !== wantPaneFor || paneLocked !== lockedOut || paneEl == null) {
+    const wantPaneFor = active != null ? active : null;
+    const eras = wantPaneFor != null ? eraKeys.get(wantPaneFor)?.size ?? 0 : -1;
+    if (paneFor !== wantPaneFor || paneEras !== eras || paneEl == null) {
       const convo = wantPaneFor != null
         ? conversations.find((c) => c.id === wantPaneFor)
         : null;
@@ -696,7 +674,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       splitEl.replaceChildren(list, paneEl);
       // Grab focus only on a real conversation switch — unconditional focus
       // yanked the caret out of open dialogs every poll tick.
-      if (convo != null && !lockedOut && active !== focusedFor) {
+      if (convo != null && active !== focusedFor) {
         focusedFor = active;
         input.focus();
       }
@@ -709,6 +687,33 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // for a previous conversation must not paint under the new one.
   let refreshEpoch = 0;
   let refreshInFlight = false;
+
+  // Decrypts the fetched messages under their eras. A body that stays
+  // unreadable simply has no entry in `texts` — paintMessages renders it
+  // sealed. Returns true when a fresh message failed on a known era, which
+  // means the wraps went stale mid-session.
+  async function decryptMessages(cid: string): Promise<boolean> {
+    const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
+    let stale = false;
+    for (const message of messages) {
+      if (texts.has(message.id)) continue;
+      if (message.iv === '') {
+        texts.set(message.id, message.body); // pre-encryption row
+        continue;
+      }
+      const ck = eras.get(message.key_generation);
+      if (ck == null) continue;
+      try {
+        texts.set(message.id,
+          await openMessage(ck, cid, { blob: message.body, iv: message.iv }));
+      } catch {
+        texts.delete(message.id);
+        stale = true;
+      }
+    }
+    return stale;
+  }
+
   async function refresh(markRead = false): Promise<void> {
     const epoch = refreshEpoch;
     conversations = await api.listConversations();
@@ -716,49 +721,43 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       active = conversations[0].id;
     }
     if (epoch !== refreshEpoch) return;
-    lockedOut = false;
     if (active != null && identity != null) {
-      const ck = await acquireKey(active);
+      await ensureConversationKey(active);
       if (epoch !== refreshEpoch) return;
-      if (ck == null) {
-        lockedOut = true;
-        messages = [];
+      messages = await api.listMessages(active);
+      if (epoch !== refreshEpoch) return;
+      const prevIds = new Set(texts.keys());
+      const stale = await decryptMessages(active);
+      if (epoch !== refreshEpoch) return;
+      if (stale) {
+        // Someone rewrote the eras mid-session: adopt the new wraps once.
+        const bags = await api.listConversationKeys(active);
+        await unwrapMyEras(active, bags);
         texts = new Map();
-      } else {
-        messages = await api.listMessages(active);
         if (epoch !== refreshEpoch) return;
-        const prevIds = new Set(texts.keys());
-        let fresh = 0;
-        for (const message of messages) {
-          if (texts.has(message.id)) continue;
-          fresh += 1;
-          if (message.iv === '') {
-            texts.set(message.id, message.body); // pre-encryption row
-            continue;
-          }
-          try {
-            texts.set(message.id,
-              await openMessage(ck, active, { blob: message.body, iv: message.iv }));
-          } catch {
-            texts.set(message.id, '⚠ Cannot decrypt');
-          }
-        }
-        // Re-keyed conversation? Drop plaintexts that no longer belong.
-        if (prevIds.size > 0 && fresh === messages.length) texts = new Map(texts);
-        const last = messages[messages.length - 1];
-        if (last != null) rememberSnippet(active, texts.get(last.id) ?? '');
-        if (markRead && (fresh > 0 || prevIds.size === 0)) {
-          await api.markConvoRead(active);
-        }
+        await decryptMessages(active);
+        if (epoch !== refreshEpoch) return;
+      }
+      const last = messages[messages.length - 1];
+      if (last != null) rememberSnippet(active, texts.get(last.id) ?? '');
+      // Mark read only when this pass actually saw something new — a quiet
+      // poll tick with no fresh arrivals must not reset the unread badge.
+      const freshCount =
+        messages.filter((m) => !prevIds.has(m.id) && texts.has(m.id)).length;
+      if (markRead && (freshCount > 0 || (prevIds.size === 0 && messages.length > 0))) {
+        await api.markConvoRead(active);
       }
     }
     render();
   }
 
-  identity = await ensureChatIdentity(me).catch(() => null);
-  if (identity == null) {
-    vaultPresent = await api.getVault().catch(() => null) != null;
+  async function loadIdentity(): Promise<void> {
+    const result = await getChatSession(me).catch(() => null);
+    identity = result?.kind === 'ready' ? result.identity : null;
+    needsKey = result?.kind === 'none';
   }
+
+  await loadIdentity();
   await refresh(true);
   // Seed the wrapper once: later renders mutate listEl/paneEl in place, so
   // a fresh account whose pane never "rebuilds" still shows the skeleton.
@@ -779,6 +778,8 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // Poll for new messages only AFTER the view is attached: starting the
   // interval before the long identity setup let its first tick (2s, slow
   // link) find body detached and silence the view until the next mount.
+  // The poll carries messages only — key eras are fetched on activation and
+  // on decrypt failure, not every tick.
   window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
     if (!document.body.contains(body)) {

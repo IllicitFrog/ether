@@ -92,6 +92,7 @@ struct chat_key_bag {
     std::string wrapped_by;
     std::string blob;
     std::string iv;
+    int generation{0}; // key era the wrap belongs to
 };
 
 struct chat_member {
@@ -115,6 +116,7 @@ struct chat_message {
     std::string body; // base64 ciphertext (plaintext for legacy rows)
     std::string iv;   // '' marks a legacy plaintext row
     std::string created_at;
+    int key_generation{0}; // key era the body is sealed under
 };
 
 struct chat_identity_row {
@@ -235,9 +237,13 @@ class api_client {
     std::vector<chat_message> conversation_messages(std::string_view cid);
     std::vector<chat_member_key> conversation_member_keys(std::string_view cid);
     std::vector<chat_key_bag> conversation_key_bags(std::string_view cid);
+    // Writes the bags as a new key era (the server numbers it; a set on a
+    // conversation with no prior bags lands on era 0).
     void put_conversation_key_bags(std::string_view cid, const std::vector<chat_key_bag>& bags);
-    chat_message send_chat_message(std::string_view cid, std::string_view blob,
-                                   std::string_view iv);
+    // key_generation omitted (the tray's default) lands the message on the
+    // conversation's current era.
+    chat_message send_chat_message(std::string_view cid, std::string_view blob, std::string_view iv,
+                                   const std::optional<int>& key_generation = std::nullopt);
     void mark_conversation_read(std::string_view cid);
 
     // New-chat picker: domains ('' = local), the addressable people on one

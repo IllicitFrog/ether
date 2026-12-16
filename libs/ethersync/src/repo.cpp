@@ -3196,6 +3196,23 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
                                                          const std::vector<std::string>& member_ids,
                                                          std::string_view title, bool* existing,
                                                          std::string_view my_domain) {
+    // No chat key, no conversation: without an identity a member could never
+    // be wrapped for, so the create is refused up front.
+    {
+        std::string ids = "{" + actor.id;
+        for (const auto& member : member_ids) {
+            ids += "," + member;
+        }
+        ids += "}";
+        auto keyless = co_await pool.query(
+            "SELECT u.id::text FROM users u WHERE u.id = ANY($1::uuid[]) AND NOT EXISTS "
+            "(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id)",
+            params_of(ids));
+        if (!keyless.rows.empty()) {
+            throw http::http_error{http::status::not_found, "No chat key",
+                                   "everyone in a conversation needs a chat key first"};
+        }
+    }
     for (const auto& member : member_ids) {
         if (co_await is_blocked(pool, actor.id, member)) {
             throw http::http_error{http::status::forbidden, "Blocked",
@@ -3327,7 +3344,7 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
         co_await pool.query("SELECT m.id::text, m.sender_id::text, "
                             "CASE WHEN u.domain = '' THEN u.username::text ELSE "
                             "(u.username || '@' || u.domain)::text END AS shown, "
-                            "m.body, m.iv, m.created_at::text "
+                            "m.body, m.iv, m.created_at::text, m.key_generation "
                             "FROM messages m JOIN users u ON u.id = m.sender_id "
                             "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
                             params_of(std::string{cid}));
@@ -3338,20 +3355,53 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                   .sender_username = *row.cells[2],
                                   .body = *row.cells[3],
                                   .iv = *row.cells[4],
-                                  .created_at = *row.cells[5]});
+                                  .created_at = *row.cells[5],
+                                  .key_generation = std::stoi(*row.cells[6])});
     }
     co_return out;
 }
 
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
-                                         std::string_view iv, std::string_view my_domain) {
+                                         std::string_view iv, std::optional<int> key_generation,
+                                         std::string_view my_domain) {
     co_await require_member(pool, actor, cid);
     // Client-side sealed bodies: base64 ciphertext of up to 8 KiB plaintext.
     if (blob.empty() || blob.size() > 16 * 1024 || iv.empty() || iv.size() > 64) {
         throw http::http_error{http::status::bad_request, "Invalid message",
                                "blob must be 1..16384 characters with a 1..64 character iv"};
     }
+    // The message must carry the conversation's CURRENT key era — no other
+    // value decrypts for the members the era was written for. A stale session
+    // that missed a cut would otherwise keep producing ciphertext tagged a
+    // deleted era: unreadable forever, so it is rejected instead. Callers
+    // that know their era say so; one that does not (the tray) claims the
+    // current era. Check and insert share a transaction so a concurrent era
+    // write cannot slip between them.
+    const std::string blob_text{blob};
+    const std::string iv_text{iv};
+    int era = 0;
+    std::string message_id;
+    std::string created_at;
+    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        auto era_rows =
+            co_await tx.query("SELECT COALESCE(MAX(generation), 0) FROM conversation_keys "
+                              "WHERE conversation_id = $1::uuid",
+                              params_of(std::string{cid}));
+        const int current_era = std::stoi(*era_rows.rows[0].cells[0]);
+        era = key_generation.value_or(current_era);
+        if (era != current_era) {
+            throw http::http_error{http::status::bad_request, "Unknown key era",
+                                   "key_generation must be the conversation's current era"};
+        }
+        auto rows = co_await tx.query(
+            "INSERT INTO messages (conversation_id, sender_id, body, iv, key_generation) "
+            "VALUES ($1::uuid, $2::uuid, $3, $4, $5) RETURNING id::text, created_at::text",
+            params_of(std::string{cid}, actor.id, blob_text, iv_text, std::to_string(era)));
+        message_id = *rows.rows[0].cells[0];
+        created_at = *rows.rows[0].cells[1];
+        co_return;
+    });
     auto member_rows = co_await pool.query(
         "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
         params_of(std::string{cid}));
@@ -3377,12 +3427,6 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                                    "you cannot message this user"};
         }
     }
-    const std::string blob_text{blob};
-    const std::string iv_text{iv};
-    auto rows = co_await pool.query(
-        "INSERT INTO messages (conversation_id, sender_id, body, iv) "
-        "VALUES ($1::uuid, $2::uuid, $3, $4) RETURNING id::text, created_at::text",
-        params_of(std::string{cid}, actor.id, blob_text, iv_text));
     co_await pool.query("UPDATE conversation_members SET last_read_at = now() "
                         "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
                         params_of(std::string{cid}, actor.id));
@@ -3402,11 +3446,12 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
         if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
             const json::object payload{
                 {"origin_uuid", convo->origin_uuid},
-                {"uuid", *rows.rows[0].cells[0]},
+                {"uuid", message_id},
                 {"sender", fed_principal(actor.username, "", my_domain)},
                 {"body", blob_text},
                 {"iv", iv_text},
-                {"created_at", *rows.rows[0].cells[1]},
+                {"key_generation", era},
+                {"created_at", created_at},
                 {"title", fed_principal(actor.username, "", my_domain) + " sent you a message"},
                 {"preview", ""},
             };
@@ -3415,12 +3460,13 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
             }
         }
     }
-    co_return message_row{.id = *rows.rows[0].cells[0],
+    co_return message_row{.id = message_id,
                           .sender_id = actor.id,
                           .sender_username = actor.username,
                           .body = blob_text,
                           .iv = iv_text,
-                          .created_at = *rows.rows[0].cells[1]};
+                          .created_at = created_at,
+                          .key_generation = era};
 }
 
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
@@ -3493,6 +3539,12 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Conversation not found"};
     }
+    // The leaver's wraps go with them: no key re-write is needed, remaining
+    // members keep every era they hold, and the leaver keeps only whatever
+    // era keys are still in their own session.
+    co_await pool.query(
+        "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
+        params_of(std::string{cid}, actor.id));
     if (!my_domain.empty()) {
         if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
             const json::object payload{
@@ -3526,6 +3578,14 @@ net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& a
                             params_of(std::string{user_id}));
     if (exists.rows.empty()) {
         throw http::http_error{http::status::not_found, "Unknown user"};
+    }
+    // A member without a chat identity can never be wrapped for: refuse the
+    // add rather than admitting someone permanently locked out of the chat.
+    auto keyed = co_await pool.query("SELECT 1 FROM chat_identities WHERE user_id = $1::uuid",
+                                     params_of(std::string{user_id}));
+    if (keyed.rows.empty()) {
+        throw http::http_error{http::status::not_found, "No chat key",
+                               "this user has not generated a chat key yet"};
     }
     co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                         "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
@@ -3577,73 +3637,84 @@ net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, cons
                                                             std::string_view cid) {
     co_await require_member(pool, actor, cid);
     auto rows = co_await pool.query(
-        "SELECT user_id::text, wrapped_by::text, blob, iv FROM conversation_keys "
-        "WHERE conversation_id = $1::uuid ORDER BY user_id",
+        "SELECT user_id::text, wrapped_by::text, blob, iv, generation FROM conversation_keys "
+        "WHERE conversation_id = $1::uuid ORDER BY generation, user_id",
         params_of(std::string{cid}));
     std::vector<key_bag> out;
     for (const auto& row : rows.rows) {
         const auto& c = row.cells;
-        out.push_back(key_bag{.user_id = *c[0], .wrapped_by = *c[1], .blob = *c[2], .iv = *c[3]});
+        out.push_back(key_bag{.user_id = *c[0],
+                              .wrapped_by = *c[1],
+                              .blob = *c[2],
+                              .iv = *c[3],
+                              .generation = std::stoi(*c[4])});
     }
     co_return out;
 }
 
-net::awaitable<void> put_conversation_keys(db::pool& pool, const auth::user& actor,
-                                           std::string_view cid,
-                                           const std::vector<std::pair<std::string, key_bag>>& bags,
-                                           const std::optional<std::vector<std::string>>& expected,
-                                           std::string_view my_domain) {
+net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& actor,
+                                          std::string_view cid,
+                                          const std::vector<std::pair<std::string, key_bag>>& bags,
+                                          std::string_view mode, std::string_view my_domain) {
     co_await require_member(pool, actor, cid);
     if (bags.empty() || bags.size() > 64) {
         throw http::http_error{http::status::bad_request, "Invalid keys",
                                "bags must hold 1..64 entries"};
     }
-    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-        // Compare-and-swap guard: the rotator saw a specific bag set.
-        if (expected.has_value()) {
-            auto current = co_await tx.query(
-                "SELECT user_id::text FROM conversation_keys WHERE conversation_id = $1::uuid "
-                "ORDER BY user_id",
-                params_of(std::string{cid}));
-            std::vector<std::string> have;
-            for (const auto& row : current.rows) {
-                have.push_back(*row.cells[0]);
+    const bool extend = mode == "extend";
+    if (!extend && mode != "replace") {
+        throw http::http_error{http::status::bad_request, "Invalid mode",
+                               "mode must be replace or extend"};
+    }
+    int era = 0;
+    try {
+        co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+            auto era_rows =
+                co_await tx.query("SELECT COALESCE(MAX(generation), -1) FROM conversation_keys "
+                                  "WHERE conversation_id = $1::uuid",
+                                  params_of(std::string{cid}));
+            era = std::stoi(*era_rows.rows[0].cells[0]) + 1;
+            if (!extend) {
+                // Hard cut: the new era stands alone; wraps for older eras are
+                // gone, so messages sealed under them become unreadable.
+                co_await tx.query("DELETE FROM conversation_keys WHERE conversation_id = $1::uuid",
+                                  params_of(std::string{cid}));
             }
-            std::vector<std::string> want = *expected;
-            std::sort(have.begin(), have.end());
-            std::sort(want.begin(), want.end());
-            if (have != want) {
-                throw http::http_error{http::status::conflict, "Keys changed",
-                                       "the key set changed; fetch and retry"};
+            // Every bag must target a current member; wrapped_by is always the actor.
+            for (const auto& [user_id, bag] : bags) {
+                if (bag.user_id != user_id || bag.blob.empty() || bag.blob.size() > 4096 ||
+                    bag.iv.empty() || bag.iv.size() > 64) {
+                    throw http::http_error{http::status::bad_request, "Invalid bag"};
+                }
+                auto member = co_await tx.query(
+                    "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
+                    "AND user_id = $2::uuid",
+                    params_of(std::string{cid}, user_id));
+                if (member.rows.empty()) {
+                    throw http::http_error{http::status::bad_request, "Not a member",
+                                           "key bags must target current conversation members"};
+                }
             }
+            for (const auto& [user_id, bag] : bags) {
+                co_await tx.query("INSERT INTO conversation_keys "
+                                  "(conversation_id, user_id, wrapped_by, blob, iv, generation) "
+                                  "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6)",
+                                  params_of(std::string{cid}, user_id, actor.id, bag.blob, bag.iv,
+                                            std::to_string(era)));
+            }
+            co_return;
+        });
+    } catch (const db::error& err) {
+        // Two concurrent writers picked the same era: the unique (conversation,
+        // user, generation) key rejects the loser, which refetches and retries.
+        if (err.sqlstate() == "23505") {
+            throw http::http_error{http::status::conflict, "Keys changed",
+                                   "another member wrote the key eras; fetch and retry"};
         }
-        // Every bag must target a current member; wrapped_by is always the actor.
-        for (const auto& [user_id, bag] : bags) {
-            if (bag.user_id != user_id || bag.blob.empty() || bag.blob.size() > 4096 ||
-                bag.iv.empty() || bag.iv.size() > 64) {
-                throw http::http_error{http::status::bad_request, "Invalid bag"};
-            }
-            auto member = co_await tx.query(
-                "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
-                "AND user_id = $2::uuid",
-                params_of(std::string{cid}, user_id));
-            if (member.rows.empty()) {
-                throw http::http_error{http::status::bad_request, "Not a member",
-                                       "key bags must target current conversation members"};
-            }
-        }
-        co_await tx.query("DELETE FROM conversation_keys WHERE conversation_id = $1::uuid",
-                          params_of(std::string{cid}));
-        for (const auto& [user_id, bag] : bags) {
-            co_await tx.query(
-                "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
-                "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5)",
-                params_of(std::string{cid}, user_id, actor.id, bag.blob, bag.iv));
-        }
-        co_return;
-    });
+        throw;
+    }
     // Bags for remote members ride the outbox: the mirror installs them for
-    // its own users so they can unwrap the (rotated) conversation key.
+    // its own users so they can unwrap the era's conversation key.
     if (!my_domain.empty()) {
         if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
             for (const auto& [user_id, bag] : bags) {
@@ -3661,97 +3732,20 @@ net::awaitable<void> put_conversation_keys(db::pool& pool, const auth::user& act
                         {"principal", fed_principal(*target.rows[0].cells[0],
                                                     *target.rows[0].cells[1], my_domain)},
                         {"action", "add"},
+                        // The mode rides along so the mirror applies the same
+                        // cut: a replace means eras below this one are gone.
+                        {"mode", extend ? "extend" : "replace"},
                         {"public_key",
                          target.rows[0].cells[2].has_value() ? *target.rows[0].cells[2] : ""},
                         {"wrapped", json::object{{"blob", bag.blob},
                                                  {"iv", bag.iv},
+                                                 {"generation", era},
                                                  {"wrapped_by",
                                                   fed_principal(actor.username, "", my_domain)}}}});
             }
         }
     }
-    co_return;
-}
-
-net::awaitable<std::vector<message_row>>
-list_conversation_legacy(db::pool& pool, const auth::user& actor, std::string_view cid) {
-    co_await require_member(pool, actor, cid);
-    auto keys = co_await pool.query(
-        "SELECT 1 FROM conversation_keys WHERE conversation_id = $1::uuid LIMIT 1",
-        params_of(std::string{cid}));
-    if (!keys.rows.empty()) {
-        throw http::http_error{http::status::conflict, "Already encrypted"};
-    }
-    auto rows = co_await pool.query(
-        "SELECT m.id::text, m.sender_id::text, u.username, m.body, m.created_at::text "
-        "FROM messages m JOIN users u ON u.id = m.sender_id "
-        "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at",
-        params_of(std::string{cid}));
-    std::vector<message_row> out;
-    for (const auto& row : rows.rows) {
-        out.push_back(message_row{.id = *row.cells[0],
-                                  .sender_id = *row.cells[1],
-                                  .sender_username = *row.cells[2],
-                                  .body = *row.cells[3],
-                                  .iv = {},
-                                  .created_at = *row.cells[4]});
-    }
-    co_return out;
-}
-
-net::awaitable<void> reseed_conversation(db::pool& pool, const auth::user& actor,
-                                         std::string_view cid,
-                                         const std::vector<message_row>& messages,
-                                         const std::vector<key_bag>& bags) {
-    co_await require_member(pool, actor, cid);
-    if (bags.empty() || messages.empty() || messages.size() > 500) {
-        throw http::http_error{http::status::bad_request, "Invalid reseed",
-                               "messages must hold 1..500 entries and bags at least one"};
-    }
-    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-        // One-shot: only an as-yet-plaintext conversation can be reseeded.
-        auto keys = co_await tx.query(
-            "SELECT 1 FROM conversation_keys WHERE conversation_id = $1::uuid LIMIT 1",
-            params_of(std::string{cid}));
-        if (!keys.rows.empty()) {
-            throw http::http_error{http::status::conflict, "Already encrypted"};
-        }
-        for (const auto& message : messages) {
-            if (message.body.empty() || message.body.size() > 16 * 1024 || message.iv.empty() ||
-                message.iv.size() > 64) {
-                throw http::http_error{http::status::bad_request, "Invalid message"};
-            }
-            auto updated = co_await tx.query(
-                "UPDATE messages SET body = $3, iv = $4 WHERE id = $1::uuid "
-                "AND conversation_id = $2::uuid RETURNING 1",
-                params_of(message.id, std::string{cid}, message.body, message.iv));
-            if (updated.rows.empty()) {
-                throw http::http_error{http::status::bad_request, "Unknown message",
-                                       "messages must belong to this conversation"};
-            }
-        }
-        for (const auto& bag : bags) {
-            if (bag.blob.empty() || bag.iv.empty()) {
-                throw http::http_error{http::status::bad_request, "Invalid bag"};
-            }
-            auto member = co_await tx.query(
-                "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
-                "AND user_id = $2::uuid",
-                params_of(std::string{cid}, bag.user_id));
-            if (member.rows.empty()) {
-                throw http::http_error{http::status::bad_request, "Not a member",
-                                       "key bags must target current conversation members"};
-            }
-        }
-        for (const auto& bag : bags) {
-            co_await tx.query(
-                "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv) "
-                "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5)",
-                params_of(std::string{cid}, bag.user_id, actor.id, bag.blob, bag.iv));
-        }
-        co_return;
-    });
-    co_return;
+    co_return era;
 }
 
 // ---- office: WOPI host ---------------------------------------------------------

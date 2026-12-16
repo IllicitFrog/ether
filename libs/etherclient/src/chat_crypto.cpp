@@ -203,6 +203,9 @@ EVP_PKEY* import_public_spki(const std::vector<std::byte>& der) {
 
 } // namespace
 
+namespace {
+
+// ECDH(my private key, peer public key) shared secret, 32 bytes.
 std::vector<std::byte> ecdh_shared(const std::vector<std::byte>& my_private_pkcs8,
                                    std::string_view peer_spki_b64) {
     const auto peer_der = b64_bytes(peer_spki_b64);
@@ -233,6 +236,8 @@ std::vector<std::byte> ecdh_shared(const std::vector<std::byte>& my_private_pkcs
     return secret;
 }
 
+// HKDF-SHA-256 over the ECDH secret (salt = conversation id, info =
+// "ether-chat-ck"): the wrap key both sides of the ECDH derive independently.
 std::vector<std::byte> chat_wrap_key(const std::vector<std::byte>& ecdh_secret,
                                      std::string_view conversation_id) {
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
@@ -263,6 +268,8 @@ std::vector<std::byte> chat_wrap_key(const std::vector<std::byte>& ecdh_secret,
     EVP_PKEY_CTX_free(ctx);
     return out;
 }
+
+} // namespace
 
 std::vector<std::byte> unwrap_conversation_key(const std::vector<std::byte>& my_private_pkcs8,
                                                std::string_view wrapped_by_spki_b64,

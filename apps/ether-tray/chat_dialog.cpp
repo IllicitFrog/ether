@@ -362,20 +362,17 @@ QString ChatDialog::convo_name(const ether::client::chat_conversation& convo) co
     return tr("Direct message");
 }
 
-// The conversation key is unwrapped from the bag addressed to me; cached per
-// conversation. wrapped_by is the user id of whoever wrapped the bag — the
-// server always overwrites it with the actor — so it resolves to that
-// member's current public key before the unwrap.
-// The bag addressed to me, unwrapped with its wrapper's current key; a
-// conversation with no readable bag is marked so later jobs skip the fetch.
-// Runs on the GUI thread — the fetch itself happened on the background one.
+// Every bag addressed to me is unwrapped with its wrapper's current public
+// key and filed under its era; a conversation with no readable bag is marked
+// so later jobs skip the fetch. Runs on the GUI thread — the fetch itself
+// happened on the background one.
 void ChatDialog::apply_key_material(const std::string& cid, const RefreshResult& result) {
-    if (conversation_keys_.contains(cid) || key_failed_.contains(cid) ||
-        !result.have_key_material) {
+    if (key_failed_.contains(cid) || !result.have_key_material) {
         return;
     }
+    bool any = false;
     for (const auto& bag : result.bags) {
-        if (bag.user_id != me_id_) {
+        if (bag.user_id != me_id_ || conversation_keys_[cid].contains(bag.generation)) {
             continue;
         }
         for (const auto& member : result.members) {
@@ -383,16 +380,17 @@ void ChatDialog::apply_key_material(const std::string& cid, const RefreshResult&
                 continue;
             }
             try {
-                conversation_keys_[cid] = ether::client::unwrap_conversation_key(
+                conversation_keys_[cid][bag.generation] = ether::client::unwrap_conversation_key(
                     identity_key_, member.public_key, bag.blob, bag.iv, cid);
-                return;
+                any = true;
             } catch (const std::exception&) {
-                key_failed_[cid] = true;
-                return;
             }
+            break;
         }
     }
-    key_failed_[cid] = true;
+    if (!any && conversation_keys_[cid].empty()) {
+        key_failed_[cid] = true;
+    }
 }
 
 // Push path from the events socket; same guard as the poll so a push
@@ -499,16 +497,20 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
 void ChatDialog::apply_messages(const std::string& cid,
                                 const std::vector<ether::client::chat_message>& rows) {
     message_rows_ = rows;
+    const auto era_keys = conversation_keys_.find(cid);
+    const std::size_t eras = era_keys == conversation_keys_.end() ? 0 : era_keys->second.size();
     QString render_key;
     for (const auto& message : message_rows_) {
         render_key += QString::fromStdString(message.id) + QLatin1Char('|');
     }
+    // The held-era count rides the signature: adopting a new era must
+    // re-render bubbles that were sealed placeholders before.
+    render_key += QStringLiteral("|eras:%1").arg(static_cast<qulonglong>(eras));
     if (render_key == rendered_key_) {
         return; // nothing new: keep scroll position and text selection
     }
     rendered_key_ = render_key;
 
-    const bool have_key = conversation_keys_.contains(cid);
     bool is_group = false;
     for (const auto& convo : conversations_) {
         if (convo.id == cid) {
@@ -528,12 +530,18 @@ void ChatDialog::apply_messages(const std::string& cid,
     for (const auto& message : message_rows_) {
         const bool mine = message.sender_id == me_id_;
         QString body;
+        const std::map<int, std::vector<std::byte>>::const_iterator era_key =
+            era_keys == conversation_keys_.end()
+                ? std::map<int, std::vector<std::byte>>::const_iterator{}
+                : era_keys->second.find(message.key_generation);
+        const bool readable =
+            era_keys != conversation_keys_.end() && era_key != era_keys->second.end();
         if (message.iv.empty()) {
             body = QString::fromStdString(message.body); // legacy plaintext row
-        } else if (have_key) {
+        } else if (readable) {
             try {
                 body = QString::fromStdString(ether::client::open_chat_message(
-                    conversation_keys_.at(cid), cid, message.body, message.iv));
+                    era_key->second, cid, message.body, message.iv));
             } catch (const std::exception&) {
                 body = tr("🔒 sealed — this key cannot read it");
             }
@@ -586,36 +594,27 @@ void ChatDialog::send() {
         return;
     }
     try {
-        const auto sealed = ether::client::seal_chat_message(conversation_keys_.at(open_convo_),
-                                                             open_convo_, text.toStdString());
-        api_->send_chat_message(open_convo_, sealed.blob, sealed.iv);
+        // Sends go out under the newest era this session holds; the era rides
+        // with the message so readers decrypt with the right key.
+        const int era = conversation_keys_.at(open_convo_).rbegin()->first;
+        const auto sealed = ether::client::seal_chat_message(
+            conversation_keys_.at(open_convo_).at(era), open_convo_, text.toStdString());
+        api_->send_chat_message(open_convo_, sealed.blob, sealed.iv, era);
         input_->clear();
-        // The keys PUT replaces the whole bag set, so post the full merged
-        // set: every existing bag (re-stored as-is) plus wraps for any member
-        // the set does not cover yet.
-        const auto members = api_->conversation_member_keys(open_convo_);
-        const auto bags = api_->conversation_key_bags(open_convo_);
-        std::vector<ether::client::chat_key_bag> full = bags;
-        for (const auto& member : members) {
-            bool covered = false;
-            for (const auto& bag : bags) {
-                if (bag.user_id == member.user_id) {
-                    covered = true;
-                    break;
-                }
-            }
-            if (covered) {
-                continue;
-            }
-            const auto sealed_bag = ether::client::wrap_conversation_key(
-                identity_key_, member.public_key, conversation_keys_.at(open_convo_), open_convo_);
-            full.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
-                                                       .wrapped_by = member.user_id,
-                                                       .blob = sealed_bag.blob,
-                                                       .iv = sealed_bag.iv});
-        }
-        api_->put_conversation_key_bags(open_convo_, full);
         refresh();
+    } catch (const ether::client::client_error& err) {
+        if (err.status() == 400) {
+            // The server only accepts the conversation's current era: this
+            // session's cached one is stale (a member rewrote the eras while
+            // the dialog sat open). Drop the wraps and refetch — the next
+            // send goes out under whatever this identity can unwrap now.
+            conversation_keys_.erase(open_convo_);
+            key_failed_.erase(open_convo_);
+            refresh();
+            show_send_error("The chat key changed — try sending again.");
+            return;
+        }
+        show_send_error(err.what());
     } catch (const std::exception& err) {
         show_send_error(err.what());
     }
@@ -727,7 +726,8 @@ void ChatDialog::create_chat() {
                                                                .iv = sealed_bag.iv});
                 }
                 api_->put_conversation_key_bags(convo.id, bags);
-                conversation_keys_[convo.id] = fresh;
+                // A brand-new conversation has no prior eras: the seed is 0.
+                conversation_keys_[convo.id][0] = fresh;
             }
             open_convo_ = convo.id;
             rendered_key_.clear();

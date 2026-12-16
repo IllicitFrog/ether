@@ -94,13 +94,13 @@ class ChatDialog : public QWidget {
     std::optional<ether::client::vault_meta> meta_;
     std::vector<std::byte> identity_key_; // ECDH private key, PKCS8 DER
     bool identity_loaded_{false};
-    bool refreshing_{false};
     bool push_live_{false};
     std::vector<ether::client::chat_conversation> conversations_;
     std::string open_convo_;
     std::vector<ether::client::chat_message> message_rows_;
-    // Unwrapped conversation keys, per conversation id.
-    std::map<std::string, std::vector<std::byte>> conversation_keys_;
+    // Unwrapped conversation keys, per conversation id and key era. A member
+    // holds every era wrapped for them; sends go out under the newest.
+    std::map<std::string, std::map<int, std::vector<std::byte>>> conversation_keys_;
     std::map<std::string, bool> key_failed_;
     // Signature of the last rendered message set: identical rows are skipped
     // so the five-second poll does not reset bubble scrolling.

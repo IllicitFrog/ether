@@ -302,11 +302,13 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
                    "created_by": "alice@a.ca",
                    "members": [{"principal": "alice@a.ca"},
                                {"principal": "bob@b.ca",
-                                "wrapped": {"blob": "bag-blob", "iv": "bag-iv"}}]}},
+                                "wrapped": {"blob": "bag-blob", "iv": "bag-iv",
+                                            "generation": 3}}]}},
       {"kind": "message",
        "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
                    "uuid": "22222222-2222-4222-8222-222222222222",
                    "sender": "alice@a.ca", "body": "ciphertext", "iv": "iv",
+                   "key_generation": 3,
                    "created_at": "2026-12-11 10:00:00+00",
                    "title": "alice sent you a message", "preview": ""}}
     ])");
@@ -329,15 +331,20 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
     CHECK(*convo.rows[0].cells[0] == "11111111-1111-4111-8111-111111111111");
     CHECK(*convo.rows[0].cells[1] == "11111111-1111-4111-8111-111111111111");
 
-    // The wrapped key bag landed for bob; the message row replicated.
+    // The wrapped key bag landed for bob under its era; the message row
+    // replicated with the same era tag.
     auto bag = ether::test::run(
-        pool.query("SELECT blob FROM conversation_keys WHERE conversation_id = "
+        pool.query("SELECT blob, generation FROM conversation_keys WHERE conversation_id = "
                    "(SELECT id FROM conversations WHERE origin_domain = 'a.ca') LIMIT 1"));
     CHECK(bag.rows.size() == 1);
-    auto message = ether::test::run(pool.query("SELECT body FROM messages WHERE id = "
-                                               "'22222222-2222-4222-8222-222222222222'"));
+    CHECK(*bag.rows[0].cells[0] == "bag-blob");
+    CHECK(std::stoi(*bag.rows[0].cells[1]) == 3);
+    auto message =
+        ether::test::run(pool.query("SELECT body, key_generation FROM messages WHERE id = "
+                                    "'22222222-2222-4222-8222-222222222222'"));
     REQUIRE(message.rows.size() == 1);
     CHECK(*message.rows[0].cells[0] == "ciphertext");
+    CHECK(std::stoi(*message.rows[0].cells[1]) == 3);
 
     // Applying the batch again is a no-op (uuid dedup) — including the
     // unread notifications the message path fans out.
@@ -346,6 +353,30 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
     CHECK(std::stoi(*count.rows[0].cells[0]) == 1);
     auto notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
     CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
+
+    // A replace membership event is the home's hard cut: eras below the
+    // carried one are purged on this side too, or the mirror would keep
+    // decrypting messages the home has already sealed away.
+    ether::test::run(
+        pool.query("INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv, "
+                   "generation) "
+                   "SELECT c.id, m.user_id, m.user_id, 'old-era', 'old-iv', 1 "
+                   "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id "
+                   "WHERE c.origin_domain = 'a.ca' AND m.user_id = "
+                   "(SELECT id FROM users WHERE username = 'bob' AND domain = '')"));
+    const auto cut = boost::json::parse(R"([
+      {"kind": "membership",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "principal": "bob@b.ca", "action": "add", "mode": "replace",
+                   "wrapped": {"blob": "bag-blob-2", "iv": "bag-iv", "generation": 3,
+                               "wrapped_by": "alice@a.ca"}}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", cut));
+    auto eras = ether::test::run(pool.query(
+        "SELECT generation FROM conversation_keys WHERE conversation_id = "
+        "(SELECT id FROM conversations WHERE origin_domain = 'a.ca') ORDER BY generation"));
+    REQUIRE(eras.rows.size() == 1);
+    CHECK(std::stoi(*eras.rows[0].cells[0]) == 3);
 }
 
 TEST_CASE("federation applier guards home conversations and skips poison events", "[fed]") {

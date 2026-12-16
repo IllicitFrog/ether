@@ -227,6 +227,7 @@ export interface ChatMessage {
   body: string; // opaque ciphertext; iv=='' marks a legacy plaintext row
   iv: string;
   created_at: string;
+  key_generation: number; // key era the body is sealed under
 }
 
 export interface ChatIdentityRow {
@@ -246,6 +247,7 @@ export interface KeyBagRow {
   wrapped_by: string;
   blob: string;
   iv: string;
+  generation: number; // key era the wrap belongs to
 }
 
 export interface BlockEntry {
@@ -896,11 +898,14 @@ export const api = {
         body: String(o.body ?? ''),
         iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
+        key_generation: Number(o.key_generation ?? 0),
       };
     });
   },
-  async sendMessage(convoId: string, blob: string, iv: string): Promise<ChatMessage> {
-    const o = asObj(await req('POST', `/api/v1/messages/${convoId}`, { body: blob, iv }));
+  async sendMessage(convoId: string, blob: string, iv: string, keyGeneration: number):
+    Promise<ChatMessage> {
+    const o = asObj(await req('POST', `/api/v1/messages/${convoId}`,
+      { body: blob, iv, key_generation: keyGeneration }));
     return {
       id: String(o.id ?? ''),
       sender_id: String(o.sender_id ?? ''),
@@ -908,6 +913,7 @@ export const api = {
       body: String(o.body ?? ''),
       iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
+      key_generation: Number(o.key_generation ?? keyGeneration),
     };
   },
   async markConvoRead(convoId: string): Promise<void> {
@@ -953,32 +959,18 @@ export const api = {
         wrapped_by: String(o.wrapped_by ?? ''),
         blob: String(o.blob ?? ''),
         iv: String(o.iv ?? ''),
+        generation: Number(o.generation ?? 0),
       };
     });
   },
+  // Writes the bags as a new era; the server numbers it and returns it.
+  // 'replace' is the hard cut on a chat-key change, 'extend' appends
+  // (membership additions).
   async putConversationKeys(convoId: string,
     bags: Array<{ user_id: string; blob: string; iv: string }>,
-    expected?: string[]): Promise<void> {
-    await req('PUT', `/api/v1/conversations/${convoId}/keys`,
-      expected == null ? { bags } : { bags, expected });
-  },
-  async listLegacyMessages(convoId: string): Promise<ChatMessage[]> {
-    return asArr(await req('GET', `/api/v1/conversations/${convoId}/legacy`)).map((v) => {
-      const o = asObj(v);
-      return {
-        id: String(o.id ?? ''),
-        sender_id: String(o.sender_id ?? ''),
-        sender_username: String(o.sender_username ?? ''),
-        body: String(o.body ?? ''),
-        iv: '',
-        created_at: String(o.created_at ?? ''),
-      };
-    });
-  },
-  async reseedConversation(convoId: string,
-    messages: Array<{ id: string; body: string; iv: string }>,
-    bags: Array<{ user_id: string; blob: string; iv: string }>): Promise<void> {
-    await req('POST', `/api/v1/conversations/${convoId}/reseed`, { messages, bags });
+    mode: 'replace' | 'extend' = 'replace'): Promise<number> {
+    const o = asObj(await req('PUT', `/api/v1/conversations/${convoId}/keys`, { bags, mode }));
+    return Number(o.generation ?? 0);
   },
   async listNotifications(): Promise<NotificationRow[]> {
     return asArr(await req('GET', '/api/v1/notifications')).map((v) => {

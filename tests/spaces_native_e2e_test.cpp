@@ -991,6 +991,17 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                             .at("id")
                             .as_string()};
 
+        // No chat key, no conversation: both sides register one (opaque blobs
+        // here — the crypto is pinned in the client crypto tests).
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                     json::serialize(json::object{
+                         {"public_key", "bXNnLWEtcHVi"}, {"blob", "YQ=="}, {"iv", "aTE="}}))
+                    .result_int() == 200);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                     json::serialize(json::object{
+                         {"public_key", "bXNnLWItcHVi"}, {"blob", "Yg=="}, {"iv", "aTI="}}))
+                    .result_int() == 200);
+
         // DM created, then reused on the second attempt.
         const auto convo = send(s.port, http::verb::post, "/api/v1/messages", alice,
                                 json::serialize(json::object{{"member_ids", json::array{bob_id}}}));
@@ -1434,7 +1445,7 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 503);
     }
 
-    SECTION("chat e2ee: identities, key bags and legacy import") {
+    SECTION("chat e2ee: identities and key eras") {
         for (const auto& [user, password] :
              std::array{std::pair{"e2ee-a", "e2ee pass 1"}, std::pair{"e2ee-b", "e2ee pass 2"},
                         std::pair{"e2ee-c", "e2ee pass 3"}}) {
@@ -1495,7 +1506,10 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                          {"public_key", "cHViLWI="}, {"blob", "YmxvYg=="}, {"iv", "aXZ2"}}))
                     .result_int() == 200);
 
-        // Conversation: members see each other's public keys; strangers nothing.
+        // Conversation: nobody messages an account without a chat key.
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                   json::serialize(json::object{{"member_ids", json::array{carol_id}}}))
+                  .result_int() == 404);
         const std::string cid = std::string{
             json::parse(send(s.port, http::verb::post, "/api/v1/messages", alice,
                              json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
@@ -1513,103 +1527,97 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 404);
         CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", carol)
                   .result_int() == 404);
+        // Adding a keyless member is refused the same way.
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/members", alice,
+                   json::serialize(json::object{{"user_id", carol_id}}))
+                  .result_int() == 404);
 
-        // Key bags: whole-set replace with a compare-and-swap guard.
+        // Key eras: replace seeds era 0, extend appends era 1 keeping the old
+        // wraps, replace hard-cuts everything but the new era. The server
+        // numbers eras and echoes the one it assigned.
         const auto bags =
             json::array{json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
                         json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}};
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
-                     json::serialize(json::object{{"bags", bags}, {"expected", json::array{}}}))
-                    .result_int() == 200);
-        CHECK(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", bob,
-                   json::serialize(json::object{
-                       {"bags", json::array{json::object{
-                                    {"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}}}}))
+        const auto put_keys = [&](const std::string& who, const json::value& body) {
+            return send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", who,
+                        json::serialize(body));
+        };
+        auto res = put_keys(alice, json::object{{"bags", bags}});
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 0);
+        CHECK(put_keys(bob, json::object{{"bags", json::array{json::object{{"user_id", carol_id},
+                                                                           {"blob", "Qw=="},
+                                                                           {"iv", "Mw=="}}}}})
                   .result_int() == 400); // non-member target
-        CHECK(
-            send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
-                 json::serialize(json::object{{"bags", bags}, {"expected", json::array{alice_id}}}))
-                .result_int() == 409); // stale member set loses the race
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
-                     json::serialize(
-                         json::object{{"bags", bags}, {"expected", json::array{alice_id, bob_id}}}))
-                    .result_int() == 200);
-        const auto bob_bags =
+        res = put_keys(alice, json::object{{"bags", bags}, {"mode", "extend"}});
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 1);
+        auto bob_bags =
             json::parse(
                 send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
                 .as_array();
-        REQUIRE(bob_bags.size() == 2);
+        REQUIRE(bob_bags.size() == 4); // both eras kept: history survives adds
+        CHECK(bob_bags.at(0).as_object().at("generation").as_int64() == 0);
+        CHECK(bob_bags.at(2).as_object().at("generation").as_int64() == 1);
         CHECK(bob_bags.at(0).as_object().at("wrapped_by").as_string() == alice_id);
+        res = put_keys(alice, json::object{{"bags", bags}, {"mode", "replace"}});
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 2);
+        bob_bags =
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
+                .as_array();
+        REQUIRE(bob_bags.size() == 2); // the hard cut: only the new era remains
+        CHECK(bob_bags.at(0).as_object().at("generation").as_int64() == 2);
+        CHECK(put_keys(alice, json::object{{"bags", bags}, {"mode", "wat"}}).result_int() == 400);
 
-        // Messages are opaque blobs end to end; iv is mandatory.
+        // Messages are opaque blobs end to end; iv is mandatory and each one
+        // carries the era its sender sealed it under.
         CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
                    json::serialize(json::object{{"body", "no iv"}}))
                   .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(json::object{
+                       {"body", "c3VwZXIgc2VjcmV0"}, {"iv", "aXY5"}, {"key_generation", 99}}))
+                  .result_int() == 400); // no such era
+        // A stale era cannot send either: the replace cut deleted eras 0 and
+        // 1, so ciphertext tagged them would be unreadable forever.
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(
+                       json::object{{"body", "c3RhbGU="}, {"iv", "aXY1"}, {"key_generation", 1}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(
+                       json::object{{"body", "c3RhbGU="}, {"iv", "aXY1"}, {"key_generation", 0}}))
+                  .result_int() == 400);
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
-                     json::serialize(json::object{{"body", "c3VwZXIgc2VjcmV0"}, {"iv", "aXY5"}}))
+                     json::serialize(json::object{
+                         {"body", "c3VwZXIgc2VjcmV0"}, {"iv", "aXY5"}, {"key_generation", 2}}))
+                    .result_int() == 201);
+        // Omitted key_generation (the tray) lands on the current era.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, bob,
+                     json::serialize(json::object{{"body", "Ym9iIHNheXM="}, {"iv", "aXY4"}}))
                     .result_int() == 201);
         const auto rows =
             json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + cid, bob).body())
                 .as_array();
-        REQUIRE(rows.size() == 1);
+        REQUIRE(rows.size() == 2);
         CHECK(rows.at(0).as_object().at("body").as_string() == "c3VwZXIgc2VjcmV0");
         CHECK(rows.at(0).as_object().at("iv").as_string() == "aXY5");
+        CHECK(rows.at(0).as_object().at("key_generation").as_int64() == 2);
+        CHECK(rows.at(1).as_object().at("key_generation").as_int64() == 2);
 
-        // Legacy import: a plaintext row from before encryption is exposed
-        // once, re-encrypted, and never exposed again.
-        const std::string old_cid = std::string{
-            json::parse(send(s.port, http::verb::post, "/api/v1/messages", bob,
-                             json::serialize(json::object{{"member_ids", json::array{carol_id}}}))
-                            .body())
-                .as_object()
-                .at("id")
-                .as_string()};
-        ether::test::run(pool.exec(
-            "INSERT INTO messages (conversation_id, sender_id, body) VALUES ('" + old_cid +
-            "'::uuid, (SELECT id FROM users WHERE username = 'e2ee-b'), "
-            "'old plaintext')"));
-        const auto legacy = json::parse(send(s.port, http::verb::get,
-                                             "/api/v1/conversations/" + old_cid + "/legacy", bob)
-                                            .body())
-                                .as_array();
-        REQUIRE(legacy.size() == 1);
-        CHECK(legacy.at(0).as_object().at("body").as_string() == "old plaintext");
-        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + old_cid + "/legacy", alice)
-                  .result_int() == 404);
-        REQUIRE(
-            send(
-                s.port, http::verb::post, "/api/v1/conversations/" + old_cid + "/reseed", bob,
-                json::serialize(json::object{
-                    {"messages", json::array{json::object{{"id", legacy.at(0).as_object().at("id")},
-                                                          {"body", "b2xkIHBsYWludGV4dA=="},
-                                                          {"iv", "b2xk"}}}},
-                    {"bags",
-                     json::array{
-                         json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}},
-                         json::object{{"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}}}}))
-                .result_int() == 200);
-        CHECK(send(s.port, http::verb::get, "/api/v1/conversations/" + old_cid + "/legacy", bob)
-                  .result_int() == 409);
-        CHECK(send(s.port, http::verb::post, "/api/v1/conversations/" + old_cid + "/reseed", bob,
-                   json::serialize(json::object{
-                       {"messages",
-                        json::array{json::object{{"id", legacy.at(0).as_object().at("id")},
-                                                 {"body", "YWdhaW4="},
-                                                 {"iv", "YWdhaW4="}}}},
-                       {"bags", json::array{json::object{
-                                    {"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}}}}))
-                  .result_int() == 409);
-        const auto old_rows =
-            json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + old_cid, carol).body())
-                .as_array();
-        REQUIRE(old_rows.size() == 1);
-        CHECK(old_rows.at(0).as_object().at("body").as_string() == "b2xkIHBsYWludGV4dA==");
-        CHECK(old_rows.at(0).as_object().at("iv").as_string() == "b2xk");
-
-        // Leaving works member by member; the last one out deletes the
-        // conversation entirely (no zero-member zombie rows).
+        // Leaving drops the leaver's wraps: alice keeps hers, bob holds no
+        // era anymore; the last one out deletes the conversation entirely
+        // (no zero-member zombie rows).
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, bob).result_int() ==
                 204);
+        bob_bags = json::parse(send(s.port, http::verb::get,
+                                    "/api/v1/conversations/" + cid + "/keys", alice)
+                                   .body())
+                       .as_array();
+        REQUIRE(bob_bags.size() == 1);
+        CHECK(bob_bags.at(0).as_object().at("user_id").as_string() == alice_id);
         REQUIRE(send(s.port, http::verb::get, "/api/v1/messages", alice).body().find(cid) !=
                 std::string::npos);
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, alice).result_int() ==

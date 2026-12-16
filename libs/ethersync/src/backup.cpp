@@ -250,9 +250,11 @@ net::awaitable<std::string> sealed_chat_json(db::pool& pool, const auth::user& a
                                 "m JOIN users u ON u.id = m.sender_id "
                                 "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at",
                                 {cid});
-        auto keys = co_await pool.query("SELECT wrapped_by::text, blob, iv FROM conversation_keys "
-                                        "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
-                                        {cid, actor.id});
+        auto keys = co_await pool.query(
+            "SELECT wrapped_by::text, blob, iv, generation FROM conversation_keys "
+            "WHERE conversation_id = $1::uuid AND user_id = $2::uuid "
+            "ORDER BY generation",
+            {cid, actor.id});
         json::array msgs;
         for (const auto& m : messages.rows) {
             msgs.push_back(json::object{{"sender", m.cells[0].value_or("")},
@@ -264,7 +266,8 @@ net::awaitable<std::string> sealed_chat_json(db::pool& pool, const auth::user& a
         for (const auto& k : keys.rows) {
             wrapped.push_back(json::object{{"wrapped_by", k.cells[0].value_or("")},
                                            {"blob", k.cells[1].value_or("")},
-                                           {"iv", k.cells[2].value_or("")}});
+                                           {"iv", k.cells[2].value_or("")},
+                                           {"generation", std::stoi(*k.cells[3])}});
         }
         conversations.push_back(json::object{{"id", cid},
                                              {"kind", row.cells[1].value_or("dm")},

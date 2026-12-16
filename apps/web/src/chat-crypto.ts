@@ -1,8 +1,8 @@
-// Chat E2EE: one ECDH P-256 identity per user, synced through the vault.
-// The private key lives in IndexedDB (per user) and, sealed under the vault
-// key, on the server — so a new device recovers it with a one-time vault
-// unlock. Conversation keys are AES-GCM, wrapped per member via ECDH; the
-// server only ever sees opaque blobs.
+// Chat E2EE primitives: one ECDH P-256 identity per user, held in memory for
+// the page session only — the private key is recovered from the server copy
+// sealed under the vault key (see chat-session.ts). Conversation keys are
+// AES-GCM, wrapped per member via ECDH; the server only ever sees opaque
+// blobs. Message bodies carry the key era they were sealed under.
 
 import { fromBase64, openBytes, sealBytes, toBase64 } from './vault-crypto';
 import type { Sealed } from './vault-crypto';
@@ -13,106 +13,11 @@ export interface ChatIdentity {
   publicKeySpki: string; // base64
 }
 
-interface StoredIdentity {
-  userId: string;
-  privateKey: CryptoKey;
-  publicKeySpki: string;
-}
-
-const DB_NAME = 'ether-chat';
-const STORE = 'identities';
-
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore(STORE);
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('indexedDB open failed'));
-  });
-}
-
-async function idbGet<T>(key: string): Promise<T | undefined> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly');
-    const request = tx.objectStore(STORE).get(key);
-    request.onsuccess = () => resolve(request.result as T | undefined);
-    request.onerror = () => reject(request.error ?? new Error('indexedDB get failed'));
-    tx.oncomplete = () => db.close();
-  });
-}
-
-async function idbPut(key: string, value: unknown): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(value, key);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => reject(tx.error ?? new Error('indexedDB put failed'));
-  });
-}
-
-export async function loadLocalIdentity(userId: string): Promise<ChatIdentity | null> {
-  const stored = await idbGet<StoredIdentity>(userId);
-  if (stored == null || stored.publicKeySpki == null) return null;
-  // A dev-phase or restore-damaged entry can hold a CryptoKey-shaped object
-  // with no underlying key: every operation on it throws. Probe with a
-  // derivation against the stored public key — extractability not required
-  // (older identities were minted non-extractable and still work).
-  try {
-    const pub = await crypto.subtle.importKey('spki', fromBase64(stored.publicKeySpki),
-      { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-    await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, stored.privateKey, 256);
-  } catch {
-    await forgetLocalIdentity(userId);
-    return null;
-  }
-  return { userId, privateKey: stored.privateKey, publicKeySpki: stored.publicKeySpki };
-}
-
-// Drops the device copy so the next ensureChatIdentity falls through to the
-// vault-sealed one (recovery when the local key is stale or damaged).
-export async function forgetLocalIdentity(userId: string): Promise<void> {
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).delete(userId);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => reject(tx.error ?? new Error('indexedDB delete failed'));
-  });
-}
-
-async function saveLocalIdentity(identity: ChatIdentity): Promise<void> {
-  await idbPut(identity.userId, {
-    userId: identity.userId,
-    privateKey: identity.privateKey,
-    publicKeySpki: identity.publicKeySpki,
-  } satisfies StoredIdentity);
-}
-
 export async function generateIdentity(userId: string): Promise<ChatIdentity> {
   const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' },
     true, ['deriveKey', 'deriveBits']);
   const spki = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
-  const identity = { userId, privateKey: pair.privateKey, publicKeySpki: toBase64(spki) };
-  await saveLocalIdentity(identity);
-  return identity;
-}
-
-export async function importIdentity(
-  userId: string, privateKey: CryptoKey, publicKeySpki: string,
-): Promise<ChatIdentity> {
-  const identity = { userId, privateKey, publicKeySpki };
-  await saveLocalIdentity(identity);
-  return identity;
+  return { userId, privateKey: pair.privateKey, publicKeySpki: toBase64(spki) };
 }
 
 // ---- vault sync -----------------------------------------------------------------
@@ -178,15 +83,14 @@ export async function unwrapConversationKey(
       info: new TextEncoder().encode('ether-chat-ck') },
     hkdf, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   const raw = await openBytes(wrapKey, sealed);
-  // Extractable: re-wrapping for members (rotations, top-ups, leaving)
-  // exports the raw key to wrap it for peers.
+  // Extractable: writing a new era exports the raw key to wrap it for peers.
   return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 },
     true, ['encrypt', 'decrypt']);
 }
 
 // ---- messages -------------------------------------------------------------------
 
-export function messageAad(conversationId: string): Uint8Array<ArrayBuffer> {
+function messageAad(conversationId: string): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode('ether-chat:' + conversationId);
 }
 

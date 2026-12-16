@@ -581,6 +581,10 @@ std::vector<chat_message> api_client::conversation_messages(std::string_view cid
         message.body = opt_string(obj, "body");
         message.iv = opt_string(obj, "iv");
         message.created_at = opt_string(obj, "created_at");
+        if (const auto* gen = obj.if_contains("key_generation");
+            gen != nullptr && gen->is_number()) {
+            message.key_generation = static_cast<int>(gen->as_int64());
+        }
         out.push_back(std::move(message));
     }
     return out;
@@ -606,10 +610,14 @@ std::vector<chat_key_bag> api_client::conversation_key_bags(std::string_view cid
     std::vector<chat_key_bag> out;
     for (const auto& value : json::parse(res.body).as_array()) {
         const auto obj = value.as_object();
-        out.push_back(chat_key_bag{.user_id = opt_string(obj, "user_id"),
-                                   .wrapped_by = opt_string(obj, "wrapped_by"),
-                                   .blob = opt_string(obj, "blob"),
-                                   .iv = opt_string(obj, "iv")});
+        chat_key_bag bag{.user_id = opt_string(obj, "user_id"),
+                         .wrapped_by = opt_string(obj, "wrapped_by"),
+                         .blob = opt_string(obj, "blob"),
+                         .iv = opt_string(obj, "iv")};
+        if (const auto* gen = obj.if_contains("generation"); gen != nullptr && gen->is_number()) {
+            bag.generation = static_cast<int>(gen->as_int64());
+        }
+        out.push_back(std::move(bag));
     }
     return out;
 }
@@ -633,8 +641,12 @@ void api_client::put_conversation_key_bags(std::string_view cid,
 }
 
 chat_message api_client::send_chat_message(std::string_view cid, std::string_view blob,
-                                           std::string_view iv) {
-    const json::object body{{"body", std::string{blob}}, {"iv", std::string{iv}}};
+                                           std::string_view iv,
+                                           const std::optional<int>& key_generation) {
+    json::object body{{"body", std::string{blob}}, {"iv", std::string{iv}}};
+    if (key_generation.has_value()) {
+        body["key_generation"] = *key_generation;
+    }
     const auto res = send_json("/api/v1/messages/" + std::string{cid}, json::serialize(body));
     check(res);
     const auto obj = json::parse(res.body).as_object();
@@ -645,6 +657,9 @@ chat_message api_client::send_chat_message(std::string_view cid, std::string_vie
     message.body = opt_string(obj, "body");
     message.iv = opt_string(obj, "iv");
     message.created_at = opt_string(obj, "created_at");
+    if (const auto* gen = obj.if_contains("key_generation"); gen != nullptr && gen->is_number()) {
+        message.key_generation = static_cast<int>(gen->as_int64());
+    }
     return message;
 }
 

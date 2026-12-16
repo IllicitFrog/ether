@@ -16,6 +16,7 @@
 
 import './theme.css';
 import { api, clearAuth, getToken, setAuth } from './api';
+import { clearChatSession } from './chat-session';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
 import { adminView } from './components/admin-view';
@@ -348,6 +349,7 @@ function navigate(hash: string): void {
 on('auth-ok', () => navigate('#/'));
 on('auth-expired', () => {
   state.user = null;
+  clearChatSession();
   navigate('#/login');
 });
 on('spaces-changed', () => void render());
