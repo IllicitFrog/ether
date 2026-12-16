@@ -132,10 +132,9 @@ net::awaitable<std::vector<plan_item>> file_items(db::pool& pool, const std::str
 
 net::awaitable<std::string> board_markdown(db::pool& pool, const std::string& sid,
                                            const std::string& space_name) {
-    auto rows =
-        co_await pool.query("SELECT title, author, created_at::text, body_md FROM board_posts "
-                            "WHERE space_id = $1::uuid ORDER BY created_at",
-                            {sid});
+    auto rows = co_await pool.query("SELECT title, author, created_at::text, body FROM board_posts "
+                                    "WHERE space_id = $1::uuid ORDER BY created_at",
+                                    {sid});
     std::string out = std::format("# Board: {}\n\n", space_name);
     for (const auto& row : rows.rows) {
         const auto& c = row.cells;

@@ -2454,12 +2454,18 @@ board_post parse_post(const db::row& row) {
     post.pinned_at = row.cells.size() > 8 && row.cells[8].has_value()
                          ? std::optional<std::string>{*row.cells[8]}
                          : std::nullopt;
+    post.category_id = row.cells.size() > 9 && row.cells[9].has_value()
+                           ? std::optional<std::string>{*row.cells[9]}
+                           : std::nullopt;
+    post.locked_at = row.cells.size() > 10 && row.cells[10].has_value()
+                         ? std::optional<std::string>{*row.cells[10]}
+                         : std::nullopt;
     return post;
 }
 
 constexpr auto kPostColumns = "id::text, parent_id::text, author, title, body, "
                               "created_at::text, edited_at::text, cover_node_id::text, "
-                              "pinned_at::text";
+                              "pinned_at::text, category_id::text, locked_at::text";
 const std::string kPostSelect = std::string{"SELECT "} + kPostColumns + " FROM board_posts ";
 
 } // namespace
@@ -2482,8 +2488,12 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
         post.can_delete = space_owner || post.author == actor.username;
         post.can_edit = post.author == actor.username;
         // Threads only: a reply's place is inside its thread, however the
-        // viewer ranks.
+        // viewer ranks. Locking follows the same shape: the author holds their
+        // own thread's discussion, the owner holds the whole board.
         post.can_pin = space_owner && !post.parent_id.has_value();
+        post.can_lock =
+            (space_owner || post.author == actor.username) && !post.parent_id.has_value();
+        post.can_move = space_owner && !post.parent_id.has_value();
         out.push_back(std::move(post));
     }
     co_return out;
@@ -2493,7 +2503,8 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                        std::string_view sid, std::string_view title,
                                        std::string_view body,
                                        const std::optional<std::string>& parent_id,
-                                       const std::optional<std::string>& cover_node_id) {
+                                       const std::optional<std::string>& cover_node_id,
+                                       const std::optional<std::string>& category_id) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
@@ -2508,12 +2519,22 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
     }
     if (parent_id.has_value()) {
         auto parent = co_await pool.query(
-            "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
+            "SELECT locked_at FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
             "AND parent_id IS NULL",
             {*parent_id, std::string{sid}});
         if (parent.rows.empty()) {
             throw http::http_error{http::status::bad_request, "Invalid post",
                                    "replies must reference a thread in this space"};
+        }
+        // A lock freezes discussion for everyone, the locker included; unlock
+        // to continue the thread.
+        if (parent.rows[0].cells[0].has_value()) {
+            throw http::http_error{http::status::forbidden, "Thread is locked",
+                                   "no new replies — the thread was locked"};
+        }
+        if (category_id.has_value()) {
+            throw http::http_error{http::status::bad_request, "Invalid post",
+                                   "only threads carry a category"};
         }
     } else if (title_text.empty()) {
         throw http::http_error{http::status::bad_request, "Invalid post", "title is required"};
@@ -2529,18 +2550,31 @@ net::awaitable<board_post> create_post(db::pool& pool, const auth::user& actor,
                                    "cover_node_id must be a file node in this space"};
         }
     }
+    if (category_id.has_value()) {
+        auto category = co_await pool.query("SELECT 1 FROM board_categories WHERE id = $1::uuid "
+                                            "AND space_id = $2::uuid",
+                                            {*category_id, std::string{sid}});
+        if (category.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid post",
+                                   "category_id must be a category of this space"};
+        }
+    }
     auto rows = co_await pool.query(
-        "INSERT INTO board_posts (space_id, parent_id, author, title, body, cover_node_id) "
-        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
+        "INSERT INTO board_posts (space_id, parent_id, author, title, body, cover_node_id, "
+        "category_id) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid, $7::uuid) "
         "RETURNING " +
             std::string{kPostColumns},
-        {std::string{sid}, parent_id, actor.username, title_text, std::string{body},
-         cover_node_id});
+        {std::string{sid}, parent_id, actor.username, title_text, std::string{body}, cover_node_id,
+         category_id});
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     post.can_edit = true;
-    post.can_pin =
+    const bool owner_here =
         (co_await role_on_space(pool, actor, sid)) >= access_role::owner || actor.role == "admin";
+    post.can_pin = owner_here && !post.parent_id.has_value();
+    post.can_lock = (owner_here || post.author == actor.username) && !post.parent_id.has_value();
+    post.can_move = owner_here && !post.parent_id.has_value();
     // Notify everyone with access to the space except the author.
     {
         const std::string sid_text{sid};
@@ -2602,8 +2636,11 @@ net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
     auto post = parse_post(rows.rows[0]);
     post.can_delete = true;
     post.can_edit = true;
-    post.can_pin =
+    const bool owner_here =
         (co_await role_on_space(pool, actor, sid)) >= access_role::owner || actor.role == "admin";
+    post.can_pin = owner_here && !post.parent_id.has_value();
+    post.can_lock = (owner_here || post.author == actor.username) && !post.parent_id.has_value();
+    post.can_move = owner_here && !post.parent_id.has_value();
     co_return post;
 }
 
@@ -2657,7 +2694,240 @@ net::awaitable<board_post> pin_post(db::pool& pool, const auth::user& actor, std
     post.can_delete = true;
     post.can_edit = post.author == actor.username;
     post.can_pin = true;
+    post.can_lock = true; // pinning is owner-gated, and owners may always lock
+    post.can_move = true;
     co_return post;
+}
+
+net::awaitable<board_post> lock_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     std::string_view pid, bool locked) {
+    // The thread's author owns its discussion; the board owner owns the board.
+    auto post_row = co_await pool.query(
+        "SELECT author FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid "
+        "AND parent_id IS NULL",
+        {std::string{pid}, std::string{sid}});
+    if (post_row.rows.empty()) {
+        auto exists = co_await pool.query(
+            "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
+            {std::string{pid}, std::string{sid}});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Post not found"};
+        }
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "only threads can be locked"};
+    }
+    const bool space_owner =
+        (co_await role_on_space(pool, actor, sid)) >= access_role::owner || actor.role == "admin";
+    const bool is_author = *post_row.rows[0].cells[0] == actor.username;
+    if (!space_owner && !is_author) {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the thread's author or the board's owner can lock it"};
+    }
+    // Named locals, not inline temporaries: the same gcc 15.1 ICE workaround
+    // pin_post carries.
+    const std::string lock_sql =
+        "UPDATE board_posts SET locked_at = CASE WHEN $3 THEN now() END "
+        "WHERE id = $1::uuid AND space_id = $2::uuid AND parent_id IS NULL RETURNING " +
+        std::string{kPostColumns};
+    const std::string lock_value = locked ? "true" : "false";
+    auto rows = co_await pool.query(lock_sql, {std::string{pid}, std::string{sid}, lock_value});
+    auto post = parse_post(rows.rows[0]);
+    post.can_delete = space_owner || post.author == actor.username;
+    post.can_edit = post.author == actor.username;
+    post.can_pin = space_owner;
+    post.can_lock = true;
+    post.can_move = space_owner;
+    co_return post;
+}
+
+net::awaitable<board_post> set_post_category(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid, std::string_view pid,
+                                             const std::optional<std::string>& category_id) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can move threads"};
+    }
+    if (category_id.has_value()) {
+        auto category = co_await pool.query("SELECT 1 FROM board_categories WHERE id = $1::uuid "
+                                            "AND space_id = $2::uuid",
+                                            {*category_id, std::string{sid}});
+        if (category.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid category",
+                                   "category_id must be a category of this space"};
+        }
+    }
+    const std::string move_sql =
+        "UPDATE board_posts SET category_id = $3::uuid "
+        "WHERE id = $1::uuid AND space_id = $2::uuid AND parent_id IS NULL RETURNING " +
+        std::string{kPostColumns};
+    auto rows = co_await pool.query(move_sql, {std::string{pid}, std::string{sid}, category_id});
+    if (rows.rows.empty()) {
+        auto exists = co_await pool.query(
+            "SELECT 1 FROM board_posts WHERE id = $1::uuid AND space_id = $2::uuid",
+            {std::string{pid}, std::string{sid}});
+        if (exists.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Post not found"};
+        }
+        throw http::http_error{http::status::bad_request, "Invalid post",
+                               "only threads can be moved"};
+    }
+    const bool space_owner = role >= access_role::owner || actor.role == "admin";
+    auto post = parse_post(rows.rows[0]);
+    post.can_delete = space_owner || post.author == actor.username;
+    post.can_edit = post.author == actor.username;
+    post.can_pin = space_owner;
+    post.can_lock = space_owner || post.author == actor.username;
+    post.can_move = true;
+    co_return post;
+}
+
+net::awaitable<std::vector<board_category>> list_categories(db::pool& pool, const auth::user& actor,
+                                                            std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        "SELECT c.id::text, c.parent_id::text, c.name, c.position, "
+        "count(p.id)::int AS threads "
+        "FROM board_categories c "
+        "LEFT JOIN board_posts p ON p.category_id = c.id AND p.parent_id IS NULL "
+        "WHERE c.space_id = $1::uuid "
+        "GROUP BY c.id, c.parent_id, c.name, c.position, c.created_at "
+        "ORDER BY c.position, c.created_at",
+        {std::string{sid}});
+    std::vector<board_category> out;
+    for (const auto& row : rows.rows) {
+        board_category category;
+        category.id = *row.cells[0];
+        category.parent_id =
+            row.cells[1].has_value() ? std::optional<std::string>{*row.cells[1]} : std::nullopt;
+        category.name = *row.cells[2];
+        category.position = std::stoi(*row.cells[3]);
+        category.thread_count = std::stoi(*row.cells[4]);
+        out.push_back(std::move(category));
+    }
+    co_return out;
+}
+
+net::awaitable<board_category> create_category(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view name,
+                                               const std::optional<std::string>& parent_id) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can manage categories"};
+    }
+    std::string name_text{name};
+    if (name_text.empty() || name_text.size() > 80) {
+        throw http::http_error{http::status::bad_request, "Invalid category",
+                               "name must be 1..80 characters"};
+    }
+    if (parent_id.has_value()) {
+        // Two levels, never deeper: a parent must itself be top-level.
+        auto parent = co_await pool.query(
+            "SELECT 1 FROM board_categories WHERE id = $1::uuid AND space_id = $2::uuid "
+            "AND parent_id IS NULL",
+            {*parent_id, std::string{sid}});
+        if (parent.rows.empty()) {
+            throw http::http_error{http::status::bad_request, "Invalid category",
+                                   "parent_id must be a top-level category of this space"};
+        }
+    }
+    auto rows =
+        co_await pool.query("INSERT INTO board_categories (space_id, parent_id, name, position) "
+                            "SELECT $1::uuid, $2::uuid, $3, "
+                            "COALESCE(MAX(position), -1) + 1 FROM board_categories "
+                            "WHERE space_id = $1::uuid AND parent_id IS NOT DISTINCT FROM $2::uuid "
+                            "RETURNING id::text, parent_id::text, name, position",
+                            {std::string{sid}, parent_id, name_text});
+    board_category category;
+    category.id = *rows.rows[0].cells[0];
+    category.parent_id = rows.rows[0].cells[1].has_value()
+                             ? std::optional<std::string>{*rows.rows[0].cells[1]}
+                             : std::nullopt;
+    category.name = *rows.rows[0].cells[2];
+    category.position = std::stoi(*rows.rows[0].cells[3]);
+    category.thread_count = 0;
+    co_return category;
+}
+
+net::awaitable<board_category> rename_category(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view cid,
+                                               std::string_view name) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can manage categories"};
+    }
+    std::string name_text{name};
+    if (name_text.empty() || name_text.size() > 80) {
+        throw http::http_error{http::status::bad_request, "Invalid category",
+                               "name must be 1..80 characters"};
+    }
+    auto rows = co_await pool.query("UPDATE board_categories SET name = $3 "
+                                    "WHERE id = $1::uuid AND space_id = $2::uuid "
+                                    "RETURNING id::text, parent_id::text, name, position",
+                                    {std::string{cid}, std::string{sid}, name_text});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Category not found"};
+    }
+    board_category category;
+    category.id = *rows.rows[0].cells[0];
+    category.parent_id = rows.rows[0].cells[1].has_value()
+                             ? std::optional<std::string>{*rows.rows[0].cells[1]}
+                             : std::nullopt;
+    category.name = *rows.rows[0].cells[2];
+    category.position = std::stoi(*rows.rows[0].cells[3]);
+    auto threads = co_await pool.query(
+        "SELECT count(*)::int FROM board_posts WHERE category_id = $1::uuid AND parent_id IS NULL",
+        {std::string{cid}});
+    category.thread_count = std::stoi(*threads.rows[0].cells[0]);
+    co_return category;
+}
+
+net::awaitable<std::string> general_label(db::pool& pool, std::string_view sid) {
+    auto rows = co_await pool.query(
+        "SELECT general_label FROM board_prefs WHERE space_id = $1::uuid", {std::string{sid}});
+    co_return rows.rows.empty() ? std::string{"General"} : std::string{*rows.rows[0].cells[0]};
+}
+
+net::awaitable<std::string> rename_general_label(db::pool& pool, const auth::user& actor,
+                                                 std::string_view sid, std::string_view name) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can manage categories"};
+    }
+    std::string name_text{name};
+    if (name_text.empty() || name_text.size() > 80) {
+        throw http::http_error{http::status::bad_request, "Invalid category",
+                               "name must be 1..80 characters"};
+    }
+    auto rows = co_await pool.query("INSERT INTO board_prefs (space_id, general_label) "
+                                    "VALUES ($1::uuid, $2) "
+                                    "ON CONFLICT (space_id) DO UPDATE SET general_label = $2 "
+                                    "RETURNING general_label",
+                                    {std::string{sid}, name_text});
+    co_return std::string{*rows.rows[0].cells[0]};
+}
+
+net::awaitable<void> delete_category(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     std::string_view cid) {
+    const access_role role = co_await role_on_space(pool, actor, sid);
+    if (role < access_role::owner && actor.role != "admin") {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "only the board's owner can manage categories"};
+    }
+    // Threads fall back to General through the FK's ON DELETE SET NULL; a
+    // deleted sub's threads move with it (CASCADE takes the sub first).
+    auto rows = co_await pool.query(
+        "DELETE FROM board_categories WHERE id = $1::uuid AND space_id = $2::uuid RETURNING 1",
+        {std::string{cid}, std::string{sid}});
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Category not found"};
+    }
+    co_return;
 }
 
 // ---- calendar spaces -----------------------------------------------------------

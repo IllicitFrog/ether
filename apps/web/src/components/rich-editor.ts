@@ -87,14 +87,21 @@ export interface RichEditor {
 }
 
 // The restrictive allowlist for everything crossing the stored-body boundary.
+// b/i/strike/del must stay listed: document.execCommand emits those (not the
+// semantic strong/em/s), and div carries Enter-key paragraphs — dropping any
+// of them silently strips formatting the user just applied.
 const RICH_SANITIZE = {
-  ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'u', 's', 'code', 'pre', 'blockquote',
-                 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2', 'h3', 'table', 'thead',
-                 'tbody', 'tr', 'th', 'td', 'hr'],
+  ALLOWED_TAGS: ['p', 'br', 'div', 'strong', 'em', 'b', 'i', 'u', 's', 'strike', 'del',
+                 'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2',
+                 'h3', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'],
   ALLOWED_ATTR: ['href', 'src', 'alt', 'title'],
 };
 
 export function createRichEditor(spaceId: string, placeholder: string): RichEditor {
+  // Enter emits <p> (semantic, and survives the allowlist) instead of
+  // Chromium's default <div> — div is allowlisted too, but paragraphs are
+  // what the board stylesheet actually styles.
+  document.execCommand('defaultParagraphSeparator', false, 'p');
   const ed = h('div', {
     class: 'rich-area',
     contenteditable: 'true',

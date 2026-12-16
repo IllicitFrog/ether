@@ -1464,6 +1464,197 @@ button {
   height: 15px;
 }
 
+/* Locked threads: padlock before the title and on the open thread. */
+.board-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #8a5a2b;
+  font-size: 12px;
+  font-weight: 700;
+  flex: none;
+}
+
+.board-lock-badge .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Thread's category badge: quiet neutral pill before the title. */
+.board-cat-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #7a6a5e;
+  background: #f1e8e0;
+  border-radius: 999px;
+  padding: 2px 10px;
+  flex: none;
+}
+
+/* Category tabs: the board's categories read as page tabs — one row for
+   top-level, a second row of sub-tabs under the active category. The active
+   tab merges into the page below it (page background masks the row border)
+   and carries the brand accent. Manager affordances (rename, delete) sit on
+   the active tab; plus symbols add categories and sub-categories. */
+.board-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-bottom: 2px solid var(--c-line);
+  margin-bottom: 12px;
+}
+
+.board-tabs-sub {
+  align-items: center;
+  border-bottom: none;
+  margin: -8px 0 10px 14px;
+}
+
+.board-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-bottom: none;
+  border-radius: 9px 9px 0 0;
+  color: #5a4a3f;
+  padding: 7px 14px 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  position: relative;
+  top: 2px;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.board-tab:hover {
+  color: var(--c-primary-dark);
+  background: #fdeee6;
+  border-color: #f0b7a8;
+}
+
+.board-tab.on {
+  background: var(--c-bg);
+  border-color: var(--c-primary);
+  border-bottom: 2px solid var(--c-bg);
+  color: var(--c-primary-dark);
+  font-weight: 800;
+  padding-bottom: 8px;
+  margin-bottom: -2px;
+}
+
+.board-tab.sub {
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 11px 4px;
+  border-radius: 7px 7px 0 0;
+  top: 0;
+  background: none;
+  border-color: transparent;
+}
+
+.board-tab.sub:hover {
+  background: #fdeee6;
+  border-color: #f0b7a8;
+}
+
+.board-tab.sub.on {
+  background: #fdeee6;
+  border-color: var(--c-primary);
+  color: var(--c-primary-dark);
+  font-weight: 700;
+  padding-bottom: 5px;
+}
+
+.board-tab-count {
+  font-size: 10.5px;
+  color: #9e8a7c;
+  background: #f5ece4;
+  border-radius: 999px;
+  padding: 0 7px;
+  line-height: 16px;
+}
+
+.board-tab.on .board-tab-count {
+  color: var(--c-surface);
+  background: var(--c-primary);
+  font-weight: 700;
+}
+
+.board-tab-action {
+  display: inline-flex;
+  align-items: center;
+  color: #b08a6e;
+  cursor: pointer;
+}
+
+.board-tab-action:hover {
+  color: var(--c-primary-dark);
+}
+
+.board-tab-action .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.board-tab-add {
+  background: none;
+  border: 1px dashed #d8c8ba;
+  border-bottom: none;
+  border-radius: 9px 9px 0 0;
+  color: var(--c-ink-soft);
+  padding: 7px 12px 6px;
+  top: 2px;
+}
+
+.board-tab-add:hover {
+  color: var(--c-primary-dark);
+  background: #fdeee6;
+  border-color: #f0b7a8;
+}
+
+.board-tab-add .icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* Category pickers: in the composer and on an open thread's header. */
+.board-cat-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.board-cat-row select.input {
+  width: auto;
+  min-width: 180px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+/* A locked thread's composer is replaced by this quiet note. */
+.board-locked-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: center;
+  padding: 18px;
+  border: 1px dashed #e6d9ce;
+  border-radius: 14px;
+  color: #8a7365;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.board-locked-note .icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
 .board-thread-unread .board-thread-title {
   font-weight: 800;
 }

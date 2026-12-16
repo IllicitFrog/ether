@@ -496,6 +496,258 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + third_id, token)
                 .result_int() == 204);
 
+        // Categories: two levels (category → sub, never deeper), managed by
+        // the board's owner alone; members only file threads into them.
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/board-categories", ivy,
+                   json::serialize(json::object{{"name", "Ivy's"}}))
+                  .result_int() == 403);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/board-categories", token,
+                     json::serialize(json::object{{"name", "Projects"}}))
+                    .result_int() == 201);
+        const auto cats_now = json::parse(send(s.port, http::verb::get,
+                                               "/api/v1/spaces/" + sid + "/board-categories", token)
+                                              .body())
+                                  .as_object();
+        REQUIRE(cats_now.at("categories").as_array().size() == 1);
+        CHECK(cats_now.at("can_manage").as_bool() == true);
+        const std::string projects_id = std::string{
+            cats_now.at("categories").as_array().at(0).as_object().at("id").as_string()};
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/board-categories", token,
+                   json::serialize(json::object{{"name", ""}}))
+                  .result_int() == 400);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/board-categories", token,
+                     json::serialize(json::object{{"name", "Garden"}, {"parent_id", projects_id}}))
+                    .result_int() == 201);
+        std::string garden_id;
+        {
+            const auto listed_cats = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", ivy)
+                    .body());
+            const auto& list = listed_cats.as_object().at("categories").as_array();
+            REQUIRE(list.size() == 2);
+            CHECK(listed_cats.as_object().at("can_manage").as_bool() == false);
+            for (const auto& cat : list) {
+                const auto& obj = cat.as_object();
+                if (obj.at("name").as_string() == "Garden") {
+                    garden_id = std::string{obj.at("id").as_string()};
+                    CHECK(obj.at("parent_id").as_string() == projects_id);
+                }
+            }
+            REQUIRE(!garden_id.empty());
+        }
+        // A sub of a sub is refused: the tree stops at two levels.
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/board-categories", token,
+                   json::serialize(json::object{{"name", "Beds"}, {"parent_id", garden_id}}))
+                  .result_int() == 400);
+        // Renaming is the owner's privilege too; the new name flows through
+        // every listing.
+        CHECK(send(s.port, http::verb::patch,
+                   "/api/v1/spaces/" + sid + "/board-categories/" + projects_id, ivy,
+                   json::serialize(json::object{{"name", "Hidden"}}))
+                  .result_int() == 403);
+        CHECK(send(s.port, http::verb::patch,
+                   "/api/v1/spaces/" + sid + "/board-categories/" + projects_id, token,
+                   json::serialize(json::object{{"name", ""}}))
+                  .result_int() == 400);
+        CHECK(
+            send(s.port, http::verb::patch,
+                 "/api/v1/spaces/" + sid + "/board-categories/00000000-0000-0000-0000-000000000000",
+                 token, json::serialize(json::object{{"name", "Nope"}}))
+                .result_int() == 404);
+        REQUIRE(send(s.port, http::verb::patch,
+                     "/api/v1/spaces/" + sid + "/board-categories/" + projects_id, token,
+                     json::serialize(json::object{{"name", "Work"}}))
+                    .result_int() == 200);
+        {
+            bool renamed = false;
+            for (const auto& cat :
+                 json::parse(send(s.port, http::verb::get,
+                                  "/api/v1/spaces/" + sid + "/board-categories", token)
+                                 .body())
+                     .as_object()
+                     .at("categories")
+                     .as_array()) {
+                if (cat.as_object().at("id").as_string() == projects_id) {
+                    renamed = cat.as_object().at("name").as_string() == "Work";
+                }
+            }
+            CHECK(renamed);
+        }
+        // The uncategorized tab is a renameable label, not a category row:
+        // 'General' until the owner renames it, and members cannot.
+        {
+            const auto cats_envelope = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", token)
+                    .body());
+            CHECK(cats_envelope.as_object().at("general_label").as_string() == "General");
+            CHECK(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/board-general", ivy,
+                       json::serialize(json::object{{"name", "Lounge"}}))
+                      .result_int() == 403);
+            CHECK(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/board-general", token,
+                       json::serialize(json::object{{"name", ""}}))
+                      .result_int() == 400);
+            REQUIRE(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/board-general",
+                         token, json::serialize(json::object{{"name", "Hangout"}}))
+                        .result_int() == 200);
+            const auto relisted = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", token)
+                    .body());
+            CHECK(relisted.as_object().at("general_label").as_string() == "Hangout");
+        }
+        // Threads file into either level; replies never carry a category, and
+        // the category must belong to this space.
+        const auto garden_thread =
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                 json::serialize(json::object{{"title", "Garden update"},
+                                              {"body", "<p>tomatoes</p>"},
+                                              {"category_id", garden_id}}));
+        REQUIRE(garden_thread.result_int() == 201);
+        CHECK(json::parse(garden_thread.body()).as_object().at("category_id").as_string() ==
+              garden_id);
+        const std::string garden_tid =
+            std::string{json::parse(garden_thread.body()).as_object().at("id").as_string()};
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                   json::serialize(
+                       json::object{{"title", "Bad"},
+                                    {"body", "<p>x</p>"},
+                                    {"category_id", "00000000-0000-0000-0000-000000000000"}}))
+                  .result_int() == 400);
+        CHECK(
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                 json::serialize(json::object{
+                     {"body", "<p>re</p>"}, {"parent_id", garden_tid}, {"category_id", garden_id}}))
+                .result_int() == 400);
+        {
+            const auto counts = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", token)
+                    .body());
+            for (const auto& cat : counts.as_object().at("categories").as_array()) {
+                const auto& obj = cat.as_object();
+                CHECK(obj.at("thread_count").as_int64() ==
+                      (obj.at("name").as_string() == "Garden" ? 1 : 0));
+            }
+        }
+        // Moving threads between categories is the owner's privilege.
+        CHECK(send(s.port, http::verb::post,
+                   "/api/v1/spaces/" + sid + "/posts/" + tid + "/category", ivy,
+                   json::serialize(json::object{{"category_id", projects_id}}))
+                  .result_int() == 403);
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + tid + "/category", token,
+                     json::serialize(json::object{{"category_id", projects_id}}))
+                    .result_int() == 200);
+        {
+            const auto counts = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", token)
+                    .body());
+            for (const auto& cat : counts.as_object().at("categories").as_array()) {
+                const auto& obj = cat.as_object();
+                CHECK(obj.at("thread_count").as_int64() == 1);
+            }
+        }
+        // Deleting the parent cascades its sub; filed threads go back to
+        // General (category_id null).
+        REQUIRE(send(s.port, http::verb::delete_,
+                     "/api/v1/spaces/" + sid + "/board-categories/" + projects_id, token)
+                    .result_int() == 204);
+        {
+            const auto after = json::parse(
+                send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/board-categories", token)
+                    .body());
+            CHECK(after.as_object().at("categories").as_array().empty());
+            bool garden_general = false;
+            for (const auto& row : json::parse(send(s.port, http::verb::get,
+                                                    "/api/v1/spaces/" + sid + "/posts", token)
+                                                   .body())
+                                       .as_array()) {
+                if (row.as_object().at("id").as_string() == garden_tid) {
+                    garden_general = !row.as_object().at("category_id").is_string();
+                }
+            }
+            CHECK(garden_general);
+        }
+        REQUIRE(send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + garden_tid,
+                     token)
+                    .result_int() == 204);
+
+        // Locks: the thread's author or the board's owner freezes discussion —
+        // no new replies from anyone (the locker included), while authors keep
+        // editing their own posts.
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                 json::serialize(json::object{{"title", "Ivy's log"}, {"body", "<p>day one</p>"}}))
+                .result_int() == 201);
+        std::string ivy_log;
+        for (const auto& row :
+             json::parse(
+                 send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", token).body())
+                 .as_array()) {
+            const auto& obj = row.as_object();
+            if (obj.at("title").as_string() == "Ivy's log") {
+                ivy_log = std::string{obj.at("id").as_string()};
+                CHECK(obj.at("can_lock").as_bool() == true); // owner sees it too
+            }
+            if (obj.at("parent_id").is_string()) {
+                CHECK(obj.at("can_lock").as_bool() == false); // replies never
+                CHECK(obj.at("can_move").as_bool() == false);
+            }
+        }
+        // The same thread from the author's side: she may lock it, but cannot
+        // move it — recategorizing belongs to the board's owner.
+        for (const auto& row :
+             json::parse(
+                 send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/posts", ivy).body())
+                 .as_array()) {
+            const auto& obj = row.as_object();
+            if (obj.at("id").as_string() == ivy_log) {
+                CHECK(obj.at("can_lock").as_bool() == true);
+                CHECK(obj.at("can_move").as_bool() == false);
+            }
+            if (obj.at("parent_id").is_null() && obj.at("author").as_string() != "ivy") {
+                CHECK(obj.at("can_lock").as_bool() == false); // not her thread
+            }
+        }
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + ivy_log + "/lock", ivy,
+                     json::serialize(json::object{{"locked", true}}))
+                    .result_int() == 200);
+        // The author cannot reply to their own locked thread either.
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                   json::serialize(
+                       json::object{{"body", "<p>still mine</p>"}, {"parent_id", ivy_log}}))
+                  .result_int() == 403);
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", token,
+                   json::serialize(
+                       json::object{{"body", "<p>owner reply</p>"}, {"parent_id", ivy_log}}))
+                  .result_int() == 403);
+        // Author edits survive the lock: the lock freezes discussion, not the
+        // authors' words.
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/spaces/" + sid + "/posts/" + ivy_log, ivy,
+                     json::serialize(json::object{{"body", "<p>day one, amended</p>"}}))
+                    .result_int() == 200);
+        // Neither author-nor-owner may lock someone else's thread.
+        CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts/" + tid + "/lock",
+                   ivy, json::serialize(json::object{{"locked", true}}))
+                  .result_int() == 403);
+        // The owner's unlock overrides the author's lock; replies return.
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + ivy_log + "/lock", token,
+                     json::serialize(json::object{{"locked", false}}))
+                    .result_int() == 200);
+        REQUIRE(
+            send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/posts", ivy,
+                 json::serialize(json::object{{"body", "<p>day two</p>"}, {"parent_id", ivy_log}}))
+                .result_int() == 201);
+        // And a locked thread still deletes: the owner re-locks, then cleans
+        // up so the later empty-listing checks hold.
+        REQUIRE(send(s.port, http::verb::post,
+                     "/api/v1/spaces/" + sid + "/posts/" + ivy_log + "/lock", token,
+                     json::serialize(json::object{{"locked", true}}))
+                    .result_int() == 200);
+        CHECK(
+            send(s.port, http::verb::delete_, "/api/v1/spaces/" + sid + "/posts/" + ivy_log, token)
+                .result_int() == 204);
+
         // Authors may delete their own posts; non-authors may not. The space
         // owner can delete anything (thread deletion cascades to replies).
         // ivy did not author the thread and is not the owner/admin.

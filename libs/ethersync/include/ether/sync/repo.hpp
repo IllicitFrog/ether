@@ -261,10 +261,24 @@ struct board_post {
     std::optional<std::string> cover_node_id;
     std::string created_at;
     std::optional<std::string> edited_at;
-    std::optional<std::string> pinned_at; // threads only; set by the owner
+    std::optional<std::string> pinned_at;   // threads only; set by the owner
+    std::optional<std::string> category_id; // threads only; nullopt = General
+    std::optional<std::string> locked_at;   // threads only; a lock freezes replies
     bool can_delete{false};
     bool can_edit{false}; // the author only — not even the owner may rewrite
     bool can_pin{false};  // the space owner or admin
+    bool can_lock{false}; // the space owner, admin, or the thread's author
+    bool can_move{false}; // recategorize: the space owner or admin
+};
+
+// Two-level categories per board space: a sub-category carries its parent and
+// can never be a parent itself. thread_count covers threads filed directly.
+struct board_category {
+    std::string id;
+    std::optional<std::string> parent_id;
+    std::string name;
+    int position{0};
+    int thread_count{0};
 };
 
 net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::user& actor,
@@ -272,7 +286,8 @@ net::awaitable<std::vector<board_post>> list_posts(db::pool& pool, const auth::u
 net::awaitable<board_post>
 create_post(db::pool& pool, const auth::user& actor, std::string_view sid, std::string_view title,
             std::string_view body, const std::optional<std::string>& parent_id,
-            const std::optional<std::string>& cover_node_id = std::nullopt);
+            const std::optional<std::string>& cover_node_id = std::nullopt,
+            const std::optional<std::string>& category_id = std::nullopt);
 // The author may re-edit the body; created_at stays, edited_at is stamped.
 net::awaitable<board_post> update_post(db::pool& pool, const auth::user& actor,
                                        std::string_view sid, std::string_view pid,
@@ -284,6 +299,34 @@ net::awaitable<void> delete_post(db::pool& pool, const auth::user& actor, std::s
 // (both here and in the web's own sort). Replies cannot be pinned.
 net::awaitable<board_post> pin_post(db::pool& pool, const auth::user& actor, std::string_view sid,
                                     std::string_view pid, bool pinned);
+// Locking a thread freezes discussion: no new replies from anyone (the
+// locker included) while authors keep editing their own posts. The thread's
+// author, the board owner, or an admin may lock and unlock.
+net::awaitable<board_post> lock_post(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     std::string_view pid, bool locked);
+// Recategorize a thread (nullopt = back to General); owner or admin only.
+net::awaitable<board_post> set_post_category(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid, std::string_view pid,
+                                             const std::optional<std::string>& category_id);
+
+net::awaitable<std::vector<board_category>> list_categories(db::pool& pool, const auth::user& actor,
+                                                            std::string_view sid);
+// Only the board owner or an admin manages categories; parent_id empty means
+// a top-level category, otherwise it must name a top-level category of the
+// same space (two levels, never deeper).
+net::awaitable<board_category> create_category(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view name,
+                                               const std::optional<std::string>& parent_id);
+net::awaitable<board_category> rename_category(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view cid,
+                                               std::string_view name);
+// The uncategorized tab's display name (default 'General') — a label, not a
+// category row; the threads themselves carry no category.
+net::awaitable<std::string> general_label(db::pool& pool, std::string_view sid);
+net::awaitable<std::string> rename_general_label(db::pool& pool, const auth::user& actor,
+                                                 std::string_view sid, std::string_view name);
+net::awaitable<void> delete_category(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                     std::string_view cid);
 
 // ---- calendar spaces ----------------------------------------------------------
 
