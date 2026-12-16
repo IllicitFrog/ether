@@ -130,8 +130,9 @@ void append_exif_segment(std::vector<Byte>& jpeg, const std::vector<Byte>& tiff_
     jpeg.insert(jpeg.end(), tiff_data.begin(), tiff_data.end());
 }
 
-std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
-                            const std::string& taken, bool south, bool west, int orientation = 1) {
+[[maybe_unused]] std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
+                                             const std::string& taken, bool south, bool west,
+                                             int orientation = 1) {
     std::vector<Byte> jpeg;
     jpeg.push_back(b(0xFF));
     jpeg.push_back(b(0xD8));
@@ -143,7 +144,7 @@ std::vector<Byte> exif_jpeg(const std::string& make, const std::string& model,
 
 // Gradient JPEG via the same stb the server links; the corner pixel carries a
 // distinctive colour so geometric tests can trace where it lands.
-std::vector<Byte> rect_jpeg(int width, int height) {
+[[maybe_unused]] std::vector<Byte> rect_jpeg(int width, int height) {
     std::vector<unsigned char> pixels(static_cast<std::size_t>(width) *
                                       static_cast<std::size_t>(height) * 3);
     for (int y = 0; y < height; ++y) {
@@ -167,15 +168,16 @@ std::vector<Byte> rect_jpeg(int width, int height) {
 }
 
 // The historical 64x64 case, kept for the thumbnail tests.
-std::vector<Byte> tiny_jpeg() {
+[[maybe_unused]] std::vector<Byte> tiny_jpeg() {
     return rect_jpeg(64, 64);
 }
 
 // A real-pixel rect_jpeg carrying the full EXIF block: capture metadata that
 // must survive a server-side photo transform.
-std::vector<Byte> exif_photo_jpeg(int width, int height, const std::string& make,
-                                  const std::string& model, const std::string& taken, bool south,
-                                  bool west, int orientation = 1) {
+[[maybe_unused]] std::vector<Byte> exif_photo_jpeg(int width, int height, const std::string& make,
+                                                   const std::string& model,
+                                                   const std::string& taken, bool south, bool west,
+                                                   int orientation = 1) {
     auto body = rect_jpeg(width, height);
     std::vector<Byte> out(body.begin(), body.begin() + 2); // SOI
     append_exif_segment(out, exif_tiff(make, model, taken, south, west, orientation).data);
@@ -185,7 +187,7 @@ std::vector<Byte> exif_photo_jpeg(int width, int height, const std::string& make
 
 // A real rect_jpeg with a minimal EXIF orientation spliced in after SOI: the
 // decoder sees the tag, and the pixels stay traceable for geometric tests.
-std::vector<Byte> oriented_jpeg(int width, int height, int orientation) {
+[[maybe_unused]] std::vector<Byte> oriented_jpeg(int width, int height, int orientation) {
     blob tiff;
     tiff.data.push_back(b('I'));
     tiff.data.push_back(b('I'));
@@ -215,7 +217,7 @@ std::vector<Byte> oriented_jpeg(int width, int height, int orientation) {
 
 // Semi-transparent 32x16 PNG: two fully-opaque squares at the ends, a
 // translucent band in the middle, so alpha preservation is checkable.
-std::vector<Byte> tiny_png() {
+[[maybe_unused]] std::vector<Byte> tiny_png() {
     std::vector<unsigned char> pixels(32 * 16 * 4);
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 32; ++x) {

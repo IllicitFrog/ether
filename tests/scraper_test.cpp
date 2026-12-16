@@ -1,10 +1,14 @@
-// parse_recipe_json_ld fixtures: the JSON-LD spellings real recipe sites emit.
+// Fixtures for the recipe scraper: the JSON-LD spellings real recipe sites
+// emit (sizes and all), plus the re-host validation for downloaded pictures.
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <ether/sync/scraper.hpp>
 
 #include <string>
+#include <vector>
+
+#include "image_fixture.hpp"
 
 namespace {
 
@@ -13,9 +17,15 @@ std::string page(const std::string& ld) {
            "</script></head><body>x</body></html>";
 }
 
+std::vector<std::byte> bytes_of(const std::string& data) {
+    return {reinterpret_cast<const std::byte*>(data.data()),
+            reinterpret_cast<const std::byte*>(data.data() + data.size())};
+}
+
 } // namespace
 
 using ether::sync::parse_recipe_json_ld;
+using ether::sync::usable_recipe_image;
 
 TEST_CASE("scraper reads ImageObject pictures, nutrition and steps") {
     const auto scraped = parse_recipe_json_ld(page(R"({
@@ -101,6 +111,83 @@ TEST_CASE("scraper caps the slideshow and skips non-http pictures") {
     CHECK(scraped.image_urls.size() == 8);
     CHECK(scraped.image_urls.front() == "https://cdn.example.com/p0.jpg");
     CHECK(scraped.image_urls.back() == "https://cdn.example.com/p7.jpg");
+}
+
+TEST_CASE("scraper collapses size variants of one photo to the full-size original") {
+    // The exact shape sallysbakingaddiction.com emits: three WordPress
+    // thumbnails plus the unsuffixed original — one photo, one URL.
+    const auto scraped = parse_recipe_json_ld(page(R"({
+        "@type": "Recipe",
+        "name": "Cheesecake",
+        "recipeIngredient": ["x"],
+        "recipeInstructions": ["y"],
+        "image": [
+            "https://sallysbakingaddiction.com/wp-content/uploads/2022/10/classic-cheesecake-recipe-225x225.jpg",
+            "https://sallysbakingaddiction.com/wp-content/uploads/2022/10/classic-cheesecake-recipe-260x195.jpg",
+            "https://sallysbakingaddiction.com/wp-content/uploads/2022/10/classic-cheesecake-recipe-320x180.jpg",
+            "https://sallysbakingaddiction.com/wp-content/uploads/2022/10/classic-cheesecake-recipe.jpg"
+        ]
+    })"));
+    REQUIRE(scraped.found);
+    CHECK(scraped.image_urls ==
+          std::vector<std::string>{"https://sallysbakingaddiction.com/wp-content/uploads/2022/10/"
+                                   "classic-cheesecake-recipe.jpg"});
+}
+
+TEST_CASE("scraper keeps the widest query variant and distinct photos") {
+    const auto scraped = parse_recipe_json_ld(page(R"({
+        "@type": "Recipe",
+        "name": "Pie",
+        "recipeIngredient": ["x"],
+        "recipeInstructions": ["y"],
+        "image": [
+            "https://cdn.example.com/hero.jpg?w=560",
+            "https://cdn.example.com/hero.jpg?w=1200",
+            "https://cdn.example.com/hero.jpg?w=800",
+            "https://cdn.example.com/slice.jpg?w=300",
+            "https://cdn.example.com/slice.jpg"
+        ]
+    })"));
+    REQUIRE(scraped.found);
+    // ?w= collapses to the widest; the unsuffixed original wins the tie.
+    CHECK(scraped.image_urls == std::vector<std::string>{"https://cdn.example.com/hero.jpg?w=1200",
+                                                         "https://cdn.example.com/slice.jpg"});
+}
+
+TEST_CASE("scraper treats -scaled and mid-name dot sizes as variants") {
+    const auto scraped = parse_recipe_json_ld(page(R"({
+        "@type": "Recipe",
+        "name": "Cake",
+        "recipeIngredient": ["x"],
+        "recipeInstructions": ["y"],
+        "image": [
+            "https://cdn.example.com/big-scaled.jpg",
+            "https://cdn.example.com/big.jpg",
+            "https://cdn.example.com/other.800x600.jpg",
+            "https://cdn.example.com/other.jpg"
+        ]
+    })"));
+    REQUIRE(scraped.found);
+    CHECK(scraped.image_urls == std::vector<std::string>{"https://cdn.example.com/big.jpg",
+                                                         "https://cdn.example.com/other.jpg"});
+}
+
+TEST_CASE("recipe image validation rejects spacers and keeps real pictures") {
+    // A 64x64 jpeg is a real image but too small to be a recipe hero.
+    CHECK_FALSE(usable_recipe_image(
+        "image/jpeg",
+        bytes_of(std::string{reinterpret_cast<const char*>(image_fixture::tiny_jpeg().data()),
+                             image_fixture::tiny_jpeg().size()})));
+    const auto hero = image_fixture::rect_jpeg(400, 300);
+    CHECK(usable_recipe_image(
+        "image/jpeg",
+        bytes_of(std::string{reinterpret_cast<const char*>(hero.data()), hero.size()})));
+    // An HTML error page behind an image/ MIME is not a picture.
+    CHECK_FALSE(usable_recipe_image("image/jpeg", bytes_of("<html>blocked</html>")));
+    // stb cannot probe avif: non-trivial bytes pass, trivia does not.
+    CHECK(usable_recipe_image("image/avif", bytes_of(std::string(2048, 'x'))));
+    CHECK_FALSE(usable_recipe_image("image/avif", bytes_of("x")));
+    CHECK_FALSE(usable_recipe_image("text/html", bytes_of(std::string(2048, 'x'))));
 }
 
 TEST_CASE("scraper decodes HTML entities in scraped text") {

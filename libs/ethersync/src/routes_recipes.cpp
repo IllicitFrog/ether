@@ -13,7 +13,6 @@
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
-#include <ether/image/image.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
 
@@ -280,36 +279,45 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
             if (input.tags.size() > 20) {
                 input.tags.resize(20);
             }
-            // Recipe-site CDNs routinely block browser hotlinks: pull the
-            // first few pictures into the space so they always render. Any
-            // that fail to download stay as external links.
-            constexpr std::size_t kDownload = 3;
+            // Recipe-site CDNs routinely block browser hotlinks: pull distinct
+            // pictures into the space so they always render. Candidates are
+            // validated (a real decodable image, not a lazy-load spacer) and
+            // de-duplicated by content hash; size variants of one photo have
+            // already collapsed at scrape time. External links remain only
+            // when nothing could be downloaded — a stored recipe always
+            // outlives a hotlink-blocked URL.
+            constexpr std::size_t kCandidates = 6;
+            constexpr std::size_t kKeep = 3;
             std::vector<std::string> stored;
-            for (std::size_t i = 0; i < input.image_urls.size(); i++) {
-                const std::string& image_url = input.image_urls[i];
-                if (i >= kDownload) {
-                    stored.push_back(image_url);
+            std::vector<std::string> hashes;
+            for (std::size_t i = 0;
+                 i < input.image_urls.size() && i < kCandidates && stored.size() < kKeep; i++) {
+                const auto fetched = co_await fetch_recipe_image(input.image_urls[i]);
+                if (!fetched.has_value() ||
+                    !usable_recipe_image(fetched->mime,
+                                         store::as_bytes(std::string_view{fetched->bytes}))) {
                     continue;
                 }
-                const auto fetched = co_await fetch_recipe_image(image_url);
-                bool saved = false;
-                if (fetched.has_value() && fetched->mime.starts_with("image/")) {
-                    try {
-                        const auto image = co_await upload_recipe_image(
-                            pool, storage, actor, p.at("sid"), fetched->mime,
-                            store::as_bytes(std::string_view{fetched->bytes}));
-                        stored.push_back("/api/v1/spaces/" + std::string{p.at("sid")} +
-                                         "/recipe-images/" + image.id);
-                        saved = true;
-                    } catch (const http::http_error&) {
-                        saved = false; // too big or unsupported: keep the link
-                    }
+                const std::string hash =
+                    store::hash_hex(store::as_bytes(std::string_view{fetched->bytes}));
+                if (std::find(hashes.begin(), hashes.end(), hash) != hashes.end()) {
+                    continue; // the same bytes behind a different URL
                 }
-                if (!saved) {
-                    stored.push_back(url);
+                try {
+                    const auto image = co_await upload_recipe_image(
+                        pool, storage, actor, p.at("sid"), fetched->mime,
+                        store::as_bytes(std::string_view{fetched->bytes}));
+                    hashes.push_back(hash);
+                    stored.push_back("/api/v1/spaces/" + std::string{p.at("sid")} +
+                                     "/recipe-images/" + image.id);
+                } catch (const http::http_error&) {
+                    // too big for the space or unsupported: this candidate is
+                    // dropped — a broken link would be no better
                 }
             }
-            input.image_urls = std::move(stored);
+            input.image_urls = stored.empty()
+                                   ? scraped.image_urls // nothing re-hosted: keep the links
+                                   : std::move(stored);
             co_return http::make_json(http::status::created, recipe_json(co_await create_recipe(
                                                                  pool, actor, p.at("sid"), input)));
         });

@@ -4,6 +4,8 @@
 #include <cctype>
 #include <chrono>
 
+#include <ether/image/image.hpp>
+
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
@@ -353,10 +355,142 @@ std::vector<std::string> strings_from(const json::value& value) {
     return out;
 }
 
-// Image values arrive as URLs or as ImageObject {url|contentUrl}; collect
-// every http(s) URL, de-duplicated, hero first.
-std::vector<std::string> image_urls_from(const json::value& value) {
+// Identity of one picture asset: lower-cased URL with the query string
+// dropped and WordPress-style size markers stripped ("-225x225.jpg",
+// "-scaled.jpg", "img.800x600.jpg"). Sites emit the same photo at several
+// sizes as separate URLs; only the marker carries which variant it is.
+// `width` picks up the declared size (suffix or w=/width=/resize= query) so
+// variants can rank, `sized` says whether this URL itself carries a marker.
+int parse_int(std::string_view digits) {
+    if (digits.size() > 7) {
+        return 0; // no real picture is ten million pixels wide; keep the
+                  // accumulator from wrapping on hostile URLs
+    }
+    int value = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        value = value * 10 + (c - '0');
+    }
+    return value;
+}
+
+std::string asset_key(std::string_view url, int& width, bool& sized) {
+    width = 0;
+    sized = false;
+    std::string out = lower(url);
+    if (const std::size_t query = out.find('?'); query != std::string::npos) {
+        std::string_view rest = out;
+        std::size_t at = query + 1;
+        while (at <= rest.size()) {
+            const std::size_t amp = rest.find('&', at);
+            const std::string_view pair = std::string_view{rest}.substr(
+                at, amp == std::string::npos ? std::string_view::npos : amp - at);
+            const std::size_t eq = pair.find('=');
+            if (eq != std::string_view::npos) {
+                const std::string_view key = pair.substr(0, eq);
+                const std::string_view value = pair.substr(eq + 1);
+                if (key == "w" || key == "width") {
+                    width = std::max(width, parse_int(value));
+                    sized = true;
+                } else if (key == "resize") {
+                    const std::size_t comma = value.find(',');
+                    width = std::max(width, parse_int(comma == std::string_view::npos
+                                                          ? value
+                                                          : value.substr(0, comma)));
+                    sized = true;
+                }
+            }
+            if (amp == std::string::npos) {
+                break;
+            }
+            at = amp + 1;
+        }
+        out.resize(query); // the identity ignores the query
+    }
+    const std::size_t slash = out.find_last_of('/');
+    const std::size_t dot = out.find_last_of('.');
+    if (slash != std::string::npos && dot != std::string::npos && dot > slash + 1) {
+        std::string_view name = std::string_view{out}.substr(slash + 1, dot - slash - 1);
+        if (name.ends_with("-scaled")) {
+            // WordPress's "-scaled" recompression: a size variant with no
+            // declared width.
+            sized = true;
+            out = out.substr(0, slash + 1) + std::string{name.substr(0, name.size() - 7)} +
+                  out.substr(dot);
+        } else {
+            // trailing -WxH / .WxH immediately before the extension
+            const std::size_t x = name.find_last_of('x');
+            if (x != std::string_view::npos) {
+                std::size_t end = x;
+                while (end + 1 < name.size() && name[end + 1] >= '0' && name[end + 1] <= '9') {
+                    end++;
+                }
+                std::size_t start = x;
+                while (start > 0 && name[start - 1] >= '0' && name[start - 1] <= '9') {
+                    start--;
+                }
+                if (end + 1 == name.size() && start < x && start > 0 &&
+                    (name[start - 1] == '-' || name[start - 1] == '.')) {
+                    const int w = parse_int(name.substr(start, x - start));
+                    const int h = parse_int(name.substr(x + 1, end - x));
+                    if (w > 0 && h > 0) {
+                        width = std::max(width, w);
+                        sized = true;
+                        out = out.substr(0, slash + 1) + std::string{name.substr(0, start - 1)} +
+                              out.substr(dot);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// One URL per distinct photo: size variants of the same asset collapse to the
+// best variant. The unsuffixed original beats any sized variant (WordPress
+// emits downscales only), and among sized variants the wider one wins.
+std::vector<std::string> collapse_variants(const std::vector<std::string>& urls) {
+    struct asset {
+        std::string url;
+        std::string key;
+        int width{0};
+        bool sized{false};
+    };
+    std::vector<asset> assets;
+    for (const std::string& url : urls) {
+        int width = 0;
+        bool sized = false;
+        const std::string key = asset_key(url, width, sized);
+        const auto found = std::find_if(assets.begin(), assets.end(),
+                                        [&key](const asset& a) { return a.key == key; });
+        if (found == assets.end()) {
+            assets.push_back({url, key, width, sized});
+            continue;
+        }
+        // The unsuffixed original beats any sized variant (WordPress emits
+        // downscales only); among sized variants the wider one wins.
+        if (!sized && found->sized) {
+            *found = {url, key, width, sized};
+        } else if (sized && found->sized && width > found->width) {
+            *found = {url, key, width, sized};
+        }
+    }
     std::vector<std::string> out;
+    for (const auto& a : assets) {
+        out.push_back(a.url);
+    }
+    if (out.size() > 8) {
+        out.resize(8);
+    }
+    return out;
+}
+
+// Image values arrive as URLs or as ImageObject {url|contentUrl}; collect
+// every http(s) URL, size variants collapsed, hero first.
+std::vector<std::string> image_urls_from(const json::value& value) {
+    std::vector<std::string> raw;
     const auto push = [&](const json::value& item) {
         if (!item.is_string()) {
             return;
@@ -365,9 +499,7 @@ std::vector<std::string> image_urls_from(const json::value& value) {
         if (url.substr(0, 4) != "http" || url.size() > 2000) {
             return;
         }
-        if (std::find(out.begin(), out.end(), url) == out.end()) {
-            out.push_back(url);
-        }
+        raw.push_back(url);
     };
     const auto walk = [&](const json::value& item, auto& self) -> void {
         if (item.is_string()) {
@@ -388,10 +520,7 @@ std::vector<std::string> image_urls_from(const json::value& value) {
         }
     };
     walk(value, walk);
-    if (out.size() > 8) {
-        out.resize(8);
-    }
-    return out;
+    return collapse_variants(raw);
 }
 
 // NutritionInformation uses camelCase keys; present them in a stable order.
@@ -555,7 +684,7 @@ scraped_recipe from_json_ld(const std::string& html) {
             out.image_urls = image_urls_from(field(*recipe, "thumbnailUrl"));
         }
         if (out.image_urls.empty()) {
-            out.image_urls = meta_images(html);
+            out.image_urls = collapse_variants(meta_images(html));
         }
         out.nutrition = nutrition_from(*recipe);
         out.prep_minutes = iso8601_minutes(first_string(field(*recipe, "prepTime")));
@@ -601,6 +730,18 @@ connect_order(const std::vector<asio::ip::tcp::endpoint>& resolved) {
 
 scraped_recipe parse_recipe_json_ld(std::string_view html) {
     return from_json_ld(std::string{html});
+}
+
+bool usable_recipe_image(std::string_view mime, std::span<const std::byte> bytes) {
+    if (!mime.starts_with("image/")) {
+        return false;
+    }
+    const auto meta = image::extract_meta(bytes);
+    if (!meta.has_value()) {
+        // stb cannot probe avif; a plain size floor keeps 1-byte "images" out.
+        return mime == "image/avif" && bytes.size() >= 1024;
+    }
+    return std::min(meta->width, meta->height) >= kMinRecipeImageSide;
 }
 
 net::awaitable<scraped_recipe> scrape_recipe(std::string_view url) {

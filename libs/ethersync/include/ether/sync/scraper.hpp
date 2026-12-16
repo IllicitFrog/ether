@@ -2,7 +2,9 @@
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +33,15 @@ struct scraped_recipe {
 // Parses Recipe JSON-LD out of an HTML document. Pure, so tests can feed it
 // fixtures; scrape_recipe is the networked wrapper.
 scraped_recipe parse_recipe_json_ld(std::string_view html);
+
+// Smallest short side accepted for a re-hosted recipe picture: filters the
+// 1x1 lazy-load spacers and tracking pixels some pages embed.
+constexpr int kMinRecipeImageSide = 200;
+
+// True when the bytes are a real, decodable picture worth re-hosting. stb
+// probes jpeg/png/webp/gif/bmp; formats it cannot probe (avif) pass on a
+// plain non-trivial size check.
+bool usable_recipe_image(std::string_view mime, std::span<const std::byte> bytes);
 
 // Connect order for a resolved host: public addresses only (nullopt when
 // any is private), IPv4 first so a dead IPv6 route cannot stall the fetch.
