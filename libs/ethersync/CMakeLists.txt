@@ -7,6 +7,15 @@ endif()
 add_library(ether_sync STATIC
   src/notifier.cpp
   src/repo.cpp
+  src/repo_board.cpp
+  src/repo_calendar.cpp
+  src/repo_chat.cpp
+  src/repo_collab.cpp
+  src/repo_files.cpp
+  src/repo_notifications.cpp
+  src/repo_office.cpp
+  src/repo_recipes.cpp
+  src/repo_shared.cpp
   src/routes.cpp
   src/routes_admin.cpp
   src/routes_backup.cpp
