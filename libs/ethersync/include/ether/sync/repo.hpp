@@ -476,6 +476,59 @@ net::awaitable<std::int64_t> rename_recipe_tag(db::pool& pool, const auth::user&
 net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user& actor,
                                                std::string_view sid, std::string_view tag);
 
+// ---- contacts spaces ------------------------------------------------------------
+
+// The account a contact is linked to: a local user (domain empty, handle is
+// the bare username) or a friend-domain shadow (handle is user@domain).
+struct linked_account {
+    std::string id;
+    std::string username;
+    std::string domain;
+    std::string handle;
+    std::string presence; // online/away/'' — local accounts only ever report
+};
+
+struct contact {
+    std::string id;
+    std::string name;
+    std::string organization;
+    std::vector<std::string> emails;
+    std::vector<std::string> phones;
+    std::string address;
+    std::string birthday;
+    std::string notes;
+    std::optional<linked_account> linked;
+    std::string author;
+    std::string created_at;
+    bool can_delete{false};
+    bool can_edit{false};
+};
+
+struct contact_input {
+    std::string name;
+    std::string organization;
+    std::vector<std::string> emails;
+    std::vector<std::string> phones;
+    std::string address;
+    std::string birthday;
+    std::string notes;
+    std::optional<std::string> linked_user_id; // nullopt = unlinked
+};
+
+// `q` filters across name, organization and emails; empty skips the filter.
+net::awaitable<std::vector<contact>> list_contacts(db::pool& pool, const auth::user& actor,
+                                                   std::string_view sid, std::string_view q);
+net::awaitable<contact> create_contact(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, contact_input input);
+net::awaitable<contact> get_contact(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                    std::string_view cid);
+// Full replace; unlinking is an input with no linked_user_id.
+net::awaitable<contact> update_contact(db::pool& pool, const auth::user& actor,
+                                       std::string_view sid, std::string_view cid,
+                                       contact_input input);
+net::awaitable<void> delete_contact(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                    std::string_view cid);
+
 // ---- private messages, blocks, notifications ------------------------------------
 
 struct conversation_member_summary {

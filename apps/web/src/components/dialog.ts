@@ -62,7 +62,14 @@ export function confirmDialog(title: string, message: string, action = 'Delete')
 }
 
 // Single modal for creating a space: name input + space kind dropdown.
-export type SpaceKind = 'files' | 'gallery' | 'board' | 'calendar' | 'recipe' | 'office';
+export type SpaceKind =
+  | 'files'
+  | 'gallery'
+  | 'board'
+  | 'calendar'
+  | 'recipe'
+  | 'office'
+  | 'contacts';
 
 export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | null> {
   return new Promise((resolve) => {
@@ -74,6 +81,7 @@ export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | nu
       h('option', { value: 'calendar' }, 'Calendar — events & date polls'),
       h('option', { value: 'recipe' }, 'Recipe book — recipes, tags & scraping'),
       h('option', { value: 'office' }, 'Office — documents & spreadsheets'),
+      h('option', { value: 'contacts' }, 'Contacts — people & linked accounts'),
     ) as HTMLSelectElement;
     const errorBox = h('div', { class: 'form-error' });
     const done = (value: { name: string; kind: SpaceKind } | null) => {

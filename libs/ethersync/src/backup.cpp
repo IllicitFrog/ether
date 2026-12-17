@@ -194,6 +194,31 @@ net::awaitable<std::string> recipes_json(db::pool& pool, const std::string& sid)
     co_return json::serialize(json::object{{"recipes", out}});
 }
 
+net::awaitable<std::string> contacts_json(db::pool& pool, const std::string& sid) {
+    auto rows = co_await pool.query(
+        "SELECT c.name, c.organization, to_jsonb(c.emails)::text, to_jsonb(c.phones)::text, "
+        "c.address, c.birthday, c.notes, "
+        "CASE WHEN u.id IS NULL THEN '' WHEN u.domain = '' THEN u.username "
+        "ELSE u.username || '@' || u.domain END FROM contacts c "
+        "LEFT JOIN users u ON u.id = c.linked_user_id WHERE c.space_id = $1::uuid "
+        "ORDER BY lower(c.name)",
+        {sid});
+    json::array out;
+    for (const auto& row : rows.rows) {
+        const auto& c = row.cells;
+        json::object contact{{"name", c[0].value_or("")},
+                             {"organization", c[1].value_or("")},
+                             {"address", c[4].value_or("")},
+                             {"birthday", c[5].value_or("")},
+                             {"notes", c[6].value_or("")}};
+        contact["emails"] = json::parse(c[2].value_or("{}"));
+        contact["phones"] = json::parse(c[3].value_or("{}"));
+        contact["linked"] = c[7].value_or("");
+        out.push_back(std::move(contact));
+    }
+    co_return json::serialize(json::object{{"contacts", out}});
+}
+
 // Vault + chat leave only as sealed blobs: the server cannot decrypt them,
 // and the PBKDF2 salt rides along so the same master password re-derives the
 // key after a restore (even to another account or server).
@@ -319,6 +344,11 @@ net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) 
             plan_item item;
             item.name = std::format("data/{}-recipes.json", zip::safe_name(name));
             item.text = co_await recipes_json(pool, sid);
+            sp.items.push_back(std::move(item));
+        } else if (kind == "contacts") {
+            plan_item item;
+            item.name = std::format("data/{}-contacts.json", zip::safe_name(name));
+            item.text = co_await contacts_json(pool, sid);
             sp.items.push_back(std::move(item));
         }
         plan.spaces.push_back(std::move(sp));

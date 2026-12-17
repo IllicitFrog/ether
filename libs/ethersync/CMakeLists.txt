@@ -15,6 +15,7 @@ add_library(ether_sync STATIC
   src/repo_notifications.cpp
   src/repo_office.cpp
   src/repo_recipes.cpp
+  src/repo_contacts.cpp
   src/repo_shared.cpp
   src/routes.cpp
   src/routes_admin.cpp
@@ -26,6 +27,7 @@ add_library(ether_sync STATIC
   src/routes_detail.cpp
   src/routes_files.cpp
   src/routes_recipes.cpp
+  src/routes_contacts.cpp
   src/routes_vault.cpp
   src/scraper.cpp
   src/backup.cpp

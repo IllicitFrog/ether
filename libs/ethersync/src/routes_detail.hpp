@@ -36,6 +36,7 @@ void wire_collab_routes(http::router& routes, db::pool& pool);
 void wire_board_routes(http::router& routes, db::pool& pool);
 void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
+void wire_contacts_routes(http::router& routes, db::pool& pool);
 void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr);
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_backup_routes(http::router& routes, db::pool& pool, store::store& storage);

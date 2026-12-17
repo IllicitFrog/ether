@@ -235,12 +235,18 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                 throw http::http_error{http::status::forbidden, "Not a friend",
                                        "no [[friends]] entry for " + domain};
             }
-            auto executor = co_await net::this_coro::executor;
-            const auto listing =
-                co_await fed::call(executor, *fed, *friend_, "GET", "/federation/v1/directory");
+            // An offline friend must not break the picker: it just
+            // contributes nobody this time.
             json::array people;
-            for (const auto& name : listing.as_object().at("users").as_array()) {
-                people.push_back(json::string(std::string{name.as_string()} + "@" + domain));
+            try {
+                auto executor = co_await net::this_coro::executor;
+                const auto listing =
+                    co_await fed::call(executor, *fed, *friend_, "GET", "/federation/v1/directory");
+                for (const auto& name : listing.as_object().at("users").as_array()) {
+                    people.push_back(json::string(std::string{name.as_string()} + "@" + domain));
+                }
+            } catch (const std::exception& err) {
+                spdlog::warn("directory dial to {} failed: {}", domain, err.what());
             }
             co_return http::make_json(http::status::ok,
                                       json::object{{"people", std::move(people)}});
