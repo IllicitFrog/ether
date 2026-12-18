@@ -726,6 +726,9 @@ struct grant_info {
     std::string principal_id;
     std::string principal_name; // username or group name
     std::string role;           // "viewer" | "editor"
+    // The sharer: a group member may re-share with their own groups, and can
+    // revoke what they shared (empty on legacy rows).
+    std::string granted_by;
     std::string created_at;
 };
 

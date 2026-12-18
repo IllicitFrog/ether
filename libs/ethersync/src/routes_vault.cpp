@@ -255,16 +255,16 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                 }
             }
             std::string sql = "UPDATE vault_items i SET blob = $3, iv = $4, updated_at = now() ";
-            std::vector<std::optional<std::string>> params{actor.id, p.at("iid"),
-                                                           http::require_string(body, "blob"),
-                                                           http::require_string(body, "iv")};
+            std::vector<std::optional<std::string>> sql_params{actor.id, p.at("iid"),
+                                                               http::require_string(body, "blob"),
+                                                               http::require_string(body, "iv")};
             if (set_folder) {
                 sql += ", folder_id = $5::uuid";
-                params.push_back(folder_id);
+                sql_params.push_back(folder_id);
             }
             sql += " FROM vaults v WHERE i.vault_id = v.id AND v.user_id = $1::uuid "
                    "AND i.id = $2::uuid RETURNING i.id::text, i.updated_at::text";
-            auto rows = co_await pool.query(sql, params);
+            auto rows = co_await pool.query(sql, sql_params);
             if (rows.rows.empty()) {
                 co_return http::make_problem(http::status::not_found, "Item not found");
             }

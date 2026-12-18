@@ -29,7 +29,7 @@ constexpr const char* kGrantSelect =
     "  (SELECT CASE WHEN domain = '' THEN username ELSE username || '@' || domain END "
     "   FROM users WHERE id = g.principal_id)"
     "ELSE (SELECT name FROM groups WHERE id = g.principal_id) END, "
-    "g.role, g.created_at::text FROM grants g ";
+    "g.role, g.created_at::text, COALESCE(g.granted_by::text, '') FROM grants g ";
 
 grant_info parse_grant(const db::row& row) {
     grant_info grant;
@@ -41,6 +41,7 @@ grant_info parse_grant(const db::row& row) {
     grant.principal_name = row.cells[5].value_or("(removed)");
     grant.role = *row.cells[6];
     grant.created_at = *row.cells[7];
+    grant.granted_by = *row.cells[8];
     return grant;
 }
 
@@ -51,6 +52,16 @@ net::awaitable<void> require_space_owner(db::pool& pool, const auth::user& actor
     if (owner.rows.empty()) {
         throw http::http_error{http::status::forbidden, "Forbidden",
                                "only the space owner can manage sharing"};
+    }
+    co_return;
+}
+
+// Seeing the space (owner, or a grant — direct or via a group) is the bar
+// for the grant-read paths and for a member re-sharing with their groups.
+net::awaitable<void> require_space_access(db::pool& pool, const auth::user& actor,
+                                          const std::string& space_id) {
+    if ((co_await role_on_space(pool, actor, space_id)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "you cannot see this space"};
     }
     co_return;
 }
@@ -104,6 +115,7 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
     grant.principal_id = std::string{principal_id};
     grant.principal_name = std::string{principal_name};
     grant.role = std::string{role};
+    grant.granted_by = actor.id;
     grant.created_at = *inserted.rows[0].cells[1];
     // Notify the grantee(s): "cory shared Pictures with you".
     {
@@ -133,9 +145,10 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
     co_return grant;
 }
 
-// Resolves the space (direct id or via a node) and checks ownership — the
-// shared prologue of the grant entry points.
-net::awaitable<std::string> grant_space_target(db::pool& pool, const auth::user& actor,
+// Resolves the space (direct id or via a node) — the shared prologue of the
+// grant entry points. The authority gate lives with each caller: user grants
+// stay owner-only, group grants open to members.
+net::awaitable<std::string> grant_space_target(db::pool& pool,
                                                const std::optional<std::string>& node_id,
                                                std::string_view sid) {
     std::string space_id{sid};
@@ -147,7 +160,6 @@ net::awaitable<std::string> grant_space_target(db::pool& pool, const auth::user&
         }
         space_id = node.space_id;
     }
-    co_await require_space_owner(pool, actor, space_id);
     co_return space_id;
 }
 
@@ -159,11 +171,14 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::bad_request, "Invalid role",
                                "role must be 'viewer' or 'editor'"};
     }
-    const std::string space_id = co_await grant_space_target(pool, actor, node_id, sid);
+    const std::string space_id = co_await grant_space_target(pool, node_id, sid);
 
     std::string principal_id;
     std::string principal_name;
     if (principal_type == "user") {
+        // Sharing a space with an individual stays with the owner: a grantee
+        // re-sharing to users would hand out access they were never given.
+        co_await require_space_owner(pool, actor, space_id);
         const auto record = co_await auth::find_user_by_username(pool, principal);
         if (!record.has_value()) {
             throw http::http_error{http::status::not_found, "Unknown user",
@@ -179,15 +194,32 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         principal_id = record->u.id;
         principal_name = record->u.username;
     } else if (principal_type == "group") {
+        // A group member knows the group's people, so they may extend a space
+        // they can already see to it — a stake on both sides: access to the
+        // space, and a place in the group. A non-owner cannot share above
+        // their own role.
+        const access_role mine = co_await role_on_space(pool, actor, space_id);
+        if (mine < access_role::viewer) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you cannot see this space"};
+        }
         auto group = co_await pool.query(
-            "SELECT name, (owner_id = $2::uuid)::int FROM groups WHERE id = $1::uuid",
-            {std::string{principal}, actor.id});
+            "SELECT name, (owner_id = $2::uuid)::int, EXISTS (SELECT 1 FROM group_members m "
+            "WHERE m.group_id = g.id AND m.user_id = $2::uuid)::int FROM groups g "
+            "WHERE g.id = $1::uuid",
+            params_of(std::string{principal}, actor.id));
         if (group.rows.empty()) {
             throw http::http_error{http::status::not_found, "Unknown group"};
         }
-        if (*group.rows[0].cells[1] != "1") {
+        const bool owns_group = *group.rows[0].cells[1] == "1";
+        const bool in_group = *group.rows[0].cells[2] == "1";
+        if (!owns_group && !in_group) {
             throw http::http_error{http::status::forbidden, "Forbidden",
-                                   "you do not own that group"};
+                                   "you are not part of that group"};
+        }
+        if (role == "editor" && mine < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you can only share with your own role"};
         }
         principal_id = std::string{principal};
         principal_name = *group.rows[0].cells[0];
@@ -207,7 +239,8 @@ net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::
         throw http::http_error{http::status::bad_request, "Invalid role",
                                "role must be 'viewer' or 'editor'"};
     }
-    const std::string space_id = co_await grant_space_target(pool, actor, node_id, sid);
+    const std::string space_id = co_await grant_space_target(pool, node_id, sid);
+    co_await require_space_owner(pool, actor, space_id);
     if (!looks_like_uuid(user_id) || user_id == actor.id) {
         throw http::http_error{http::status::bad_request, "Redundant grant",
                                "user_id must be another user's id"};
@@ -231,7 +264,7 @@ net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::
 net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const auth::user& actor,
                                                          std::string_view nid) {
     const node_info node = co_await fetch_node(pool, nid);
-    co_await require_space_owner(pool, actor, node.space_id);
+    co_await require_space_access(pool, actor, node.space_id);
     auto rows = co_await pool.query(
         std::string{kGrantSelect} + "WHERE g.node_id = $1::uuid ORDER BY g.created_at", {node.id});
     std::vector<grant_info> out;
@@ -243,7 +276,7 @@ net::awaitable<std::vector<grant_info>> list_node_grants(db::pool& pool, const a
 
 net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const auth::user& actor,
                                                           std::string_view sid) {
-    co_await require_space_owner(pool, actor, std::string{sid});
+    co_await require_space_access(pool, actor, std::string{sid});
     auto rows = co_await pool.query(std::string{kGrantSelect} +
                                         "WHERE g.node_id IS NULL AND g.space_id = $1::uuid "
                                         "ORDER BY g.created_at",
@@ -256,20 +289,24 @@ net::awaitable<std::vector<grant_info>> list_space_grants(db::pool& pool, const 
 }
 
 net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::string_view id) {
-    auto rows = co_await pool.query(
-        "SELECT space_id::text, principal_type, principal_id::text FROM grants WHERE id = $1::uuid",
-        {std::string{id}});
+    auto rows =
+        co_await pool.query("SELECT space_id::text, principal_type, principal_id::text, "
+                            "COALESCE(granted_by::text, '') FROM grants WHERE id = $1::uuid",
+                            {std::string{id}});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Grant not found"};
     }
     const std::string space_id = *rows.rows[0].cells[0];
     const std::string ptype = *rows.rows[0].cells[1];
     const std::string pid = *rows.rows[0].cells[2];
+    const std::string granted_by = *rows.rows[0].cells[3];
 
-    // Space owner revokes any grant; a direct grantee can remove themselves.
-    // Group shares are left by removing yourself from the group.
+    // The space owner revokes any grant; a direct grantee can remove
+    // themselves; whoever created a share (a member re-sharing with their
+    // own group) can undo it. Group shares are otherwise left by removing
+    // yourself from the group.
     if ((co_await role_on_space(pool, actor, space_id)) >= access_role::owner ||
-        (ptype == "user" && pid == actor.id)) {
+        (ptype == "user" && pid == actor.id) || granted_by == actor.id) {
         co_await pool.query("DELETE FROM grants WHERE id = $1::uuid", {std::string{id}});
         co_return;
     }

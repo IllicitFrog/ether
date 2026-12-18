@@ -669,7 +669,8 @@ TEST_CASE("grants let groups and friends share spaces") {
         const std::string bob_file = create_file(s, "bob.bin", hash, 4096);
         s.token = alice;
 
-        // bob cannot manage grants even though he is an editor
+        // bob cannot manage grants even though he is an editor — user grants
+        // stay owner-only
         const auto escalate =
             request(s.port, authorized(http::verb::post, "/api/v1/grants", bob,
                                        json::serialize(json::object{{"space_id", s.space_id},
@@ -678,6 +679,71 @@ TEST_CASE("grants let groups and friends share spaces") {
                                                                     {"role", "editor"}})));
         CHECK(escalate.result_int() == 403);
         (void)bob_file;
+
+        // A member can extend a space they can see to a group they belong to:
+        // bob (editor via friends) re-shares with carol's-and-bob's group.
+        const auto bobs_group =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups", bob,
+                                       json::serialize(json::object{{"name", "bobs"}})));
+        REQUIRE(bobs_group.result_int() == 201);
+        const std::string bobs_group_id = std::string{body_json(bobs_group).at("id").as_string()};
+        REQUIRE(request(s.port,
+                        authorized(http::verb::post, "/api/v1/groups/" + bobs_group_id + "/members",
+                                   bob, json::serialize(json::object{{"username", "carol"}})))
+                    .result_int() == 201);
+        const auto reshared =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", bob,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", bobs_group_id},
+                                                                    {"role", "editor"}})));
+        REQUIRE(reshared.result_int() == 201);
+        // carol now sees the space through bob's re-share.
+        const auto carol_listed = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_listed.result_int() == 200);
+        // The re-sharer sees the share map and can undo exactly their grant.
+        const auto bob_grants = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", bob));
+        REQUIRE(bob_grants.result_int() == 200);
+        const std::string bob_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", bob)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        const auto bob_grant_rows = json::parse(bob_grants.body()).as_array();
+        REQUIRE(bob_grant_rows.size() == 2);
+        std::string bob_grant_id;
+        for (const auto& row : bob_grant_rows) {
+            const auto& obj = row.as_object();
+            if (obj.at("principal_id").as_string() == bobs_group_id) {
+                bob_grant_id = std::string{obj.at("id").as_string()};
+                CHECK(std::string{obj.at("granted_by").as_string()} == bob_id);
+            }
+        }
+        REQUIRE(!bob_grant_id.empty());
+        // dave — not in bobs — cannot share with it even though a member
+        // brought him into friends.
+        const auto dave_token = register_and_login(s, "dave");
+        REQUIRE(
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "dave"}})))
+                .result_int() == 201);
+        const auto outsider =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", dave_token,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", bobs_group_id},
+                                                                    {"role", "viewer"}})));
+        CHECK(outsider.result_int() == 403);
+        const auto undone =
+            request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + bob_grant_id, bob));
+        CHECK(undone.result_int() == 204);
+        const auto carol_after = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_after.result_int() == 403);
 
         // revoke: bob loses access again
         const auto grants = request(

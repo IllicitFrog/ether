@@ -456,6 +456,7 @@ export interface GrantInfo {
   principal_id: string;
   principal_name: string;
   role: 'viewer' | 'editor';
+  granted_by: string; // sharer — a member re-sharing can revoke their own
   created_at: string;
 }
 
@@ -496,6 +497,7 @@ function grant(value: unknown): GrantInfo {
     principal_id: String(o.principal_id ?? ''),
     principal_name: String(o.principal_name ?? ''),
     role: o.role === 'editor' ? 'editor' : 'viewer',
+    granted_by: String(o.granted_by ?? ''),
     created_at: String(o.created_at ?? ''),
   };
 }

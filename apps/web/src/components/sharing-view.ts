@@ -1,6 +1,7 @@
-// Sharing & groups page: whole-space grants per owned space, group management.
+// Sharing & groups page: whole-space grants per owned space, re-sharing of
+// spaces shared with you (groups only), and group management.
 
-import { api, type GrantInfo, type GroupInfo } from '../api';
+import { api, type GrantInfo, type GroupInfo, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { fmtWhen } from '../format';
 import { icon } from '../icons';
@@ -11,13 +12,16 @@ import { toast } from './toast';
 
 export async function sharingView(root: HTMLElement): Promise<void> {
   const spacesBox = h('div', { class: 'sharing-section' });
+  const sharedBox = h('div', { class: 'sharing-section' });
   const groupsBox = h('div', { class: 'sharing-section' });
 
   async function renderSpaces(): Promise<void> {
     const [spaces, groups, users, transfers] = await Promise.all([
       api.listSpaces(), api.listGroups(), api.listUsers(), api.listSpaceTransfers(),
     ]);
-    const myGroups = groups.filter((group: GroupInfo) => group.owned);
+    // The owner of a space may share it with any group they have a place in —
+    // owned or joined.
+    const shareableGroups = groups;
     clear(spacesBox);
 
     // Offers I received: accept moves the space (and its byte accounting)
@@ -72,7 +76,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('option', { value: 'editor' }, 'Editor — can upload')) as HTMLSelectElement;
       const groupSelect = h('select', null,
         h('option', { value: '' }, '— one of your groups —'),
-        ...myGroups.map((group: GroupInfo) => h('option', { value: group.id }, group.name)),
+        ...shareableGroups.map((group: GroupInfo) => h('option', { value: group.id }, group.name)),
       ) as HTMLSelectElement;
       person.onChange(() => {
         groupSelect.value = '';
@@ -182,7 +186,7 @@ export async function sharingView(root: HTMLElement): Promise<void> {
           h('div', { class: 'grid-2' },
             person.element,
             h('div', { class: 'field' }, h('label', null, 'Role'), role)),
-          myGroups.length > 0
+          shareableGroups.length > 0
             ? h('div', { class: 'field' }, h('label', null, 'Or pick one of your groups'), groupSelect)
             : null,
           h('button', { class: 'btn soft', type: 'submit' }, icon('plus'), 'Share space')),
@@ -192,6 +196,100 @@ export async function sharingView(root: HTMLElement): Promise<void> {
           h('div', { class: 'field' },
             h('label', null, pending ? 'Offer pending' : '\u00a0'),
             transferBtn, cancelPending)),
+        rows));
+      await renderGrants();
+    }
+  }
+
+  // Spaces shared with you: you cannot manage the owner's shares, but you
+  // know your own groups' people, so you can extend the space to a group you
+  // belong to — never above your own role — and undo what you shared.
+  async function renderShared(): Promise<void> {
+    const [entries, groups] = await Promise.all([api.sharedWithMe(), api.listGroups()]);
+    clear(sharedBox);
+    sharedBox.append(h('h2', { class: 'page-title' }, 'Shared with you'));
+    const me = state.user?.id ?? '';
+    // Whole-space grants only; a space reachable through several groups
+    // renders once, under its best role.
+    const bySpace = new Map<string, SharedEntry>();
+    for (const entry of entries) {
+      if (entry.node_id != null) continue;
+      const existing = bySpace.get(entry.space_id);
+      if (existing == null || (entry.role === 'editor' && existing.role !== 'editor')) {
+        bySpace.set(entry.space_id, entry);
+      }
+    }
+    if (bySpace.size === 0) {
+      sharedBox.append(h('div', { class: 'empty-state' }, icon('share'),
+        h('span', null, 'Nothing shared with you yet')));
+      return;
+    }
+    for (const entry of bySpace.values()) {
+      const rows = h('div', { class: 'sharing-list' });
+      const role = h('select', null,
+        h('option', { value: 'viewer' }, 'Viewer — read only'),
+        h('option', {
+          value: 'editor',
+          ...(entry.role === 'viewer' ? { disabled: 'true' } : {}),
+        }, entry.role === 'viewer' ? 'Editor — above your role' : 'Editor — can upload'),
+      ) as HTMLSelectElement;
+      const groupSelect = h('select', null,
+        h('option', { value: '' },
+          groups.length > 0 ? '— one of your groups —' : '— no groups —'),
+        ...groups.map((group: GroupInfo) => h('option', { value: group.id }, group.name)),
+      ) as HTMLSelectElement;
+
+      const renderGrants = async (): Promise<void> => {
+        const grants: GrantInfo[] = await api.listSpaceGrants(entry.space_id);
+        clear(rows);
+        for (const grant of grants) {
+          const mine = grant.granted_by === me;
+          rows.append(h('div', { class: 'share-row' },
+            icon(grant.principal_type === 'group' ? 'share' : 'ether'),
+            h('span', { class: 'share-meta' },
+              `${grant.principal_name} · ${grant.role === 'editor' ? 'editor' : 'viewer'} · ` +
+              `since ${fmtWhen(grant.created_at)}`),
+            mine ? h('button', {
+              class: 'icon-btn danger',
+              title: 'Undo your share',
+              onClick: async () => {
+                try {
+                  await api.revokeGrant(grant.id);
+                  toast('Access revoked');
+                  await renderGrants();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, icon('trash')) : null));
+        }
+      };
+
+      sharedBox.append(h('div', { class: 'card sharing-card' },
+        h('div', { class: 'modal-head' },
+          icon('ether'), h('h2', null, entry.space_name),
+          h('span', { class: 'badge soft' },
+            `shared by ${entry.owner_username} · you are ${entry.role}`)),
+        h('form', {
+          onSubmit: async (event: Event) => {
+            event.preventDefault();
+            if (!groupSelect.value) return;
+            try {
+              await api.createGrant(entry.space_id, null, 'group', groupSelect.value,
+                role.value as 'viewer' | 'editor');
+              groupSelect.value = '';
+              toast(`“${entry.space_name}” shared with your group`, 'success');
+              await renderGrants();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        },
+          h('div', { class: 'grid-2' },
+            h('div', { class: 'field' }, h('label', null, 'Group'), groupSelect),
+            h('div', { class: 'field' }, h('label', null, 'Role'), role)),
+          h('button', { class: 'btn soft', type: 'submit' }, icon('plus'),
+            'Share with group')),
         rows));
       await renderGrants();
     }
@@ -353,8 +451,10 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('span', { class: 'drop-hint' },
           'Public links are read-only; share with people or groups for edit access')),
       spacesBox,
+      sharedBox,
       groupsBox),
   );
   await renderSpaces();
+  await renderShared();
   await renderGroups();
 }

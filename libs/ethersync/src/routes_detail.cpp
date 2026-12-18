@@ -73,6 +73,7 @@ json::value grant_json(const grant_info& grant) {
                      {"principal_id", grant.principal_id},
                      {"principal_name", grant.principal_name},
                      {"role", grant.role},
+                     {"granted_by", grant.granted_by},
                      {"created_at", grant.created_at}};
     out["node_id"] = grant.node_id.has_value() ? json::value{*grant.node_id} : json::value{};
     return out;
