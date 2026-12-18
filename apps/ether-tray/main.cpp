@@ -17,6 +17,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
@@ -145,6 +147,46 @@ QUrl normalize_server(QString text) {
     return QUrl{text};
 }
 
+// Single instance: the first tray process claims a per-user local socket; a
+// second launch connects, pokes the first one to surface its window, and
+// exits before it ever reaches the sign-in dialog. The stale socket of a
+// crashed instance is removed before listening.
+QString instance_name() {
+    QString user = qEnvironmentVariable("USER");
+    if (user.isEmpty()) {
+        user = qEnvironmentVariable("USERNAME");
+    }
+    return QStringLiteral("ether-tray-") + user;
+}
+
+// Asks the running instance to show its window. True when one answered.
+bool poke_running_instance() {
+    QLocalSocket probe;
+    probe.connectToServer(instance_name());
+    if (!probe.waitForConnected(300)) {
+        return false;
+    }
+    probe.write("show\n");
+    probe.waitForBytesWritten(300);
+    return true;
+}
+
+// Claims the instance socket, or nullptr when another tray owns it (after
+// that one has been poked to show).
+std::unique_ptr<QLocalServer> claim_single_instance() {
+    if (poke_running_instance()) {
+        return nullptr;
+    }
+    QLocalServer::removeServer(instance_name()); // crashed instance's socket
+    auto server = std::make_unique<QLocalServer>();
+    if (!server->listen(instance_name())) {
+        // Lost a race with a concurrently starting instance: let it show.
+        (void)poke_running_instance();
+        return nullptr;
+    }
+    return server;
+}
+
 bool sign_in(QWidget* parent, Connection& conn) {
     QSettings settings;
     // Stored session first: no dialog when the token still works.
@@ -236,6 +278,15 @@ int main(int argc, char** argv) {
     QApplication::setWindowIcon(tray_icon(false));
     app.setStyleSheet(kPalette);
 
+    // One tray per user: a second launch hands over to the running one (and
+    // makes it show the window) instead of stacking tray icons and sync
+    // workers on the same folders. Claims before sign-in, so the second
+    // instance never even shows the dialog.
+    auto instance_server = claim_single_instance();
+    if (instance_server == nullptr) {
+        return 0;
+    }
+
     QSettings settings;
     Connection conn;
     conn.host = settings.value("host", "127.0.0.1").toString();
@@ -301,6 +352,17 @@ int main(int argc, char** argv) {
     MainWindow window{base, conn.username, conn.token, worker};
     QObject::connect(&window, &MainWindow::notifications_pending, worker,
                      &SyncWorker::poll_notifications, Qt::QueuedConnection);
+    // A second launch's poke: bring the existing window up, same as a tray
+    // click. Connections made before this handler exists sit in the server's
+    // pending queue and are delivered here.
+    QObject::connect(instance_server.get(), &QLocalServer::newConnection, [&]() {
+        while (QLocalSocket* socket = instance_server->nextPendingConnection()) {
+            socket->deleteLater(); // the "show\n" payload carries nothing to read
+            window.show();
+            window.raise();
+            window.activateWindow();
+        }
+    });
 
     QSystemTrayIcon tray{tray_icon(false)};
     QMenu menu;
