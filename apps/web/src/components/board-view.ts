@@ -231,14 +231,15 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
   };
 
   // The lock: the thread's author or the board's owner freezes discussion.
-  // Threads only, like pins.
+  // Threads only, like pins. Its own corner slot — sharing the pin's class
+  // put the lock on top of the pin, and every pin click hit the lock.
   const lockButton = (thread: BoardPost): HTMLElement | null => {
     if (!thread.can_lock) return null;
     const locked = thread.locked_at != null;
     const label = locked ? 'Unlock thread' : 'Lock thread (no new replies)';
     const btn = h('button', {
       type: 'button',
-      class: 'board-del board-pin',
+      class: 'board-del board-lock',
       title: label,
       'aria-label': label,
     }, locked ? icon('close') : icon('lock'));

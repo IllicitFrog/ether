@@ -2170,6 +2170,11 @@ button {
   right: 78px;
 }
 
+/* The lock parks left of the pin: four corners slots, delete innermost. */
+.board-del.board-lock {
+  right: 112px;
+}
+
 .board-md {
   font-size: 14px;
   line-height: 1.55;
