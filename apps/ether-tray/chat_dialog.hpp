@@ -58,6 +58,9 @@ class ChatDialog : public QWidget {
     void refresh();
     void send();
     QString convo_name(const ether::client::chat_conversation& convo) const;
+    QStringList member_names(const ether::client::chat_conversation& convo) const;
+    QString members_line(const ether::client::chat_conversation& convo) const;
+    void update_header();
 
     // Fetches run on one background thread against bg_; results come back
     // through queued invocations and the GUI thread only ever applies them.

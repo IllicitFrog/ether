@@ -362,6 +362,45 @@ QString ChatDialog::convo_name(const ether::client::chat_conversation& convo) co
     return tr("Direct message");
 }
 
+// The roster of one conversation: names, self marked, in server order.
+QStringList ChatDialog::member_names(const ether::client::chat_conversation& convo) const {
+    QStringList names;
+    for (const auto& member : convo.members) {
+        names << (member.id == me_id_ ? tr("you") : QString::fromStdString(member.username));
+    }
+    return names;
+}
+
+// The display line: names joined, past five members truncated (the full
+// list goes into the list item's tooltip).
+QString ChatDialog::members_line(const ether::client::chat_conversation& convo) const {
+    const QStringList names = member_names(convo);
+    if (names.size() > 5) {
+        return tr("%1 and %2 more")
+            .arg(QStringList{names.mid(0, 4)}.join(QStringLiteral(", ")))
+            .arg(names.size() - 4);
+    }
+    return names.join(QStringLiteral(", "));
+}
+
+// The header carries the roster of the open conversation — the peer for a
+// DM, names for a group — falling back to the sign-in line when nothing is
+// open.
+void ChatDialog::update_header() {
+    for (const auto& convo : conversations_) {
+        if (convo.id != open_convo_) {
+            continue;
+        }
+        if (convo.kind == "group") {
+            header_->setText(tr("%1 · %2").arg(convo_name(convo), members_line(convo)));
+        } else {
+            header_->setText(tr("%1 · signed in as %2").arg(convo_name(convo), username_));
+        }
+        return;
+    }
+    header_->setText(tr("Signed in as %1 · key unlocked").arg(username_));
+}
+
 // Every bag addressed to me is unwrapped with its wrapper's public key and
 // filed under its era; a conversation with no readable bag is marked so later
 // jobs skip the fetch. The bag carries the wrapper's key — eras sealed by a
@@ -482,13 +521,20 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
             if (conversations_[i].id == selected) {
                 selected_row = static_cast<int>(i);
             }
-            convo_list_->addItem(name);
+            auto* item = new QListWidgetItem(name);
+            if (conversations_[i].kind == "group") {
+                item->setToolTip(
+                    tr("Members: %1")
+                        .arg(member_names(conversations_[i]).join(QStringLiteral(", "))));
+            }
+            convo_list_->addItem(item);
         }
         if (selected_row >= 0) {
             convo_list_->setCurrentRow(selected_row);
         }
         convo_list_->blockSignals(false);
     }
+    update_header();
     // Bubbles only for the conversation still open; a switched selection
     // already spawned its own job.
     if (result.cid == open_convo_ && result.messages_ok) {

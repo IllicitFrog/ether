@@ -65,6 +65,16 @@ function otherMember(convo: Conversation, me: string) {
   return convo.kind === 'dm' ? convo.members.find((m) => m.id !== me) : undefined;
 }
 
+// Group rosters live in the pane head: names joined, self marked, and past
+// five members truncated into the tooltip rather than stretching the header.
+function membersLabel(convo: Conversation, me: string): HTMLElement {
+  const names = convo.members.map((m) => (m.id === me ? 'you' : m.username));
+  const full = names.join(', ');
+  const shown =
+    names.length > 5 ? `${names.slice(0, 4).join(', ')} and ${names.length - 4} more` : full;
+  return h('span', { class: 'p-muted', title: `Members: ${full}` }, shown);
+}
+
 function convoInitials(name: string): string {
   return name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
 }
@@ -722,8 +732,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           h('strong', null, convoName(convo, me),
             // A DM's dot belongs to the other person; a group speaks as a whole.
             presenceDot(otherMember(convo, me)?.presence ?? '')),
-          h('span', { class: 'p-muted' },
-            isGroup ? `${convo.members.length} members` : '')),
+          isGroup ? membersLabel(convo, me) : ''),
         ...(addBtn != null ? [addBtn] : []),
         leave),
       scrollEl,
@@ -820,6 +829,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         class: `dm-item${convo.id === active ? ' active' : ''}`,
         role: 'button',
         tabindex: '0',
+        title: convo.kind === 'group'
+          ? `Members: ${convo.members.map((m) => (m.id === me ? 'you' : m.username)).join(', ')}`
+          : undefined,
         onClick: () => {
           active = convo.id;
           refreshEpoch += 1;
