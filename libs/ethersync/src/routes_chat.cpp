@@ -84,13 +84,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                            {"read_at", member.read_at},
                                            {"presence", member.presence}});
         }
-        return json::object{{"id", c.id},
-                            {"kind", c.kind},
-                            {"title", c.title},
-                            {"last_body", c.last_body},
-                            {"last_at", c.last_at},
-                            {"unread", c.unread},
-                            {"members", std::move(members)}};
+        return json::object{{"id", c.id},         {"kind", c.kind},
+                            {"title", c.title},   {"last_at", c.last_at},
+                            {"unread", c.unread}, {"members", std::move(members)}};
     };
 
     routes.add(
@@ -195,25 +191,23 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/members",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    co_await add_conversation_member(pool, actor, p.at("cid"),
-                                                    http::require_string(body, "user_id"));
+                                                    http::require_string(body, "user_id"),
+                                                    fed != nullptr ? fed->domain() : "");
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
     // People on a domain: our own keyed users for local, or the friend
     // server's live directory listing (as name@domain handles) so the
-    // picker offers that server's actual users.
+    // picker offers that server's actual users. Federation off still serves
+    // the local listing — only friend domains need it.
     routes.add(
         http::verb::get, "/api/v1/chat/people",
         [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
-            if (fed == nullptr || fed->domain().empty()) {
-                throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain and [[friends]]"};
-            }
             const std::string domain = query_param(req, "domain").value_or("");
             if (domain.empty()) {
                 // Local domain: our own users.
@@ -229,6 +223,10 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                 }
                 co_return http::make_json(http::status::ok,
                                           json::object{{"people", std::move(people)}});
+            }
+            if (fed == nullptr || fed->domain().empty()) {
+                throw http::http_error{http::status::service_unavailable, "Federation is off",
+                                       "set server.domain and [[friends]]"};
             }
             const auto* friend_ = fed->friend_by_domain(domain);
             if (friend_ == nullptr) {
@@ -333,6 +331,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                         co_await list_conversation_keys(pool, actor, p.at("cid"))) {
                        out.push_back(json::object{{"user_id", bag.user_id},
                                                   {"wrapped_by", bag.wrapped_by},
+                                                  {"wrapped_by_key", bag.wrapped_by_key},
                                                   {"blob", bag.blob},
                                                   {"iv", bag.iv},
                                                   {"generation", bag.generation}});
@@ -373,6 +372,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                        parsed.emplace_back(std::string{user_id->as_string()},
                                            key_bag{.user_id = std::string{user_id->as_string()},
                                                    .wrapped_by = actor.id,
+                                                   .wrapped_by_key = "",
                                                    .blob = std::string{blob->as_string()},
                                                    .iv = std::string{iv->as_string()}});
                    }

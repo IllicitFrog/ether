@@ -1266,6 +1266,21 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                    json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
                   .result_int() == 200);
 
+        // A send needs a current era: real clients seed era 0 right after the
+        // create, and a bagless conversation refuses messages (they would be
+        // sealed-on-arrival under a vacuous era 0).
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(json::object{{"body", "aGV5IHRoZXJl"}, {"iv", "aXZ2"}}))
+                  .result_int() == 400);
+        REQUIRE(
+            send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
+                 json::serialize(json::object{
+                     {"bags",
+                      json::array{
+                          json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
+                          json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}}}}))
+                .result_int() == 200);
+
         // Messages flow both ways as opaque blobs; the recipient sees an
         // unread count and never any plaintext in the summary.
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
@@ -1275,7 +1290,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             json::parse(send(s.port, http::verb::get, "/api/v1/messages", bob).body()).as_array();
         REQUIRE(bob_convos.size() == 1);
         CHECK(bob_convos.at(0).as_object().at("unread").as_int64() == 1);
-        CHECK(bob_convos.at(0).as_object().at("last_body").as_string().empty());
+        // The list carries no body preview at all — bodies are ciphertext.
+        CHECK(!bob_convos.at(0).as_object().contains("last_body"));
 
         // Presence rides session activity: alice just acted, so she is online
         // to bob; past the away window the dot clears to 'away', then offline.
@@ -1785,6 +1801,10 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/members", alice,
                    json::serialize(json::object{{"user_id", carol_id}}))
                   .result_int() == 404);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", carol,
+                     json::serialize(json::object{
+                         {"public_key", "cHViLWM="}, {"blob", "Y2Fyb2w="}, {"iv", "aXZj"}}))
+                    .result_int() == 200);
 
         // Key eras: replace seeds era 0, extend appends era 1 keeping the old
         // wraps, replace hard-cuts everything but the new era. The server
@@ -1799,6 +1819,14 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         auto res = put_keys(alice, json::object{{"bags", bags}});
         REQUIRE(res.result_int() == 200);
         CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 0);
+        // Each bag carries its wrapper's public key: members unwrap eras whose
+        // wrapper has left without depending on the member list.
+        auto with_wrapper_key =
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
+                .as_array();
+        REQUIRE(with_wrapper_key.size() == 2);
+        CHECK(with_wrapper_key.at(0).as_object().at("wrapped_by_key").as_string() == "cHViLWE=");
         CHECK(put_keys(bob, json::object{{"bags", json::array{json::object{{"user_id", carol_id},
                                                                            {"blob", "Qw=="},
                                                                            {"iv", "Mw=="}}}}})
@@ -1852,18 +1880,77 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, bob,
                      json::serialize(json::object{{"body", "Ym9iIHNheXM="}, {"iv", "aXY4"}}))
                     .result_int() == 201);
+
+        // Group growth: add a member, then extend the current era to every
+        // member — old eras stay (history intact), the newcomer reads forward
+        // only, and the newest era takes over sends.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/members", alice,
+                     json::serialize(json::object{{"user_id", carol_id}}))
+                    .result_int() == 200);
+        const auto grown_keys =
+            json::parse(send(s.port, http::verb::get,
+                             "/api/v1/conversations/" + cid + "/member-keys", alice)
+                            .body())
+                .as_array();
+        REQUIRE(grown_keys.size() == 3);
+        const auto extend_bags =
+            json::array{json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
+                        json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}},
+                        json::object{{"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}};
+        res = put_keys(alice, json::object{{"bags", extend_bags}, {"mode", "extend"}});
+        REQUIRE(res.result_int() == 200);
+        CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 3);
+        bob_bags =
+            json::parse(
+                send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
+                .as_array();
+        REQUIRE(bob_bags.size() == 5); // era 2 (2 bags) + era 3 (3 bags)
+        CHECK(bob_bags.at(0).as_object().at("generation").as_int64() == 2);
+        CHECK(bob_bags.at(2).as_object().at("generation").as_int64() == 3);
+        // The pre-extend era no longer sends; the extended one does.
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                   json::serialize(
+                       json::object{{"body", "c3RhbGU="}, {"iv", "aXY1"}, {"key_generation", 2}}))
+                  .result_int() == 400);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+                     json::serialize(json::object{{"body", "Zm9yIGNhcm9s"}, {"iv", "aXY2"}}))
+                    .result_int() == 201);
+
+        // A conversation with no key bags has no current era: a send would be
+        // sealed-on-arrival (vacuous era 0 nothing can unwrap), so both the
+        // tagged and the omitted-generation forms are refused. The grown group
+        // holds both users but is not their DM: the create makes a fresh one.
+        const std::string bare_cid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                             json::serialize(json::object{{"member_ids", json::array{carol_id}}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        CHECK(bare_cid != cid);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + bare_cid, alice,
+                   json::serialize(
+                       json::object{{"body", "c2VhbGVk"}, {"iv", "aXY3"}, {"key_generation", 0}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + bare_cid, alice,
+                   json::serialize(json::object{{"body", "c2VhbGVk"}, {"iv", "aXY3"}}))
+                  .result_int() == 400);
         const auto rows =
             json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + cid, bob).body())
                 .as_array();
-        REQUIRE(rows.size() == 2);
+        REQUIRE(rows.size() == 3);
         CHECK(rows.at(0).as_object().at("body").as_string() == "c3VwZXIgc2VjcmV0");
         CHECK(rows.at(0).as_object().at("iv").as_string() == "aXY5");
         CHECK(rows.at(0).as_object().at("key_generation").as_int64() == 2);
         CHECK(rows.at(1).as_object().at("key_generation").as_int64() == 2);
+        CHECK(rows.at(2).as_object().at("key_generation").as_int64() == 3);
 
         // Leaving drops the leaver's wraps: alice keeps hers, bob holds no
         // era anymore; the last one out deletes the conversation entirely
-        // (no zero-member zombie rows).
+        // (no zero-member zombie rows). Bob's final era stays behind wrapped
+        // by a now-departed member — the bag carries his key so alice's
+        // history still opens.
+        REQUIRE(put_keys(bob, json::object{{"bags", bags}}).result_int() == 200);
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, bob).result_int() ==
                 204);
         bob_bags = json::parse(send(s.port, http::verb::get,
@@ -1872,6 +1959,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                        .as_array();
         REQUIRE(bob_bags.size() == 1);
         CHECK(bob_bags.at(0).as_object().at("user_id").as_string() == alice_id);
+        CHECK(bob_bags.at(0).as_object().at("wrapped_by").as_string() == bob_id);
+        CHECK(bob_bags.at(0).as_object().at("wrapped_by_key").as_string() == "cHViLWI=");
         REQUIRE(send(s.port, http::verb::get, "/api/v1/messages", alice).body().find(cid) !=
                 std::string::npos);
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, alice).result_int() ==

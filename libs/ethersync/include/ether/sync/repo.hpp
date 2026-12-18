@@ -546,7 +546,6 @@ struct conversation_summary {
     std::string id;
     std::string kind; // "dm" | "group"
     std::string title;
-    std::string last_body;
     std::string last_at;
     std::int64_t unread{0};
     std::vector<conversation_member_summary> members;
@@ -579,6 +578,9 @@ struct member_key {
 struct key_bag {
     std::string user_id;    // wrapped for
     std::string wrapped_by; // sealed by
+    // The wrapper's current public key: unwrapping must not depend on the
+    // wrapper still being a member — leavers' wraps stay behind.
+    std::string wrapped_by_key;
     std::string blob;
     std::string iv;
     int generation{0}; // key era the wrap belongs to
@@ -621,7 +623,8 @@ net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& ac
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
                                         std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
-                                             std::string_view cid, std::string_view user_id);
+                                             std::string_view cid, std::string_view user_id,
+                                             std::string_view my_domain = "");
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);

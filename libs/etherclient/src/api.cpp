@@ -612,6 +612,7 @@ std::vector<chat_key_bag> api_client::conversation_key_bags(std::string_view cid
         const auto obj = value.as_object();
         chat_key_bag bag{.user_id = opt_string(obj, "user_id"),
                          .wrapped_by = opt_string(obj, "wrapped_by"),
+                         .wrapped_by_key = opt_string(obj, "wrapped_by_key"),
                          .blob = opt_string(obj, "blob"),
                          .iv = opt_string(obj, "iv")};
         if (const auto* gen = obj.if_contains("generation"); gen != nullptr && gen->is_number()) {
@@ -622,8 +623,8 @@ std::vector<chat_key_bag> api_client::conversation_key_bags(std::string_view cid
     return out;
 }
 
-void api_client::put_conversation_key_bags(std::string_view cid,
-                                           const std::vector<chat_key_bag>& bags) {
+int api_client::put_conversation_key_bags(std::string_view cid,
+                                          const std::vector<chat_key_bag>& bags) {
     json::array arr;
     for (const auto& bag : bags) {
         arr.push_back(json::object{{"user_id", bag.user_id},
@@ -638,6 +639,12 @@ void api_client::put_conversation_key_bags(std::string_view cid,
     const auto res = send("PUT", "/api/v1/conversations/" + std::string{cid} + "/keys", bytes,
                           "application/json");
     check(res);
+    // The server numbers the era; callers cache the key under what it
+    // assigned, not under an assumption.
+    const auto obj = json::parse(res.body).as_object();
+    return obj.contains("generation") && obj.at("generation").is_number()
+               ? static_cast<int>(obj.at("generation").as_int64())
+               : 0;
 }
 
 chat_message api_client::send_chat_message(std::string_view cid, std::string_view blob,

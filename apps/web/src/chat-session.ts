@@ -90,11 +90,11 @@ async function vaultKeyOnce(meta: VaultMeta): Promise<CryptoKey | null> {
   const check = JSON.parse(meta.check_blob) as Sealed;
   let derived: CryptoKey | null = null;
   const password = await vaultPasswordDialog(async (candidate) => {
-    derived = await deriveKey(candidate, meta.salt);
+    derived = await deriveKey(candidate, meta.salt, false, meta.iterations);
     return checkKey(derived, check);
   });
   if (password == null) return null;
-  return derived ?? (await deriveKey(password, meta.salt));
+  return derived ?? (await deriveKey(password, meta.salt, false, meta.iterations));
 }
 
 async function installSession(identity: ChatIdentity, vaultKey: CryptoKey): Promise<ChatIdentity> {

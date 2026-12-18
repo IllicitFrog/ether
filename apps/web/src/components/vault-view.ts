@@ -436,7 +436,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         unlock.textContent = 'Unlocking…';
         void (async () => {
           try {
-            const derived = await deriveKey(master.value, meta.salt);
+            const derived = await deriveKey(master.value, meta.salt, false, meta.iterations);
             if (!(await checkKey(derived, JSON.parse(meta.check_blob) as { blob: string; iv: string }))) {
               errorBox.textContent = 'Wrong vault password.';
               unlock.removeAttribute('disabled');
@@ -879,7 +879,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         try {
           // The unlock copy of the key is non-exportable; re-derive it
           // extractably and verify before wrapping it.
-          const derived = await deriveKey(password, meta.salt, true);
+          const derived = await deriveKey(password, meta.salt, true, meta.iterations);
           if (!(await checkKey(derived, JSON.parse(meta.check_blob) as Sealed))) {
             toast('Wrong vault password', 'error');
             return;

@@ -90,6 +90,9 @@ struct chat_member_key {
 struct chat_key_bag {
     std::string user_id;
     std::string wrapped_by;
+    // Wrapper's public key at listing time: eras wrapped by a since-departed
+    // member still unwrap (their wraps outlive their membership).
+    std::string wrapped_by_key;
     std::string blob;
     std::string iv;
     int generation{0}; // key era the wrap belongs to
@@ -239,7 +242,7 @@ class api_client {
     std::vector<chat_key_bag> conversation_key_bags(std::string_view cid);
     // Writes the bags as a new key era (the server numbers it; a set on a
     // conversation with no prior bags lands on era 0).
-    void put_conversation_key_bags(std::string_view cid, const std::vector<chat_key_bag>& bags);
+    int put_conversation_key_bags(std::string_view cid, const std::vector<chat_key_bag>& bags);
     // key_generation omitted (the tray's default) lands the message on the
     // conversation's current era.
     chat_message send_chat_message(std::string_view cid, std::string_view blob, std::string_view iv,

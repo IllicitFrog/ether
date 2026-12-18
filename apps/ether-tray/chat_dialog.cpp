@@ -362,10 +362,12 @@ QString ChatDialog::convo_name(const ether::client::chat_conversation& convo) co
     return tr("Direct message");
 }
 
-// Every bag addressed to me is unwrapped with its wrapper's current public
-// key and filed under its era; a conversation with no readable bag is marked
-// so later jobs skip the fetch. Runs on the GUI thread — the fetch itself
-// happened on the background one.
+// Every bag addressed to me is unwrapped with its wrapper's public key and
+// filed under its era; a conversation with no readable bag is marked so later
+// jobs skip the fetch. The bag carries the wrapper's key — eras sealed by a
+// since-departed member still open (their wraps outlive their membership);
+// the member list only backfills older payloads without the field. Runs on
+// the GUI thread — the fetch itself happened on the background one.
 void ChatDialog::apply_key_material(const std::string& cid, const RefreshResult& result) {
     if (key_failed_.contains(cid) || !result.have_key_material) {
         return;
@@ -375,17 +377,23 @@ void ChatDialog::apply_key_material(const std::string& cid, const RefreshResult&
         if (bag.user_id != me_id_ || conversation_keys_[cid].contains(bag.generation)) {
             continue;
         }
-        for (const auto& member : result.members) {
-            if (member.user_id != bag.wrapped_by) {
-                continue;
+        std::string wrapper_key = bag.wrapped_by_key;
+        if (wrapper_key.empty()) {
+            for (const auto& member : result.members) {
+                if (member.user_id == bag.wrapped_by) {
+                    wrapper_key = member.public_key;
+                    break;
+                }
             }
-            try {
-                conversation_keys_[cid][bag.generation] = ether::client::unwrap_conversation_key(
-                    identity_key_, member.public_key, bag.blob, bag.iv, cid);
-                any = true;
-            } catch (const std::exception&) {
-            }
-            break;
+        }
+        if (wrapper_key.empty()) {
+            continue;
+        }
+        try {
+            conversation_keys_[cid][bag.generation] = ether::client::unwrap_conversation_key(
+                identity_key_, wrapper_key, bag.blob, bag.iv, cid);
+            any = true;
+        } catch (const std::exception&) {
         }
     }
     if (!any && conversation_keys_[cid].empty()) {
@@ -536,9 +544,7 @@ void ChatDialog::apply_messages(const std::string& cid,
                 : era_keys->second.find(message.key_generation);
         const bool readable =
             era_keys != conversation_keys_.end() && era_key != era_keys->second.end();
-        if (message.iv.empty()) {
-            body = QString::fromStdString(message.body); // legacy plaintext row
-        } else if (readable) {
+        if (readable) {
             try {
                 body = QString::fromStdString(ether::client::open_chat_message(
                     era_key->second, cid, message.body, message.iv));
@@ -712,22 +718,25 @@ void ChatDialog::create_chat() {
         try {
             const ether::client::chat_conversation convo =
                 api_->create_conversation(member_ids, title->text().trimmed().toStdString());
-            // A brand-new conversation has no key bags at all: make a key and
-            // wrap it for every member now (myself included).
-            if (!conversation_keys_.contains(convo.id)) {
+            // Seed an era only for a bare conversation: the create dedupes to
+            // an existing DM whose eras stand, and a replace here would cut
+            // its whole history.
+            if (!conversation_keys_.contains(convo.id) &&
+                api_->conversation_key_bags(convo.id).empty()) {
                 const auto fresh = random_conversation_key();
                 std::vector<ether::client::chat_key_bag> bags;
                 for (const auto& member : api_->conversation_member_keys(convo.id)) {
                     const auto sealed_bag = ether::client::wrap_conversation_key(
                         identity_key_, member.public_key, fresh, convo.id);
                     bags.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
-                                                               .wrapped_by = member.user_id,
+                                                               .wrapped_by = me_id_,
+                                                               .wrapped_by_key = "",
                                                                .blob = sealed_bag.blob,
                                                                .iv = sealed_bag.iv});
                 }
-                api_->put_conversation_key_bags(convo.id, bags);
-                // A brand-new conversation has no prior eras: the seed is 0.
-                conversation_keys_[convo.id][0] = fresh;
+                // Cache under the era the server assigned — not an assumption.
+                const int era = api_->put_conversation_key_bags(convo.id, bags);
+                conversation_keys_[convo.id][era] = fresh;
             }
             open_convo_ = convo.id;
             rendered_key_.clear();

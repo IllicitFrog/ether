@@ -265,6 +265,135 @@ function newConversationDialog(
   });
 }
 
+// Single-person picker for adding a member to an existing group: same data
+// sources as the new-message dialog, one pick, no picks list.
+function pickPersonDialog(
+  resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
+): Promise<{ id: string; label: string } | null> {
+  return new Promise((resolve) => {
+    void (async () => {
+      let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
+      try {
+        domains = await api.chatDomains();
+      } catch {
+        // federation off: local-only is still fully usable
+      }
+      const errorBox = h('div', { class: 'form-error' });
+      const done = (value: { id: string; label: string } | null): void => {
+        backdrop.remove();
+        resolve(value);
+      };
+      const backdrop = h('div', { class: 'modal-backdrop' });
+
+      const domainSelect = h('select', {},
+        ...domains.map((d) => h('option', { value: d.domain }, d.label))) as HTMLSelectElement;
+      const peopleSelect = h('select', {},
+        h('option', { value: '' }, 'Loading…')) as HTMLSelectElement;
+      const handleInput = h('input', {
+        type: 'text', class: 'hidden',
+        placeholder: domains.length > 1 ? `name@${domains[1].domain}` : 'name@friend-domain',
+      }) as HTMLInputElement;
+      const note = h('div', { class: 'form-error' });
+
+      const pick = async (id: string, label: string): Promise<void> => {
+        done({ id, label });
+      };
+
+      const loadPeople = async (): Promise<void> => {
+        const domain = domainSelect.value;
+        note.textContent = '';
+        peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
+        try {
+          const options = [h('option', { value: '' }, 'Select a person…')];
+          if (domain === '') {
+            for (const user of await api.listUsers('')) {
+              options.push(h('option', { value: user.id }, user.username));
+            }
+          } else {
+            for (const handle of await api.chatPeople(domain)) {
+              options.push(h('option', { value: `__handle__:${handle}` }, handle));
+            }
+            options.push(h('option', { value: '__handle__' }, 'Add someone new by name@domain…'));
+          }
+          peopleSelect.replaceChildren(...options);
+        } catch (err) {
+          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load people'));
+          note.textContent = (err as Error).message;
+        }
+      };
+      domainSelect.addEventListener('change', () => void loadPeople());
+      peopleSelect.addEventListener('change', async () => {
+        const value = peopleSelect.value;
+        if (!value) return;
+        if (value === '__handle__') {
+          handleInput.classList.remove('hidden');
+          handleInput.focus();
+          peopleSelect.value = '';
+          return;
+        }
+        if (value.startsWith('__handle__:')) {
+          const handle = value.slice('__handle__:'.length);
+          peopleSelect.setAttribute('disabled', 'true');
+          try {
+            const user = await resolveHandle(handle);
+            await pick(user.id, handle);
+          } catch (err) {
+            note.textContent = (err as Error).message;
+          } finally {
+            peopleSelect.removeAttribute('disabled');
+            peopleSelect.value = '';
+          }
+          return;
+        }
+        void pick(value, peopleSelect.selectedOptions[0]?.textContent ?? value);
+      });
+      const pickHandle = async (): Promise<void> => {
+        const handle = handleInput.value.trim();
+        if (!handle) return;
+        note.textContent = '';
+        handleInput.setAttribute('disabled', 'true');
+        try {
+          const user = await resolveHandle(handle);
+          await pick(user.id, handle);
+        } catch (err) {
+          note.textContent = (err as Error).message;
+        } finally {
+          handleInput.removeAttribute('disabled');
+        }
+      };
+      handleInput.addEventListener('keydown', (event) => {
+        if ((event as KeyboardEvent).key === 'Enter') {
+          event.preventDefault();
+          void pickHandle();
+        }
+      });
+
+      const form = h('form', {
+        onSubmit: (event: Event) => {
+          event.preventDefault();
+          errorBox.textContent = 'Pick a person.';
+        },
+      },
+        h('div', { class: 'grid-2' },
+          ...(domains.length > 1
+            ? [h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect)]
+            : []),
+          h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
+            note)),
+        errorBox,
+        h('div', { class: 'row-between' },
+          h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel')));
+      backdrop.append(h('div', { class: 'modal' },
+        h('div', { class: 'modal-head' }, h('h2', null, 'Add member')), form));
+      backdrop.addEventListener('click', (event) => {
+        if (event.target === backdrop) done(null);
+      });
+      document.body.append(backdrop);
+      void loadPeople();
+    })();
+  });
+}
+
 export async function messagesView(main: HTMLElement): Promise<void> {
   const me = state.user?.id ?? '';
   const body = h('div', { class: 'msgs' });
@@ -289,20 +418,26 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // them opens with this session's identity.
   async function unwrapMyEras(cid: string, bags: KeyBagRow[]): Promise<boolean> {
     if (identity == null) return false;
-    const memberKeys = await api.listMemberKeys(cid);
-    const byUser = new Map(memberKeys.map((key) => [key.user_id, key] as const));
     const mine = myBagsOf(bags);
     const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
+    // The member map only backfills older payloads without wrapped_by_key.
+    const byUser = mine.some((bag) => bag.wrapped_by_key === '' && !eras.has(bag.generation))
+      ? new Map((await api.listMemberKeys(cid)).map((key) => [key.user_id, key] as const))
+      : new Map<string, { user_id: string; username: string; public_key: string }>();
     let any = eras.size > 0;
     for (const bag of mine) {
       if (eras.has(bag.generation)) {
         continue;
       }
-      const wrapper = byUser.get(bag.wrapped_by);
-      if (wrapper == null) continue;
+      // The bag carries its wrapper's key: eras wrapped by someone who has
+      // since left (their wraps outlive their membership) still open.
+      const wrapperKey = bag.wrapped_by_key !== ''
+        ? bag.wrapped_by_key
+        : byUser.get(bag.wrapped_by)?.public_key;
+      if (wrapperKey == null) continue;
       try {
         eras.set(bag.generation, await unwrapConversationKey(
-          { blob: bag.blob, iv: bag.iv }, wrapper.public_key, identity.privateKey, cid));
+          { blob: bag.blob, iv: bag.iv }, wrapperKey, identity.privateKey, cid));
         any = true;
       } catch {
         // A wrap sealed by a since-rotated identity is gone for good.
@@ -314,9 +449,9 @@ export async function messagesView(main: HTMLElement): Promise<void> {
 
   // Wraps `ck` for every member identity and writes it as a new era,
   // replacing whatever is there. Returns the era the server assigned (null
-  // when another writer landed first). Membership 'extend' has no web
-  // caller yet — the web only seeds fresh conversations and self-heals.
-  async function writeEra(cid: string, ck: CryptoKey): Promise<number | null> {
+  // when another writer landed first).
+  async function writeEra(cid: string, ck: CryptoKey, mode: 'replace' | 'extend' = 'replace'):
+    Promise<number | null> {
     if (identity == null) return null;
     try {
       const memberKeys = await api.listMemberKeys(cid);
@@ -326,11 +461,33 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         const sealed = await wrapConversationKey(ck, member.public_key, identity.privateKey, cid);
         bags.push({ user_id: member.user_id, blob: sealed.blob, iv: sealed.iv });
       }
-      return await api.putConversationKeys(cid, bags, 'replace');
+      return await api.putConversationKeys(cid, bags, mode);
     } catch (err) {
       if ((err as { status?: number }).status === 409) return null; // another era landed first
       throw err;
     }
+  }
+
+  // Appends the held conversation key as a new era for every current member:
+  // a joined member reads forward from here, everyone else keeps their
+  // history (old eras stay). Re-adopts the era map afterwards — the new
+  // generation number is the server's to assign.
+  async function extendEraToCurrentMembers(cid: string): Promise<void> {
+    const held = eraKeys.get(cid);
+    const ck = held != null && held.size > 0 ? held.get(Math.max(...held.keys())) : null;
+    if (ck == null) return;
+    await writeEra(cid, ck, 'extend');
+    eraKeys.delete(cid);
+    await unwrapMyEras(cid, await api.listConversationKeys(cid));
+  }
+
+  // Adds a member to a group and extends the era so they can read forward.
+  // The add and the extend are two calls on purpose: the server only ever
+  // holds opaque blobs, so the wrap for the newcomer must come from a
+  // session that holds the key.
+  async function addMember(cid: string, userId: string): Promise<void> {
+    await api.addConversationMember(cid, userId);
+    await extendEraToCurrentMembers(cid);
   }
 
   // The conversation key for the newest era this session holds, recovering
@@ -371,7 +528,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   const send = (): void => {
     const text = input.value.trim();
     const cid = active;
-    if (!cid || text.length > 8192) return;
+    if (!cid || text === '' || text.length > 8192) return;
     const eras = eraKeys.get(cid);
     if (eras == null || eras.size === 0) return;
     const era = Math.max(...eras.keys());
@@ -539,6 +696,25 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     paneFor = convo.id;
     const eras = eraKeys.get(convo.id);
     paneEras = eras?.size ?? 0;
+    // Group growth: pick a person, then extend the current era to them (the
+    // server only holds blobs, so a session holding the key does the wrap).
+    const addBtn = isGroup ? h('button', {
+      class: 'icon-btn', title: 'Add member',
+    }, icon('plus')) : null;
+    if (addBtn != null) {
+      addBtn.addEventListener('click', async () => {
+        const picked = await pickPersonDialog(async (handle) => api.chatResolve(handle));
+        if (picked == null || picked.id === me) return;
+        try {
+          await addMember(convo.id, picked.id);
+          toast(`Added ${picked.label}`, 'success');
+          refreshEpoch += 1;
+          await refresh();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+    }
     const pane = h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
@@ -548,6 +724,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             presenceDot(otherMember(convo, me)?.presence ?? '')),
           h('span', { class: 'p-muted' },
             isGroup ? `${convo.members.length} members` : '')),
+        ...(addBtn != null ? [addBtn] : []),
         leave),
       scrollEl,
       composer);
@@ -582,13 +759,15 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       if (!picked || identity == null) return;
       try {
         const convo = await api.createConversation(picked.memberIds, '');
-        const ck = await makeConversationKey();
-        // The seed lands on era 0. A null era means the server deduped to an
-        // existing conversation — its own eras stand; do not cache the
-        // fresh key.
-        const era = await writeEra(convo.id, ck);
-        if (era != null) {
-          eraKeys.set(convo.id, new Map([[era, ck]]));
+        // Seed an era only for a brand-new conversation: the create dedupes
+        // to an existing DM whose eras stand, and a replace here would cut
+        // its whole history.
+        if ((await api.listConversationKeys(convo.id)).length === 0) {
+          const ck = await makeConversationKey();
+          const era = await writeEra(convo.id, ck);
+          if (era != null) {
+            eraKeys.set(convo.id, new Map([[era, ck]]));
+          }
         }
         active = convo.id;
         refreshEpoch += 1;
@@ -690,28 +869,28 @@ export async function messagesView(main: HTMLElement): Promise<void> {
 
   // Decrypts the fetched messages under their eras. A body that stays
   // unreadable simply has no entry in `texts` — paintMessages renders it
-  // sealed. Returns true when a fresh message failed on a known era, which
-  // means the wraps went stale mid-session.
+  // sealed. Returns true when some message is tagged an era this session
+  // holds no wrap for — the sign of a mid-session cut worth adopting.
+  // A decrypt FAILURE under a held era (corrupt body) is not: refetching
+  // cannot help, so it must not trigger anything.
   async function decryptMessages(cid: string): Promise<boolean> {
     const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
-    let stale = false;
+    let missingEra = false;
     for (const message of messages) {
       if (texts.has(message.id)) continue;
-      if (message.iv === '') {
-        texts.set(message.id, message.body); // pre-encryption row
+      const ck = eras.get(message.key_generation);
+      if (ck == null) {
+        missingEra = true;
         continue;
       }
-      const ck = eras.get(message.key_generation);
-      if (ck == null) continue;
       try {
         texts.set(message.id,
           await openMessage(ck, cid, { blob: message.body, iv: message.iv }));
       } catch {
         texts.delete(message.id);
-        stale = true;
       }
     }
-    return stale;
+    return missingEra;
   }
 
   async function refresh(markRead = false): Promise<void> {
@@ -727,16 +906,21 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       messages = await api.listMessages(active);
       if (epoch !== refreshEpoch) return;
       const prevIds = new Set(texts.keys());
-      const stale = await decryptMessages(active);
+      const missingEra = await decryptMessages(active);
       if (epoch !== refreshEpoch) return;
-      if (stale) {
-        // Someone rewrote the eras mid-session: adopt the new wraps once.
+      if (missingEra) {
+        // Someone rewrote the eras mid-session: adopt the new wraps — but
+        // only re-decrypt when the refetch actually yields a new era, or a
+        // message we simply cannot open would churn this path every tick.
         const bags = await api.listConversationKeys(active);
+        const before = eraKeys.get(active)?.size ?? 0;
         await unwrapMyEras(active, bags);
-        texts = new Map();
-        if (epoch !== refreshEpoch) return;
-        await decryptMessages(active);
-        if (epoch !== refreshEpoch) return;
+        if ((eraKeys.get(active)?.size ?? 0) > before) {
+          texts = new Map();
+          if (epoch !== refreshEpoch) return;
+          await decryptMessages(active);
+          if (epoch !== refreshEpoch) return;
+        }
       }
       const last = messages[messages.length - 1];
       if (last != null) rememberSnippet(active, texts.get(last.id) ?? '');
@@ -769,7 +953,10 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // The poll stays as the fallback path (socket down, missed frame).
   watchUser();
   const offChat = on('chat', () => {
-    if (document.body.contains(body)) void refresh(true);
+    // Same swallow-as-the-poll semantics: a push-triggered refresh that
+    // fails (network blip) must not surface as an unhandled rejection; the
+    // next poll or push retries.
+    if (document.body.contains(body)) void refresh(true).catch(() => {});
   });
   const offNav = on('nav-away', () => {
     offChat();

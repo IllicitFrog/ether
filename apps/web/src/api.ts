@@ -249,7 +249,6 @@ export interface Conversation {
   id: string;
   kind: 'dm' | 'group';
   title: string;
-  last_body: string;
   last_at: string;
   unread: number;
   members: ConversationMember[];
@@ -259,7 +258,7 @@ export interface ChatMessage {
   id: string;
   sender_id: string;
   sender_username: string;
-  body: string; // opaque ciphertext; iv=='' marks a legacy plaintext row
+  body: string; // opaque ciphertext
   iv: string;
   created_at: string;
   key_generation: number; // key era the body is sealed under
@@ -280,6 +279,7 @@ export interface MemberKeyRow {
 export interface KeyBagRow {
   user_id: string;
   wrapped_by: string;
+  wrapped_by_key: string; // wrapper's public key — unwrap needs it even after they leave
   blob: string;
   iv: string;
   generation: number; // key era the wrap belongs to
@@ -1008,7 +1008,6 @@ export const api = {
         id: String(o.id ?? ''),
         kind: o.kind === 'group' ? 'group' : 'dm',
         title: String(o.title ?? ''),
-        last_body: String(o.last_body ?? ''),
         last_at: String(o.last_at ?? ''),
         unread: Number(o.unread ?? 0),
         members: asArr(o.members).map((m) => {
@@ -1029,7 +1028,6 @@ export const api = {
       id: String(o.id ?? ''),
       kind: o.kind === 'group' ? 'group' : 'dm',
       title: String(o.title ?? ''),
-      last_body: '',
       last_at: '',
       unread: 0,
       members: asArr(o.members).map((m) => {
@@ -1074,6 +1072,9 @@ export const api = {
   async markConvoRead(convoId: string): Promise<void> {
     await req('POST', `/api/v1/messages/${convoId}/read`, {});
   },
+  async addConversationMember(convoId: string, userId: string): Promise<void> {
+    await req('POST', `/api/v1/messages/${convoId}/members`, { user_id: userId });
+  },
   async leaveConversation(convoId: string): Promise<void> {
     await req('DELETE', `/api/v1/messages/${convoId}`);
   },
@@ -1112,6 +1113,7 @@ export const api = {
       return {
         user_id: String(o.user_id ?? ''),
         wrapped_by: String(o.wrapped_by ?? ''),
+        wrapped_by_key: String(o.wrapped_by_key ?? ''),
         blob: String(o.blob ?? ''),
         iv: String(o.iv ?? ''),
         generation: Number(o.generation ?? 0),

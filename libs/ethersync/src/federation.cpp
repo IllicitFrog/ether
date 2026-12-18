@@ -513,22 +513,30 @@ net::awaitable<bool> is_member(db::pool& pool, const std::string& conversation_i
 
 // Installs (or repairs) a replicated key bag. wrapped_by is the principal
 // that actually sealed it — writing the recipient here would make the SPA
-// unwrap against the wrong public key and lock the member out. Eras ride
-// along; an emitter that predates them lands on era 0.
+// unwrap against the wrong public key and lock the member out. The wrapper's
+// public key is snapshotted so unwrapping survives their departure or account
+// loss. Eras ride along; an emitter that predates them lands on era 0.
 net::awaitable<void> install_bag(db::pool& pool, const std::string& local_id,
                                  const std::string& user_id, const std::string& wrapped_by,
                                  const json::object& bag) {
     const int generation = bag.contains("generation") && bag.at("generation").is_number()
                                ? static_cast<int>(bag.at("generation").as_int64())
                                : 0;
+    auto key_rows = co_await pool.query(
+        "SELECT COALESCE(public_key, '') FROM chat_identities WHERE user_id = $1::uuid",
+        params_of(wrapped_by));
+    const std::string wrapper_key = key_rows.rows.empty() || !key_rows.rows[0].cells[0].has_value()
+                                        ? ""
+                                        : *key_rows.rows[0].cells[0];
     co_await pool.query(
-        "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv, "
-        "generation) "
-        "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6) "
+        "INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, wrapped_by_key, "
+        "blob, iv, generation) "
+        "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7) "
         "ON CONFLICT (conversation_id, user_id, generation) DO UPDATE SET wrapped_by = $3::uuid, "
-        "blob = $4, iv = $5",
-        params_of(local_id, user_id, wrapped_by, std::string{bag.at("blob").as_string()},
-                  std::string{bag.at("iv").as_string()}, std::to_string(generation)));
+        "wrapped_by_key = $4, blob = $5, iv = $6",
+        params_of(local_id, user_id, wrapped_by, wrapper_key,
+                  std::string{bag.at("blob").as_string()}, std::string{bag.at("iv").as_string()},
+                  std::to_string(generation)));
 }
 
 } // namespace

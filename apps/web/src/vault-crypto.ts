@@ -30,15 +30,17 @@ export function randomSaltHex(): string {
 }
 
 // `extractable` is needed only to wrap the raw key under a recovery code;
-// day-to-day keys stay non-exportable.
+// day-to-day keys stay non-exportable. `iterations` must be the vault row's
+// stored count — the server accepts other values than our default, and a
+// hardcode here locks those accounts out with "wrong password" forever.
 export async function deriveKey(
-  master: string, saltHex: string, extractable = false,
+  master: string, saltHex: string, extractable = false, iterations = ITERATIONS,
 ): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey(
     'raw', new TextEncoder().encode(master), 'PBKDF2', false, ['deriveKey']);
   const salt = new Uint8Array(saltHex.match(/.{2}/g)!.map((h) => parseInt(h, 16)));
   return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
     material,
     { name: 'AES-GCM', length: 256 },
     extractable,
