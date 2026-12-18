@@ -17,31 +17,27 @@ export function bulkRenameDialog(names: string[]): Promise<string[] | null> {
     const preview = h('div', { class: 'bulk-rename-preview' });
     const renamed = (): string[] => names.map((name) => name.replaceAll(find.value, replace.value));
 
+    // One row per selected file, always: unchanged names show as themselves
+    // (muted), matched names show old → struck-through → new. The box
+    // scrolls, so the full selection is visible from the first open.
     const renderPreview = (): void => {
       const next = renamed();
-      const changes: Array<[string, string]> = [];
-      for (let i = 0; i < names.length; i += 1) {
-        if (next[i] !== names[i]) changes.push([names[i], next[i]]);
-      }
       clear(preview);
-      if (changes.length === 0) {
-        preview.append(h('div', { class: 'p-muted' }, 'No names change yet'));
-        return;
-      }
-      const shown = changes.slice(0, 6);
-      for (const [from, to] of shown) {
-        preview.append(h('div', { class: 'bulk-rename-row' },
-          h('span', { class: 'bulk-rename-from' }, from),
-          h('span', { class: 'bulk-rename-arrow' }, '→'),
-          h('span', { class: 'bulk-rename-to' }, to)));
-      }
-      if (changes.length > shown.length) {
-        preview.append(h('div', { class: 'p-muted' },
-          `and ${changes.length - shown.length} more`));
+      for (let i = 0; i < names.length; i += 1) {
+        if (next[i] !== names[i]) {
+          preview.append(h('div', { class: 'bulk-rename-row' },
+            h('span', { class: 'bulk-rename-from' }, names[i]),
+            h('span', { class: 'bulk-rename-arrow' }, '→'),
+            h('span', { class: 'bulk-rename-to' }, next[i])));
+        } else {
+          preview.append(h('div', { class: 'bulk-rename-row' },
+            h('span', { class: 'bulk-rename-keep' }, names[i])));
+        }
       }
     };
     find.addEventListener('input', renderPreview);
     replace.addEventListener('input', renderPreview);
+    renderPreview();
 
     const backdrop = h('div', { class: 'modal-backdrop' });
     backdrop.addEventListener('click', (event: Event) => {

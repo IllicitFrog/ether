@@ -535,6 +535,14 @@ button {
 
 .bulk-rename-arrow {
   color: var(--c-ink-soft);
+  flex: none;
+}
+
+.bulk-rename-keep {
+  color: var(--c-ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bulk-rename-to {
