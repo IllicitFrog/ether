@@ -1,5 +1,6 @@
 #include "routes_detail.hpp"
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -470,27 +471,35 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                       settings_json(co_await read_settings(pool)));
         });
 
-    routes.add(http::verb::get, "/api/v1/admin/audit",
-               [&pool, require_admin](const request& req,
-                                      const params&) -> http::net::awaitable<response> {
-                   (void)co_await require_admin(req);
-                   const auto limit = std::min<std::int64_t>(query_int(req, "limit", 100), 500);
-                   auto rows = co_await pool.query(
-                       "SELECT id::text, actor, action, target, detail::text, created_at::text "
-                       "FROM audit_log ORDER BY id DESC LIMIT $1",
-                       {std::to_string(limit)});
-                   json::array out;
-                   for (const auto& r : rows.rows) {
-                       out.push_back(
-                           json::object{{"id", std::stoll(*r.cells[0])},
-                                        {"actor", r.cells[1].value_or("")},
-                                        {"action", *r.cells[2]},
-                                        {"target", r.cells[3].value_or("")},
-                                        {"detail", json::parse(r.cells[4].value_or("{}"))},
-                                        {"created_at", *r.cells[5]}});
-                   }
-                   co_return http::make_json(http::status::ok, out);
-               });
+    routes.add(
+        http::verb::get, "/api/v1/admin/audit",
+        [&pool, require_admin](const request& req,
+                               const params&) -> http::net::awaitable<response> {
+            (void)co_await require_admin(req);
+            // Paged, newest first: the log is unbounded, so the reply
+            // carries the total for the pager. limit survives as an
+            // alias for per_page (older callers).
+            const auto requested = query_int(req, "per_page", query_int(req, "limit", 25));
+            const auto per_page = std::clamp<std::int64_t>(requested, 1, 500);
+            const auto page = std::max<std::int64_t>(query_int(req, "page", 1), 1);
+            auto total_rows = co_await pool.query("SELECT count(*) FROM audit_log", {});
+            const std::int64_t total = std::stoll(*total_rows.rows[0].cells[0]);
+            auto rows = co_await pool.query(
+                "SELECT id::text, actor, action, target, detail::text, created_at::text "
+                "FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2",
+                {std::to_string(per_page), std::to_string((page - 1) * per_page)});
+            json::array out;
+            for (const auto& r : rows.rows) {
+                out.push_back(json::object{{"id", std::stoll(*r.cells[0])},
+                                           {"actor", r.cells[1].value_or("")},
+                                           {"action", *r.cells[2]},
+                                           {"target", r.cells[3].value_or("")},
+                                           {"detail", json::parse(r.cells[4].value_or("{}"))},
+                                           {"created_at", *r.cells[5]}});
+            }
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"entries", std::move(out)}, {"total", total}});
+        });
 } // wire_admin_routes
 
 } // namespace ether::sync

@@ -125,6 +125,15 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     registration_mode: 'public',
   };
 
+  // List paging state, kept at view scope so re-renders (any save/toggle
+  // repaints the page) keep the page and filter the admin is looking at.
+  // The audit log pages server-side; users filter and page client-side.
+  let auditPage = 1;
+  let auditPerPage = 25;
+  let userSearch = '';
+  let userPage = 1;
+  let userPerPage = 10;
+
   const renderInstance = async () => {
     currentSettings = await api.adminGet<AdminSettings>('/api/v1/admin/settings');
     const wrap = h('div', { class: 'card' });
@@ -287,16 +296,92 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     deletedCard.append(deletedBody);
 
     const activeCard = h('div', { class: 'card' });
+    const search = h('input', {
+      class: 'input', type: 'search', placeholder: 'Search users…',
+      value: userSearch, title: 'Filter by name or email',
+    }) as HTMLInputElement;
+    const userPerPageInput = h('input', {
+      class: 'input admin-quota', type: 'number', min: '5', max: '500',
+      value: String(userPerPage), title: 'Users per page',
+    }) as HTMLInputElement;
     activeCard.append(h('div', { class: 'admin-table-head' },
       h('h2', null, 'Users'),
-      h('span', { class: 'drop-hint' }, 'Accounts are created by registering')));
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'drop-hint' }, 'Accounts are created by registering'),
+      search, userPerPageInput));
 
     const table = h('table', { class: 'admin-table' });
-    table.append(
-      h('tr', null, h('th', null, 'User'), h('th', null, 'Role'), h('th', null, 'Quota'),
-        h('th', null, 'Used'), h('th', null, 'Vault'), h('th', null, '')),
-    );
-    for (const u of active) {
+    const pager = h('div', { class: 'settings-row' });
+    activeCard.append(table,
+      h('div', { class: 'settings-card-body users-pager' }, pager));
+
+    // Rebuilds rows + pager in place: typing in the search box must not
+    // lose focus to a full page re-render.
+    const refreshRows = (): void => {
+      const q = userSearch.trim().toLowerCase();
+      const shown = active.filter((u) =>
+        q === '' || u.username.toLowerCase().includes(q) ||
+        (u.email ?? '').toLowerCase().includes(q));
+      const pages = Math.max(1, Math.ceil(shown.length / userPerPage));
+      if (userPage > pages) userPage = pages;
+      const slice = shown.slice((userPage - 1) * userPerPage, userPage * userPerPage);
+
+      clear(table);
+      table.append(
+        h('tr', null, h('th', null, 'User'), h('th', null, 'Role'), h('th', null, 'Quota'),
+          h('th', null, 'Used'), h('th', null, 'Vault'), h('th', null, '')),
+      );
+      if (slice.length === 0) {
+        table.append(h('tr', null, h('td', { colspan: '6' },
+          h('span', { class: 'p-muted' }, 'No users match the search'))));
+      }
+      for (const u of slice) {
+        table.append(userRow(u));
+      }
+      clear(pager);
+      const prev = h('button', { class: 'btn ghost' }, icon('chevronLeft'), 'Prev');
+      const next = h('button', { class: 'btn ghost' }, 'Next', icon('chevron'));
+      prev.toggleAttribute('disabled', userPage <= 1);
+      next.toggleAttribute('disabled', userPage >= pages);
+      prev.addEventListener('click', () => {
+        if (userPage > 1) {
+          userPage -= 1;
+          refreshRows();
+        }
+      });
+      next.addEventListener('click', () => {
+        if (userPage < pages) {
+          userPage += 1;
+          refreshRows();
+        }
+      });
+      pager.append(h('span', { class: 'spacer' }),
+        h('span', { class: 'p-muted' },
+          `page ${userPage} of ${pages} · ${shown.length} user${shown.length === 1 ? '' : 's'}`),
+        prev, next);
+    };
+
+    search.addEventListener('input', () => {
+      userSearch = search.value;
+      userPage = 1;
+      refreshRows();
+    });
+    userPerPageInput.addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') {
+        event.preventDefault();
+        userPerPageInput.blur();
+      }
+    });
+    userPerPageInput.addEventListener('change', () => {
+      const n = Number(userPerPageInput.value);
+      if (!Number.isFinite(n)) return;
+      userPerPage = Math.min(500, Math.max(5, Math.round(n)));
+      userPerPageInput.value = String(userPerPage);
+      userPage = 1;
+      refreshRows();
+    });
+
+    const userRow = (u: AdminUser): HTMLTableRowElement => {
       const quotaInput = h('input', {
         class: 'input admin-quota',
         value: String(Math.round(u.quota_bytes / (1024 * 1024 * 1024))),
@@ -432,31 +517,97 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         h('td', null, bytes(u.used_bytes)),
         vaultCell,
         h('td', { class: 'admin-actions' }, ...actions));
-      table.append(row);
-    }
-    activeCard.append(table);
+      return row;
+    };
 
+    refreshRows();
     wrap.append(pendingCard, activeCard, deletedCard);
     return wrap;
   };
 
   const renderAudit = async () => {
-    const rows = await api.adminGet<AuditRow[]>('/api/v1/admin/audit?limit=100');
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Audit log')));
+    const perPage = h('input', {
+      class: 'input admin-quota', type: 'number', min: '5', max: '500',
+      value: String(auditPerPage), title: 'Entries per page',
+    }) as HTMLInputElement;
+    const label = h('span', { class: 'p-muted' }, '');
+    const prev = h('button', { class: 'btn ghost' }, icon('chevronLeft'), 'Prev');
+    const next = h('button', { class: 'btn ghost' }, 'Next', icon('chevron'));
+    wrap.append(h('div', { class: 'settings-card-body audit-pager' },
+      h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' }, h('span', null, 'Entries per page'),
+          h('span', { class: 'p-muted' }, 'Newest first')),
+        h('span', { class: 'admin-actions' }, perPage, prev, label, next))));
     const table = h('table', { class: 'admin-table' });
-    table.append(h('tr', null, h('th', null, 'When'), h('th', null, 'Actor'),
-      h('th', null, 'Action'), h('th', null, 'Target')));
-    for (const r of rows.slice(0, 100)) {
-      table.append(
-        h('tr', null,
-          h('td', { class: 'admin-mono' }, r.created_at.replace('T', ' ').slice(0, 19)),
-          h('td', null, r.actor),
-          h('td', null, h('code', null, r.action)),
-          h('td', null, r.target)),
-      );
-    }
     wrap.append(table);
+
+    // Reload the table in place: paging controls keep their state and the
+    // per-page input keeps focus.
+    const load = async (): Promise<void> => {
+      // Servers before the paged audit route return a bare array: accept
+      // both, paging degrades to one page of whatever the old server sends.
+      const data = await api.adminGet<{ entries: AuditRow[]; total: number } | AuditRow[]>(
+        `/api/v1/admin/audit?page=${auditPage}&per_page=${auditPerPage}`);
+      const entries = Array.isArray(data) ? data : data.entries;
+      const total = Array.isArray(data) ? entries.length : data.total;
+      const pages = Math.max(1, Math.ceil(total / auditPerPage));
+      if (auditPage > pages) {
+        auditPage = pages;
+        await load();
+        return;
+      }
+      label.textContent = `page ${auditPage} of ${pages} · ${total} entries`;
+      prev.toggleAttribute('disabled', auditPage <= 1);
+      next.toggleAttribute('disabled', auditPage >= pages);
+      clear(table);
+      table.append(h('tr', null, h('th', null, 'When'), h('th', null, 'Actor'),
+        h('th', null, 'Action'), h('th', null, 'Target')));
+      if (entries.length === 0) {
+        table.append(h('tr', null, h('td', { colspan: '4' },
+          h('span', { class: 'p-muted' }, 'No audit entries'))));
+      }
+      for (const r of entries) {
+        table.append(
+          h('tr', null,
+            h('td', { class: 'admin-mono' }, r.created_at.replace('T', ' ').slice(0, 19)),
+            h('td', null, r.actor),
+            h('td', null, h('code', null, r.action)),
+            h('td', null, r.target)),
+        );
+      }
+    };
+    const applyPerPage = (): void => {
+      const n = Number(perPage.value);
+      if (!Number.isFinite(n)) return;
+      const clamped = Math.min(500, Math.max(5, Math.round(n)));
+      if (clamped === auditPerPage) return;
+      auditPerPage = clamped;
+      perPage.value = String(clamped);
+      auditPage = 1;
+      void load();
+    };
+    // Enter commits like the quota inputs: blur forces the change event.
+    perPage.addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') {
+        event.preventDefault();
+        perPage.blur();
+      }
+    });
+    perPage.addEventListener('change', applyPerPage);
+    prev.addEventListener('click', () => {
+      if (auditPage > 1) {
+        auditPage -= 1;
+        void load();
+      }
+    });
+    next.addEventListener('click', () => {
+      // load() clamps past-the-end pages back onto the last real one.
+      auditPage += 1;
+      void load();
+    });
+    await load();
     return wrap;
   };
 
