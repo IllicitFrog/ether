@@ -1,6 +1,7 @@
 // In-app replacement for window.prompt: palette-styled modal with one input.
 
 import { h } from '../dom';
+import { icon, type IconName } from '../icons';
 
 export function promptDialog(title: string, placeholder: string, initial = ''): Promise<string | null> {
   return new Promise((resolve) => {
@@ -61,7 +62,8 @@ export function confirmDialog(title: string, message: string, action = 'Delete')
   });
 }
 
-// Single modal for creating a space: name input + space kind dropdown.
+// Single modal for creating a space: name input + a tile grid for the kind,
+// the same tile language as the office New-document picker.
 export type SpaceKind =
   | 'files'
   | 'gallery'
@@ -71,23 +73,40 @@ export type SpaceKind =
   | 'office'
   | 'contacts';
 
+const SPACE_KINDS: Array<{ kind: SpaceKind; label: string; meta: string; glyph: IconName }> = [
+  { kind: 'files', label: 'Files', meta: 'folders & documents', glyph: 'folder' },
+  { kind: 'gallery', label: 'Gallery', meta: 'photos & videos', glyph: 'photo' },
+  { kind: 'board', label: 'Board', meta: 'threads & replies', glyph: 'board' },
+  { kind: 'calendar', label: 'Calendar', meta: 'events & date polls', glyph: 'calendar' },
+  { kind: 'recipe', label: 'Recipes', meta: 'books, tags & scraping', glyph: 'recipe' },
+  { kind: 'office', label: 'Office', meta: 'documents & spreadsheets', glyph: 'office' },
+  { kind: 'contacts', label: 'Contacts', meta: 'people & linked accounts', glyph: 'contacts' },
+];
+
 export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | null> {
   return new Promise((resolve) => {
     const input = h('input', { type: 'text', placeholder: 'Space name' }) as HTMLInputElement;
-    const kind = h('select', null,
-      h('option', { value: 'files' }, 'Files — folders & documents'),
-      h('option', { value: 'gallery' }, 'Gallery — photos & videos'),
-      h('option', { value: 'board' }, 'Message board — threads & replies'),
-      h('option', { value: 'calendar' }, 'Calendar — events & date polls'),
-      h('option', { value: 'recipe' }, 'Recipe book — recipes, tags & scraping'),
-      h('option', { value: 'office' }, 'Office — documents & spreadsheets'),
-      h('option', { value: 'contacts' }, 'Contacts — people & linked accounts'),
-    ) as HTMLSelectElement;
+    let picked: SpaceKind = 'files';
     const errorBox = h('div', { class: 'form-error' });
     const done = (value: { name: string; kind: SpaceKind } | null) => {
       backdrop.remove();
       resolve(value);
     };
+    const tiles = SPACE_KINDS.map((kind) => {
+      const tile = h('button', {
+        type: 'button',
+        class: `office-tile office-new-tile${kind.kind === picked ? ' picked' : ''}`,
+        title: kind.meta,
+      },
+        h('span', { class: 'office-tile-icon' }, icon(kind.glyph)),
+        h('span', { class: 'office-tile-name' }, kind.label),
+        h('span', { class: 'office-tile-meta' }, kind.meta));
+      tile.addEventListener('click', () => {
+        picked = kind.kind;
+        for (const other of tiles) other.classList.toggle('picked', other === tile);
+      });
+      return tile;
+    });
     const backdrop = h('div', { class: 'modal-backdrop' });
     const form = h('form', {
       onSubmit: (event: Event) => {
@@ -97,11 +116,12 @@ export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | nu
           errorBox.textContent = 'Please enter a space name.';
           return;
         }
-        done({ name, kind: kind.value as SpaceKind });
+        done({ name, kind: picked });
       },
     },
       h('div', { class: 'field' }, h('label', null, 'Name'), input),
-      h('div', { class: 'field' }, h('label', null, 'Space type'), kind),
+      h('div', { class: 'field' }, h('label', null, 'Space type'),
+        h('div', { class: 'office-new-grid' }, ...tiles)),
       errorBox,
       h('div', { class: 'row-between' },
         h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),

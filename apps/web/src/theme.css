@@ -4687,6 +4687,11 @@ button {
   text-align: center;
 }
 
+.office-new-tile.picked {
+  border-color: var(--c-primary, #e35336);
+  background: rgba(227, 83, 54, 0.06);
+}
+
 .p-badge.warn {
   background: var(--c-danger);
   color: #fff;
