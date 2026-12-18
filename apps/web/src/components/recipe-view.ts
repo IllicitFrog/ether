@@ -12,10 +12,21 @@ import { toast } from './toast';
 const mins = (n: number | null): string | null =>
   n == null ? null : `${n} min`;
 
+// Durations over an hour read in h/min ("1 h 15 min") on the card line.
+const duration = (n: number): string =>
+  n >= 60 ? `${Math.floor(n / 60)} h${n % 60 > 0 ? ` ${n % 60} min` : ''}` : `${n} min`;
+
 function recipeMeta(r: Recipe): string {
-  return [mins(r.prep_minutes), mins(r.cook_minutes), r.servings || null]
-    .filter(Boolean)
-    .join(' · ');
+  const parts: string[] = [];
+  if (r.prep_minutes != null) parts.push(`prep ${duration(r.prep_minutes)}`);
+  if (r.cook_minutes != null) parts.push(`cook ${duration(r.cook_minutes)}`);
+  const servings = r.servings?.trim();
+  if (servings) {
+    // A numeric value gains the verb; a scraped "4 servings" shows as-is
+    // rather than doubling up as "serves 4 servings".
+    parts.push(/^\d+$/.test(servings) ? `serves ${servings}` : servings);
+  }
+  return parts.join(' · ');
 }
 
 // The nutrient set every recipe shows, in display order; unknown values
