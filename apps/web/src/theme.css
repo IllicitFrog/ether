@@ -2550,7 +2550,7 @@ button {
 }
 
 /* Selection strip above the media grid: select-all plus bulk actions. */
-.photos .sel-bar {
+.sel-bar {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2558,6 +2558,30 @@ button {
   border-radius: 10px;
   padding: 9px 14px;
   margin-bottom: 14px;
+}
+
+/* Top strip of a document tile: selection left, actions right; the icon
+   and name live below it. */
+.office-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  align-self: stretch; /* the tile column shrink-wraps children otherwise */
+  min-height: 24px;
+}
+
+.office-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.office-tile .photo-sel {
+  position: static;
+  margin: 0;
+  box-shadow: none;
+  flex: none;
 }
 
 /* Sort dropdown: own row under the action buttons, right-aligned. */
@@ -4580,11 +4604,9 @@ button {
 
 /* Rename + trash controls tucked into the tile's top-right corner. */
 .office-tile-actions {
-  position: absolute;
-  top: 8px;
-  right: 8px;
   display: flex;
   gap: 2px;
+  margin-left: auto;
 }
 
 /* Folder tree reused as a move-destination picker inside a modal. */

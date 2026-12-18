@@ -8,6 +8,7 @@ import { clear, h } from '../dom';
 import { fmtBytes, fmtWhen } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
+import { bulkRenameDialog } from './bulk-rename-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { canWriteIn } from './browser-view';
 import { makeFolderTree } from './folder-tree';
@@ -28,6 +29,11 @@ const isDocument = (n: NodeInfo) => !n.is_dir && OFFICE_EXT.test(n.name);
 const extension = (name: string): string => {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+};
+
+const stem = (name: string): string => {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(0, dot) : name;
 };
 
 function documentIcon(name: string): ReturnType<typeof icon> {
@@ -155,16 +161,141 @@ export async function officeView(
   const sharedFrom = sharedTag(spaceId);
   if (sharedFrom != null) crumbs.append(sharedFrom);
 
-  // Folder sidebar, same arrangement as the file browser and gallery.
+  // Folder sidebar, same arrangement as the file browser and gallery — with
+  // the folder Create beside the FOLDERS heading.
+  const createBtn = writable ? h('button', {
+    class: 'btn soft tree-create',
+    title: 'New folder',
+    onClick: async () => {
+      const name = await promptDialog('New folder', 'Folder name');
+      if (!name) return;
+      try {
+        await api.mkdir(spaceId, dirId, name);
+        await refresh();
+        void tree.refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    },
+  }, 'Create') : null;
   const tree = makeFolderTree(spaceId, 'Documents', 'office', dirId, (id) =>
-    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`));
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined);
+
+  // Mass selection over the checked document tiles: bulk move, rename and
+  // trash ride the same per-node endpoints as the tile hover buttons.
+  const selected = new Set<string>();
+  const selAll = h('input', { type: 'checkbox', title: 'Select all' }) as HTMLInputElement;
+  const selCount = h('strong', null, '');
+  const selbar = h('div', { class: 'sel-bar' });
+  const clearSelBtn = h('button', {
+    class: 'btn ghost',
+    onClick: () => {
+      selected.clear();
+      syncSelection();
+    },
+  }, 'Clear');
+  const moveSelBtn = h('button', {
+    class: 'btn soft',
+    onClick: async () => {
+      const picked = documents.filter((n) => selected.has(n.id));
+      if (await moveDialog(spaceId, picked)) await refresh();
+    },
+  }, icon('folder'), 'Move');
+  const renameSelBtn = h('button', {
+    class: 'btn soft',
+    onClick: async () => {
+      const picked = documents.filter((n) => selected.has(n.id));
+      // Find/replace runs on the stem only: extensions stay put, or a hit
+      // like ".txt" → ".md" would rename documents out of Documents.
+      const next = await bulkRenameDialog(picked.map((n) => stem(n.name)));
+      if (next == null) return;
+      let done = 0;
+      let failed = 0;
+      for (let i = 0; i < picked.length; i += 1) {
+        const to = `${next[i]}.${extension(picked[i].name)}`;
+        if (to === picked[i].name) continue;
+        try {
+          await api.renameNode(picked[i].id, to);
+          done += 1;
+        } catch (err) {
+          failed += 1;
+          toast(`“${picked[i].name}”: ${(err as Error).message}`, 'error');
+        }
+      }
+      if (done > 0) {
+        toast(failed > 0 ? `Renamed ${done}, ${failed} failed` : `Renamed ${done}`, 'success');
+        await refresh();
+      }
+    },
+  }, icon('pencil'), 'Rename');
+  const deleteSelBtn = h('button', {
+    class: 'btn danger',
+    onClick: async () => {
+      const count = selected.size;
+      const ok = await confirmDialog('Move to trash',
+        `Move ${count} item${count === 1 ? '' : 's'} to the trash? ` +
+          'They can be restored from there.',
+        'Move to trash');
+      if (!ok) return;
+      const picked = documents.filter((n) => selected.has(n.id));
+      let trashed = 0;
+      let failed = 0;
+      for (const node of picked) {
+        try {
+          await api.trash(node.id);
+          trashed += 1;
+        } catch (err) {
+          failed += 1;
+          toast(`“${node.name}”: ${(err as Error).message}`, 'error');
+        }
+      }
+      toast(
+        failed > 0 ? `Trashed ${trashed}, ${failed} failed` : `Trashed ${trashed}`,
+        failed > 0 ? 'error' : 'success');
+      await refresh();
+    },
+  }, icon('trash'), 'Delete');
+  selbar.append(
+    selAll, h('span', null, 'Select all'), selCount,
+    clearSelBtn, moveSelBtn, renameSelBtn, deleteSelBtn);
+
+  // Re-applies the selection to the freshly painted tiles: prunes stale ids,
+  // aligns checkboxes, and drives the select-all + strip states.
+  const syncSelection = (): void => {
+    const live = new Set(documents.map((node) => node.id));
+    for (const id of selected) {
+      if (!live.has(id)) selected.delete(id);
+    }
+    for (const box of document.querySelectorAll<HTMLInputElement>(
+      '.office-grid .photo-sel')) {
+      box.checked = selected.has(box.dataset.nodeId ?? '');
+    }
+    selAll.checked = documents.length > 0 && selected.size === documents.length;
+    selAll.indeterminate = selected.size > 0 && selected.size < documents.length;
+    selCount.textContent = selected.size > 0 ? `${selected.size} selected` : '';
+    for (const btn of [clearSelBtn, moveSelBtn, renameSelBtn, deleteSelBtn]) {
+      btn.style.display = selected.size > 0 ? '' : 'none';
+    }
+  };
+  selAll.addEventListener('change', () => {
+    selected.clear();
+    if (selAll.checked) {
+      for (const node of documents) selected.add(node.id);
+    }
+    syncSelection();
+  });
 
   const rename = async (node: NodeInfo): Promise<void> => {
     const to = await promptDialog('Rename', 'New name', node.name);
     if (!to || to === node.name) return;
+    // The grid lists documents by extension, so a rename keeps the original's
+    // extension no matter what was typed — otherwise the document silently
+    // vanishes from Documents.
+    const kept = `${stem(to)}.${extension(node.name)}`;
+    if (kept === node.name) return;
     try {
-      await api.renameNode(node.id, to);
-      toast(`Renamed to “${to}”`, 'success');
+      await api.renameNode(node.id, kept);
+      toast(`Renamed to “${kept}”`, 'success');
       await refresh();
     } catch (err) {
       toast((err as Error).message, 'error');
@@ -211,17 +342,36 @@ export async function officeView(
       : null;
 
   const tileFor = (node: NodeInfo): HTMLElement => {
+    // Top strip: selection left, hover actions right. The icon, name and
+    // metas live below the strip so nothing overlays anything.
+    const check = writable ? h('input', {
+      type: 'checkbox', class: 'photo-sel', 'data-node-id': node.id,
+    }) as HTMLInputElement : null;
+    if (check != null) {
+      // Picking a tile must not open the document underneath the box.
+      check.addEventListener('click', (event) => event.stopPropagation());
+      check.addEventListener('keydown', (event) => event.stopPropagation());
+      check.addEventListener('change', () => {
+        if (check.checked) selected.add(node.id);
+        else selected.delete(node.id);
+        syncSelection();
+      });
+    }
+    const actions = tileActions(node);
     const tile = h('div', {
       class: 'office-tile',
       role: 'button',
       tabindex: '0',
       title: node.name,
     },
-      h('span', { class: 'office-tile-icon' }, documentIcon(node.name)),
-      h('span', { class: 'office-tile-name' }, node.name),
+      ...(check != null || actions != null
+        ? [h('span', { class: 'office-tile-top' }, check, actions)]
+        : []),
+      h('span', { class: 'office-tile-head' },
+        h('span', { class: 'office-tile-icon' }, documentIcon(node.name)),
+        h('span', { class: 'office-tile-name' }, node.name)),
       h('span', { class: 'office-tile-meta' }, `${extension(node.name)} · ${fmtBytes(node.size)}`),
-      h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)),
-      tileActions(node));
+      h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)));
     tile.addEventListener('click', () => {
       location.hash = `#/s/${spaceId}/n/${node.id}`;
     });
@@ -274,18 +424,6 @@ export async function officeView(
   });
   const uploadBtn = h('button', { class: 'btn soft' }, icon('upload'), 'Upload');
   uploadBtn.addEventListener('click', () => uploadInput.click());
-  const folderBtn = h('button', { class: 'btn soft' }, icon('plus'), 'New folder');
-  folderBtn.addEventListener('click', async () => {
-    const name = await promptDialog('New folder', 'Folder name');
-    if (!name) return;
-    try {
-      await api.mkdir(spaceId, dirId, name);
-      await refresh();
-      void tree.refresh();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  });
   const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New document');
   newBtn.addEventListener('click', () => newDocumentDialog(spaceId, dirId));
 
@@ -299,6 +437,7 @@ export async function officeView(
           writable ? 'Create one above, upload, or drop files in a synced folder.'
             : 'This folder has no documents')));
     }
+    syncSelection();
     const note = editingEnabled
       ? []
       : [h('div', { class: 'card office-note' },
@@ -331,7 +470,6 @@ export async function officeView(
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon('office'), ' Documents'),
         h('span', { class: 'spacer' }),
-        writable ? folderBtn : null,
         writable ? uploadBtn : null,
         writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
         deleteFolder,
@@ -340,7 +478,8 @@ export async function officeView(
       ...note,
       h('div', { class: 'browser-split' },
         tree.el,
-        h('div', { class: 'browser-main' }, grid)));
+        h('div', { class: 'browser-main' },
+          ...(writable ? [selbar] : []), grid)));
   };
 
   try {
