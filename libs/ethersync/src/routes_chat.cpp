@@ -29,7 +29,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             const auto actor = co_await auth::require_user(pool, req);
             if (fed == nullptr || fed->domain().empty()) {
                 throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain and [[friends]]"};
+                                       "set server.domain in ether.toml"};
             }
             const std::string handle = http::require_string(http::require_object(req), "handle");
             const auto at = handle.find('@');
@@ -39,10 +39,10 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             }
             const std::string username = handle.substr(0, at);
             const std::string domain = handle.substr(at + 1);
-            const auto* friend_ = fed->friend_by_domain(domain);
-            if (friend_ == nullptr) {
+            const auto friend_ = fed->friend_by_domain(domain);
+            if (!friend_.has_value()) {
                 throw http::http_error{http::status::forbidden, "Not a friend",
-                                       "no [[friends]] entry for " + domain};
+                                       "no pinned federation peer for " + domain};
             }
             auto executor = co_await net::this_coro::executor;
             const auto entry = co_await fed::call(executor, *fed, *friend_, "GET",
@@ -226,12 +226,12 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             }
             if (fed == nullptr || fed->domain().empty()) {
                 throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain and [[friends]]"};
+                                       "set server.domain in ether.toml"};
             }
-            const auto* friend_ = fed->friend_by_domain(domain);
-            if (friend_ == nullptr) {
+            const auto friend_ = fed->friend_by_domain(domain);
+            if (!friend_.has_value()) {
                 throw http::http_error{http::status::forbidden, "Not a friend",
-                                       "no [[friends]] entry for " + domain};
+                                       "no pinned federation peer for " + domain};
             }
             // An offline friend must not break the picker: it just
             // contributes nobody this time.

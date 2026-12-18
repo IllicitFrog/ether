@@ -187,7 +187,13 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // the same route as "//federation/v1/x" or "/federation%2Fv1%2Fx",
             // which the router would still serve.
             bool federated = false;
-            if (ctx.fed != nullptr && router::normalized_path(req).starts_with("/federation/v1/")) {
+            const auto normalized = router::normalized_path(req);
+            // The pairing bootstrap endpoints carry their own proof (inline
+            // signature against the claimed key) and run their checks in the
+            // route handler.
+            const bool bootstrap = normalized == "/federation/v1/pair/request" ||
+                                   normalized == "/federation/v1/pair/status";
+            if (ctx.fed != nullptr && normalized.starts_with("/federation/v1/") && !bootstrap) {
                 const auto sender = ctx.fed->verify_request(req);
                 if (!sender.has_value()) {
                     // The friend had a key once; tell the operator which one died.

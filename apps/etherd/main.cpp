@@ -138,19 +138,37 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                             etherd::auth_limits{.min_password_len = cfg.min_password_len,
                                                 .open_registration = cfg.open_registration},
                             ws_tickets);
-    // Federation identity: only when a domain is configured. Friend key
-    // files must load, or boot fails — a half-pinned pair is worse than none.
+    // Federation identity: only when a domain is configured. Peers live in
+    // the database (admin request/approve); [[friends]] is a deprecated
+    // bootstrap — key files import once, then the config section is ignored.
     std::optional<ether::fed::instance> fed;
-    if (!cfg.server_domain.empty() && !cfg.friends.empty()) {
-        fed.emplace(cfg.storage_root.string(), cfg.server_domain, cfg.friends);
-        ether::fed::wire_federation_routes(api_routes, pool, *fed);
-        ether::fed::wire_friend_status(api_routes, pool, *fed);
-        for (const auto& friend_ : fed->friends()) {
-            spdlog::info("friend {} ({} key {})", friend_.domain, friend_.pair,
-                         friend_.fingerprint);
+    if (!cfg.server_domain.empty()) {
+        for (const auto& friend_ : cfg.friends) {
+            const std::string pub = ether::fed::public_key_from_file(friend_.keys);
+            co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair) "
+                                "VALUES ($1, $2, $3) ON CONFLICT (domain) DO NOTHING",
+                                {friend_.domain, pub, friend_.pair});
         }
-    } else if (!cfg.server_domain.empty()) {
-        fed.emplace(cfg.storage_root.string(), cfg.server_domain, cfg.friends);
+        auto peers = co_await pool.query("SELECT domain, public_key, pair FROM federation_peers");
+        std::vector<ether::fed::friend_pin> pins;
+        for (const auto& row : peers.rows) {
+            ether::fed::friend_pin pin{.domain = *row.cells[0],
+                                       .pair = row.cells[2].value_or("client"),
+                                       .public_key_b64 = row.cells[1].value_or(""),
+                                       .fingerprint = ""};
+            pin.fingerprint = ether::fed::peer_fingerprint(pin.public_key_b64);
+            if (!pin.public_key_b64.empty()) {
+                pins.push_back(std::move(pin));
+            }
+        }
+        fed.emplace(ether::fed::instance::from_pins, cfg.storage_root.string(), cfg.server_domain,
+                    std::move(pins));
+        ether::fed::wire_federation_routes(api_routes, pool, *fed);
+        ether::fed::wire_federation_admin(api_routes, pool, *fed);
+        for (const auto& peer : fed->friends()) {
+            spdlog::info("federation peer {} ({}, key {})", peer.domain, peer.pair,
+                         peer.fingerprint);
+        }
     }
     ether::sync::wire_sync_routes(api_routes, pool, storage, fed.has_value() ? &*fed : nullptr);
     ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
@@ -180,11 +198,11 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     // mirrored groups legitimately carry members on friends-of-friends
     // domains, and pruning those at every boot would cascade their messages
     // away under them.
-    if (!cfg.server_domain.empty()) {
+    if (!cfg.server_domain.empty() && fed.has_value()) {
         std::vector<std::string> keep_domains;
-        keep_domains.reserve(cfg.friends.size() + 8);
-        for (const auto& friend_ : cfg.friends) {
-            keep_domains.push_back(friend_.domain);
+        keep_domains.reserve(fed->friends().size() + 8);
+        for (const auto& peer : fed->friends()) {
+            keep_domains.push_back(peer.domain);
         }
         for (const auto& rows :
              {co_await pool.query("SELECT DISTINCT origin_domain FROM conversations "
@@ -239,18 +257,18 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     auto retention_timer = std::make_shared<asio::steady_timer>(io);
     asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
     std::shared_ptr<asio::steady_timer> federation_clock;
+    std::shared_ptr<asio::steady_timer> pairing_clock;
     if (fed.has_value()) {
-        for (const auto& friend_ : fed->friends()) {
-            if (friend_.pair == "client") {
-                // The loop owns this clock: cancelling it on shutdown stops
-                // the loop, so io.run() can drain instead of hanging until
-                // systemd's SIGKILL.
-                federation_clock = std::make_shared<asio::steady_timer>(io);
-                asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool, federation_clock),
-                               asio::detached);
-                break; // one loop serves every client-role friend
-            }
-        }
+        // The loop owns this clock: cancelling it on shutdown stops
+        // the loop, so io.run() can drain instead of hanging until
+        // systemd's SIGKILL.
+        federation_clock = std::make_shared<asio::steady_timer>(io);
+        asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool, federation_clock),
+                       asio::detached);
+        // Outbound pairing requests poll for approval on their own clock:
+        // approvals are human, so the cadence is slow and unbounded.
+        pairing_clock = std::make_shared<asio::steady_timer>(io);
+        asio::co_spawn(io, ether::fed::pairing_loop(io, *fed, pool, pairing_clock), asio::detached);
     }
 
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
@@ -260,6 +278,9 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     co_await wait_for_stop();
     spdlog::info("shutdown signal received — stopping");
     retention_timer->cancel();
+    if (pairing_clock != nullptr) {
+        pairing_clock->cancel();
+    }
     if (federation_clock != nullptr) {
         federation_clock->cancel();
     }

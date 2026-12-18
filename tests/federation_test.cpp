@@ -148,8 +148,8 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
             {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
         auto pinned = pin_friend(a_keys, b_keys);
 
-        const auto* a_pin = b.friend_by_domain("a.ca");
-        REQUIRE(a_pin != nullptr);
+        const auto a_pin = b.friend_by_domain("a.ca");
+        REQUIRE(a_pin.has_value());
         CHECK(a_pin->fingerprint == pinned.fingerprint());
 
         http::response<http::string_body> res{http::status::ok, 11};
@@ -209,8 +209,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(res.result_int() == 401);
         // Even the rejection is signed, so the friend can authenticate it:
         // the signature binds the STATUS, so parse it back as a 401.
-        const auto* a_pin = b.friend_by_domain("a.ca");
-        REQUIRE(a_pin != nullptr);
+        const auto a_pin = b.friend_by_domain("a.ca");
+        REQUIRE(a_pin.has_value());
         http::response<http::string_body> parsed{http::status::unauthorized, 11};
         parsed.body() = res.body();
         parsed.set("X-Ether-Signature", res["X-Ether-Signature"]);

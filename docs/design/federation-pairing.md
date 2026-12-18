@@ -1,0 +1,49 @@
+# Federation pairing
+
+Design for the admin-driven request/approve pairing that replaced
+`[[friends]]` hand-copied key files. Implemented in this tree.
+
+## Pairing
+
+- `[[friends]]` in ether.toml is imported into `federation_peers` at boot
+  (one-time, ON CONFLICT DO NOTHING) and the section is deprecated. The
+  running peer set is database-resident; `fed::instance` pins are mutated at
+  runtime by approve/revoke.
+- Pairing flow: admin A enters `example.ca` → A signs a pairing request with
+  its instance key and POSTs `/federation/v1/pair/request` (the request body
+  carries A's domain + public key; the signature is verified INLINE against
+  that claimed key — the approve click is the trust act). B's admin sees the
+  request (domain, fingerprint) and approves or denies. A polls
+  `/federation/v1/pair/status`; the approved payload carries B's public key.
+- There is always exactly one human approval. A mutual request (both admins
+  asked) is not auto-paired: the peer's POST lands on A's own outbound row
+  and keys it, making it approvable on either side — one click anywhere
+  completes the pair, and both sides converge via the status poll.
+- Roles derive from a domain-name tie-break both sides compute identically:
+  the lexicographically smaller domain dials (`pair = "client"`), the other
+  serves (`pair = "server"`). Complementary by construction, no conferring.
+- Denied requests are kept for audit and rate-limit nothing structurally:
+  a re-request flips the row back to pending; the admin gate is the
+  protection. Revoking a peer unpins it, prunes that domain's shadows,
+  mirrors and grants (same rule as the boot-time unfriend), and sends a
+  best-effort signed revocation notice so the peer unpins and prunes too —
+  an unreachable peer stays paired until its admin revokes manually.
+
+## Threat model
+
+The pairing request is signed inline by the claimed key and delivered over
+the peer's TLS, so approving means "I trust this domain + this key
+fingerprint". Domain control + a valid cert is the minimum bootstrap
+assurance for public-CA deployments; the admin-visible fingerprint is the
+human check.
+
+## Phases
+
+1. Peers in DB + config import (migration 048, fed runtime switch).
+2. Pairing endpoints + admin UI (request/approve/deny/revoke).
+3. Revocation propagation (signed notice) + role tie-break.
+
+The DR backup exchange (sealed kits pushed to a backup peer, wipe-out
+recovery) was designed and prototyped on top of this but removed before
+commit — cross-server backups were judged more operational burden than
+value; use the operator backup script instead.

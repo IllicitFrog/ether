@@ -36,6 +36,7 @@ namespace {
 namespace ssl = boost::asio::ssl;
 namespace net = boost::asio;
 namespace json = boost::json;
+namespace sync = ether::sync;
 
 constexpr auto kTimestampWindow = std::chrono::seconds{30};
 constexpr std::size_t kNonceCacheSize = 4096;
@@ -113,20 +114,6 @@ std::string sha256_hex(std::string_view data) {
 }
 
 // Short human-checkable identity, like a host-key fingerprint.
-std::string fingerprint_of(const std::string& public_key_b64) {
-    const auto raw = b64_decode(public_key_b64);
-    std::string hex = raw.has_value()
-                          ? sha256_hex({reinterpret_cast<const char*>(raw->data()), raw->size()})
-                          : "";
-    std::string out;
-    for (std::size_t i = 0; i < 16 && i < hex.size(); i += 2) {
-        if (!out.empty())
-            out += ':';
-        out += hex.substr(i, 2);
-    }
-    return out;
-}
-
 std::string random_hex(std::size_t bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::vector<unsigned char> raw(bytes);
@@ -218,8 +205,8 @@ std::string file_text(const std::string& path) {
 
 // ---- instance ------------------------------------------------------------------
 
-instance::instance(const std::string& storage_root, std::string domain,
-                   const std::vector<core::friend_server>& friends)
+instance::instance(from_pins_t, const std::string& storage_root, std::string domain,
+                   std::vector<friend_pin> peers)
     : domain_{std::move(domain)} {
     const std::string key_path = storage_root + "/instance.key";
     std::ifstream probe{key_path};
@@ -279,39 +266,59 @@ instance::instance(const std::string& storage_root, std::string domain,
     }
     EVP_PKEY_free(key);
     BIO_free(bio);
-    fingerprint_ = fingerprint_of(b64_encode(raw.data(), len));
+    public_key_b64_ = b64_encode(raw.data(), len);
+    fingerprint_ = peer_fingerprint(public_key_b64_);
 
-    for (const auto& friend_ : friends) {
-        const std::string pem = file_text(friend_.keys);
-        BIO* pem_bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-        EVP_PKEY* pub =
-            pem_bio != nullptr ? PEM_read_bio_PUBKEY(pem_bio, nullptr, nullptr, nullptr) : nullptr;
-        std::vector<unsigned char> raw_pub(64);
-        std::size_t pub_len = raw_pub.size();
-        if (pub == nullptr || EVP_PKEY_get_raw_public_key(pub, raw_pub.data(), &pub_len) != 1) {
-            EVP_PKEY_free(pub);
-            BIO_free(pem_bio);
-            throw std::runtime_error("friend key for " + friend_.domain + " (" + friend_.keys +
-                                     ") is not a readable public key");
-        }
-        EVP_PKEY_free(pub);
-        BIO_free(pem_bio);
-        friend_pin pin{.domain = friend_.domain,
-                       .pair = friend_.pair,
-                       .public_key_b64 = b64_encode(raw_pub.data(), pub_len),
-                       .fingerprint = ""};
-        pin.fingerprint = fingerprint_of(pin.public_key_b64);
-        friends_.push_back(std::move(pin));
+    for (auto& pin : peers) {
+        pin.fingerprint = peer_fingerprint(pin.public_key_b64);
+        friends_.push_back(pin);
     }
 }
 
-const friend_pin* instance::friend_by_domain(std::string_view domain) const {
+instance::instance(const std::string& storage_root, std::string domain,
+                   const std::vector<core::friend_server>& friends)
+    : instance{from_pins_t{}, storage_root, std::move(domain), [&] {
+                   // File-based pairing: convert the pinned key files into pins.
+                   std::vector<friend_pin> pins;
+                   for (const auto& friend_ : friends) {
+                       pins.push_back(
+                           friend_pin{.domain = friend_.domain,
+                                      .pair = friend_.pair,
+                                      .public_key_b64 = public_key_from_file(friend_.keys),
+                                      .fingerprint = ""});
+                   }
+                   return pins;
+               }()} {}
+
+std::optional<friend_pin> instance::friend_by_domain(std::string_view domain) const {
+    std::lock_guard lock(peers_mutex_);
     for (const auto& friend_ : friends_) {
         if (friend_.domain == domain) {
-            return &friend_;
+            return friend_;
         }
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+std::vector<friend_pin> instance::friends() const {
+    std::lock_guard lock(peers_mutex_);
+    return friends_;
+}
+
+void instance::pin_peer(const friend_pin& pin) {
+    std::lock_guard lock(peers_mutex_);
+    for (auto& existing : friends_) {
+        if (existing.domain == pin.domain) {
+            existing = pin;
+            return;
+        }
+    }
+    friends_.push_back(pin);
+}
+
+void instance::unpin_peer(std::string_view domain) {
+    std::lock_guard lock(peers_mutex_);
+    std::erase_if(friends_, [&](const friend_pin& pin) { return pin.domain == domain; });
 }
 
 instance::signed_headers instance::sign_request(std::string_view method, std::string_view target,
@@ -349,21 +356,32 @@ instance::signed_headers instance::sign_response(unsigned status, std::string_vi
 }
 
 std::optional<friend_pin> instance::verify_request(const http::request& req, std::int64_t now) {
-    // Key header carries the SENDER fingerprint; match it to a pinned friend.
+    // Key header carries the SENDER fingerprint; match it to a pinned peer.
     const auto key_header = req["X-Ether-Key"];
+    if (key_header.empty()) {
+        return std::nullopt;
+    }
+    std::optional<friend_pin> sender;
+    {
+        std::lock_guard lock(peers_mutex_);
+        for (const auto& friend_ : friends_) {
+            if (friend_.fingerprint == key_header) {
+                sender = friend_;
+            }
+        }
+    }
+    if (!sender.has_value()) {
+        return std::nullopt;
+    }
+    return verify_request_with(req, now, *sender);
+}
+
+std::optional<friend_pin> instance::verify_request_with(const http::request& req, std::int64_t now,
+                                                        const friend_pin& claimed) {
     const auto timestamp = req["X-Ether-Timestamp"];
     const auto nonce = req["X-Ether-Nonce"];
     const auto signature = req["X-Ether-Signature"];
-    if (key_header.empty() || timestamp.empty() || nonce.empty() || signature.empty()) {
-        return std::nullopt;
-    }
-    const friend_pin* sender = nullptr;
-    for (const auto& friend_ : friends_) {
-        if (friend_.fingerprint == key_header) {
-            sender = &friend_;
-        }
-    }
-    if (sender == nullptr) {
+    if (timestamp.empty() || nonce.empty() || signature.empty()) {
         return std::nullopt;
     }
     std::int64_t then = 0;
@@ -376,25 +394,26 @@ std::optional<friend_pin> instance::verify_request(const http::request& req, std
     if (then < now - kTimestampWindow.count() || then > now + kTimestampWindow.count()) {
         return std::nullopt;
     }
-    const std::string nonce_tail = std::string{nonce} + "\n" + domain_ + "\n" + sender->fingerprint;
+    const std::string nonce_tail = std::string{nonce} + "\n" + domain_ + "\n" + claimed.fingerprint;
     const std::string data = signing_string(req.method_string(), req.target(),
                                             sha256_hex(req.body()), timestamp, nonce_tail);
-    if (!ed25519_verify(sender->public_key_b64, data, signature)) {
+    if (!ed25519_verify(claimed.public_key_b64, data, signature)) {
         return std::nullopt;
     }
     // Replay: one nonce per sender inside the timestamp window.
+    std::lock_guard lock(peers_mutex_);
     for (auto& [seen_domain, seen_nonce] : seen_) {
-        if (seen_domain == sender->domain && seen_nonce == nonce) {
+        if (seen_domain == claimed.domain && seen_nonce == nonce) {
             return std::nullopt;
         }
     }
     if (seen_.size() < kNonceCacheSize) {
-        seen_.emplace_back(sender->domain, nonce);
+        seen_.emplace_back(claimed.domain, nonce);
     } else {
-        seen_[seen_cursor_] = {sender->domain, nonce};
+        seen_[seen_cursor_] = {claimed.domain, nonce};
         seen_cursor_ = (seen_cursor_ + 1) % kNonceCacheSize;
     }
-    return *sender;
+    return claimed;
 }
 
 std::optional<std::string> instance::verify_request(const http::request& req) {
@@ -775,7 +794,130 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
 
 // ---- endpoints -----------------------------------------------------------------
 
+net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view domain);
+
 void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed) {
+    // Pairing request: signed by the REQUESTER's claimed key — there is no
+    // pin yet, so the signature is verified inline against the public key in
+    // the body. The admin's approve click is the trust act; this endpoint
+    // only proves the requester controls the key it claims.
+    routes.add(
+        http::verb::post, "/federation/v1/pair/request",
+        [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto body = http::require_object(req);
+            const auto* domain_v = body.if_contains("domain");
+            const auto* key_v = body.if_contains("public_key");
+            const std::string domain{domain_v != nullptr && domain_v->is_string()
+                                         ? std::string{domain_v->get_string()}
+                                         : std::string{}};
+            const std::string public_key{key_v != nullptr && key_v->is_string()
+                                             ? std::string{key_v->get_string()}
+                                             : std::string{}};
+            if (domain.empty() || domain == fed.domain() || domain.size() > 253 ||
+                public_key.empty() || public_key.size() > 200) {
+                throw http::http_error{http::status::bad_request, "Invalid request",
+                                       "bad domain or key"};
+            }
+            const friend_pin claimed{.domain = domain,
+                                     .pair = "client",
+                                     .public_key_b64 = public_key,
+                                     .fingerprint = peer_fingerprint(public_key)};
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            const auto verified =
+                fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed);
+            if (!verified.has_value()) {
+                throw http::http_error{http::status::unauthorized, "Bad signature",
+                                       "the pairing request does not match its key"};
+            }
+            if (fed.friend_by_domain(domain).has_value()) {
+                // Already paired: the poll flips to approved on the
+                // requester's side from this response.
+                co_return http::make_json(http::status::ok,
+                                          http::json::object{{"state", "approved"},
+                                                             {"domain", fed.domain()},
+                                                             {"public_key", fed.public_key_b64()},
+                                                             {"fingerprint", fed.fingerprint()}});
+            }
+            // Store the request with the requester's pinned key. A mutual
+            // request (we asked them too) lands on our own outbound row and
+            // makes it approvable — exactly one admin click completes the
+            // pair, whichever side it happens on. No auto-pairing: the
+            // approve click is the trust act.
+            co_await pool.query(
+                "INSERT INTO federation_pair_requests "
+                "(domain, public_key, fingerprint, state) "
+                "VALUES ($1, $2, $3, 'pending') ON CONFLICT (domain) DO UPDATE SET "
+                "public_key = EXCLUDED.public_key, fingerprint = EXCLUDED.fingerprint, "
+                "state = 'pending', "
+                "requested_at = now()",
+                {domain, public_key, claimed.fingerprint});
+            co_return http::make_json(http::status::ok, http::json::object{{"state", "pending"}});
+        });
+
+    // Pairing status: the requester polls this.
+    // Signature verified inline against the pending request's stored key;
+    // the approved payload carries our public key, which is the counterpart
+    // identity the requester pins — trust anchored by the admin's approval.
+    routes.add(http::verb::get, "/federation/v1/pair/status",
+               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto key_header = req["X-Ether-Key"];
+                   if (key_header.empty()) {
+                       throw http::http_error{http::status::unauthorized, "Missing key"};
+                   }
+                   auto rows = co_await pool.query(
+                       "SELECT public_key, state, domain FROM federation_pair_requests "
+                       "WHERE fingerprint = $1 ORDER BY requested_at DESC LIMIT 1",
+                       {std::string{key_header}});
+                   if (rows.rows.empty()) {
+                       throw http::http_error{http::status::not_found, "No pairing request"};
+                   }
+                   const std::string public_key{rows.rows[0].cells[0].value_or("")};
+                   const std::string state{rows.rows[0].cells[1].value_or("pending")};
+                   const std::string domain{rows.rows[0].cells[2].value_or("")};
+                   const friend_pin claimed{.domain = domain,
+                                            .pair = "client",
+                                            .public_key_b64 = public_key,
+                                            .fingerprint = std::string{key_header}};
+                   const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                   if (!fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed)
+                            .has_value()) {
+                       throw http::http_error{http::status::unauthorized, "Bad signature"};
+                   }
+                   // Approval state lives in the peers table: the request row is
+                   // only the pre-approval key record.
+                   auto peer = fed.friend_by_domain(claimed.domain);
+                   const std::string effective = peer.has_value() ? "approved" : state;
+                   if (effective != "approved") {
+                       co_return http::make_json(http::status::ok,
+                                                 http::json::object{{"state", effective}});
+                   }
+                   co_return http::make_json(
+                       http::status::ok, http::json::object{{"state", "approved"},
+                                                            {"domain", fed.domain()},
+                                                            {"public_key", fed.public_key_b64()},
+                                                            {"fingerprint", fed.fingerprint()}});
+               });
+
+    // Revocation notice from the peer itself: signed with its still-pinned
+    // key (middleware-verified), so both sides converge when either admin
+    // revokes. Without it the revoked peer would keep the pair and hammer
+    // us with rejected dials.
+    routes.add(http::verb::post, "/federation/v1/pair/revoke",
+               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const std::string sender{req["X-Ether-Verified-Domain"]};
+                   if (sender.empty()) {
+                       throw http::http_error{http::status::unauthorized, "Unauthorized"};
+                   }
+                   const auto pruned = co_await revoke_peer(pool, fed, sender);
+                   spdlog::info("federation with {} revoked by the peer (pruned {})", sender,
+                                pruned);
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
     // Handshake: identity probe for the admin "verify now" button and the
     // client loop's reachability check.
     routes.add(http::verb::get, "/federation/v1/ping",
@@ -873,8 +1015,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    // verified sender domain — a client-supplied header never
                    // names the emitter (set() overwrites anything sent).
                    const std::string domain{req["X-Ether-Verified-Domain"]};
-                   const friend_pin* emitter = fed.friend_by_domain(domain);
-                   if (emitter == nullptr) {
+                   const auto emitter = fed.friend_by_domain(domain);
+                   if (!emitter.has_value()) {
                        throw http::http_error{http::status::forbidden, "Unknown sender",
                                               "key is not a pinned friend"};
                    }
@@ -883,44 +1025,22 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                });
 }
 
-// Admin view: what is pinned per friend, and how fresh the last exchange was.
-void wire_friend_status(http::router& routes, db::pool& pool, const instance& fed) {
-    routes.add(http::verb::get, "/api/v1/admin/friends",
-               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   if (actor.role != "admin") {
-                       throw http::http_error{http::status::forbidden, "Forbidden", "admin only"};
-                   }
-                   http::json::array friends;
-                   for (const auto& friend_ : fed.friends()) {
-                       http::json::object row{{"domain", friend_.domain},
-                                              {"pair", friend_.pair},
-                                              {"fingerprint", friend_.fingerprint}};
-                       friends.push_back(std::move(row));
-                   }
-                   co_return http::make_json(http::status::ok,
-                                             http::json::object{{"domain", fed.domain()},
-                                                                {"fingerprint", fed.fingerprint()},
-                                                                {"friends", std::move(friends)}});
-               });
-}
-
 // ---- signed client --------------------------------------------------------------
 
-net::awaitable<http::json::value> call(const net::any_io_executor& ex, const instance& fed,
-                                       const friend_pin& friend_, std::string_view method,
-                                       std::string_view target, const http::json::value& body) {
+// One HTTPS round trip. Transport only: headers are built by the callers,
+// which also decide whether the response signature is verified (a pinned
+// peer's can be; a pre-pairing counterpart's cannot).
+net::awaitable<beast::http::response<beast::http::string_body>>
+transport(const net::any_io_executor& ex, std::string_view dial_host, std::string_view target,
+          beast::http::verb verb, const std::string& body_text,
+          const std::vector<std::pair<std::string, std::string>>& headers,
+          std::size_t body_limit = 16 * 1024 * 1024) {
     using tcp = net::ip::tcp;
-    const std::string body_text =
-        body.kind() == http::json::kind::null ? "" : json::serialize(body);
-    const auto headers = fed.sign_request(method, target, body_text, friend_.domain);
-
-    // Keep the URL string alive: parse_uri's view references it, so building
-    // the address inline would leave host()/port() dangling mid-call.
-    const std::string dial_url = "https://" + friend_.domain + std::string{target};
+    const std::string dial_url = "https://" + std::string{dial_host} + std::string{target};
     const auto parsed = boost::urls::parse_uri(dial_url);
     if (!parsed.has_value()) {
-        throw http::http_error{http::status::bad_gateway, "Bad friend address", friend_.domain};
+        throw http::http_error{http::status::bad_gateway, "Bad peer address",
+                               std::string{dial_host}};
     }
     std::string host{parsed->host()};
     const std::string service{parsed->port_number() != 0 ? std::to_string(parsed->port_number())
@@ -933,7 +1053,7 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
     tcp::resolver resolver{ex};
     ssl::stream<beast::tcp_stream> stream{beast::tcp_stream{ex}, tls};
     const auto endpoints = co_await resolver.async_resolve(host, service, net::use_awaitable);
-    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds{10});
+    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds{30});
     co_await beast::get_lowest_layer(stream).async_connect(endpoints, net::use_awaitable);
     // The OpenSSL macro's C-style cast fires gcc -Wold-style-cast at the use site.
 #pragma GCC diagnostic push
@@ -944,23 +1064,35 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
 #pragma GCC diagnostic pop
     co_await stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
 
-    beast::http::request<beast::http::string_body> req{beast::http::string_to_verb(method),
-                                                       std::string{target}, 11};
+    beast::http::request<beast::http::string_body> req{verb, std::string{target}, 11};
     req.set(beast::http::field::host, host);
     req.set(beast::http::field::content_type, "application/json");
-    req.set("X-Ether-Key", headers.key);
-    req.set("X-Ether-Timestamp", headers.timestamp);
-    req.set("X-Ether-Nonce", headers.nonce);
-    req.set("X-Ether-Signature", headers.signature);
+    for (const auto& [name, value] : headers) {
+        req.set(name, value);
+    }
     req.body() = body_text;
     req.prepare_payload();
     co_await beast::http::async_write(stream, req);
 
     beast::flat_buffer buffer;
     beast::http::response_parser<beast::http::string_body> parser;
-    parser.body_limit(16 * 1024 * 1024);
+    parser.body_limit(body_limit);
     co_await beast::http::async_read(stream, buffer, parser);
-    beast::http::response<beast::http::string_body> res = parser.release();
+    co_return parser.release();
+}
+
+net::awaitable<http::json::value> call(const net::any_io_executor& ex, const instance& fed,
+                                       const friend_pin& friend_, std::string_view method,
+                                       std::string_view target, const http::json::value& body) {
+    const std::string body_text =
+        body.kind() == http::json::kind::null ? "" : json::serialize(body);
+    const auto headers = fed.sign_request(method, target, body_text, friend_.domain);
+    auto res = co_await transport(ex, friend_.domain, target, beast::http::string_to_verb(method),
+                                  body_text,
+                                  {{"X-Ether-Key", headers.key},
+                                   {"X-Ether-Timestamp", headers.timestamp},
+                                   {"X-Ether-Nonce", headers.nonce},
+                                   {"X-Ether-Signature", headers.signature}});
     if (!fed.verify_response(res, friend_, headers.nonce)) {
         throw http::http_error{http::status::bad_gateway, "Friend response failed verification",
                                friend_.domain};
@@ -975,7 +1107,316 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
     co_return http::json::parse(res.body());
 }
 
-// ---- client role ----------------------------------------------------------------
+// Signed json call for the pre-pairing window: the peer verifies our
+// signature against the pending pair request; the response cannot be
+// signature-verified (no pinned key yet) — trust comes from the approval.
+net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, const instance& fed,
+                                            std::string_view peer_domain, std::string_view method,
+                                            std::string_view target,
+                                            const http::json::value& body) {
+    const std::string body_text =
+        body.kind() == http::json::kind::null ? "" : json::serialize(body);
+    const auto headers = fed.sign_request(method, target, body_text, peer_domain);
+    auto res =
+        co_await transport(ex, peer_domain, target, beast::http::string_to_verb(method), body_text,
+                           {{"X-Ether-Key", headers.key},
+                            {"X-Ether-Timestamp", headers.timestamp},
+                            {"X-Ether-Nonce", headers.nonce},
+                            {"X-Ether-Signature", headers.signature}});
+    if (res.result_int() >= 400) {
+        throw http::http_error{http::status::bad_gateway, "Peer rejected the request",
+                               std::string{peer_domain}};
+    }
+    co_return res.body().empty() ? http::json::value{} : http::json::parse(res.body());
+}
+
+// Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
+std::string peer_fingerprint(const std::string& public_key_b64) {
+    const auto raw = b64_decode(public_key_b64);
+    std::string hex = raw.has_value()
+                          ? sha256_hex({reinterpret_cast<const char*>(raw->data()), raw->size()})
+                          : "";
+    std::string out;
+    for (std::size_t i = 0; i < 16 && i < hex.size(); i += 2) {
+        if (!out.empty())
+            out += ':';
+        out += hex.substr(i, 2);
+    }
+    return out;
+}
+
+// ---- admin pairing & DR API ------------------------------------------------------
+
+std::string public_key_from_file(const std::string& path) {
+    std::ifstream in{path, std::ios::binary};
+    const std::string pem{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    EVP_PKEY* pub = bio != nullptr ? PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
+    std::vector<unsigned char> raw(64);
+    std::size_t len = raw.size();
+    if (pub == nullptr || EVP_PKEY_get_raw_public_key(pub, raw.data(), &len) != 1) {
+        EVP_PKEY_free(pub);
+        BIO_free(bio);
+        throw std::runtime_error{"not a readable public key: " + path};
+    }
+    EVP_PKEY_free(pub);
+    BIO_free(bio);
+    std::string out;
+    out.reserve((len * 4 + 2) / 3);
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (std::size_t i = 0; i < len; i += 3) {
+        const std::size_t n = std::min<std::size_t>(3, len - i);
+        const unsigned triple = static_cast<unsigned>(raw[i]) << 16 |
+                                (n > 1 ? static_cast<unsigned>(raw[i + 1]) : 0u) << 8 |
+                                (n > 2 ? static_cast<unsigned>(raw[i + 2]) : 0u);
+        out += kAlphabet[(triple >> 18) & 0x3f];
+        out += kAlphabet[(triple >> 12) & 0x3f];
+        out += n > 1 ? kAlphabet[(triple >> 6) & 0x3f] : '=';
+        out += n > 2 ? kAlphabet[triple & 0x3f] : '=';
+    }
+    return out;
+}
+
+// Unpin the domain, drop its peer row, deny any lingering pair-request row
+// (audit), and prune its shadows, mirrors and grants — the boot-time
+// unfriend rule applied to one domain. Shared by the admin revoke endpoint
+// and the peer's signed revocation notice.
+net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view domain) {
+    fed.unpin_peer(domain);
+    co_await pool.query("DELETE FROM federation_peers WHERE domain = $1", {std::string{domain}});
+    co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' WHERE domain = $1",
+                        {std::string{domain}});
+    std::vector<std::string> keep;
+    for (const auto& peer : fed.friends()) {
+        keep.push_back(peer.domain);
+    }
+    for (const auto& rows :
+         {co_await pool.query("SELECT DISTINCT origin_domain FROM conversations "
+                              "WHERE origin_domain <> ''"),
+          co_await pool.query("SELECT DISTINCT domain FROM users u WHERE u.domain <> '' "
+                              "AND EXISTS (SELECT 1 FROM conversation_members m "
+                              "WHERE m.user_id = u.id)")}) {
+        for (const auto& row : rows.rows) {
+            if (row.cells[0].has_value()) {
+                keep.push_back(*row.cells[0]);
+            }
+        }
+    }
+    co_return co_await sync::prune_federation_shadows(pool, keep);
+}
+
+// Admin federation API: pairing requests (approve/deny), peers (list/revoke).
+// Wired only when the instance exists.
+void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) {
+    const auto admin = [&pool](const request& req) -> net::awaitable<auth::user> {
+        auto actor = co_await auth::require_user(pool, req);
+        if (actor.role != "admin") {
+            throw http::http_error{http::status::forbidden, "Forbidden", "admin only"};
+        }
+        co_return actor;
+    };
+
+    // Outbound pairing request: stores the pending row locally and the
+    // pairing loop dials the peer until approved or denied.
+    routes.add(
+        http::verb::post, "/api/v1/admin/federation/request",
+        [&pool, &fed, admin](const request& req, const params&) -> http::net::awaitable<response> {
+            (void)co_await admin(req);
+            const auto body = http::require_object(req);
+            const auto* domain_v = body.if_contains("domain");
+            const std::string domain{domain_v != nullptr && domain_v->is_string()
+                                         ? std::string{domain_v->get_string()}
+                                         : std::string{}};
+            if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
+                throw http::http_error{http::status::bad_request, "Invalid request", "bad domain"};
+            }
+            co_await pool.query("INSERT INTO federation_pair_requests "
+                                "(domain, state, outbound) VALUES ($1, 'pending', true) "
+                                "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
+                                "outbound = true, requested_at = now()",
+                                {domain});
+            co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
+        });
+
+    routes.add(http::verb::get, "/api/v1/admin/federation/requests",
+               [&pool, admin](const request& req, const params&) -> http::net::awaitable<response> {
+                   (void)co_await admin(req);
+                   auto rows = co_await pool.query(
+                       "SELECT id::text, domain, fingerprint, state, requested_at::text, "
+                       "outbound::int::text, public_key IS NOT NULL AS has_key "
+                       "FROM federation_pair_requests ORDER BY requested_at DESC");
+                   json::array out;
+                   for (const auto& r : rows.rows) {
+                       out.push_back(json::object{{"id", *r.cells[0]},
+                                                  {"domain", *r.cells[1]},
+                                                  {"fingerprint", r.cells[2].value_or("")},
+                                                  {"state", *r.cells[3]},
+                                                  {"requested_at", *r.cells[4]},
+                                                  {"outbound", *r.cells[5] == "1"},
+                                                  {"has_key", *r.cells[6] == "t"}});
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"requests", std::move(out)}});
+               });
+
+    routes.add(
+        http::verb::post, "/api/v1/admin/federation/requests/{id}/approve",
+        [&pool, &fed, admin](const request& req,
+                             const params& p) -> http::net::awaitable<response> {
+            (void)co_await admin(req);
+            auto rows =
+                co_await pool.query("SELECT domain, public_key FROM federation_pair_requests "
+                                    "WHERE id = $1::uuid",
+                                    {std::string{p.at("id")}});
+            if (rows.rows.empty()) {
+                throw http::http_error{http::status::not_found, "Request not found"};
+            }
+            const std::string domain{*rows.rows[0].cells[0]};
+            const std::string public_key{rows.rows[0].cells[1].value_or("")};
+            if (public_key.empty()) {
+                throw http::http_error{http::status::bad_request, "Request has no key",
+                                       "outbound requests cannot be approved before the peer "
+                                       "has delivered its key"};
+            }
+            // Roles are complementary by construction: the same domain-name
+            // tie-break runs on both sides (smaller domain dials).
+            const std::string pair_role = fed.domain() < domain ? "client" : "server";
+            const friend_pin pin{.domain = domain,
+                                 .pair = pair_role,
+                                 .public_key_b64 = public_key,
+                                 .fingerprint = peer_fingerprint(public_key)};
+            co_await pool.query(
+                "INSERT INTO federation_peers (domain, public_key, pair) VALUES ($1, $2, $3) "
+                "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
+                "updated_at = now()",
+                {domain, public_key, pair_role});
+            fed.pin_peer(pin);
+            // The row must leave the pending list, or the approver's card
+            // keeps offering Approve/Deny for a peer that is already paired.
+            co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
+                                "WHERE id = $1::uuid",
+                                {std::string{p.at("id")}});
+            co_return http::make_json(
+                http::status::ok,
+                json::object{{"ok", true}, {"domain", domain}, {"pair", pair_role}});
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
+        [&pool, admin](const request& req, const params& p) -> http::net::awaitable<response> {
+            (void)co_await admin(req);
+            co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' "
+                                "WHERE id = $1::uuid",
+                                {std::string{p.at("id")}});
+            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+        });
+
+    routes.add(
+        http::verb::get, "/api/v1/admin/federation/peers",
+        [&pool, &fed, admin](const request& req, const params&) -> http::net::awaitable<response> {
+            (void)co_await admin(req);
+            auto rows = co_await pool.query(
+                "SELECT domain, pair, created_at::text FROM federation_peers ORDER BY domain");
+            json::array out;
+            for (const auto& r : rows.rows) {
+                out.push_back(json::object{
+                    {"domain", *r.cells[0]}, {"pair", *r.cells[1]}, {"created_at", *r.cells[2]}});
+            }
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"domain", fed.domain()},
+                                                   {"fingerprint", fed.fingerprint()},
+                                                   {"peers", std::move(out)}});
+        });
+
+    // Revoke: unpin, drop the row, and prune the domain's shadows, mirrors
+    // and grants — the boot-time unfriend rule applied to one domain. The
+    // peer gets a signed revocation notice first (best-effort: if it is
+    // unreachable it stays paired and its admin revokes manually).
+    routes.add(http::verb::delete_, "/api/v1/admin/federation/peers/{domain}",
+               [&pool, &fed, admin](const request& req,
+                                    const params& p) -> http::net::awaitable<response> {
+                   (void)co_await admin(req);
+                   const std::string domain{std::string{p.at("domain")}};
+                   if (const auto peer = fed.friend_by_domain(domain); peer.has_value()) {
+                       const auto ex = co_await net::this_coro::executor;
+                       try {
+                           co_await call(ex, fed, *peer, "POST", "/federation/v1/pair/revoke");
+                       } catch (const std::exception& err) {
+                           spdlog::info("revocation notice to {} failed: {}", domain, err.what());
+                       }
+                   }
+                   const auto pruned = co_await revoke_peer(pool, fed, domain);
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"ok", true}, {"pruned", pruned}});
+               });
+}
+
+// ---- pairing loop (requester side) ----------------------------------------------
+
+// Polls each pending outbound pair request until the peer approves. The
+// approved payload carries the peer's public key; the peer is pinned and
+// the local records flip to approved. Polls every 15 seconds — approvals
+// are human, but a slow poll makes the approving side look stuck. Never
+// throws out of the loop.
+net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& pool,
+                                  std::shared_ptr<net::steady_timer> clock) {
+    for (;;) {
+        clock->expires_after(std::chrono::seconds{15});
+        boost::system::error_code wait_ec;
+        co_await clock->async_wait(net::redirect_error(net::use_awaitable, wait_ec));
+        if (wait_ec == net::error::operation_aborted) {
+            co_return;
+        }
+        try {
+            auto pending =
+                co_await pool.query("SELECT id::text, domain FROM federation_pair_requests "
+                                    "WHERE state = 'pending' AND outbound ORDER BY requested_at");
+            for (const auto& row : pending.rows) {
+                const std::string id{*row.cells[0]};
+                const std::string domain{*row.cells[1]};
+                // POST pair/request first (idempotent upsert on the peer),
+                // then poll the status until approved.
+                co_await pair_call(io.get_executor(), fed, domain, "POST",
+                                   "/federation/v1/pair/request",
+                                   http::json::object{{"domain", fed.domain()},
+                                                      {"public_key", fed.public_key_b64()}});
+                const auto answer = co_await pair_call(io.get_executor(), fed, domain, "GET",
+                                                       "/federation/v1/pair/status");
+                const auto& obj = answer.as_object();
+                if (const auto* state = obj.if_contains("state");
+                    state == nullptr || state->as_string() != "approved") {
+                    continue;
+                }
+                const std::string peer_key{std::string{obj.at("public_key").as_string()}};
+                // Roles are complementary by construction: the same
+                // domain-name tie-break runs on both sides (smaller dials).
+                const std::string pair_role = fed.domain() < domain ? "client" : "server";
+                co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair) "
+                                    "VALUES ($1, $2, $3) "
+                                    // The peer may already be pinned with the tie-broken
+                                    // role — keep it, only refresh the key.
+                                    "ON CONFLICT (domain) DO UPDATE SET public_key = $2, "
+                                    "pair = federation_peers.pair, updated_at = now()",
+                                    {domain, peer_key, pair_role});
+                // The running instance must trust the peer NOW, not after the
+                // next restart: without this pin the poll-approved side
+                // rejects every signed request from the peer (pulls, revokes)
+                // until the process restarts.
+                fed.pin_peer(friend_pin{.domain = domain,
+                                        .pair = pair_role,
+                                        .public_key_b64 = peer_key,
+                                        .fingerprint = peer_fingerprint(peer_key)});
+                co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
+                                    "WHERE id = $1",
+                                    {id});
+                spdlog::info("federation peer {} approved", domain);
+            }
+        } catch (const std::exception& err) {
+            spdlog::info("pairing poll: {}", err.what());
+        }
+    }
+}
 
 net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool,
                                  std::shared_ptr<net::steady_timer> clock) {
