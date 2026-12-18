@@ -40,8 +40,12 @@ void apply_security_headers(response& res, const std::string& frame_origin) {
     // exception to the single-origin policy: its page runs in a frame and
     // is bootstrapped by a cross-origin form POST.
     const std::string frame = frame_origin.empty() ? "" : " " + frame_origin;
+    // img-src stays open to http(s): recipe pictures may be pasted as links
+    // to any image host, and <img> content can never execute. (Mixed-content
+    // rules already stop https pages from pulling http images.)
     res.set(http::field::content_security_policy,
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data: https: http:; "
             "font-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; "
             "base-uri 'none'; frame-src 'self'" +
                 frame + "; form-action 'self'" + frame);

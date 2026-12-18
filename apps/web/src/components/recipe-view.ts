@@ -735,16 +735,33 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         toast('At most 8 pictures per recipe', 'error');
         return;
       }
-      // Only this server's image paths: the CSP serves img-src 'self', so
-      // a remote URL could never display — and untrusted hosts have no
-      // business in recipe markup at all.
-      if (!value.startsWith('/api/')) {
-        toast('Use an image uploaded to this server', 'error');
+      // Uploaded server paths ride along as-is; anything else must be a
+      // plain http(s) image link — the CSP serves remote <img> sources.
+      if (!value.startsWith('/api/') && !/^https?:\/\/\S+$/i.test(value)) {
+        toast('Paste an http(s) image link', 'error');
         return;
       }
-      imageUrls.push(value);
-      link.value = '';
-      syncThumbs();
+      if (imageUrls.includes(value)) {
+        toast('That picture is already on the recipe', 'error');
+        return;
+      }
+      // Probe the link before taking it: a dead or non-image URL would
+      // otherwise join as a silent empty tile. Image() needs no CORS to
+      // display, so the probe matches what the recipe page will show.
+      addLink.setAttribute('disabled', 'true');
+      const probe = new Image();
+      probe.onload = () => {
+        addLink.removeAttribute('disabled');
+        imageUrls.push(value);
+        link.value = '';
+        syncThumbs();
+        toast('Picture added', 'success');
+      };
+      probe.onerror = () => {
+        addLink.removeAttribute('disabled');
+        toast("That link didn't load an image", 'error');
+      };
+      probe.src = value;
     };
     addLink.addEventListener('click', addFromLink);
     link.addEventListener('keydown', (ev) => {
