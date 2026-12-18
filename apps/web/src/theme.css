@@ -506,6 +506,44 @@ button {
   white-space: nowrap;
 }
 
+.bulk-rename-preview {
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--c-line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.bulk-rename-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.bulk-rename-from {
+  color: var(--c-ink-soft);
+  text-decoration: line-through;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bulk-rename-arrow {
+  color: var(--c-ink-soft);
+}
+
+.bulk-rename-to {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .card > .share-row {
   border-bottom: 1px solid var(--c-line);
   padding: 10px 14px;
@@ -2521,12 +2559,26 @@ button {
 }
 
 .tree-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.07em;
   color: var(--c-ink-soft);
   padding: 4px 10px 8px;
+}
+
+/* Compact labeled action inside the tree header ("Create"). */
+.tree-head .tree-create {
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  border-radius: 7px;
+  flex: none;
 }
 
 .tree-row {

@@ -22,6 +22,7 @@ export function makeFolderTree(
   rootIcon: IconName,
   selectedId: string | null,
   onSelect: (id: string | null) => void,
+  headAction?: HTMLElement,
 ): FolderTree {
   const expanded = expandedBySpace.get(spaceId) ?? new Set<string>();
   expandedBySpace.set(spaceId, expanded);
@@ -97,7 +98,8 @@ export function makeFolderTree(
 
   const render = () => {
     el.replaceChildren(
-      h('div', { class: 'tree-head' }, 'Folders'),
+      h('div', { class: 'tree-head' }, h('span', null, 'Folders'),
+        ...(headAction != null ? [headAction] : [])),
       h('button', {
         class: `tree-row${selected === null ? ' active' : ''}`,
         style: { '--depth': '0' },

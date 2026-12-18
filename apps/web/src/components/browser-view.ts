@@ -19,6 +19,7 @@ export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   return false;
 }
 import { downloadNode, go, sharedTag } from './app-shell';
+import { bulkRenameDialog } from './bulk-rename-dialog';
 import { makeFolderTree } from './folder-tree';
 import { moveDialog } from './move-dialog';
 import { confirmDialog, promptDialog } from './dialog';
@@ -121,7 +122,7 @@ export async function browserView(
   const sharedFrom = sharedTag(spaceId);
   if (sharedFrom != null) crumbs.append(sharedFrom);
 
-  const toolbar = h('div', { class: 'row-between' }, crumbs, h('div', { class: 'row-between' }));
+  const toolbar = h('div', { class: 'row-between' }, crumbs);
 
   const fileInput = h('input', {
     type: 'file',
@@ -135,45 +136,151 @@ export async function browserView(
 
   const dropOverlay = h('div', { class: 'drop-overlay' }, 'Drop files to upload');
 
+  // Selection over the checked rows: bulk move, rename and trash ride the
+  // same per-node endpoints as the row buttons.
+  const selected = new Set<string>();
+  let listed: NodeInfo[] = [];
+  const selectAll = h('input', { type: 'checkbox', title: 'Select all' }) as HTMLInputElement;
+  const selToolbar = h('div', { class: 'share-row' });
+
+  const renderSelToolbar = (): void => {
+    clear(selToolbar);
+    if (!writable || selected.size === 0) return;
+    const picked = listed.filter((n) => selected.has(n.id));
+    const clearBtn = h('button', {
+      class: 'btn ghost',
+      onClick: () => {
+        selected.clear();
+        syncSelection();
+      },
+    }, 'Clear');
+    const moveBtn = h('button', {
+      class: 'btn soft',
+      onClick: async () => {
+        if (await moveDialog(spaceId, picked)) await refresh();
+      },
+    }, icon('folder'), 'Move');
+    const renameBtn = h('button', {
+      class: 'btn soft',
+      onClick: async () => {
+        const next = await bulkRenameDialog(picked.map((n) => n.name));
+        if (next == null) return;
+        let done = 0;
+        let failed = 0;
+        for (let i = 0; i < picked.length; i += 1) {
+          if (next[i] === picked[i].name) continue;
+          try {
+            await api.renameNode(picked[i].id, next[i]);
+            done += 1;
+          } catch (err) {
+            failed += 1;
+            toast(`“${picked[i].name}”: ${(err as Error).message}`, 'error');
+          }
+        }
+        if (done > 0) {
+          toast(failed > 0 ? `Renamed ${done}, ${failed} failed` : `Renamed ${done}`, 'success');
+          await refresh();
+        }
+      },
+    }, icon('pencil'), 'Rename');
+    const deleteBtn = h('button', {
+      class: 'btn danger',
+      onClick: async () => {
+        const ok = await confirmDialog('Move to trash',
+          `Move ${selected.size} item${selected.size === 1 ? '' : 's'} to the trash? ` +
+            'They can be restored from there.',
+          'Move to trash');
+        if (!ok) return;
+        let trashed = 0;
+        let failed = 0;
+        for (const node of picked) {
+          try {
+            await api.trash(node.id);
+            trashed += 1;
+          } catch (err) {
+            failed += 1;
+            toast(`“${node.name}”: ${(err as Error).message}`, 'error');
+          }
+        }
+        toast(
+          failed > 0 ? `Trashed ${trashed}, ${failed} failed` : `Trashed ${trashed}`,
+          failed > 0 ? 'error' : 'success');
+        await refresh();
+      },
+    }, icon('trash'), 'Delete');
+    selToolbar.append(
+      h('strong', null, `${selected.size} selected`),
+      clearBtn, moveBtn, renameBtn, deleteBtn);
+  };
+
+  // Re-applies the selection to the freshly painted rows: prunes stale ids,
+  // aligns checkboxes, and drives the select-all + toolbar states.
+  const syncSelection = (): void => {
+    const live = new Set(listed.map((node) => node.id));
+    for (const id of selected) {
+      if (!live.has(id)) selected.delete(id);
+    }
+    for (const row of body.querySelectorAll<HTMLInputElement>('td input[type=checkbox]')) {
+      row.checked = selected.has(row.dataset.nodeId ?? '');
+    }
+    selectAll.checked = listed.length > 0 && selected.size === listed.length;
+    selectAll.indeterminate = selected.size > 0 && selected.size < listed.length;
+    renderSelToolbar();
+  };
+
   const body = h('tbody');
   const table = h('table', { class: 'file-table' },
     h('thead', null, h('tr', null,
+      ...(writable ? [h('th', { class: 'cell-check' }, selectAll)] : []),
       h('th', null, 'Name'),
       h('th', null, 'Size'),
       h('th', null, 'Actions'),
     )),
     body,
   );
-  const card = h('div', { class: 'card' }, table);
+  selectAll.addEventListener('change', () => {
+    selected.clear();
+    if (selectAll.checked) {
+      for (const node of listed) selected.add(node.id);
+    }
+    syncSelection();
+  });
+  const card = h('div', { class: 'card' }, selToolbar, table);
 
-  // Folder sidebar: folders live in their own tree area; the table lists files.
+  // Folder sidebar: folders live in their own tree area; the table lists
+  // files. Create sits beside the FOLDERS heading.
+  const newFolderBtn = writable ? h('button', {
+    class: 'btn soft tree-create',
+    title: 'New folder',
+    onClick: async () => {
+      const name = await promptDialog('New folder', 'Folder name');
+      if (!name) return;
+      try {
+        await api.mkdir(spaceId, dirId, name);
+        await tree.refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    },
+  }, 'Create') : null;
   const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
-    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`));
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined);
 
   const toolbarButtons = h('div', { class: 'row-between' },
     writable ? h('button', {
-      class: 'btn soft',
-      onClick: async () => {
-        const name = await promptDialog('New folder', 'Folder name');
-        if (!name) return;
-        try {
-          await api.mkdir(spaceId, dirId, name);
-          await tree.refresh();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      },
-    }, icon('plus'), 'New folder') : h('span', { class: 'badge soft' }, 'view-only'),
-    writable ? h('button', {
       class: 'btn',
       onClick: () => (fileInput as HTMLInputElement).click(),
-    }, icon('upload'), 'Upload') : null,
+    }, icon('upload'), 'Upload') : h('span', { class: 'badge soft' }, 'view-only'),
   );
-  toolbar.append(toolbarButtons);
+  // The toolbar spans the header width (page-head is itself a flex row and
+  // would otherwise shrink this row to its content), so the spacer can push
+  // the buttons to the right edge.
+  toolbar.style.flex = '1';
+  toolbar.append(h('span', { class: 'spacer' }), toolbarButtons);
   const pageHead = h('div', { class: 'page-head' }, toolbar);
   if (writable && dirId) {
     // Delete lives at the far right of the header, only inside a folder.
-    pageHead.append(h('span', { class: 'spacer' }), h('button', {
+    toolbarButtons.append(h('button', {
       class: 'btn soft danger-hover browser-delete',
       title: 'Delete folder',
       onClick: async () => {
@@ -195,6 +302,16 @@ export async function browserView(
   }
 
   function rowFor(node: NodeInfo): HTMLTableRowElement {
+    const check = writable
+      ? h('input', { type: 'checkbox', 'data-node-id': node.id }) as HTMLInputElement
+      : null;
+    if (check != null) {
+      check.addEventListener('change', () => {
+        if (check.checked) selected.add(node.id);
+        else selected.delete(node.id);
+        syncSelection();
+      });
+    }
     const nameCell = h(
       'td',
       null,
@@ -264,7 +381,9 @@ export async function browserView(
           }, icon('trash'))
         : null,
     );
-    const row = h('tr', { class: 'row' }, nameCell,
+    const row = h('tr', { class: 'row' },
+      ...(check != null ? [h('td', { class: 'cell-check' }, check)] : []),
+      nameCell,
       h('td', { class: 'cell-size' }, fmtBytes(node.size)), actions);
     return row;
   }
@@ -273,9 +392,10 @@ export async function browserView(
     try {
       const children = await api.listChildren(spaceId, dirId, false);
       const files = children.filter((n) => !n.is_dir).sort(sortFiles);
+      listed = files;
       clear(body);
       if (files.length === 0) {
-        body.append(h('tr', null, h('td', { colspan: '3' },
+        body.append(h('tr', null, h('td', { colspan: writable ? '4' : '3' },
           h('div', { class: 'empty-state' }, icon('file'),
             h('strong', null, 'No files here yet'),
             h('span', { class: 'drop-hint' },
@@ -283,6 +403,7 @@ export async function browserView(
       } else {
         for (const node of files) body.append(rowFor(node));
       }
+      syncSelection();
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         go(`#/s/${spaceId}`);
