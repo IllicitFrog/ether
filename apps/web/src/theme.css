@@ -506,6 +506,11 @@ button {
   white-space: nowrap;
 }
 
+.bulk-rename-hint {
+  font-size: 12px;
+  margin-top: 4px;
+}
+
 .bulk-rename-preview {
   max-height: 220px;
   overflow: auto;
