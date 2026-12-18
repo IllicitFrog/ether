@@ -626,9 +626,10 @@ void ChatDialog::send() {
     }
 }
 
-// New chat: pick a domain (local or a friend server), select people, and
-// create. The creator owns the first key: generate one, wrap it for every
-// member with their public key, and store the whole bag set.
+// New chat: pick one person (local or a friend server's directory) and start
+// the DM. Groups are started — and grown — in the web UI, which has the
+// add-member flow. The creator owns the first key: generate one, wrap it for
+// both sides with their public keys, and store the bag set.
 void ChatDialog::create_chat() {
     if (!identity_loaded_) {
         return;
@@ -651,18 +652,16 @@ void ChatDialog::create_chat() {
                              QString::fromStdString(domain.domain));
     }
     auto* people = new QListWidget;
-    people->setSelectionMode(QAbstractItemView::MultiSelection);
+    people->setSelectionMode(QAbstractItemView::SingleSelection);
     people->setMinimumHeight(220);
-    auto* title = new QLineEdit;
-    title->setPlaceholderText(tr("Group name (optional)"));
     auto* error = new QLabel;
     error->setProperty("role", "error");
     error->hide();
     const auto cancel = new QPushButton{tr("Cancel")};
     const auto create = new QPushButton{tr("Start chat")};
     create->setProperty("variant", "primary");
-    // Return submits from anywhere in the dialog — with several people listed,
-    // tabbing to the button should not be required.
+    // Return submits from anywhere in the dialog — tabbing to the button
+    // should not be required.
     create->setDefault(true);
     create->setEnabled(false);
     const auto buttons = new QHBoxLayout;
@@ -671,7 +670,6 @@ void ChatDialog::create_chat() {
     buttons->addWidget(create);
     box->addWidget(domain_pick);
     box->addWidget(people, 1);
-    box->addWidget(title);
     box->addWidget(error);
     box->addLayout(buttons);
 
@@ -706,18 +704,20 @@ void ChatDialog::create_chat() {
     load_people();
     connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     connect(create, &QPushButton::clicked, &dialog, [&]() {
-        std::vector<std::string> member_ids;
-        for (auto* item : people->selectedItems()) {
-            const QString marker = item->data(Qt::UserRole).toString();
-            if (marker.startsWith(QLatin1Char('@'))) {
-                member_ids.push_back(api_->resolve_chat_handle(marker.mid(1).toStdString()).id);
-            } else {
-                member_ids.push_back(marker.toStdString());
-            }
+        const auto selected = people->selectedItems();
+        if (selected.isEmpty()) {
+            return;
         }
+        // Friend-domain people are handles: resolving creates the shadow
+        // user server-side.
+        const QString marker = selected.first()->data(Qt::UserRole).toString();
+        const std::string member_id =
+            marker.startsWith(QLatin1Char('@'))
+                ? api_->resolve_chat_handle(marker.mid(1).toStdString()).id
+                : marker.toStdString();
         try {
             const ether::client::chat_conversation convo =
-                api_->create_conversation(member_ids, title->text().trimmed().toStdString());
+                api_->create_conversation({member_id}, "");
             // Seed an era only for a bare conversation: the create dedupes to
             // an existing DM whose eras stand, and a replace here would cut
             // its whole history.
