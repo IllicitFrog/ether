@@ -13,7 +13,7 @@ inline const char* style_sheet() {
 QWidget {
   background: #faf5f0;
   color: #2d1c15;
-  font-size: 13px;
+  font-size: 14px;
 }
 QLineEdit, QComboBox, QSpinBox {
   background: #ffffff;
@@ -83,11 +83,11 @@ QLabel[role="muted"] { color: #8a7365; }
 QLabel[role="error"] { color: #991b1b; }
 QLabel[role="header"] {
   color: #8a7365;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
-QLabel[role="sender"] { color: #c74126; font-weight: 700; font-size: 11px; }
-QLabel[role="time"] { color: #9e8a7c; font-size: 10.5px; }
+QLabel[role="sender"] { color: #c74126; font-weight: 700; font-size: 12px; }
+QLabel[role="time"] { color: #9e8a7c; font-size: 11.5px; }
 QFrame[role="bubble"] {
   background: #f5ece4;
   border-radius: 14px 14px 14px 4px;

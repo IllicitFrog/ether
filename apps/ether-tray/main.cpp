@@ -94,6 +94,9 @@ QIcon tray_icon(bool dot) {
 // Ether palette in QSS for the native chrome (dialogs and message boxes);
 // everything inside the webview is styled by the web app itself.
 constexpr const char* kPalette =
+    // A tray app reads at arm's length: an explicit size beats the platform
+    // default instead of relying on it.
+    "QWidget { font-size: 14px; } "
     "QTreeWidget { background: #FFFFFF; border: 1px solid #F0E2D6;"
     "  border-radius: 10px; outline: none; }"
     "QTreeWidget::item { padding: 5px; }"
