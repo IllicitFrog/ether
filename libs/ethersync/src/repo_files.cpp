@@ -418,6 +418,35 @@ net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
     co_return;
 }
 
+net::awaitable<bulk_trash_result> restore_trashed_bulk(db::pool& pool, const auth::user& actor,
+                                                       const std::vector<std::string>& ids) {
+    bulk_trash_result out;
+    for (const auto& id : ids) {
+        try {
+            (void)co_await restore_node(pool, actor, id);
+            out.ok += 1;
+        } catch (const std::exception& err) {
+            out.failed.push_back({id, err.what()});
+        }
+    }
+    co_return out;
+}
+
+net::awaitable<bulk_trash_result> purge_trashed_bulk(db::pool& pool, store::store& storage,
+                                                     const auth::user& actor,
+                                                     const std::vector<std::string>& ids) {
+    bulk_trash_result out;
+    for (const auto& id : ids) {
+        try {
+            co_await hard_delete_node(pool, storage, actor, id);
+            out.ok += 1;
+        } catch (const std::exception& err) {
+            out.failed.push_back({id, err.what()});
+        }
+    }
+    co_return out;
+}
+
 net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::user& actor) {
     const int grace = (co_await read_settings(pool)).trash_grace_days;
     // Every trashed node in every live space the caller owns, with the owning

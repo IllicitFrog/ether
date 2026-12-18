@@ -245,6 +245,51 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                    co_return http::make_json(http::status::ok, items);
                });
 
+    // Bulk trash operations: {"ids": [...]} (max 500). Each id runs the same
+    // checks as its single-item route; failures ride the reply per id rather
+    // than aborting the batch.
+    const auto bulk_ids = [](const request& req) {
+        const auto body = http::require_object(req);
+        const auto* ids = body.if_contains("ids");
+        if (ids == nullptr || !ids->is_array() || ids->as_array().empty() ||
+            ids->as_array().size() > 500) {
+            throw http::http_error{http::status::bad_request, "Invalid request",
+                                   "ids must hold 1..500 node ids"};
+        }
+        std::vector<std::string> out;
+        for (const auto& id : ids->as_array()) {
+            if (!id.is_string()) {
+                throw http::http_error{http::status::bad_request, "Invalid request",
+                                       "ids must be strings"};
+            }
+            out.push_back(std::string{id.as_string()});
+        }
+        return out;
+    };
+    const auto bulk_json = [](const bulk_trash_result& result, const char* ok_key) {
+        json::array failed;
+        for (const auto& failure : result.failed) {
+            failed.push_back(json::object{{"id", failure.id}, {"reason", failure.reason}});
+        }
+        return http::make_json(http::status::ok,
+                               json::object{{ok_key, result.ok}, {"failed", std::move(failed)}});
+    };
+    routes.add(http::verb::post, "/api/v1/trash/purge",
+               [&pool, &storage, bulk_ids,
+                bulk_json](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto ids = bulk_ids(req);
+                   co_return bulk_json(co_await purge_trashed_bulk(pool, storage, actor, ids),
+                                       "purged");
+               });
+    routes.add(http::verb::post, "/api/v1/trash/restore",
+               [&pool, bulk_ids, bulk_json](const request& req,
+                                            const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto ids = bulk_ids(req);
+                   co_return bulk_json(co_await restore_trashed_bulk(pool, actor, ids), "restored");
+               });
+
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/changes",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

@@ -501,6 +501,16 @@ button {
   text-align: right;
 }
 
+.cell-check {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.card > .share-row {
+  border-bottom: 1px solid var(--c-line);
+  padding: 10px 14px;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

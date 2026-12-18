@@ -164,6 +164,23 @@ struct trash_entry {
 };
 net::awaitable<std::vector<trash_entry>> list_trash(db::pool& pool, const auth::user& actor);
 
+// Bulk trash operations: each id runs the same per-item checks as its single
+// form, and a failure is collected instead of aborting the rest — the reply
+// reports what happened per id.
+struct bulk_trash_result {
+    struct failure {
+        std::string id;
+        std::string reason;
+    };
+    int ok{0};
+    std::vector<failure> failed;
+};
+net::awaitable<bulk_trash_result> restore_trashed_bulk(db::pool& pool, const auth::user& actor,
+                                                       const std::vector<std::string>& ids);
+net::awaitable<bulk_trash_result> purge_trashed_bulk(db::pool& pool, store::store& storage,
+                                                     const auth::user& actor,
+                                                     const std::vector<std::string>& ids);
+
 net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, std::string_view sid,
                                      const commit_request& request);
 net::awaitable<std::vector<version_info>> list_versions(db::pool& pool, const auth::user& actor,

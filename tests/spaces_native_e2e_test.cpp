@@ -264,6 +264,81 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 400);
     }
 
+    SECTION("trash: bulk purge and restore") {
+        const auto made = send(s.port, http::verb::post, "/api/v1/spaces", token,
+                               json::serialize(json::object{{"name", "bulk-trash"}}));
+        REQUIRE(made.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(made.body()).as_object().at("id").as_string()};
+        const auto upload = [&](const char* name) {
+            return upload_file(s.port, token, sid, name,
+                               std::vector<std::byte>(32, std::byte{'y'}));
+        };
+        const std::string f1 = upload("f1.bin");
+        const std::string f2 = upload("f2.bin");
+        const std::string f3 = upload("f3.bin");
+        constexpr const char* kMissing = "00000000-0000-0000-0000-000000000000";
+        const auto trash = [&](const std::string& id) {
+            return send(s.port, http::verb::delete_, "/api/v1/nodes/" + id, token);
+        };
+        const auto trash_count = [&]() {
+            return json::parse(send(s.port, http::verb::get, "/api/v1/trash", token).body())
+                .as_array()
+                .size();
+        };
+
+        REQUIRE(trash(f1).result_int() == 204);
+        REQUIRE(trash(f2).result_int() == 204);
+        CHECK(trash_count() == 2);
+
+        // Malformed requests are refused whole.
+        CHECK(send(s.port, http::verb::post, "/api/v1/trash/purge", token,
+                   json::serialize(json::object{{"ids", json::array{}}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::post, "/api/v1/trash/purge", token,
+                   json::serialize(json::object{{"ids", "f1"}}))
+                  .result_int() == 400);
+
+        // Bulk restore skips the bad id and reports it; f1 comes back to root.
+        const auto restored =
+            send(s.port, http::verb::post, "/api/v1/trash/restore", token,
+                 json::serialize(json::object{{"ids", json::array{f1, kMissing}}}));
+        REQUIRE(restored.result_int() == 200);
+        const auto restore_body = json::parse(restored.body()).as_object();
+        CHECK(restore_body.at("restored").as_int64() == 1);
+        REQUIRE(restore_body.at("failed").as_array().size() == 1);
+        CHECK(restore_body.at("failed").as_array().at(0).as_object().at("id").as_string() ==
+              kMissing);
+        CHECK(trash_count() == 1);
+        const auto root_rows =
+            json::parse(send(s.port, http::verb::get,
+                             "/api/v1/spaces/" + sid + "/nodes?parent_id=root", token)
+                            .body())
+                .as_array();
+        bool f1_back = false;
+        for (const auto& row : root_rows) {
+            if (row.as_object().at("id").as_string() == f1)
+                f1_back = true;
+        }
+        CHECK(f1_back);
+
+        // Bulk purge takes the live ids and the trash, collects the dead one.
+        REQUIRE(trash(f1).result_int() == 204);
+        REQUIRE(trash(f3).result_int() == 204);
+        const auto purged =
+            send(s.port, http::verb::post, "/api/v1/trash/purge", token,
+                 json::serialize(json::object{{"ids", json::array{f1, f2, f3, kMissing}}}));
+        REQUIRE(purged.result_int() == 200);
+        const auto purge_body = json::parse(purged.body()).as_object();
+        CHECK(purge_body.at("purged").as_int64() == 3);
+        REQUIRE(purge_body.at("failed").as_array().size() == 1);
+        CHECK(purge_body.at("failed").as_array().at(0).as_object().at("id").as_string() ==
+              kMissing);
+        CHECK(trash_count() == 0);
+        // Gone means gone: the purged file's node is not found any more.
+        CHECK(send(s.port, http::verb::get, "/api/v1/nodes/" + f2, token).result_int() == 404);
+    }
+
     SECTION("nodes: rename, move and empty PATCH rules") {
         const auto made = send(s.port, http::verb::post, "/api/v1/spaces", token,
                                json::serialize(json::object{{"name", "patched"}}));

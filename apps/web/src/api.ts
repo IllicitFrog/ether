@@ -1339,6 +1339,29 @@ export const api = {
   async purgeTrashed(nodeId: string): Promise<void> {
     await req('DELETE', `/api/v1/nodes/${nodeId}?purge=1`);
   },
+  // Bulk trash ops: per-item failures ride the reply instead of aborting.
+  async purgeTrashedBulk(ids: string[]):
+    Promise<{ purged: number; failed: Array<{ id: string; reason: string }> }> {
+    const o = asObj(await req('POST', '/api/v1/trash/purge', { ids }));
+    return {
+      purged: Number(o.purged ?? 0),
+      failed: asArr(o.failed).map((f) => {
+        const fo = asObj(f);
+        return { id: String(fo.id ?? ''), reason: String(fo.reason ?? '') };
+      }),
+    };
+  },
+  async restoreTrashedBulk(ids: string[]):
+    Promise<{ restored: number; failed: Array<{ id: string; reason: string }> }> {
+    const o = asObj(await req('POST', '/api/v1/trash/restore', { ids }));
+    return {
+      restored: Number(o.restored ?? 0),
+      failed: asArr(o.failed).map((f) => {
+        const fo = asObj(f);
+        return { id: String(fo.id ?? ''), reason: String(fo.reason ?? '') };
+      }),
+    };
+  },
   async listTrash(): Promise<NodeInfo[]> {
     return asArr(await req('GET', '/api/v1/trash')).map(node);
   },
