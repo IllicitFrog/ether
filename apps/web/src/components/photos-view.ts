@@ -10,6 +10,7 @@ import { makeFolderTree } from './folder-tree';
 import { downloadNode, sharedTag } from './app-shell';
 import { canWriteIn } from './browser-view';
 import { moveDialog } from './move-dialog';
+import { bulkRenameDialog } from './bulk-rename-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { openImageEditor } from './image-editor';
 import { dropdown } from './dropdown';
@@ -123,7 +124,124 @@ export async function photosView(
   const contentUrl = (nodeId: string): string =>
     `/api/v1/nodes/${nodeId}/content?token=${encodeURIComponent(getToken())}`;
 
-  // Folder sidebar: folders live in their own tree area; the grid shows media.
+  // Mass selection over the checked media tiles: bulk move, rename and
+  // trash ride the same per-node endpoints as the lightbox buttons.
+  const selected = new Set<string>();
+  let listed: NodeInfo[] = [];
+  const selAll = h('input', { type: 'checkbox', title: 'Select all' }) as HTMLInputElement;
+  const selCount = h('strong', null, '');
+  const selBtns: HTMLElement[] = [];
+
+  const clearSelBtn = h('button', {
+    class: 'btn ghost',
+    onClick: () => {
+      selected.clear();
+      syncSelection();
+    },
+  }, 'Clear');
+  const moveSelBtn = h('button', {
+    class: 'btn soft',
+    onClick: async () => {
+      const picked = listed.filter((n) => selected.has(n.id));
+      if (await moveDialog(spaceId, picked)) await refresh();
+    },
+  }, icon('folder'), 'Move');
+  const renameSelBtn = h('button', {
+    class: 'btn soft',
+    onClick: async () => {
+      const picked = listed.filter((n) => selected.has(n.id));
+      const next = await bulkRenameDialog(picked.map((n) => n.name));
+      if (next == null) return;
+      let done = 0;
+      let failed = 0;
+      for (let i = 0; i < picked.length; i += 1) {
+        if (next[i] === picked[i].name) continue;
+        try {
+          await api.renameNode(picked[i].id, next[i]);
+          done += 1;
+        } catch (err) {
+          failed += 1;
+          toast(`“${picked[i].name}”: ${(err as Error).message}`, 'error');
+        }
+      }
+      if (done > 0) {
+        toast(failed > 0 ? `Renamed ${done}, ${failed} failed` : `Renamed ${done}`, 'success');
+        await refresh();
+      }
+    },
+  }, icon('pencil'), 'Rename');
+  const deleteSelBtn = h('button', {
+    class: 'btn danger',
+    onClick: async () => {
+      const count = selected.size;
+      const ok = await confirmDialog('Move to trash',
+        `Move ${count} item${count === 1 ? '' : 's'} to the trash? ` +
+          'They can be restored from there.',
+        'Move to trash');
+      if (!ok) return;
+      const picked = listed.filter((n) => selected.has(n.id));
+      let trashed = 0;
+      let failed = 0;
+      for (const node of picked) {
+        try {
+          await api.trash(node.id);
+          trashed += 1;
+        } catch (err) {
+          failed += 1;
+          toast(`“${node.name}”: ${(err as Error).message}`, 'error');
+        }
+      }
+      toast(
+        failed > 0 ? `Trashed ${trashed}, ${failed} failed` : `Trashed ${trashed}`,
+        failed > 0 ? 'error' : 'success');
+      await refresh();
+    },
+  }, icon('trash'), 'Delete');
+  selBtns.push(clearSelBtn, moveSelBtn, renameSelBtn, deleteSelBtn);
+  const selbar = h('div', { class: 'sel-bar' }, selAll, h('span', null, 'Select all'),
+    selCount, clearSelBtn, moveSelBtn, renameSelBtn, deleteSelBtn);
+
+  // Re-applies the selection to the freshly painted tiles: prunes stale ids,
+  // aligns checkboxes, and drives the select-all + strip states.
+  const syncSelection = (): void => {
+    const live = new Set(listed.map((node) => node.id));
+    for (const id of selected) {
+      if (!live.has(id)) selected.delete(id);
+    }
+    for (const box of document.querySelectorAll<HTMLInputElement>(
+      '.photo-grid .photo-sel')) {
+      box.checked = selected.has(box.dataset.nodeId ?? '');
+    }
+    selAll.checked = listed.length > 0 && selected.size === listed.length;
+    selAll.indeterminate = selected.size > 0 && selected.size < listed.length;
+    selCount.textContent = selected.size > 0 ? `${selected.size} selected` : '';
+    for (const btn of selBtns) btn.style.display = selected.size > 0 ? '' : 'none';
+  };
+  selAll.addEventListener('change', () => {
+    selected.clear();
+    if (selAll.checked) {
+      for (const node of listed) selected.add(node.id);
+    }
+    syncSelection();
+  });
+
+  // Folder sidebar: folders live in their own tree area; the grid shows
+  // media. Create sits beside the FOLDERS heading (writable folders only).
+  const createBtn = h('button', {
+    class: 'btn soft tree-create',
+    title: 'New folder',
+    onClick: async () => {
+      const name = await promptDialog('New folder', 'Folder name');
+      if (!name) return;
+      try {
+        await api.mkdir(spaceId, path.length > 0 ? path[path.length - 1].id : null, name);
+        await tree.refresh();
+        await refresh();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    },
+  }, 'Create');
   const tree = makeFolderTree(spaceId, 'All media', 'photo', null, (id) => {
     void (async () => {
       if (!id) {
@@ -137,17 +255,34 @@ export async function photosView(
       }
       await refresh();
     })();
-  });
+  }, createBtn);
 
   const renderFolder = async (parent: string | null) => {
     const nodes = await api.listChildren(spaceId, parent, false, true);
     const media = nodes.filter(isMedia);
+    listed = media;
 
     const grid = h('div', { class: 'photo-grid' });
     for (const group of groupMedia(media, sortMode)) {
       if (group.label) grid.append(h('div', { class: 'grid-group-head' }, group.label));
       for (const node of group.items) {
-        grid.append(isVideo(node) ? videoTile(node, group.items) : thumbTile(node, group.items));
+        const tile = isVideo(node) ? videoTile(node, group.items) : thumbTile(node, group.items);
+        if (!writable) {
+          grid.append(tile);
+          continue;
+        }
+        // The checkbox overlays the tile; picking one must not open the
+        // lightbox underneath it.
+        const check = h('input', {
+          type: 'checkbox', class: 'photo-sel', 'data-node-id': node.id,
+        }) as HTMLInputElement;
+        check.addEventListener('click', (event) => event.stopPropagation());
+        check.addEventListener('change', () => {
+          if (check.checked) selected.add(node.id);
+          else selected.delete(node.id);
+          syncSelection();
+        });
+        grid.append(h('div', { class: 'photo-wrap' }, tile, check));
       }
     }
     if (media.length === 0) {
@@ -374,19 +509,6 @@ export async function photosView(
       },
     });
 
-    const newFolder = h('button', { class: 'btn soft' }, icon('folder'), 'New folder');
-    newFolder.addEventListener('click', async () => {
-      const name = await promptDialog('New folder', 'Folder name');
-      if (!name) return;
-      try {
-        await api.mkdir(spaceId, path.length > 0 ? path[path.length - 1].id : null, name);
-        await tree.refresh();
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    });
-
     // The delete action lives in the header bar, only inside a folder.
     let deleteFolderBtn: HTMLElement | null = null;
     if (path.length > 0 && writable) {
@@ -414,17 +536,20 @@ export async function photosView(
       });
     }
 
+    // The tree-head Create follows the current folder's writability.
+    createBtn.hidden = !writable;
+    syncSelection();
     body.replaceChildren(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
         h('div', { class: 'browser-actions' },
-          writable ? newFolder : null,
-          writable ? upload : h('span', { class: 'badge soft' }, 'view-only')),
-        deleteFolderBtn),
+          writable ? upload : h('span', { class: 'badge soft' }, 'view-only'),
+          deleteFolderBtn)),
       h('div', { class: 'sort-row' }, sortSelect),
       h('div', { class: 'browser-split' },
         tree.el,
-        h('div', { class: 'browser-main' }, grid)));
+        h('div', { class: 'browser-main' },
+          ...(writable ? [selbar] : []), grid)));
   }
 
   await refresh();
