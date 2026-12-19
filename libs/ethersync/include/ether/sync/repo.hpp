@@ -350,28 +350,30 @@ net::awaitable<void> delete_category(db::pool& pool, const auth::user& actor, st
 // Flat note cards (title + plain-text body), Keep-style: pinned cards float
 // to the top. The space's discussion area rides board_posts and its routes,
 // so this struct is only the cards themselves.
+struct note_line {
+    std::string text;
+    std::string author;
+};
+
 struct note {
     std::string id;
     std::string author; // who created the card — never changes
     std::string title;
-    std::string body;
+    std::vector<note_line> lines;
     std::string created_at;
     std::string updated_at;
     std::optional<std::string> edited_by; // last hand on the card, when any
     bool pinned{false};
-    bool can_delete{false}; // the author, the space owner or admin
+    bool can_delete{false}; // any editor maintains the space
     bool can_edit{false};   // any editor: shared spaces are collaborative
     bool can_pin{false};    // the space owner or admin
 };
 
-// The listing carries the space owner's username: cards by anyone else are
-// the shared-space case, and the view colors them by author.
-struct note_list {
-    std::string owner_username;
-    std::vector<note> notes;
-};
-
-net::awaitable<note_list> list_notes(db::pool& pool, const auth::user& actor, std::string_view sid);
+net::awaitable<std::vector<note>> list_notes(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid);
+// `body` is the plain newline-joined text; the server diffs it against the
+// stored lines so every kept line keeps its author and new lines land on the
+// editor.
 net::awaitable<note> create_note(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view title, std::string_view body);
 net::awaitable<note> update_note(db::pool& pool, const auth::user& actor, std::string_view sid,

@@ -1365,17 +1365,28 @@ TEST_CASE("notes spaces: collaborative cards with hue-tracked edits") {
     const std::string note_id = std::string{body_json(created).at("id").as_string()};
     CHECK(body_json(created).at("can_edit").as_bool() == true);
     CHECK(body_json(created).at("can_pin").as_bool() == true);
-    CHECK(body_json(bare).at("body").as_string() == "");
     CHECK(body_json(bare).at("edited_by").is_null() == true);
 
     // validation: empty title and an oversized body refuse
     CHECK(request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes",
                                      alice, json::serialize(json::object{{"title", ""}})))
               .result_int() == 400);
+    // the line cap: 201 lines refuse, and a single over-long line refuses
     CHECK(request(s.port,
                   authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", alice,
                              json::serialize(json::object{{"title", "big"},
-                                                          {"body", std::string(20001, 'x')}})))
+                                                          {"body",
+                                                           [&] {
+                                                               std::string out;
+                                                               for (int i = 0; i < 201; ++i)
+                                                                   out += "x\n";
+                                                               return out;
+                                                           }()}})))
+              .result_int() == 400);
+    CHECK(request(s.port,
+                  authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", alice,
+                             json::serialize(
+                                 json::object{{"title", "big"}, {"body", std::string(1001, 'x')}})))
               .result_int() == 400);
 
     // shared users edit collaboratively once they are editors — even the
@@ -1415,38 +1426,31 @@ TEST_CASE("notes spaces: collaborative cards with hue-tracked edits") {
     CHECK(body_json(owner_edit).at("updated_at").as_string() !=
           body_json(foreign_edit).at("updated_at").as_string());
 
-    // pinning is owner-only; pinned cards float to the top of the list, which
-    // carries the owner's name for the author hues
-    CHECK(request(s.port, authorized(http::verb::post,
-                                     "/api/v1/spaces/" + s.space_id + "/notes/" + note_id + "/pin",
-                                     bob, json::serialize(json::object{{"pinned", true}})))
-              .result_int() == 403);
+    // pinning is editor-wide; pinned cards float to the top of the list
     REQUIRE(
         request(s.port, authorized(http::verb::post,
                                    "/api/v1/spaces/" + s.space_id + "/notes/" + note_id + "/pin",
-                                   alice, json::serialize(json::object{{"pinned", true}})))
+                                   bob, json::serialize(json::object{{"pinned", true}})))
             .result_int() == 200);
     const auto listed = request(
         s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", bob));
     REQUIRE(listed.result_int() == 200);
-    const auto listing = json::parse(listed.body()).as_object();
-    CHECK(listing.at("owner").as_string() == "alice");
-    const auto rows = listing.at("notes").as_array();
+    const auto rows = json::parse(listed.body()).as_array();
     REQUIRE(rows.size() == 2);
     CHECK(rows.at(0).as_object().at("id").as_string() == note_id);
     CHECK(rows.at(0).as_object().at("pinned").as_bool() == true);
 
-    // the author, the space owner or an admin deletes; bob (editor) cannot
-    // delete alice's card — a refused delete answers 404, like the board's
+    // editors maintain the space together: bob (editor) deletes alice's card,
+    // and a second delete answers 404 — the card is simply gone
+    REQUIRE(request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob))
+                .result_int() == 204);
     CHECK(request(s.port, authorized(http::verb::delete_,
                                      "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob))
               .result_int() == 404);
-    REQUIRE(request(s.port, authorized(http::verb::delete_,
-                                       "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, alice))
-                .result_int() == 204);
     const auto after = request(
         s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", alice));
-    CHECK(json::parse(after.body()).as_object().at("notes").as_array().size() == 1);
+    CHECK(json::parse(after.body()).as_array().size() == 1);
 }
 
 TEST_CASE("etherctl speaks the live API", "[etherctl]") {

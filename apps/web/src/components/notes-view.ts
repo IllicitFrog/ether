@@ -1,24 +1,15 @@
-// Notes space view: a two-pane workspace — stacked note titles on the left
-// (hue-striped by author, flipped to the last editor's hue on a foreign
-// edit), the open note's editor on the right. Editors collaborate: anyone
-// with edit rights may write any card, and the last hand is recorded so a
-// foreign edit shows in that editor's hue.
+// Notes space view: a two-pane workspace — orange note rows on the left (a
+// hover X to delete, "last edited by" plain), the open note on the right as a
+// line editor: every line keeps whoever wrote it, a collaborator's lines read
+// in the theme orange with a "- name" tag, and a single composer field below
+// appends new lines. Edits save live (debounced) — no save button.
 
-import { api, type Note } from '../api';
+import { api, type Note, type NoteLine } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
 import { sharedTag } from './app-shell';
 import { toast } from './toast';
-
-// Deterministic per-name hue: the same person is the same color everywhere.
-function hue(name: string): number {
-  let acc = 0;
-  for (let i = 0; i < name.length; i += 1) {
-    acc = (acc * 31 + name.charCodeAt(i)) % 360;
-  }
-  return acc;
-}
 
 function when(created: string): string {
   const ts = Date.parse(created);
@@ -48,14 +39,12 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
   let selected: string | null = null; // survives refreshes; null = first note
 
   const refresh = async (): Promise<void> => {
-    notes = (await api.listNotes(spaceId)).notes;
+    notes = await api.listNotes(spaceId);
     await render();
   };
 
-  // The card's hue follows its latest hand: the editor who last wrote it, or
-  // its author when untouched.
+  // The card's latest hand — the editor who last wrote it, or its author.
   const handOf = (n: Note): string => n.edited_by ?? n.author;
-  const cssHue = (name: string): string => `hsl(${hue(name)}, 52%, 52%)`;
 
   const render = async (): Promise<void> => {
     const byPin = (a: Note, b: Note): number =>
@@ -66,7 +55,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       selected = ordered[0]?.id ?? null;
     }
     renderList(ordered);
-    await renderPane();
+    renderPane();
     clear(main);
     main.append(body);
   };
@@ -76,27 +65,58 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
     const pinned = ordered.filter((n) => n.pinned);
     const rest = ordered.filter((n) => !n.pinned);
     const addRow = (n: Note): void => {
-      const hand = handOf(n);
       const row = h('button', {
         class: `note-row${n.id === selected ? ' picked' : ''}`,
         type: 'button',
         title: n.title,
       },
-        h('span', { class: 'note-row-strip', style: { background: cssHue(hand) } }),
+        h('span', { class: 'note-row-strip' }),
         h('span', { class: 'note-row-text' },
           h('span', { class: 'note-row-title' }, n.title),
           h('span', { class: 'note-row-meta' },
-            n.edited_by != null && n.edited_by !== n.author
-              ? h('span', { style: { color: cssHue(n.edited_by) } }, `edited by ${n.edited_by}`)
-              : h('span', { style: { color: cssHue(n.author) } }, n.author),
-            n.pinned ? h('span', { class: 'note-row-pin' }, icon('pin')) : null)));
+            `edited by ${handOf(n)} ${when(n.updated_at)}`,
+            n.pinned ? h('span', { class: 'note-row-pin' }, icon('pin')) : null)),
+        h('span', { class: 'note-row-actions' },
+          n.can_pin ? h('button', {
+            class: 'note-row-pinbtn',
+            type: 'button',
+            title: n.pinned ? 'Unpin' : 'Pin to top',
+            onClick: async (ev: Event) => {
+              ev.stopPropagation();
+              try {
+                await api.pinNote(spaceId, n.id, !n.pinned);
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon(n.pinned ? 'check' : 'pin')) : null,
+          n.can_delete ? h('button', {
+            class: 'note-row-del',
+            type: 'button',
+            title: 'Delete note',
+            onClick: async (ev: Event) => {
+              ev.stopPropagation(); // the row's select handler must not fire
+              const ok = await confirmDialog(
+                'Delete note', `“${n.title}” is removed from this space.`, 'Delete');
+              if (!ok) return;
+              try {
+                await api.deleteNote(spaceId, n.id);
+                if (selected === n.id) selected = null;
+                toast('Note deleted', 'success');
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('trash')) : null));
       row.addEventListener('click', () => {
         selected = n.id;
         for (const other of listEl.querySelectorAll('.note-row')) {
           other.classList.remove('picked');
         }
         row.classList.add('picked');
-        void renderPane();
+        renderPane();
       });
       listEl.append(row);
     };
@@ -112,7 +132,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
     for (const n of rest) addRow(n);
   };
 
-  const renderPane = async (): Promise<void> => {
+  const renderPane = (): void => {
     clear(pane);
     const n = notes.find((x) => x.id === selected);
     if (n == null) {
@@ -122,78 +142,137 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       return;
     }
 
-    const title = h('input', { type: 'text', value: n.title,
-      class: 'notes-pane-title' }) as HTMLInputElement;
-    const text = h('textarea', { rows: '14', class: 'notes-editor-body',
-      placeholder: 'Write your note… (plain text)' }) as HTMLTextAreaElement;
-    text.value = n.body;
-    const saveBtn = h('button', { class: 'btn primary notes-save' }, 'Save');
-    const dirty = (): void => saveBtn.classList.add('show');
-    title.addEventListener('input', dirty);
-    text.addEventListener('input', dirty);
-    saveBtn.addEventListener('click', async () => {
+    // The note name is not editable — cards are named at creation.
+    const title = h('h2', { class: 'notes-pane-title' }, n.title);
+
+    const status = h('span', { class: 'notes-save-status' }, '');
+    const saveTimer: { id: number } = { id: 0 };
+    const refreshListOnly = async (): Promise<void> => {
+      notes = await api.listNotes(spaceId);
+      const byPin = (a: Note, b: Note): number =>
+        Number(b.pinned) - Number(a.pinned) ||
+        Date.parse(b.updated_at) - Date.parse(a.updated_at);
+      renderList([...notes].sort(byPin));
+    };
+    // Each save claims a generation; a superseded save's response is dropped
+    // wholesale — otherwise a line deleted mid-flight would be resurrected by
+    // the stale top-up below.
+    let saveSeq = 0;
+    const save = async (): Promise<void> => {
+      const seq = ++saveSeq;
+      // The composer's text becomes a line on this save; it clears only when
+      // the user has not typed further during the request.
+      const composerText = composer.value;
+      const text = [...lineInputs.map((l) => l.value),
+                    ...(composerText ? [composerText] : [])].join('\n');
       try {
-        const updated = await api.updateNote(spaceId, n.id, title.value.trim(), text.value);
+        const updated = await api.updateNote(spaceId, n.id, n.title, text);
+        if (seq !== saveSeq) return; // superseded: the newer save owns the view
         Object.assign(n, updated);
-        saveBtn.classList.remove('show');
-        toast('Note saved', 'success');
-        await refresh();
+        // Sync authorship in place: the server returns lines in the order
+        // they were sent, so input values stay untouched — only the foreign
+        // classes and "- name" tags refresh.
+        lineInputs.forEach((input, i) => {
+          const line = updated.lines[i];
+          if (line == null) return;
+          input.classList.toggle('foreign', line.a !== n.author);
+          const tag = rowTags[i];
+          if (tag != null) {
+            tag.textContent = line.a !== n.author ? `- ${line.a}` : '';
+          }
+        });
+        // The composer's committed lines arrive as extra server lines: give
+        // each a real input so it stays visible (the composer itself clears).
+        for (let i = lineInputs.length; i < updated.lines.length; ++i) {
+          addLineInput(updated.lines[i]);
+        }
+        while (lineInputs.length > updated.lines.length) {
+          const lastInput = lineInputs.pop()!;
+          rowTags.pop();
+          lastInput.closest('.note-line-row')?.remove();
+        }
+        if (composer.value === composerText) {
+          composer.value = '';
+        }
+        status.textContent = 'saved';
+        window.setTimeout(() => {
+          if (status.textContent === 'saved') status.textContent = '';
+        }, 1500);
+        await refreshListOnly();
       } catch (err) {
+        status.textContent = '';
         toast((err as Error).message, 'error');
+      }
+    };
+    const scheduleSave = (): void => {
+      window.clearTimeout(saveTimer.id);
+      status.textContent = 'saving…';
+      saveTimer.id = window.setTimeout(() => void save(), 600);
+    };
+
+    const lineInputs: HTMLInputElement[] = [];
+    const rowTags: HTMLSpanElement[] = [];
+    const linesBox = h('div', { class: 'notes-lines' });
+
+    const addLineInput = (line: NoteLine): void => {
+      const foreign = line.a !== n.author;
+      const input = h('input', {
+        type: 'text',
+        value: line.t,
+        placeholder: 'a line…',
+        class: `note-line${foreign ? ' foreign' : ''}`,
+      }) as HTMLInputElement;
+      input.disabled = !n.can_edit;
+      input.addEventListener('input', scheduleSave);
+      input.addEventListener('keydown', (ev) => {
+        if ((ev as KeyboardEvent).key === 'Enter') {
+          ev.preventDefault();
+          composer.focus();
+        }
+      });
+      const tag = h('span', { class: `note-line-tag${foreign ? ' foreign' : ''}` },
+        foreign ? `- ${line.a}` : '');
+      const del = h('button', {
+        type: 'button', class: 'note-line-del', title: 'Remove line',
+        onClick: () => {
+          const at = lineInputs.indexOf(input);
+          lineInputs.splice(at, 1);
+          rowTags.splice(at, 1);
+          input.closest('.note-line-row')?.remove();
+          scheduleSave();
+        },
+      }, icon('trash'));
+      lineInputs.push(input);
+      rowTags.push(tag);
+      linesBox.append(h('div', { class: 'note-line-row' }, input, tag, del));
+    };
+
+    for (const line of n.lines) {
+      addLineInput(line);
+    }
+
+    // One edit field for new lines: Enter or the debounced live save commits
+    // it, and it clears itself once the server has filed the line.
+    const composer = h('input', {
+      type: 'text',
+      placeholder: n.can_edit ? 'Add a line…' : '',
+      class: 'note-line note-composer',
+    }) as HTMLInputElement;
+    composer.disabled = !n.can_edit;
+    composer.addEventListener('input', scheduleSave);
+    composer.addEventListener('keydown', (ev) => {
+      if ((ev as KeyboardEvent).key === 'Enter') {
+        ev.preventDefault();
+        window.clearTimeout(saveTimer.id);
+        void save();
       }
     });
 
-    const actions = h('div', { class: 'notes-pane-actions' });
-    if (n.can_pin) {
-      const pin = h('button', {
-        class: 'btn soft', type: 'button',
-        title: n.pinned ? 'Unpin' : 'Pin to top',
-      }, icon(n.pinned ? 'check' : 'pin'), n.pinned ? 'Unpin' : 'Pin');
-      pin.addEventListener('click', async () => {
-        try {
-          await api.pinNote(spaceId, n.id, !n.pinned);
-          await refresh();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-      actions.append(pin);
-    }
-    if (n.can_delete) {
-      const del = h('button', { class: 'btn soft danger-hover', type: 'button' }, icon('trash'),
-        'Delete');
-      del.addEventListener('click', async () => {
-        const ok = await confirmDialog(
-          'Delete note', `“${n.title}” is removed from this space.`, 'Delete');
-        if (!ok) return;
-        try {
-          await api.deleteNote(spaceId, n.id);
-          selected = null;
-          toast('Note deleted', 'success');
-          await refresh();
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-      actions.append(del);
-    }
-
-    // Meta: who created the card, and whose hand last touched it — a foreign
-    // editor's name rides their hue.
-    const meta = h('div', { class: 'notes-pane-meta' },
-      h('span', { style: { color: cssHue(n.author) } }, `by ${n.author}`),
-      n.edited_by != null && n.edited_by !== n.author
-        ? h('span', null,
-            h('span', { class: 'crumb-sep' }, '·'),
-            h('span', { style: { color: cssHue(n.edited_by) } }, `edited by ${n.edited_by}`))
-        : null,
-      h('span', null, h('span', { class: 'crumb-sep' }, '·'), `updated ${when(n.updated_at)}`));
-
     pane.append(h('div', { class: 'card notes-pane-card' },
-      h('div', { class: 'notes-pane-head' }, title, actions),
-      meta,
-      text,
-      saveBtn));
+      h('div', { class: 'notes-pane-head' }, title,
+        h('span', { class: 'note-pane-author', title: 'created by' }, n.author), status),
+      linesBox,
+      composer));
   };
 
   newBtn.addEventListener('click', () => {
