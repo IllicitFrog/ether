@@ -94,7 +94,7 @@ struct web_stack {
     std::shared_ptr<etherd::ws_tickets> tickets;
 
     explicit web_stack(db::pool& pool, const std::filesystem::path& web_root,
-                       const std::filesystem::path& store_root)
+                       const std::filesystem::path& store_root, std::string client_version = "")
         : storage(ether::store::storage_params{.root = store_root,
                                                .zstd_level = 3,
                                                .encryption = true,
@@ -105,6 +105,7 @@ struct web_stack {
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
                                 {}, tickets);
         ether::sync::wire_sync_routes(api, pool, storage);
+        ether::sync::wire_client_routes(api, client_version);
         ether::http::serve_directory(api, web_root);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(
             pool, [this](const std::string& ticket) { return tickets->consume(ticket); });
@@ -1299,6 +1300,25 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
         auto again = request(s.port, authorized(http::verb::post, "/api/v1/ws-ticket", alice));
         REQUIRE(again.result_int() == 200);
     }
+}
+
+TEST_CASE("client version banner is public") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path, "test-9.9.9"};
+
+    const auto banner = request(s.port, authorized(http::verb::get, "/api/v1/version", ""));
+    REQUIRE(banner.result_int() == 200);
+    CHECK(json::parse(banner.body()).as_object().at("version").as_string() == "test-9.9.9");
+
+    // The download route is gone: no client binary is served anywhere.
+    const std::string alice = register_and_login(s, "alice");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/client/ether-tray", alice))
+              .result_int() == 404);
 }
 
 TEST_CASE("etherctl speaks the live API", "[etherctl]") {

@@ -11,6 +11,9 @@ qt_add_executable(ether_tray
   worker.cpp
   worker.hpp)
 set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
+# The tray compares this against the connected server's version to warn
+# when it is out of date.
+target_compile_definitions(ether_tray PRIVATE ETHER_VERSION="${PROJECT_VERSION}")
 if(WIN32)
   # GUI subsystem (no console window behind the tray) plus the embedded icon.
   set_target_properties(ether_tray PROPERTIES WIN32_EXECUTABLE TRUE)

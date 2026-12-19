@@ -172,6 +172,11 @@ class api_client {
                                             std::int64_t limit = 500);
     std::vector<std::byte> download(std::string_view node_id);
 
+    // Server-reported version (unauthenticated): the tray compares its own
+    // build against it to warn the user when they differ. Throws on servers
+    // too old to answer the route.
+    std::string server_version();
+
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
     bool chunk_exists(std::string_view hash_hex);

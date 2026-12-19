@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QJsonArray>
+#include <optional>
 
 #include <filesystem>
 #include <vector>
@@ -9,6 +10,37 @@
 namespace {
 
 constexpr auto kNamesRefresh = std::chrono::seconds{10};
+
+// Semver-ish dotted compare: true when the server's version is NEWER than the
+// tray's. Components compare numerically with missing ones counting as 0
+// (1.2 == 1.2.0); a version that does not parse at all counts as different —
+// an odd build should not silence the warning.
+bool server_is_newer(const QString& server, const QString& self) {
+    const auto parse = [](const QString& v) -> std::optional<std::vector<int>> {
+        std::vector<int> out;
+        for (const auto& part : v.split('.')) {
+            bool ok = false;
+            out.push_back(part.trimmed().toInt(&ok));
+            if (!ok) {
+                return std::nullopt;
+            }
+        }
+        return out;
+    };
+    const auto server_parsed = parse(server);
+    const auto self_parsed = parse(self);
+    if (!server_parsed.has_value() || !self_parsed.has_value()) {
+        return server != self;
+    }
+    for (std::size_t i = 0; i < std::max(server_parsed->size(), self_parsed->size()); ++i) {
+        const int a = i < server_parsed->size() ? (*server_parsed)[i] : 0;
+        const int b = i < self_parsed->size() ? (*self_parsed)[i] : 0;
+        if (a != b) {
+            return a > b;
+        }
+    }
+    return false;
+}
 
 } // namespace
 
@@ -40,6 +72,12 @@ void SyncWorker::init() {
     connect(&notify_timer_, &QTimer::timeout, this, &SyncWorker::poll_notifications);
     notify_timer_.setInterval(std::chrono::seconds{15});
     notify_timer_.start();
+    // Version drift is checked shortly after start and then on a slow
+    // cadence: a stale tray warns without waiting for the first interval.
+    connect(&version_timer_, &QTimer::timeout, this, &SyncWorker::check_version);
+    version_timer_.setInterval(std::chrono::minutes{30});
+    QTimer::singleShot(std::chrono::seconds{3}, this, &SyncWorker::check_version);
+    version_timer_.start();
 }
 
 void SyncWorker::set_paused(bool paused) {
@@ -158,6 +196,28 @@ void SyncWorker::poll_notifications() {
     }
     seen_notes_ = std::move(fresh);
     emit unread_chats(unread_chats_count);
+}
+
+void SyncWorker::check_version() {
+    QString server;
+    try {
+        server = QString::fromStdString(api_->server_version());
+    } catch (const ether::client::client_error&) {
+        return; // server too old to answer, or unreachable: retry next tick
+    } catch (const std::exception&) {
+        return;
+    }
+    // Only a tray OLDER than its server is out of date: a newer tray against
+    // a lagging server is the operator's problem, not a user-facing nag.
+    if (!server_is_newer(server, QLatin1String(ETHER_VERSION))) {
+        return;
+    }
+    // One toast per distinct server version per run: a nag every 30 minutes
+    // trains people to dismiss it, and a restart re-warns (cheap to see).
+    if (!warned_versions_.insert(server).second) {
+        return;
+    }
+    emit update_available(server);
 }
 
 void SyncWorker::sync_all() {

@@ -31,6 +31,9 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                       std::string office_url, std::string office_wopi_url,
                       std::string office_jwt_secret, bool same_origin_proxy = false);
 
+// The server's version banner for native clients (GET /api/v1/version).
+void wire_client_routes(http::router& routes, std::string version);
+
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.
 // `consume_ticket` (optional) resolves a one-time ws-ticket issued by

@@ -453,6 +453,16 @@ int main(int argc, char** argv) {
     auto* sync_dialog_action = menu.addAction(QApplication::tr("Sync folders…"));
     QObject::connect(sync_dialog_action, &QAction::triggered, [&]() { window.open_sync_dialog(); });
 
+    // Out-of-date notice: a single toast when this build is older than the
+    // connected server's. No auto-update — the operator upgrades the tray.
+    QObject::connect(worker, &SyncWorker::update_available, &tray, [&tray](const QString& server) {
+        tray.showMessage(QApplication::tr("Ether tray is out of date"),
+                         QApplication::tr("This tray is %1, the server runs "
+                                          "%2 — update the tray.")
+                             .arg(QLatin1String(ETHER_VERSION), server),
+                         QSystemTrayIcon::Warning, 10000);
+    });
+
     auto* chat_action = menu.addAction(QApplication::tr("Chat"));
     QObject::connect(chat_action, &QAction::triggered, [&]() { window.open_chat_dialog(); });
     auto* vault_action = menu.addAction(QApplication::tr("Vault…"));

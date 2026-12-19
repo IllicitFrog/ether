@@ -227,6 +227,12 @@ std::vector<std::byte> api_client::download(std::string_view node_id) {
             reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
 }
 
+std::string api_client::server_version() {
+    const auto res = send("GET", "/api/v1/version", {}, "");
+    check(res);
+    return std::string{json::parse(res.body).as_object().at("version").as_string()};
+}
+
 bool api_client::chunk_exists(std::string_view hash_hex) {
     const auto res = send("HEAD", "/api/v1/chunks/" + std::string{hash_hex}, {}, "");
     if (res.status == 200) {

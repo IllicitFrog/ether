@@ -23,6 +23,7 @@ add_library(ether_sync STATIC
   src/routes_board.cpp
   src/routes_calendar.cpp
   src/routes_chat.cpp
+  src/routes_client.cpp
   src/routes_collab.cpp
   src/routes_detail.cpp
   src/routes_files.cpp
