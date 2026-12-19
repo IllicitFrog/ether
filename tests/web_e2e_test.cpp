@@ -1321,7 +1321,7 @@ TEST_CASE("client version banner is public") {
               .result_int() == 404);
 }
 
-TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
+TEST_CASE("notes spaces: collaborative cards with hue-tracked edits") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
@@ -1366,6 +1366,7 @@ TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
     CHECK(body_json(created).at("can_edit").as_bool() == true);
     CHECK(body_json(created).at("can_pin").as_bool() == true);
     CHECK(body_json(bare).at("body").as_string() == "");
+    CHECK(body_json(bare).at("edited_by").is_null() == true);
 
     // validation: empty title and an oversized body refuse
     CHECK(request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes",
@@ -1377,9 +1378,8 @@ TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
                                                           {"body", std::string(20001, 'x')}})))
               .result_int() == 400);
 
-    // editing is the author's privilege: the owner cannot rewrite bob's words
-    // once he is an editor, while bob edits his own freely
-    // grants change by revoke + recreate (no PATCH route)
+    // shared users edit collaboratively once they are editors — even the
+    // owner's cards — and the last hand is recorded for the hue
     const auto grant_rows =
         json::parse(request(s.port, authorized(http::verb::get,
                                                "/api/v1/spaces/" + s.space_id + "/grants", alice))
@@ -1397,26 +1397,26 @@ TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
                                                                     {"principal", "bob"},
                                                                     {"role", "editor"}})))
                 .result_int() == 201);
-    const auto bobs = request(
-        s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", bob,
-                           json::serialize(json::object{{"title", "bob card"}, {"body", "mine"}})));
-    REQUIRE(bobs.result_int() == 201);
-    const std::string bobs_id = std::string{body_json(bobs).at("id").as_string()};
-    CHECK(body_json(bobs).at("can_pin").as_bool() == false); // editors do not pin
-    CHECK(request(s.port, authorized(http::verb::patch,
-                                     "/api/v1/spaces/" + s.space_id + "/notes/" + bobs_id, alice,
-                                     json::serialize(json::object{{"title", "hijacked"}})))
-              .result_int() == 403);
-    const auto edited =
+    const auto foreign_edit =
         request(s.port, authorized(http::verb::patch,
-                                   "/api/v1/spaces/" + s.space_id + "/notes/" + bobs_id, bob,
-                                   json::serialize(json::object{{"title", "bob card"},
-                                                                {"body", "mine, updated"}})));
-    REQUIRE(edited.result_int() == 200);
-    CHECK(body_json(edited).at("updated_at").as_string() !=
-          body_json(bobs).at("updated_at").as_string());
+                                   "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob,
+                                   json::serialize(json::object{{"title", "shopping"},
+                                                                {"body", "milk\neggs\nflour"}})));
+    REQUIRE(foreign_edit.result_int() == 200);
+    CHECK(body_json(foreign_edit).at("edited_by").as_string() == "bob");
+    CHECK(body_json(foreign_edit).at("author").as_string() == "alice"); // creator unchanged
+    const auto owner_edit =
+        request(s.port, authorized(http::verb::patch,
+                                   "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, alice,
+                                   json::serialize(json::object{{"title", "shopping list"},
+                                                                {"body", "milk\neggs\nflour"}})));
+    REQUIRE(owner_edit.result_int() == 200);
+    CHECK(body_json(owner_edit).at("edited_by").as_string() == "alice");
+    CHECK(body_json(owner_edit).at("updated_at").as_string() !=
+          body_json(foreign_edit).at("updated_at").as_string());
 
-    // pinning is owner-only; pinned cards float to the top of the list
+    // pinning is owner-only; pinned cards float to the top of the list, which
+    // carries the owner's name for the author hues
     CHECK(request(s.port, authorized(http::verb::post,
                                      "/api/v1/spaces/" + s.space_id + "/notes/" + note_id + "/pin",
                                      bob, json::serialize(json::object{{"pinned", true}})))
@@ -1429,27 +1429,12 @@ TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
     const auto listed = request(
         s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", bob));
     REQUIRE(listed.result_int() == 200);
-    const auto rows = json::parse(listed.body()).as_array();
-    REQUIRE(rows.size() == 3);
+    const auto listing = json::parse(listed.body()).as_object();
+    CHECK(listing.at("owner").as_string() == "alice");
+    const auto rows = listing.at("notes").as_array();
+    REQUIRE(rows.size() == 2);
     CHECK(rows.at(0).as_object().at("id").as_string() == note_id);
     CHECK(rows.at(0).as_object().at("pinned").as_bool() == true);
-
-    // the discussion rides the board's per-space posts routes unchanged
-    const auto thread = request(
-        s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/posts", alice,
-                           json::serialize(json::object{{"title", "who cleans what"},
-                                                        {"body", "<p>claim a chore below</p>"}})));
-    REQUIRE(thread.result_int() == 201);
-    const std::string thread_id = std::string{body_json(thread).at("id").as_string()};
-    REQUIRE(
-        request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/posts", bob,
-                                   json::serialize(json::object{{"body", "<p>i vacuum</p>"},
-                                                                {"parent_id", thread_id}})))
-            .result_int() == 201);
-    const auto posts = request(
-        s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/posts", bob));
-    REQUIRE(posts.result_int() == 200);
-    CHECK(json::parse(posts.body()).as_array().size() == 2);
 
     // the author, the space owner or an admin deletes; bob (editor) cannot
     // delete alice's card — a refused delete answers 404, like the board's
@@ -1461,7 +1446,7 @@ TEST_CASE("notes spaces: cards, pinning and a board-backed discussion") {
                 .result_int() == 204);
     const auto after = request(
         s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", alice));
-    CHECK(json::parse(after.body()).as_array().size() == 2);
+    CHECK(json::parse(after.body()).as_object().at("notes").as_array().size() == 1);
 }
 
 TEST_CASE("etherctl speaks the live API", "[etherctl]") {

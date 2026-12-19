@@ -667,11 +667,12 @@ function calendarPoll(value: unknown): CalendarPoll {
 
 export interface Note {
   id: string;
-  author: string;
+  author: string; // who created the card — never changes
   title: string;
   body: string;
   created_at: string;
   updated_at: string;
+  edited_by: string | null; // last hand on the card, when any
   pinned: boolean;
   can_delete: boolean;
   can_edit: boolean;
@@ -687,6 +688,7 @@ function note(value: unknown): Note {
     body: String(o.body ?? ''),
     created_at: String(o.created_at ?? ''),
     updated_at: String(o.updated_at ?? ''),
+    edited_by: o.edited_by == null || o.edited_by === '' ? null : String(o.edited_by),
     pinned: Boolean(o.pinned),
     can_delete: Boolean(o.can_delete),
     can_edit: Boolean(o.can_edit),
@@ -841,8 +843,11 @@ export const api = {
     return boardPost(await req('POST', `/api/v1/spaces/${spaceId}/posts/${postId}/pin`, { pinned }));
   },
   // ---- notes spaces ------------------------------------------------------------
-  async listNotes(spaceId: string): Promise<Note[]> {
-    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/notes`)).map(note);
+  // The listing carries the space owner's username: cards by anyone else are
+  // colored by author in the view.
+  async listNotes(spaceId: string): Promise<{ owner: string; notes: Note[] }> {
+    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/notes`));
+    return { owner: String(o.owner ?? ''), notes: asArr(o.notes ?? []).map(note) };
   },
   async createNote(spaceId: string, title: string, body: string): Promise<Note> {
     return note(await req('POST', `/api/v1/spaces/${spaceId}/notes`, { title, body }));

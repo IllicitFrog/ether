@@ -352,19 +352,26 @@ net::awaitable<void> delete_category(db::pool& pool, const auth::user& actor, st
 // so this struct is only the cards themselves.
 struct note {
     std::string id;
-    std::string author;
+    std::string author; // who created the card — never changes
     std::string title;
     std::string body;
     std::string created_at;
     std::string updated_at;
+    std::optional<std::string> edited_by; // last hand on the card, when any
     bool pinned{false};
     bool can_delete{false}; // the author, the space owner or admin
-    bool can_edit{false};   // the author only — not even the owner rewrites
+    bool can_edit{false};   // any editor: shared spaces are collaborative
     bool can_pin{false};    // the space owner or admin
 };
 
-net::awaitable<std::vector<note>> list_notes(db::pool& pool, const auth::user& actor,
-                                             std::string_view sid);
+// The listing carries the space owner's username: cards by anyone else are
+// the shared-space case, and the view colors them by author.
+struct note_list {
+    std::string owner_username;
+    std::vector<note> notes;
+};
+
+net::awaitable<note_list> list_notes(db::pool& pool, const auth::user& actor, std::string_view sid);
 net::awaitable<note> create_note(db::pool& pool, const auth::user& actor, std::string_view sid,
                                  std::string_view title, std::string_view body);
 net::awaitable<note> update_note(db::pool& pool, const auth::user& actor, std::string_view sid,

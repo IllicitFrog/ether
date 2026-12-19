@@ -10,23 +10,26 @@ namespace ether::sync {
 
 void wire_notes_routes(http::router& routes, db::pool& pool) {
     const auto note_json = [](const note& n) {
-        return json::object{
+        json::object out{
             {"id", n.id},          {"author", n.author},         {"title", n.title},
             {"body", n.body},      {"created_at", n.created_at}, {"updated_at", n.updated_at},
             {"pinned", n.pinned},  {"can_delete", n.can_delete}, {"can_edit", n.can_edit},
             {"can_pin", n.can_pin}};
+        out["edited_by"] = n.edited_by.has_value() ? json::value{*n.edited_by} : json::value{};
+        return out;
     };
 
     routes.add(
         http::verb::get, "/api/v1/spaces/{sid}/notes",
         [&pool, &note_json](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
-            const auto notes = co_await list_notes(pool, actor, p.at("sid"));
+            const auto list = co_await list_notes(pool, actor, p.at("sid"));
             json::array out;
-            for (const auto& n : notes) {
+            for (const auto& n : list.notes) {
                 out.push_back(note_json(n));
             }
-            co_return http::make_json(http::status::ok, std::move(out));
+            co_return http::make_json(http::status::ok, json::object{{"owner", list.owner_username},
+                                                                     {"notes", std::move(out)}});
         });
 
     // body is optional on both writes: a card can be title-only.
