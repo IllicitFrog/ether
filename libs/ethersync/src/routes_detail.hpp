@@ -31,6 +31,7 @@ using params = std::map<std::string, std::string>;
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_collab_routes(http::router& routes, db::pool& pool);
 void wire_board_routes(http::router& routes, db::pool& pool);
+void wire_notes_routes(http::router& routes, db::pool& pool);
 void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_contacts_routes(http::router& routes, db::pool& pool);

@@ -12,6 +12,7 @@ add_library(ether_sync STATIC
   src/repo_chat.cpp
   src/repo_collab.cpp
   src/repo_files.cpp
+  src/repo_notes.cpp
   src/repo_notifications.cpp
   src/repo_office.cpp
   src/repo_recipes.cpp
@@ -26,6 +27,7 @@ add_library(ether_sync STATIC
   src/routes_client.cpp
   src/routes_collab.cpp
   src/routes_detail.cpp
+  src/routes_notes.cpp
   src/routes_files.cpp
   src/routes_recipes.cpp
   src/routes_contacts.cpp

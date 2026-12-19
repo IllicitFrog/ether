@@ -11,6 +11,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_files_routes(routes, pool, storage);
     wire_collab_routes(routes, pool);
     wire_board_routes(routes, pool);
+    wire_notes_routes(routes, pool);
     wire_calendar_routes(routes, pool);
     wire_recipes_routes(routes, pool, storage);
     wire_contacts_routes(routes, pool);

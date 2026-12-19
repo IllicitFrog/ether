@@ -22,6 +22,7 @@ import { appShell, type Nav } from './components/app-shell';
 import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
 import { boardView } from './components/board-view';
+import { notesView } from './components/notes-view';
 import { contactsView } from './components/contacts-view';
 import { browserView } from './components/browser-view';
 import { calendarView } from './components/calendar-view';
@@ -333,6 +334,8 @@ async function renderInner(): Promise<void> {
     await recipeView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'contacts') {
     await contactsView(main, nav.spaceId);
+  } else if (route.node == null && spaceKind === 'notes') {
+    await notesView(main, nav.spaceId);
   } else if (spaceKind === 'office') {
     if (route.node == null) {
       await officeView(main, nav.spaceId, null);

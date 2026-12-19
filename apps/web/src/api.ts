@@ -665,6 +665,35 @@ function calendarPoll(value: unknown): CalendarPoll {
   };
 }
 
+export interface Note {
+  id: string;
+  author: string;
+  title: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  pinned: boolean;
+  can_delete: boolean;
+  can_edit: boolean;
+  can_pin: boolean;
+}
+
+function note(value: unknown): Note {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    author: String(o.author ?? ''),
+    title: String(o.title ?? ''),
+    body: String(o.body ?? ''),
+    created_at: String(o.created_at ?? ''),
+    updated_at: String(o.updated_at ?? ''),
+    pinned: Boolean(o.pinned),
+    can_delete: Boolean(o.can_delete),
+    can_edit: Boolean(o.can_edit),
+    can_pin: Boolean(o.can_pin),
+  };
+}
+
 function boardPost(value: unknown): BoardPost {
   const o = asObj(value);
   return {
@@ -811,6 +840,24 @@ export const api = {
   async pinPost(spaceId: string, postId: string, pinned: boolean): Promise<BoardPost> {
     return boardPost(await req('POST', `/api/v1/spaces/${spaceId}/posts/${postId}/pin`, { pinned }));
   },
+  // ---- notes spaces ------------------------------------------------------------
+  async listNotes(spaceId: string): Promise<Note[]> {
+    return asArr(await req('GET', `/api/v1/spaces/${spaceId}/notes`)).map(note);
+  },
+  async createNote(spaceId: string, title: string, body: string): Promise<Note> {
+    return note(await req('POST', `/api/v1/spaces/${spaceId}/notes`, { title, body }));
+  },
+  async updateNote(spaceId: string, noteId: string, title: string, body: string): Promise<Note> {
+    return note(await req('PATCH', `/api/v1/spaces/${spaceId}/notes/${noteId}`, { title, body }));
+  },
+  async deleteNote(spaceId: string, noteId: string): Promise<void> {
+    await req('DELETE', `/api/v1/spaces/${spaceId}/notes/${noteId}`);
+  },
+  // The space's owner pins note cards; pinned cards float to the top.
+  async pinNote(spaceId: string, noteId: string, pinned: boolean): Promise<Note> {
+    return note(await req('POST', `/api/v1/spaces/${spaceId}/notes/${noteId}/pin`, { pinned }));
+  },
+
   // Locking a thread freezes replies; the thread's author or the board's
   // owner may lock and unlock.
   async lockPost(spaceId: string, postId: string, locked: boolean): Promise<BoardPost> {

@@ -345,6 +345,37 @@ net::awaitable<std::string> rename_general_label(db::pool& pool, const auth::use
 net::awaitable<void> delete_category(db::pool& pool, const auth::user& actor, std::string_view sid,
                                      std::string_view cid);
 
+// ---- notes spaces -------------------------------------------------------------
+
+// Flat note cards (title + plain-text body), Keep-style: pinned cards float
+// to the top. The space's discussion area rides board_posts and its routes,
+// so this struct is only the cards themselves.
+struct note {
+    std::string id;
+    std::string author;
+    std::string title;
+    std::string body;
+    std::string created_at;
+    std::string updated_at;
+    bool pinned{false};
+    bool can_delete{false}; // the author, the space owner or admin
+    bool can_edit{false};   // the author only — not even the owner rewrites
+    bool can_pin{false};    // the space owner or admin
+};
+
+net::awaitable<std::vector<note>> list_notes(db::pool& pool, const auth::user& actor,
+                                             std::string_view sid);
+net::awaitable<note> create_note(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view title, std::string_view body);
+net::awaitable<note> update_note(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view nid, std::string_view title,
+                                 std::string_view body);
+net::awaitable<void> delete_note(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view nid);
+// Pin or unpin a card; the space owner or admin only, like board pins.
+net::awaitable<note> pin_note(db::pool& pool, const auth::user& actor, std::string_view sid,
+                              std::string_view nid, bool pinned);
+
 // ---- calendar spaces ----------------------------------------------------------
 
 struct calendar_event {
