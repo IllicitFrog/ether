@@ -58,13 +58,15 @@ struct temp_dir {
 };
 
 inline body_response send(const std::string& port, http::verb method, std::string target,
-                          const std::string& token = {}, std::string body = {}) {
+                          const std::string& token = {}, std::string body = {},
+                          const std::string& content_type = {}) {
     body_request req{method, std::move(target), 11};
     if (!token.empty()) {
         req.set(http::field::authorization, "Bearer " + token);
     }
     if (!body.empty()) {
-        req.set(http::field::content_type, "application/json");
+        req.set(http::field::content_type,
+                content_type.empty() ? std::string{"application/json"} : content_type);
         req.body() = std::move(body);
         req.prepare_payload();
     }

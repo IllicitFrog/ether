@@ -2,7 +2,7 @@
 // search, scraping recipes straight from popular sites, a per-recipe page at
 // #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
-import { api, mediaSrc, safeUrl, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
+import { api, recipeThumbSrc, safeUrl, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { go, sharedTag } from './app-shell';
@@ -282,7 +282,7 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
     },
       thumb
         ? h('div', { class: 'recipe-card-img' },
-          h('img', { src: mediaSrc(thumb), alt: r.title, loading: 'lazy' }))
+          h('img', { src: recipeThumbSrc(thumb, 256), alt: r.title, loading: 'lazy' }))
         : h('div', { class: 'recipe-card-img empty' }, icon('photo')),
       h('div', { class: 'recipe-card-body' },
         h('h3', { class: 'recipe-card-title' }, r.title),
@@ -372,7 +372,7 @@ function slideshow(urls: string[], alt: string): HTMLElement {
   const stage = h('div', { class: 'recipe-slide' });
   const dots = h('div', { class: 'recipe-slide-dots' });
   const show = () => {
-    stage.replaceChildren(h('img', { src: mediaSrc(urls[index]), alt }));
+    stage.replaceChildren(h('img', { src: recipeThumbSrc(urls[index], 1024), alt }));
     dots.replaceChildren(...urls.map((_, i) => h('button', {
       class: `recipe-slide-dot${i === index ? ' on' : ''}`,
       'aria-label': `Picture ${i + 1}`,
@@ -687,7 +687,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
           },
         }, icon('chevronLeft'));
         const cell = h('div', { class: 'recipe-pic' },
-          h('img', { src: mediaSrc(url), alt: `Picture ${i + 1}` }),
+          h('img', { src: recipeThumbSrc(url, 256), alt: `Picture ${i + 1}` }),
           i === 0 ? h('span', { class: 'recipe-pic-badge' }, 'Thumbnail') : null,
           front, remove);
         if (i === 0) front.style.display = 'none';

@@ -3,6 +3,7 @@
 #include "repo_shared.hpp"
 
 #include <ether/http/problem.hpp>
+#include <ether/image/image.hpp>
 
 #include <optional>
 #include <string>
@@ -18,6 +19,7 @@
 
 namespace store = ether::store;
 namespace json = boost::json;
+namespace image = ether::image;
 
 namespace ether::sync {
 
@@ -716,6 +718,66 @@ net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::st
     }
     co_return recipe_image_data{.mime = *rows.rows[0].cells[0],
                                 .bytes = co_await storage.get(*rows.rows[0].cells[1])};
+}
+
+namespace {
+int thumb_nibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return -1;
+}
+} // namespace
+
+net::awaitable<recipe_image_data> recipe_image_thumb(db::pool& pool, store::store& storage,
+                                                     const auth::user& actor, std::string_view sid,
+                                                     std::string_view iid, int size) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    const int thumb_size = size == 1024 ? 1024 : 256;
+    auto cached = co_await pool.query("SELECT encode(content, 'hex') FROM recipe_thumbnails "
+                                      "WHERE image_id = $1::uuid AND size = $2",
+                                      {std::string{iid}, std::to_string(thumb_size)});
+    if (!cached.rows.empty() && cached.rows[0].cells[0].has_value()) {
+        const std::string& hex = *cached.rows[0].cells[0];
+        std::vector<std::byte> out;
+        out.reserve(hex.size() / 2);
+        for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+            const int hi = thumb_nibble(hex[i]);
+            const int lo = thumb_nibble(hex[i + 1]);
+            if (hi < 0 || lo < 0) {
+                break;
+            }
+            out.push_back(static_cast<std::byte>((hi << 4) | lo));
+        }
+        if (out.size() == hex.size() / 2 && !out.empty()) {
+            co_return recipe_image_data{.mime = "image/jpeg", .bytes = std::move(out)};
+        }
+    }
+    // First request for this picture: re-encode once from the original and
+    // cache beside the image row (recipe images have no versions to key on).
+    const auto content = co_await recipe_image_content(pool, storage, actor, sid, iid);
+    const auto thumb = image::make_thumbnail(content.bytes, thumb_size);
+    if (!thumb.has_value()) {
+        throw http::http_error{http::status::not_found, "Not an image"};
+    }
+    static const char* kDigits = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(thumb->size() * 2);
+    for (const auto byte : *thumb) {
+        const auto value = static_cast<unsigned char>(byte);
+        hex.push_back(kDigits[value >> 4]);
+        hex.push_back(kDigits[value & 0xF]);
+    }
+    co_await pool.query("INSERT INTO recipe_thumbnails (image_id, size, content) "
+                        "VALUES ($1::uuid, $2, decode($3, 'hex')) "
+                        "ON CONFLICT (image_id, size) DO NOTHING",
+                        {std::string{iid}, std::to_string(thumb_size), hex});
+    co_return recipe_image_data{.mime = "image/jpeg", .bytes = std::move(*thumb)};
 }
 
 } // namespace ether::sync

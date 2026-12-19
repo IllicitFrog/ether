@@ -1214,6 +1214,65 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 204);
     }
 
+    SECTION("recipes: pictures serve cached thumbnails") {
+        const auto created =
+            send(s.port, http::verb::post, "/api/v1/spaces", token,
+                 json::serialize(json::object{{"name", "Kitchen"}, {"kind", "recipe"}}));
+        REQUIRE(created.result_int() == 201);
+        const std::string sid =
+            std::string{json::parse(created.body()).as_object().at("id").as_string()};
+
+        // A real decodable photo: the card grid must not pull the original.
+        const auto jpeg = image_fixture::rect_jpeg(800, 600);
+        const std::string photo{reinterpret_cast<const char*>(jpeg.data()), jpeg.size()};
+        const auto up =
+            send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                     photo, "image/jpeg");
+        REQUIRE(up.result_int() == 201);
+        const std::string img_url =
+            std::string{json::parse(up.body()).as_object().at("url").as_string()};
+
+        const auto thumb =
+            send(s.port, http::verb::get, img_url + "/thumb?size=256&token=" + token);
+        REQUIRE(thumb.result_int() == 200);
+        CHECK(std::string{thumb.at(http::field::content_type)} == "image/jpeg");
+        CHECK(thumb.body().size() < photo.size());                   // actually a downsize
+        CHECK(thumb.body().starts_with(std::string("\xff\xd8", 2))); // jpeg magic
+        // The re-encode is cached: a second request does not add a row.
+        auto thumbs =
+            ether::test::run(pool.query("SELECT count(*) FROM recipe_thumbnails WHERE size = 256"));
+        REQUIRE(std::stoi(*thumbs.rows[0].cells[0]) == 1);
+        const auto again =
+            send(s.port, http::verb::get, img_url + "/thumb?size=256&token=" + token);
+        REQUIRE(again.result_int() == 200);
+        CHECK(again.body() == thumb.body());
+        thumbs =
+            ether::test::run(pool.query("SELECT count(*) FROM recipe_thumbnails WHERE size = 256"));
+        CHECK(std::stoi(*thumbs.rows[0].cells[0]) == 1);
+
+        // The slideshow size is a separate cached re-encode; unknown sizes
+        // clamp onto 256 rather than growing the cache.
+        CHECK(send(s.port, http::verb::get, img_url + "/thumb?size=1024&token=" + token)
+                  .result_int() == 200);
+        CHECK(send(s.port, http::verb::get, img_url + "/thumb?size=512&token=" + token).body() ==
+              thumb.body());
+        thumbs = ether::test::run(pool.query("SELECT count(*) FROM recipe_thumbnails"));
+        CHECK(std::stoi(*thumbs.rows[0].cells[0]) == 2);
+
+        // Undecodable bytes (the fake png passes upload's mime check) refuse
+        // with a clean 404 instead of a broken <img>.
+        const auto fake =
+            send_raw(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images", token,
+                     std::string("\x89", 1) + "PNG\r\n\x1a\nfake", "image/png");
+        REQUIRE(fake.result_int() == 201);
+        const std::string fake_url =
+            std::string{json::parse(fake.body()).as_object().at("url").as_string()};
+        CHECK(send(s.port, http::verb::get, fake_url + "/thumb?size=256&token=" + token)
+                  .result_int() == 404);
+        // Media auth: no token, no thumbnail.
+        CHECK(send(s.port, http::verb::get, img_url + "/thumb?size=256").result_int() == 401);
+    }
+
     SECTION("recipes: tag canonicalization and management") {
         const auto created =
             send(s.port, http::verb::post, "/api/v1/spaces", token,

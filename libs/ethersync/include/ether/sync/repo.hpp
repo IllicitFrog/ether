@@ -484,6 +484,11 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
 net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::store& storage,
                                                        const auth::user& actor,
                                                        std::string_view sid, std::string_view iid);
+// Cached JPEG re-encode (256 or 1024 on the long edge), generated on first
+// request and stored beside the image row.
+net::awaitable<recipe_image_data> recipe_image_thumb(db::pool& pool, store::store& storage,
+                                                     const auth::user& actor, std::string_view sid,
+                                                     std::string_view iid, int size);
 net::awaitable<std::vector<tag_usage>> list_recipe_tags(db::pool& pool, const auth::user& actor,
                                                         std::string_view sid);
 // Renaming onto an existing tag merges them. Returns affected recipe count.

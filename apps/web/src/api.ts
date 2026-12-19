@@ -232,6 +232,14 @@ export function mediaSrc(url: string): string {
   return `${url}${sep}token=${encodeURIComponent(getToken())}`;
 }
 
+// Thumbnail variant of an internal recipe image URL: the card grid and the
+// picture manager must not pull multi-megabyte originals per tile. External
+// links pass through (the browser fetches them directly).
+export function recipeThumbSrc(url: string, size: 256 | 1024): string {
+  if (!/^\/api\/v1\/spaces\/[^/]+\/recipe-images\/[0-9a-f-]{36}$/.test(url)) return mediaSrc(url);
+  return mediaSrc(`${url}/thumb?size=${size}`);
+}
+
 // Only http(s) may become an href: javascript:/data: URLs are inert under
 // the CSP, but never let untrusted strings near an anchor anyway.
 export function safeUrl(url: string): string {

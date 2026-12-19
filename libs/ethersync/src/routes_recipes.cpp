@@ -231,6 +231,30 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
         });
 
     routes.add(
+        http::verb::get, "/api/v1/spaces/{sid}/recipe-images/{iid}/thumb",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            // Media elements cannot send headers: the token rides in the query string.
+            std::optional<std::string> bearer = auth::bearer_token(req);
+            if (!bearer.has_value()) {
+                bearer = query_param(req, "token");
+            }
+            const auto actor = co_await auth::resolve_session(pool, bearer.value_or(""));
+            if (!actor.has_value()) {
+                co_return http::make_problem(http::status::unauthorized, "Missing bearer token");
+            }
+            std::int64_t size_raw = query_int(req, "size", 256);
+            const auto thumb = co_await recipe_image_thumb(pool, storage, *actor, p.at("sid"),
+                                                           p.at("iid"), static_cast<int>(size_raw));
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, thumb.mime);
+            res.set(http::field::cache_control, "private, max-age=86400");
+            res.body().assign(reinterpret_cast<const char*>(thumb.bytes.data()),
+                              thumb.bytes.size());
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/recipes/scrape",
         [&pool, &storage, recipe_json,
          recipe_input_from](const request& req, const params& p) -> http::net::awaitable<response> {
