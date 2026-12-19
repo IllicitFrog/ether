@@ -10,6 +10,7 @@ add_library(ether_sync STATIC
   src/repo_board.cpp
   src/repo_calendar.cpp
   src/repo_chat.cpp
+  src/repo_social.cpp
   src/repo_collab.cpp
   src/repo_files.cpp
   src/repo_notifications.cpp
@@ -23,6 +24,8 @@ add_library(ether_sync STATIC
   src/routes_board.cpp
   src/routes_calendar.cpp
   src/routes_chat.cpp
+  src/routes_proxy.cpp
+  src/routes_social.cpp
   src/routes_collab.cpp
   src/routes_detail.cpp
   src/routes_files.cpp

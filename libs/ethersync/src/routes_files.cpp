@@ -20,6 +20,8 @@
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
 
+#include "repo_shared.hpp"
+
 namespace ether::sync {
 
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage) {
@@ -490,6 +492,23 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                                        {"created_at", version.created_at}});
                    }
                    co_return http::make_json(http::status::ok, versions);
+               });
+
+    // Chunk hash list of the current version — the cross-federation relay
+    // walks these and re-serves each chunk from the origin's chunk endpoint.
+    routes.add(http::verb::get, "/api/v1/nodes/{nid}/hashes",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto node = co_await fetch_node(pool, p.at("nid"));
+                   if ((co_await role_on_node(pool, actor, node)) < access_role::viewer) {
+                       throw http::http_error{http::status::forbidden, "Forbidden"};
+                   }
+                   json::array hashes;
+                   for (const auto& hash : co_await content_hashes(pool, node)) {
+                       hashes.push_back(boost::json::string{hash});
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"hashes", std::move(hashes)}});
                });
 
     routes.add(

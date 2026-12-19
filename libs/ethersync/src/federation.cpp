@@ -1,4 +1,5 @@
 #include "ether/sync/federation.hpp"
+#include "repo_shared.hpp"
 
 #include <array>
 #include <boost/asio/connect.hpp>
@@ -18,6 +19,7 @@
 
 #include "routes_detail.hpp"
 #include <ether/auth/http.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/http/problem.hpp>
 #include <ether/sync/repo.hpp>
@@ -782,6 +784,104 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 co_await pool.query("UPDATE notifications SET read_at = now() WHERE id = $1::uuid "
                                     "AND read_at IS NULL",
                                     params_of(principal_part(payload.at("uuid"))));
+            } else if (kind == "grant" || kind == "grant-revoked" || kind == "space-meta" ||
+                       kind == "space-deleted") {
+                // Space grants crossing the pair: the origin enforces access
+                // live on every proxied request — this registry only feeds
+                // the grantee's Shared-with-me listing and proxy routing.
+                const std::string principal{principal_part(payload.at("principal"))};
+                if (!principal_on_domain(principal, my_domain)) {
+                    continue; // not our citizen
+                }
+                const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
+                const std::string space_id{principal_part(payload.at("space_id"))};
+                if (kind == "grant") {
+                    co_await pool.query(
+                        "INSERT INTO federation_space_access (user_id, origin_domain, "
+                        "origin_space_id, space_name, space_kind, owner_username, role) "
+                        "VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7) "
+                        "ON CONFLICT (user_id, origin_domain, origin_space_id) DO UPDATE SET "
+                        "space_name = $4, space_kind = $5, owner_username = $6, role = $7",
+                        params_of(user_id, std::string{emitter_domain}, space_id,
+                                  std::string{payload.at("space_name").as_string()},
+                                  std::string{payload.at("space_kind").as_string()},
+                                  std::string{payload.at("owner_username").as_string()},
+                                  std::string{payload.at("role").as_string()}));
+                    co_await sync::notify_user(
+                        pool, user_id, "space",
+                        std::string{payload.at("owner_username").as_string()} + " shared " +
+                            std::string{payload.at("space_name").as_string()} + " with you",
+                        "role: " + std::string{payload.at("role").as_string()}, "#/s/" + space_id,
+                        space_id);
+                } else if (kind == "grant-revoked") {
+                    co_await pool.query(
+                        "DELETE FROM federation_space_access WHERE user_id = $1::uuid "
+                        "AND origin_domain = $2 AND origin_space_id = $3::uuid",
+                        params_of(user_id, std::string{emitter_domain}, space_id));
+                } else if (kind == "space-meta") {
+                    co_await pool.query(
+                        "UPDATE federation_space_access SET space_name = $3, "
+                        "owner_username = $4 WHERE origin_domain = $1 AND "
+                        "origin_space_id = $2::uuid",
+                        params_of(std::string{emitter_domain}, space_id,
+                                  std::string{payload.at("space_name").as_string()},
+                                  std::string{payload.at("owner_username").as_string()}));
+                } else {
+                    co_await pool.query(
+                        "DELETE FROM federation_space_access WHERE origin_domain = $1 "
+                        "AND origin_space_id = $2::uuid",
+                        params_of(std::string{emitter_domain}, space_id));
+                }
+            } else if (kind == "friend-request" || kind == "friend-response" ||
+                       kind == "friend-remove") {
+                // The social graph crossing the pair. Both principals resolve
+                // here — the local one to its real account, the remote one to
+                // (or creating) its shadow — so each side stores the pair in
+                // its own orientation and the states converge.
+                const std::string requester{principal_part(payload.at("requester"))};
+                const std::string addressee{principal_part(payload.at("addressee"))};
+                if (!principal_on_domain(requester, my_domain) &&
+                    !principal_on_domain(addressee, my_domain)) {
+                    continue; // not our pair — a friend-of-friends leak, ignore
+                }
+                const std::string requester_id =
+                    co_await resolve_principal(pool, my_domain, requester);
+                const std::string addressee_id =
+                    co_await resolve_principal(pool, my_domain, addressee);
+                if (co_await sync::is_blocked(pool, requester_id, addressee_id)) {
+                    // A block always outranks the graph: skip the event.
+                    continue;
+                }
+                if (kind == "friend-remove") {
+                    co_await pool.query(
+                        "DELETE FROM friendships WHERE (requester = $1::uuid AND "
+                        "addressee = $2::uuid) OR (requester = $2::uuid AND addressee = $1::uuid)",
+                        params_of(requester_id, addressee_id));
+                } else {
+                    const std::string state{principal_part(payload.at("state"))};
+                    // accepted outranks everything: a stale pending replay
+                    // must not demote an established friendship.
+                    co_await pool.query(
+                        "INSERT INTO friendships (requester, addressee, state, responded_at) "
+                        "VALUES ($1::uuid, $2::uuid, $3, "
+                        "CASE WHEN $3 = 'pending' THEN NULL ELSE now() END) "
+                        "ON CONFLICT (requester, addressee) DO UPDATE SET state = $3, "
+                        "responded_at = CASE WHEN $3 = 'pending' THEN NULL ELSE now() END "
+                        "WHERE friendships.state <> 'accepted'",
+                        params_of(requester_id, addressee_id, state));
+                    if (kind == "friend-request" && principal_on_domain(addressee, my_domain)) {
+                        const auto at = requester.find('@');
+                        co_await sync::notify_user(
+                            pool, addressee_id, "friend",
+                            requester.substr(0, at) + " sent you a friend request", "", "", "");
+                    } else if (kind == "friend-response" && state == "accepted" &&
+                               principal_on_domain(requester, my_domain)) {
+                        const auto at = addressee.find('@');
+                        co_await sync::notify_user(
+                            pool, requester_id, "friend",
+                            addressee.substr(0, at) + " accepted your friend request", "", "", "");
+                    }
+                }
             }
         } catch (const std::exception& err) {
             // One malformed or stale event must not halt replication for the
@@ -840,11 +940,43 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                              {"public_key", fed.public_key_b64()},
                                                              {"fingerprint", fed.fingerprint()}});
             }
-            // Store the request with the requester's pinned key. A mutual
-            // request (we asked them too) lands on our own outbound row and
-            // makes it approvable — exactly one admin click completes the
-            // pair, whichever side it happens on. No auto-pairing: the
-            // approve click is the trust act.
+            // Mutual request: we asked this domain too and our own outbound
+            // row is still pending. Both admins actively asked, so pair now
+            // — the signed request IS the peer admin's consent, and the
+            // domain-name tie-break (smaller dials) gives both sides
+            // complementary roles without conferring. Without this the two
+            // requests would mask each other and wait forever. The requester
+            // discovers the pairing on its next status poll (15 s).
+            auto own =
+                co_await pool.query("SELECT outbound::int::text FROM federation_pair_requests "
+                                    "WHERE domain = $1 AND state = 'pending'",
+                                    {domain});
+            if (!own.rows.empty() && *own.rows[0].cells[0] == "1") {
+                const bool we_dial = fed.domain() < domain;
+                const std::string pair_role = we_dial ? "client" : "server";
+                co_await pool.query(
+                    "INSERT INTO federation_peers (domain, public_key, pair) VALUES ($1, $2, $3) "
+                    "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
+                    "updated_at = now()",
+                    {domain, public_key, pair_role});
+                fed.pin_peer(friend_pin{.domain = domain,
+                                        .pair = pair_role,
+                                        .public_key_b64 = public_key,
+                                        .fingerprint = peer_fingerprint(public_key)});
+                co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
+                                    "WHERE domain = $1",
+                                    {domain});
+                spdlog::info("mutual federation request from {} — paired automatically "
+                             "({} dials)",
+                             domain, we_dial ? fed.domain() : domain);
+                co_return http::make_json(http::status::ok,
+                                          http::json::object{{"state", "approved"},
+                                                             {"domain", fed.domain()},
+                                                             {"public_key", fed.public_key_b64()},
+                                                             {"fingerprint", fed.fingerprint()}});
+            }
+            // One-directional request: store it for the admin to approve —
+            // the approve click is the trust act.
             co_await pool.query(
                 "INSERT INTO federation_pair_requests "
                 "(domain, public_key, fingerprint, state) "
@@ -900,6 +1032,30 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                             {"domain", fed.domain()},
                                                             {"public_key", fed.public_key_b64()},
                                                             {"fingerprint", fed.fingerprint()}});
+               });
+
+    // Scoped session mint: a peer vouches for one of its own citizens and
+    // receives a short-lived bearer token for that user's shadow account —
+    // the home then proxies the user's space operations to this origin's
+    // real /api/v1 routes, where grants, quota and office/WOPI already work
+    // for shadow actors. The principal must be a citizen of the peer.
+    routes.add(http::verb::post, "/federation/v1/space-session",
+               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const std::string sender{req["X-Ether-Verified-Domain"]};
+                   if (sender.empty()) {
+                       throw http::http_error{http::status::unauthorized, "Unauthorized"};
+                   }
+                   const auto body = http::require_object(req);
+                   const std::string principal{principal_part(body.at("principal"))};
+                   if (!principal_on_domain(principal, sender)) {
+                       throw http::http_error{http::status::forbidden, "Forbidden",
+                                              "the principal is not a citizen of your domain"};
+                   }
+                   const std::string user_id =
+                       co_await resolve_principal(pool, fed.domain(), principal);
+                   const std::string token =
+                       co_await auth::issue_session(pool, user_id, std::chrono::seconds{3600});
+                   co_return http::make_json(http::status::ok, json::object{{"token", token}});
                });
 
     // Revocation notice from the peer itself: signed with its still-pinned
@@ -1130,6 +1286,37 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
     co_return res.body().empty() ? http::json::value{} : http::json::parse(res.body());
 }
 
+// Signed raw call: same channel as call(), but the upstream status,
+// content type and body pass through untouched — the cross-federation
+// space proxy relays them to the requesting client verbatim.
+net::awaitable<federation_response>
+raw_call(const net::any_io_executor& ex, const instance& fed, const friend_pin& peer,
+         std::string_view method, std::string_view target, std::string_view body,
+         const std::vector<std::pair<std::string, std::string>>& extra_headers,
+         std::size_t body_limit) {
+    const auto headers = fed.sign_request(method, target, body, peer.domain);
+    std::vector<std::pair<std::string, std::string>> wire{
+        {{"X-Ether-Key", headers.key},
+         {"X-Ether-Timestamp", headers.timestamp},
+         {"X-Ether-Nonce", headers.nonce},
+         {"X-Ether-Signature", headers.signature}}};
+    for (const auto& header : extra_headers) {
+        wire.push_back(header);
+    }
+    const beast::http::verb verb = beast::http::string_to_verb(std::string{method});
+    auto res =
+        co_await transport(ex, peer.domain, target, verb, std::string{body}, wire, body_limit);
+    if (!fed.verify_response(res, peer, headers.nonce)) {
+        throw http::http_error{http::status::bad_gateway, "Bad gateway",
+                               "peer response failed verification"};
+    }
+    federation_response out;
+    out.status = static_cast<int>(res.result_int());
+    out.content_type = std::string{res[beast::http::field::content_type]};
+    out.body = std::move(res.body());
+    co_return out;
+}
+
 // Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
 std::string peer_fingerprint(const std::string& public_key_b64) {
     const auto raw = b64_decode(public_key_b64);
@@ -1179,9 +1366,10 @@ std::string public_key_from_file(const std::string& path) {
 }
 
 // Unpin the domain, drop its peer row, deny any lingering pair-request row
-// (audit), and prune its shadows, mirrors and grants — the boot-time
-// unfriend rule applied to one domain. Shared by the admin revoke endpoint
-// and the peer's signed revocation notice.
+// (audit), and prune shadows/mirrors/grants of domains nothing here still
+// references — friends, group members and chat participants survive a
+// revoke so a later re-pair reconnects them untouched. Shared by the admin
+// revoke endpoint and the peer's signed revocation notice.
 net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view domain) {
     fed.unpin_peer(domain);
     co_await pool.query("DELETE FROM federation_peers WHERE domain = $1", {std::string{domain}});
@@ -1191,17 +1379,8 @@ net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view 
     for (const auto& peer : fed.friends()) {
         keep.push_back(peer.domain);
     }
-    for (const auto& rows :
-         {co_await pool.query("SELECT DISTINCT origin_domain FROM conversations "
-                              "WHERE origin_domain <> ''"),
-          co_await pool.query("SELECT DISTINCT domain FROM users u WHERE u.domain <> '' "
-                              "AND EXISTS (SELECT 1 FROM conversation_members m "
-                              "WHERE m.user_id = u.id)")}) {
-        for (const auto& row : rows.rows) {
-            if (row.cells[0].has_value()) {
-                keep.push_back(*row.cells[0]);
-            }
-        }
+    for (const auto& kept : co_await sync::federation_keep_domains(pool)) {
+        keep.push_back(kept);
     }
     co_return co_await sync::prune_federation_shadows(pool, keep);
 }

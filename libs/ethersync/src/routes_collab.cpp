@@ -206,26 +206,6 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    co_return http::make_json(http::status::ok, members);
                });
 
-    routes.add(http::verb::post, "/api/v1/groups/{gid}/members",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   // user_id covers local users and federation shadows alike;
-                   // username remains for legacy callers (local only).
-                   group_member_info member;
-                   if (const auto* id = body.if_contains("user_id");
-                       id != nullptr && id->is_string()) {
-                       member = co_await add_group_member_by_id(pool, actor, p.at("gid"),
-                                                                std::string{id->as_string()});
-                   } else {
-                       member = co_await add_group_member(pool, actor, p.at("gid"),
-                                                          http::require_string(body, "username"));
-                   }
-                   co_return http::make_json(
-                       http::status::created,
-                       json::object{{"user_id", member.user_id}, {"username", member.username}});
-               });
-
     routes.add(http::verb::delete_, "/api/v1/groups/{gid}/members/{uid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

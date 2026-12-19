@@ -718,69 +718,6 @@ net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& acto
     co_return era;
 }
 
-net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor) {
-    auto rows = co_await pool.query(
-        "SELECT b.blocked::text, u.username, b.created_at::text FROM user_blocks b "
-        "JOIN users u ON u.id = b.blocked WHERE b.blocker = $1::uuid ORDER BY b.created_at DESC",
-        params_of(actor.id));
-    std::vector<block_entry> out;
-    for (const auto& row : rows.rows) {
-        out.push_back(block_entry{
-            .user_id = *row.cells[0], .username = *row.cells[1], .created_at = *row.cells[2]});
-    }
-    co_return out;
-}
-
-net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
-                                       std::string_view username) {
-    const auto record = co_await auth::find_user_by_username(pool, username);
-    if (!record.has_value()) {
-        throw http::http_error{http::status::not_found, "Unknown user",
-                               "no account with that username exists on this instance"};
-    }
-    if (record->u.id == actor.id) {
-        throw http::http_error{http::status::bad_request, "Cannot block yourself"};
-    }
-    const std::string blocked_id = record->u.id;
-    std::string created_at;
-    co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-        auto inserted = co_await tx.query(
-            "INSERT INTO user_blocks (blocker, blocked) VALUES ($1::uuid, $2::uuid) "
-            "ON CONFLICT DO NOTHING RETURNING created_at::text",
-            params_of(actor.id, blocked_id));
-        if (!inserted.rows.empty()) {
-            created_at = *inserted.rows[0].cells[0];
-        }
-        // Remove me from every space the blocked user owns: direct grants…
-        co_await tx.query(
-            "DELETE FROM grants g USING spaces s "
-            "WHERE g.space_id = s.id AND s.owner_id = $1::uuid AND g.principal_type = 'user' "
-            "AND g.principal_id = $2::uuid",
-            params_of(blocked_id, actor.id));
-        // …and groups they own (group grants would keep the access alive).
-        co_await tx.query(
-            "DELETE FROM group_members m USING groups g "
-            "WHERE m.group_id = g.id AND g.owner_id = $1::uuid AND m.user_id = $2::uuid",
-            params_of(blocked_id, actor.id));
-        // Conversations keep their members: the send path refuses delivery
-        // between blocked users, which is the visible effect of the block.
-        co_return;
-    });
-    co_return block_entry{
-        .user_id = blocked_id, .username = record->u.username, .created_at = created_at};
-}
-
-net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
-                                  std::string_view user_id) {
-    auto rows = co_await pool.query(
-        "DELETE FROM user_blocks WHERE blocker = $1::uuid AND blocked = $2::uuid RETURNING 1",
-        params_of(actor.id, std::string{user_id}));
-    if (rows.rows.empty()) {
-        throw http::http_error{http::status::not_found, "Block not found"};
-    }
-    co_return;
-}
-
 net::awaitable<std::int64_t>
 prune_federation_shadows(db::pool& pool, const std::vector<std::string>& keep_domains) {
     // Bind the kept domains as a text array ('' = local is always kept).

@@ -380,39 +380,6 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                    co_return res;
                });
 
-    routes.add(http::verb::get, "/api/v1/blocks",
-               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   json::array out;
-                   for (const auto& block : co_await list_blocks(pool, actor)) {
-                       out.push_back(json::object{{"user_id", block.user_id},
-                                                  {"username", block.username},
-                                                  {"created_at", block.created_at}});
-                   }
-                   co_return http::make_json(http::status::ok, out);
-               });
-
-    routes.add(http::verb::post, "/api/v1/blocks",
-               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   const auto entry =
-                       co_await block_user(pool, actor, http::require_string(body, "username"));
-                   co_return http::make_json(http::status::created,
-                                             json::object{{"user_id", entry.user_id},
-                                                          {"username", entry.username},
-                                                          {"created_at", entry.created_at}});
-               });
-
-    routes.add(http::verb::delete_, "/api/v1/blocks/{uid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   co_await unblock_user(pool, actor, p.at("uid"));
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
-               });
-
     routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/recipe-books/{bid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

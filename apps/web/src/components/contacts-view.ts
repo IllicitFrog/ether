@@ -1,6 +1,7 @@
 // Contacts space view: an address book of people bars with the standard
 // fields, grouped by name letter with a side rail that jumps to a letter.
-// Bars optionally carry a linked account (this server or a friend domain)
+// Bars optionally carry a linked account — friends only, on this server or
+// a federated one
 // with presence and an open-chat action.
 
 import { api, type Contact, type LinkedAccount } from '../api';
@@ -18,12 +19,11 @@ interface PickedAccount {
 interface Suggestion {
   handle: string;
   domain: string; // '' for local accounts
-  id: string | null; // null = a friend-domain handle that needs chat/resolve
+  id: string; // friends are already principals here — no resolve needed
 }
 
 // The contact editor dialog: standard fields plus the account link picker.
-// Locals carry their id already; friend-domain handles resolve through this
-// server (which dials the friend's directory and materializes the shadow).
+// The list is the friends graph only — every entry carries its principal id.
 function contactDialog(
   spaceId: string,
   existing: Contact | null,
@@ -81,17 +81,7 @@ function contactDialog(
     dropRow, dropList);
 
   const pick = async (s: Suggestion): Promise<void> => {
-    if (s.id == null) {
-      try {
-        const resolved = await api.chatResolve(s.handle);
-        picked = { id: resolved.id, handle: resolved.handle };
-      } catch (err) {
-        toast((err as Error).message, 'error');
-        return;
-      }
-    } else {
-      picked = { id: s.id, handle: s.handle };
-    }
+    picked = { id: s.id, handle: s.handle };
     renderBadge();
     renderSelectLabel();
     closeDropdown();
@@ -182,27 +172,18 @@ function contactDialog(
     if (!accountsLoaded) {
       dropList.replaceChildren(h('span', { class: 'p-muted contacts-drop-empty' }, 'Loading…'));
       try {
-        pickerDomains = await api.chatDomains();
-        const groups = await Promise.all(pickerDomains.map(async (d) => {
-          try {
-            if (d.domain === '') {
-              // Locals carry their id; no resolve round-trip needed.
-              const users = await api.listUsers('');
-              return users.map((u) => ({ handle: u.username, domain: '', id: u.id }));
-            }
-            const handles = await api.chatPeople(d.domain);
-            return handles.map((handle) => ({ handle, domain: d.domain, id: null }));
-          } catch {
-            return []; // an offline friend just contributes nobody
-          }
-        }));
-        for (const group of groups) {
-          for (const entry of group) {
-            if (accounts.every((a) => a.handle !== entry.handle)) {
-              accounts.push(entry);
-            }
-          }
+        // Friends only: they are already principals here (local accounts or
+        // existing shadows), so every friend carries an id — no resolve
+        // round-trip, no open directory.
+        const friends = await api.friendList();
+        for (const f of friends) {
+          accounts.push({ handle: f.handle, domain: f.domain, id: f.id });
         }
+        pickerDomains = [
+          { domain: '', label: 'Local' },
+          ...[...new Set(friends.filter((f) => f.domain !== '').map((f) => f.domain))]
+            .map((d) => ({ domain: d, label: d })),
+        ];
         accounts.sort((a, b) => a.handle.toLowerCase().localeCompare(b.handle.toLowerCase()));
         accountsLoaded = true;
       } catch (err) {

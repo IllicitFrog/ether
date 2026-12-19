@@ -606,6 +606,8 @@ struct key_bag {
 struct block_entry {
     std::string user_id;
     std::string username;
+    std::string domain;
+    std::string handle; // username locally, user@domain for federated
     std::string created_at;
 };
 
@@ -694,10 +696,64 @@ net::awaitable<void> set_wopi_lock(db::pool& pool, std::string_view nid, const w
 net::awaitable<void> clear_wopi_lock(db::pool& pool, std::string_view nid);
 
 net::awaitable<std::vector<block_entry>> list_blocks(db::pool& pool, const auth::user& actor);
-net::awaitable<block_entry> block_user(db::pool& pool, const auth::user& actor,
-                                       std::string_view username);
+net::awaitable<block_entry> block_user_by_id(db::pool& pool, const auth::user& actor,
+                                             std::string_view target_id);
 net::awaitable<void> unblock_user(db::pool& pool, const auth::user& actor,
                                   std::string_view user_id);
+
+// ---- social: friends ---------------------------------------------------------
+
+struct friend_entry {
+    std::string user_id;
+    std::string username;
+    std::string domain;
+    std::string handle;   // bare username locally, user@domain for federated
+    std::string presence; // local users only; shadows never hold sessions
+};
+
+struct friend_request_row {
+    std::string id;      // friendships row id
+    std::string user_id; // the other party
+    std::string username;
+    std::string domain;
+    std::string handle;
+    std::string state;     // pending|accepted|denied
+    std::string direction; // "incoming" (I must answer) | "outgoing" (I asked)
+    std::string created_at;
+};
+
+net::awaitable<std::vector<friend_entry>> list_friends(db::pool& pool, const auth::user& actor);
+// target_id/username/domain arrive resolved by the route (local user or an
+// upserted federation shadow). my_domain is needed to address the peer on
+// the wire for federated addressees.
+net::awaitable<friend_request_row> send_friend_request(db::pool& pool, const auth::user& actor,
+                                                       std::string_view target_id,
+                                                       std::string_view target_username,
+                                                       std::string_view target_domain,
+                                                       std::string_view my_domain);
+net::awaitable<std::vector<friend_request_row>> list_friend_requests(db::pool& pool,
+                                                                     const auth::user& actor);
+net::awaitable<void> accept_friend_request(db::pool& pool, const auth::user& actor,
+                                           std::string_view request_id, std::string_view my_domain);
+net::awaitable<void> deny_friend_request(db::pool& pool, const auth::user& actor,
+                                         std::string_view request_id, std::string_view my_domain);
+net::awaitable<void> unfriend(db::pool& pool, const auth::user& actor, std::string_view other_id,
+                              std::string_view my_domain);
+
+// Domains the federation keep-list must preserve on a revoke: friends and
+// group members (any state), plus the chat-footprint domains prune_federation_
+// shadows already kept. Friends and groups therefore survive a federation
+// delete/return cycle.
+// Symmetric accepted friendship between two user ids.
+net::awaitable<bool> are_friends(db::pool& pool, std::string_view a, std::string_view b);
+
+// The federated principals (user@domain) holding any grant on a space —
+// direct user grants and group members alike — with their domains. The
+// addressing list for space-grant outbox events.
+net::awaitable<std::vector<std::pair<std::string, std::string>>>
+space_grant_federated_principals(db::pool& pool, std::string_view sid);
+
+net::awaitable<std::vector<std::string>> federation_keep_domains(db::pool& pool);
 
 net::awaitable<void> delete_notification(db::pool& pool, const auth::user& actor,
                                          std::string_view id);
@@ -856,15 +912,43 @@ net::awaitable<std::int64_t> prune_federation_shadows(db::pool& pool,
                                                       const std::vector<std::string>& keep_domains);
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
-net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
-                                                   std::string_view gid, std::string_view username);
-
-// Id-based variant: works for federation shadows too. Returns the display
-// name qualified for federated members.
-net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
-                                                         std::string_view gid,
-                                                         std::string_view user_id);
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
                                          std::string_view gid, std::string_view uid);
+
+// ---- social: group invites ---------------------------------------------------
+// Adding a member now requires their approval, mirroring friend requests.
+// Invites are local-domain only (federated users cannot use space grants
+// across domains); they live in group_invites so a pending invite never
+// leaks access — grants compute from group_members alone.
+
+struct group_invite_row {
+    std::string id;
+    std::string group_id;
+    std::string group_name;
+    std::string invitee;   // username of the invited person
+    std::string inviter;   // username of the owner who asked
+    std::string state;     // pending|accepted|denied
+    std::string direction; // "incoming" (I must answer) | "outgoing" (I asked)
+    std::string created_at;
+};
+
+// Owner-only. Refuses: self, existing member, in-flight invite, blocked pair.
+net::awaitable<group_invite_row> send_group_invite(db::pool& pool, const auth::user& actor,
+                                                   std::string_view gid,
+                                                   std::string_view invitee_id);
+// Incoming pending invites for my approval, plus pending/denied invites for
+// groups I own (outgoing).
+net::awaitable<std::vector<group_invite_row>> list_group_invites(db::pool& pool,
+                                                                 const auth::user& actor);
+// One group's invites — the owner's card.
+net::awaitable<std::vector<group_invite_row>>
+list_group_invites_for_group(db::pool& pool, const auth::user& actor, std::string_view gid);
+net::awaitable<void> accept_group_invite(db::pool& pool, const auth::user& actor,
+                                         std::string_view invite_id);
+net::awaitable<void> deny_group_invite(db::pool& pool, const auth::user& actor,
+                                       std::string_view invite_id);
+// Owner withdraws an invite.
+net::awaitable<void> cancel_group_invite(db::pool& pool, const auth::user& actor,
+                                         std::string_view invite_id);
 
 } // namespace ether::sync

@@ -167,6 +167,21 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
                                        const friend_pin& friend_, std::string_view method,
                                        std::string_view target, const http::json::value& body = {});
 
+// Signed raw call with verbatim status passthrough — the cross-federation
+// space proxy forwards a user's request and relays the origin's response
+// (status, content type, body) unchanged. Unlike call(), 4xx/5xx do not
+// throw; the caller decides. Response signature is still verified.
+struct federation_response {
+    int status{};
+    std::string content_type;
+    std::string body;
+};
+net::awaitable<federation_response>
+raw_call(const net::any_io_executor& ex, const instance& fed, const friend_pin& peer,
+         std::string_view method, std::string_view target, std::string_view body,
+         const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
+         std::size_t body_limit = 16 * 1024 * 1024);
+
 // Signed json call for the pre-pairing window: the peer verifies our
 // signature against the pending pair request; the response cannot be
 // signature-verified (no pinned key yet) — trust comes from the approval.

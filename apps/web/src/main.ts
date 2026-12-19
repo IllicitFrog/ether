@@ -32,6 +32,7 @@ import { vaultView } from './components/vault-view';
 import { recipeEditView, recipePageView, recipeView } from './components/recipe-view';
 import { searchView } from './components/search-view';
 import { settingsView } from './components/settings-view';
+import { socialView } from './components/social-view';
 import { shareView } from './components/share-view';
 import { sharingView } from './components/sharing-view';
 import { toast } from './components/toast';
@@ -49,7 +50,7 @@ interface Route {
   recipeNew?: boolean;
   recipeEdit?: boolean;
   view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing' | 'admin'
-  | 'settings' | 'messages' | 'vault';
+  | 'settings' | 'messages' | 'vault' | 'social';
   token?: string;
   query?: string;
 }
@@ -80,6 +81,9 @@ function parseHash(): Route {
   }
   if (segments[0] === 'messages') {
     return { view: 'messages' };
+  }
+  if (segments[0] === 'social') {
+    return { view: 'social' };
   }
   if (segments[0] === 'vault') {
     return { view: 'vault' };
@@ -190,6 +194,9 @@ async function renderInner(): Promise<void> {
   const route = parseHash();
   const epoch = ++renderGeneration;
   const stale = (): boolean => epoch !== renderGeneration;
+  // The space the SPA operates in rides every request: the home server uses
+  // it to route node-scoped calls to a federated origin.
+  api.setSpaceContext(route.space ?? '');
 
   if (route.view === 'share' && route.token) {
     disconnect();
@@ -273,6 +280,13 @@ async function renderInner(): Promise<void> {
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await messagesView(main);
+    return;
+  }
+  if (route.view === 'social') {
+    disconnect();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
+    await socialView(main);
     return;
   }
   if (route.view === 'vault') {

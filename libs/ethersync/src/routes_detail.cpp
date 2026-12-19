@@ -19,6 +19,72 @@
 
 namespace ether::sync {
 
+http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed::instance* fed,
+                                                            const std::string& handle) {
+    const auto at = handle.find('@');
+    if (at == 0 || at + 1 == handle.size()) {
+        throw http::http_error{http::status::bad_request, "Invalid handle",
+                               "expected username or user@domain"};
+    }
+    const std::string username = at == std::string::npos ? handle : handle.substr(0, at);
+    std::string domain = at == std::string::npos ? std::string{} : handle.substr(at + 1);
+    // "alice@<our own domain>" is just alice — locals are addressed with
+    // their server's domain everywhere on the wire.
+    if (fed != nullptr && domain == fed->domain()) {
+        domain.clear();
+    }
+    if (domain.empty()) {
+        auto rows = co_await pool.query(
+            "SELECT id::text, username, COALESCE(domain, '') FROM users "
+            "WHERE username = $1 AND domain = '' AND NOT disabled AND deleted_at IS NULL",
+            std::vector<std::optional<std::string>>{username});
+        if (!rows.rows.empty()) {
+            co_return json::object{{"id", *rows.rows[0].cells[0]},
+                                   {"username", *rows.rows[0].cells[1]},
+                                   {"domain", *rows.rows[0].cells[2]}};
+        }
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that username exists on this instance"};
+    }
+    // Federated handle: resolve against the peer's directory and upsert the
+    // shadow principal locally (with the remote ECDH public key) so the
+    // normal flows work on its uuid unchanged.
+    if (fed == nullptr || fed->domain().empty()) {
+        throw http::http_error{http::status::service_unavailable, "Federation is off",
+                               "set server.domain in ether.toml"};
+    }
+    const auto friend_ = fed->friend_by_domain(domain);
+    if (!friend_.has_value()) {
+        throw http::http_error{http::status::forbidden, "Not a friend",
+                               "no pinned federation peer for " + domain};
+    }
+    auto executor = co_await net::this_coro::executor;
+    const auto entry =
+        co_await fed::call(executor, *fed, *friend_, "GET", "/federation/v1/directory/" + username);
+    const std::string public_key{entry.as_object().at("public_key").as_string()};
+    // A key the browser cannot base64-decode turns into a cryptic
+    // client-side InvalidCharacterError minutes later — reject it here.
+    if (public_key.empty() || public_key.size() > 512 ||
+        public_key.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") !=
+            std::string::npos) {
+        throw http::http_error{http::status::bad_gateway, "Bad remote key",
+                               "the friend returned an unusable public key for " + handle};
+    }
+    auto shadow = co_await pool.query(
+        "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, "
+        "'!fed-shadow') ON CONFLICT (username, domain) DO UPDATE SET username = $1 "
+        "RETURNING id::text, username, domain",
+        std::vector<std::optional<std::string>>{username, domain});
+    const std::string user_id{*shadow.rows[0].cells[0]};
+    co_await pool.query("INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
+                        "ON CONFLICT (user_id) DO UPDATE SET public_key = $2",
+                        std::vector<std::optional<std::string>>{user_id, public_key});
+    co_return json::object{{"id", user_id},
+                           {"username", *shadow.rows[0].cells[1]},
+                           {"domain", *shadow.rows[0].cells[2]}};
+}
+
 std::optional<std::string> query_param(const request& req, std::string_view key) {
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {

@@ -202,9 +202,23 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                             .as_object()
                             .at("id")
                             .as_string()};
-        REQUIRE(send(s.port, http::verb::post, "/api/v1/groups/" + gid + "/members", token,
-                     json::serialize(json::object{{"username", "gil"}}))
+        // Group membership is invite-approved: the owner asks, gil accepts.
+        const std::string gil_id =
+            std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", gil).body())
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/groups/" + gid + "/invites", token,
+                     json::serialize(json::object{{"user_id", gil_id}}))
                     .result_int() == 201);
+        const std::string gil_invite = std::string{
+            json::parse(send(s.port, http::verb::get, "/api/v1/group-invites", gil).body())
+                .as_array()[0]
+                .at("id")
+                .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/group-invites/" + gil_invite + "/accept",
+                     gil, "{}")
+                    .result_int() == 200);
         const std::string sid = std::string{
             json::parse(send(s.port, http::verb::post, "/api/v1/spaces", token,
                              json::serialize(json::object{{"name", "Grouped"}, {"kind", "files"}}))

@@ -53,6 +53,7 @@ async function req(
   const headers: Record<string, string> = { ...opts.headers };
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (spaceContext) headers['X-Ether-Space'] = spaceContext;
   let payload: BodyInit | undefined;
   if (opts.raw) {
     headers['Content-Type'] ??= 'application/octet-stream';
@@ -288,6 +289,38 @@ export interface KeyBagRow {
 export interface BlockEntry {
   user_id: string;
   username: string;
+  domain: string;
+  handle: string;
+  created_at: string;
+}
+
+export interface FriendEntry {
+  id: string;
+  username: string;
+  domain: string;
+  handle: string;
+  presence: string;
+}
+
+export interface GroupInviteRow {
+  id: string;
+  group_id: string;
+  group_name: string;
+  invitee: string;
+  inviter: string;
+  state: string;
+  direction: 'incoming' | 'outgoing';
+  created_at: string;
+}
+
+export interface FriendRequestRow {
+  id: string;
+  user_id: string;
+  username: string;
+  domain: string;
+  handle: string;
+  state: string;
+  direction: 'incoming' | 'outgoing';
   created_at: string;
 }
 
@@ -456,7 +489,7 @@ export interface GrantInfo {
   principal_id: string;
   principal_name: string;
   role: 'viewer' | 'editor';
-  granted_by: string; // sharer — a member re-sharing can revoke their own
+  granted_by: string; // the space owner (sharing is owner-only)
   created_at: string;
 }
 
@@ -692,7 +725,15 @@ function boardCategory(value: unknown): BoardCategory {
 
 // ---- auth -------------------------------------------------------------------
 
+// The space the SPA is currently operating in — rides every request as
+// X-Ether-Space so the home server can route node-scoped calls (chunks,
+// node CRUD, office) to a federated origin. Cleared on non-space views.
+let spaceContext = '';
+
 export const api = {
+  setSpaceContext(spaceId: string): void {
+    spaceContext = spaceId;
+  },
   async register(username: string, email: string, password: string) {
     const body: Record<string, unknown> = { username, password };
     if (email !== '') body.email = email;
@@ -1180,20 +1221,82 @@ export const api = {
       return {
         user_id: String(o.user_id ?? ''),
         username: String(o.username ?? ''),
+        domain: String(o.domain ?? ''),
+        handle: String(o.handle ?? o.username ?? ''),
         created_at: String(o.created_at ?? ''),
       };
     });
   },
-  async blockUser(username: string): Promise<BlockEntry> {
-    const o = asObj(await req('POST', '/api/v1/blocks', { username }));
+  // The handle may be a bare local username or a user@domain federated one.
+  async blockUser(handle: string): Promise<BlockEntry> {
+    const o = asObj(await req('POST', '/api/v1/blocks', { handle }));
     return {
       user_id: String(o.user_id ?? ''),
       username: String(o.username ?? ''),
+      domain: String(o.domain ?? ''),
+      handle: String(o.handle ?? o.username ?? ''),
       created_at: String(o.created_at ?? ''),
     };
   },
   async unblockUser(userId: string): Promise<void> {
     await req('DELETE', `/api/v1/blocks/${userId}`);
+  },
+
+  // ---- social: friends -------------------------------------------------------
+
+  async friendList(): Promise<FriendEntry[]> {
+    return asArr(await req('GET', '/api/v1/friends')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        username: String(o.username ?? ''),
+        domain: String(o.domain ?? ''),
+        handle: String(o.handle ?? ''),
+        presence: String(o.presence ?? ''),
+      };
+    });
+  },
+
+  async friendRequests(): Promise<FriendRequestRow[]> {
+    return asArr(await req('GET', '/api/v1/friends/requests')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        user_id: String(o.user_id ?? ''),
+        username: String(o.username ?? ''),
+        domain: String(o.domain ?? ''),
+        handle: String(o.handle ?? ''),
+        state: String(o.state ?? 'pending'),
+        direction: o.direction === 'outgoing' ? 'outgoing' : 'incoming',
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+
+  async sendFriendRequest(handle: string): Promise<FriendRequestRow> {
+    const o = asObj(await req('POST', '/api/v1/friends/requests', { handle }));
+    return {
+      id: String(o.id ?? ''),
+      user_id: String(o.user_id ?? ''),
+      username: String(o.username ?? ''),
+      domain: String(o.domain ?? ''),
+      handle: String(o.handle ?? ''),
+      state: String(o.state ?? 'pending'),
+      direction: 'outgoing',
+      created_at: String(o.created_at ?? ''),
+    };
+  },
+
+  async acceptFriendRequest(id: string): Promise<void> {
+    await req('POST', `/api/v1/friends/requests/${id}/accept`, {});
+  },
+
+  async denyFriendRequest(id: string): Promise<void> {
+    await req('POST', `/api/v1/friends/requests/${id}/deny`, {});
+  },
+
+  async unfriend(userId: string): Promise<void> {
+    await req('DELETE', `/api/v1/friends/${userId}`);
   },
   async getVault(): Promise<VaultMeta | null> {
     try {
@@ -1647,8 +1750,53 @@ export const api = {
     }>;
   },
 
-  async addGroupMember(groupId: string, userId: string): Promise<void> {
-    await req('POST', `/api/v1/groups/${groupId}/members`, { user_id: userId });
+  // Adding a member sends an invitation; membership starts on approval.
+  async inviteGroupMember(groupId: string, userId: string): Promise<void> {
+    await req('POST', `/api/v1/groups/${groupId}/invites`, { user_id: userId });
+  },
+
+  async myGroupInvites(): Promise<GroupInviteRow[]> {
+    return asArr(await req('GET', '/api/v1/group-invites')).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        group_id: String(o.group_id ?? ''),
+        group_name: String(o.group_name ?? ''),
+        invitee: String(o.invitee ?? ''),
+        inviter: String(o.inviter ?? ''),
+        state: String(o.state ?? 'pending'),
+        direction: o.direction === 'outgoing' ? 'outgoing' : 'incoming',
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+
+  async groupInvitesForGroup(groupId: string): Promise<GroupInviteRow[]> {
+    return asArr(await req('GET', `/api/v1/groups/${groupId}/invites`)).map((v) => {
+      const o = asObj(v);
+      return {
+        id: String(o.id ?? ''),
+        group_id: String(o.group_id ?? ''),
+        group_name: String(o.group_name ?? ''),
+        invitee: String(o.invitee ?? ''),
+        inviter: String(o.inviter ?? ''),
+        state: String(o.state ?? 'pending'),
+        direction: 'outgoing',
+        created_at: String(o.created_at ?? ''),
+      };
+    });
+  },
+
+  async acceptGroupInvite(id: string): Promise<void> {
+    await req('POST', `/api/v1/group-invites/${id}/accept`, {});
+  },
+
+  async denyGroupInvite(id: string): Promise<void> {
+    await req('POST', `/api/v1/group-invites/${id}/deny`, {});
+  },
+
+  async cancelGroupInvite(id: string): Promise<void> {
+    await req('DELETE', `/api/v1/group-invites/${id}`);
   },
   async removeGroupMember(groupId: string, userId: string): Promise<void> {
     await req('DELETE', `/api/v1/groups/${groupId}/members/${userId}`);

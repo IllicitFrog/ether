@@ -650,13 +650,10 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           }>('/api/v1/admin/federation/requests');
           const pending = reqs.requests.filter((r) => r.state === 'pending');
           for (const r of pending) {
-            // Mutual requests (both admins asked) key each other's rows; the
-            // approval prompt lives on exactly one card — the lexicographically
-            // smaller domain, the same tie-break that assigns dial roles — so
-            // a requesting server never sees an approve button for its own
-            // request unless it is that side.
-            const mutual = r.outbound && r.has_key;
-            if (r.outbound && (!r.has_key || fed.domain > r.domain)) {
+            // My own outbound request is never approvable by me — the peer's
+            // admin decides. A mutual request (both admins asked) pairs
+            // automatically the moment the two requests meet.
+            if (r.outbound) {
               const cancelBtn = h('button', { class: 'btn soft' }, 'Cancel');
               cancelBtn.addEventListener('click', async () => {
                 try {
@@ -668,11 +665,9 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
               });
               body2.append(h('div', { class: 'settings-row' },
                 h('span', { class: 'settings-row-name' }, icon('link'),
-                  h('span', null,
-                    mutual ? `Mutual request with ${r.domain}` : `Asked ${r.domain} to federate`),
-                  h('span', { class: 'p-muted' }, mutual
-                    ? 'their admin approves (they asked too — one approval pairs both)'
-                    : 'waiting for their admin to approve (polls every 15 seconds)')),
+                  h('span', null, `Asked ${r.domain} to federate`),
+                  h('span', { class: 'p-muted' },
+                    'waiting for their admin to approve (polls every 15 seconds)')),
                 h('div', { class: 'settings-row-actions' }, cancelBtn)));
               continue;
             }
@@ -697,9 +692,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
             });
             body2.append(h('div', { class: 'settings-row' },
               h('span', { class: 'settings-row-name' }, icon('key'),
-                h('span', null,
-                  mutual ? `${r.domain} also asked to federate — approve to pair`
-                    : `${r.domain} wants to federate`),
+                h('span', null, `${r.domain} wants to federate`),
                 h('span', { class: 'p-muted' }, `key ${r.fingerprint}`)),
               h('div', { class: 'settings-row-actions' }, approveBtn, denyBtn)));
           }

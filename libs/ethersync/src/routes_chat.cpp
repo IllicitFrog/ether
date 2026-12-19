@@ -20,60 +20,22 @@
 namespace ether::sync {
 
 void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) {
-    // Resolve a user@domain handle against a friend's directory: creates the
-    // shadow principal locally (with the remote ECDH public key) and returns
-    // its uuid so the normal conversation/keys flows work unchanged.
-    routes.add(
-        http::verb::post, "/api/v1/chat/resolve",
-        [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            if (fed == nullptr || fed->domain().empty()) {
-                throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain in ether.toml"};
-            }
-            const std::string handle = http::require_string(http::require_object(req), "handle");
-            const auto at = handle.find('@');
-            if (at == std::string::npos || at == 0 || at + 1 == handle.size()) {
-                throw http::http_error{http::status::bad_request, "Invalid handle",
-                                       "expected user@domain"};
-            }
-            const std::string username = handle.substr(0, at);
-            const std::string domain = handle.substr(at + 1);
-            const auto friend_ = fed->friend_by_domain(domain);
-            if (!friend_.has_value()) {
-                throw http::http_error{http::status::forbidden, "Not a friend",
-                                       "no pinned federation peer for " + domain};
-            }
-            auto executor = co_await net::this_coro::executor;
-            const auto entry = co_await fed::call(executor, *fed, *friend_, "GET",
-                                                  "/federation/v1/directory/" + username);
-            const std::string public_key{entry.as_object().at("public_key").as_string()};
-            // A key the browser cannot base64-decode turns into a cryptic
-            // client-side InvalidCharacterError minutes later — reject it here.
-            if (public_key.empty() || public_key.size() > 512 ||
-                public_key.find_first_not_of(
-                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") !=
-                    std::string::npos) {
-                throw http::http_error{http::status::bad_gateway, "Bad remote key",
-                                       "the friend returned an unusable public key for " + handle};
-            }
-            // Upsert the shadow principal + its chat identity.
-            auto shadow = co_await pool.query(
-                "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, "
-                "'!fed-shadow') ON CONFLICT (username, domain) DO UPDATE SET username = $1 "
-                "RETURNING id::text, username, domain",
-                std::vector<std::optional<std::string>>{username, domain});
-            const std::string user_id{*shadow.rows[0].cells[0]};
-            co_await pool.query(
-                "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
-                "ON CONFLICT (user_id) DO UPDATE SET public_key = $2",
-                std::vector<std::optional<std::string>>{user_id, public_key});
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"id", user_id},
-                                                   {"username", *shadow.rows[0].cells[1]},
-                                                   {"domain", *shadow.rows[0].cells[2]},
-                                                   {"handle", username + "@" + domain}});
-        });
+    // Resolve a handle (local username or user@domain against a friend's
+    // directory): creates the shadow principal locally (with the remote ECDH
+    // public key) and returns its uuid so the normal conversation/keys flows
+    // work unchanged.
+    routes.add(http::verb::post, "/api/v1/chat/resolve",
+               [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   (void)actor;
+                   const std::string handle =
+                       http::require_string(http::require_object(req), "handle");
+                   json::object resolved = co_await resolve_handle_principal(pool, fed, handle);
+                   const std::string username{resolved.at("username").as_string()};
+                   const std::string domain{resolved.at("domain").as_string()};
+                   resolved["handle"] = domain.empty() ? username : username + "@" + domain;
+                   co_return http::make_json(http::status::ok, resolved);
+               });
     // ---- private messages -------------------------------------------------------
 
     const auto convo_json = [](const conversation_summary& c) {
@@ -501,8 +463,6 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                        {actor.id, status});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
-
-    // ---- blocks -----------------------------------------------------------------
 
 } // wire_chat_routes
 

@@ -90,12 +90,10 @@ function timeShort(iso: string): string {
 }
 
 // New-message picker. Build a fresh conversation: a domain dropdown (local
-// by default, then direct friends) with a people list per domain, a group
-// dropdown (sharing groups) that pre-fills its members, and name@host for
-// someone not added yet. Returns the member ids.
-function newConversationDialog(
-  resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
-): Promise<{ memberIds: string[] } | null> {
+// by default, then direct friends) with a friends list per domain, and a
+// group dropdown (sharing groups) that pre-fills its members. Friends only —
+// the open domain directory is gone. Returns the member ids.
+function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
   return new Promise((resolve) => {
     void (async () => {
       let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
@@ -125,29 +123,21 @@ function newConversationDialog(
         h('option', { value: '' }, 'Loading…')) as HTMLSelectElement;
       const peopleNote = h('div', { class: 'form-error' });
 
+      const friends = await api.friendList();
       const loadPeople = async () => {
         const domain = domainSelect.value;
         peopleNote.textContent = '';
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
-          if (domain === '') {
-            const users = await api.listUsers('');
-            const options = [h('option', { value: '' }, 'Select a person…')];
-            for (const user of users) {
-              options.push(h('option', { value: user.id }, user.username));
-            }
-            peopleSelect.replaceChildren(...options);
-            return;
+          // Friends only, and friends are already principals here (local
+          // accounts or existing shadows) — no handle resolution needed.
+          const options = [h('option', { value: '' }, 'Select a friend…')];
+          for (const f of friends.filter((f) => f.domain === domain)) {
+            options.push(h('option', { value: f.id }, f.handle));
           }
-          const people = await api.chatPeople(domain);
-          const options = [h('option', { value: '' }, 'Select a person…')];
-          for (const handle of people) {
-            options.push(h('option', { value: `__handle__:${handle}` }, handle));
-          }
-          options.push(h('option', { value: '__handle__' }, 'Add someone new by name@domain…'));
           peopleSelect.replaceChildren(...options);
         } catch (err) {
-          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load people'));
+          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load friends'));
           peopleNote.textContent = (err as Error).message;
         }
       };
@@ -162,32 +152,7 @@ function newConversationDialog(
       peopleSelect.addEventListener('change', () => {
         const value = peopleSelect.value;
         if (!value) return;
-        if (value === '__handle__') {
-          handleInput.classList.remove('hidden');
-          handleInput.focus();
-          return;
-        }
-        if (value.startsWith('__handle__:')) {
-          // A person from a friend server: resolving creates the shadow and
-          // returns a normal member id.
-          const handle = value.slice('__handle__:'.length);
-          void (async () => {
-            peopleSelect.setAttribute('disabled', 'true');
-            try {
-              const user = await resolveHandle(handle);
-              await pickUser(user.id, handle);
-              toast(`Added ${handle}`, 'success');
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            } finally {
-              peopleSelect.removeAttribute('disabled');
-              peopleSelect.value = '';
-            }
-          })();
-          return;
-        }
-        const label =
-          peopleSelect.selectedOptions[0]?.textContent ?? value;
+        const label = peopleSelect.selectedOptions[0]?.textContent ?? value;
         void pickUser(value, label);
         peopleSelect.value = '';
       });
@@ -212,36 +177,6 @@ function newConversationDialog(
         }
       };
 
-      // --- handle entry for someone new on a friend domain ---------------
-      const handleInput = h('input', {
-        type: 'text',
-        class: 'hidden',
-        placeholder: domains.length > 1 ? `name@${domains[1].domain}` : 'name@friend-domain',
-      }) as HTMLInputElement;
-      const remoteNote = h('div', { class: 'form-error' });
-      const pickHandle = async () => {
-        const handle = handleInput.value.trim();
-        if (!handle) return;
-        remoteNote.textContent = '';
-        handleInput.setAttribute('disabled', 'true');
-        try {
-          const user = await resolveHandle(handle);
-          await pickUser(user.id, handle);
-          handleInput.value = '';
-          handleInput.classList.add('hidden');
-        } catch (err) {
-          remoteNote.textContent = (err as Error).message;
-        } finally {
-          handleInput.removeAttribute('disabled');
-        }
-      };
-      handleInput.addEventListener('keydown', (event) => {
-        if ((event as KeyboardEvent).key === 'Enter') {
-          event.preventDefault();
-          void pickHandle();
-        }
-      });
-
       const form = h('form', {
         onSubmit: (event: Event) => {
           event.preventDefault();
@@ -257,8 +192,7 @@ function newConversationDialog(
           ...(domains.length > 1
             ? [h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect)]
             : []),
-          h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
-            remoteNote)),
+          h('div', { class: 'field' }, h('label', null, 'Friend'), peopleSelect)),
         h('div', { class: 'field' }, h('label', null, 'Added'), list),
         errorBox,
         h('div', { class: 'row-between' },
@@ -275,19 +209,18 @@ function newConversationDialog(
   });
 }
 
-// Single-person picker for adding a member to an existing group: same data
-// sources as the new-message dialog, one pick, no picks list.
-function pickPersonDialog(
-  resolveHandle: (handle: string) => Promise<{ id: string; username: string }>,
-): Promise<{ id: string; label: string } | null> {
+// Single-person picker for adding a member to an existing group: friends
+// only, one pick, no picks list. Friends are already principals here, so no
+// handle resolution happens.
+function pickPersonDialog(): Promise<{ id: string; label: string } | null> {
   return new Promise((resolve) => {
     void (async () => {
-      let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
-      try {
-        domains = await api.chatDomains();
-      } catch {
-        // federation off: local-only is still fully usable
-      }
+      const friends = await api.friendList();
+      const domains: Array<{ domain: string; label: string }> = [
+        { domain: '', label: 'Local' },
+        ...[...new Set(friends.filter((f) => f.domain !== '').map((f) => f.domain))]
+          .map((d) => ({ domain: d, label: d })),
+      ];
       const errorBox = h('div', { class: 'form-error' });
       const done = (value: { id: string; label: string } | null): void => {
         backdrop.remove();
@@ -299,10 +232,6 @@ function pickPersonDialog(
         ...domains.map((d) => h('option', { value: d.domain }, d.label))) as HTMLSelectElement;
       const peopleSelect = h('select', {},
         h('option', { value: '' }, 'Loading…')) as HTMLSelectElement;
-      const handleInput = h('input', {
-        type: 'text', class: 'hidden',
-        placeholder: domains.length > 1 ? `name@${domains[1].domain}` : 'name@friend-domain',
-      }) as HTMLInputElement;
       const note = h('div', { class: 'form-error' });
 
       const pick = async (id: string, label: string): Promise<void> => {
@@ -314,68 +243,21 @@ function pickPersonDialog(
         note.textContent = '';
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
-          const options = [h('option', { value: '' }, 'Select a person…')];
-          if (domain === '') {
-            for (const user of await api.listUsers('')) {
-              options.push(h('option', { value: user.id }, user.username));
-            }
-          } else {
-            for (const handle of await api.chatPeople(domain)) {
-              options.push(h('option', { value: `__handle__:${handle}` }, handle));
-            }
-            options.push(h('option', { value: '__handle__' }, 'Add someone new by name@domain…'));
+          const options = [h('option', { value: '' }, 'Select a friend…')];
+          for (const f of friends.filter((f) => f.domain === domain)) {
+            options.push(h('option', { value: f.id }, f.handle));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {
-          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load people'));
+          peopleSelect.replaceChildren(h('option', { value: '' }, 'Could not load friends'));
           note.textContent = (err as Error).message;
         }
       };
       domainSelect.addEventListener('change', () => void loadPeople());
-      peopleSelect.addEventListener('change', async () => {
+      peopleSelect.addEventListener('change', () => {
         const value = peopleSelect.value;
         if (!value) return;
-        if (value === '__handle__') {
-          handleInput.classList.remove('hidden');
-          handleInput.focus();
-          peopleSelect.value = '';
-          return;
-        }
-        if (value.startsWith('__handle__:')) {
-          const handle = value.slice('__handle__:'.length);
-          peopleSelect.setAttribute('disabled', 'true');
-          try {
-            const user = await resolveHandle(handle);
-            await pick(user.id, handle);
-          } catch (err) {
-            note.textContent = (err as Error).message;
-          } finally {
-            peopleSelect.removeAttribute('disabled');
-            peopleSelect.value = '';
-          }
-          return;
-        }
         void pick(value, peopleSelect.selectedOptions[0]?.textContent ?? value);
-      });
-      const pickHandle = async (): Promise<void> => {
-        const handle = handleInput.value.trim();
-        if (!handle) return;
-        note.textContent = '';
-        handleInput.setAttribute('disabled', 'true');
-        try {
-          const user = await resolveHandle(handle);
-          await pick(user.id, handle);
-        } catch (err) {
-          note.textContent = (err as Error).message;
-        } finally {
-          handleInput.removeAttribute('disabled');
-        }
-      };
-      handleInput.addEventListener('keydown', (event) => {
-        if ((event as KeyboardEvent).key === 'Enter') {
-          event.preventDefault();
-          void pickHandle();
-        }
       });
 
       const form = h('form', {
@@ -388,8 +270,7 @@ function pickPersonDialog(
           ...(domains.length > 1
             ? [h('div', { class: 'field' }, h('label', null, 'Domain'), domainSelect)]
             : []),
-          h('div', { class: 'field' }, h('label', null, 'User'), peopleSelect, handleInput,
-            note)),
+          h('div', { class: 'field' }, h('label', null, 'Friend'), peopleSelect, note)),
         errorBox,
         h('div', { class: 'row-between' },
           h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel')));
@@ -713,7 +594,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }, icon('plus')) : null;
     if (addBtn != null) {
       addBtn.addEventListener('click', async () => {
-        const picked = await pickPersonDialog(async (handle) => api.chatResolve(handle));
+        const picked = await pickPersonDialog();
         if (picked == null || picked.id === me) return;
         try {
           await addMember(convo.id, picked.id);
@@ -762,9 +643,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     list.replaceChildren();
     const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New message');
     newBtn.addEventListener('click', async () => {
-      const picked = await newConversationDialog(
-        async (handle) => api.chatResolve(handle),
-      );
+      const picked = await newConversationDialog();
       if (!picked || identity == null) return;
       try {
         const convo = await api.createConversation(picked.memberIds, '');

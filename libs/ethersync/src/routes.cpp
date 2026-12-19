@@ -9,6 +9,9 @@ namespace ether::sync {
 // Composes the domain route sets; each routes_*.cpp wires one area.
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
                       fed::instance* fed) {
+    // The proxy gate runs before the routes: it short-circuits only for
+    // spaces whose origin is a federation peer.
+    routes.use(federation_proxy_gate(&pool, fed));
     wire_files_routes(routes, pool, storage);
     wire_collab_routes(routes, pool);
     wire_board_routes(routes, pool);
@@ -16,6 +19,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_recipes_routes(routes, pool, storage);
     wire_contacts_routes(routes, pool);
     wire_chat_routes(routes, pool, fed);
+    wire_social_routes(routes, pool, fed);
     wire_vault_routes(routes, pool, storage);
     wire_admin_routes(routes, pool, storage);
     wire_backup_routes(routes, pool, storage);

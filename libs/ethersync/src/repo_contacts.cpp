@@ -148,9 +148,11 @@ const contact_input& validate_contact(const contact_input& input) {
     return input;
 }
 
-// The linked account must exist and be active: locals and federation shadows
-// alike (shadows are rows in the same users table with a non-empty domain).
-net::awaitable<void> validate_linked_user(db::pool& pool, const std::string& user_id) {
+// The linked account must exist, be active, and be one of the editor's
+// friends: locals and federation shadows alike (shadows are rows in the same
+// users table with a non-empty domain).
+net::awaitable<void> validate_linked_user(db::pool& pool, const auth::user& actor,
+                                          const std::string& user_id) {
     // Shape-check before the uuid cast: a malformed id would surface as an
     // opaque 500 from Postgres instead of a clean 400.
     const bool uuid_shaped =
@@ -168,6 +170,12 @@ net::awaitable<void> validate_linked_user(db::pool& pool, const std::string& use
         throw http::http_error{http::status::bad_request, "Invalid contact",
                                "linked_user_id must be an account on this server or a friend "
                                "domain"};
+    }
+    // Your own account is linkable (a self card); anyone else must be a
+    // friend.
+    if (user_id != actor.id && !(co_await are_friends(pool, actor.id, user_id))) {
+        throw http::http_error{http::status::forbidden, "Forbidden",
+                               "contacts can only be linked to friends"};
     }
 }
 
@@ -203,7 +211,7 @@ net::awaitable<contact> create_contact(db::pool& pool, const auth::user& actor,
     }
     validate_contact(input);
     if (input.linked_user_id.has_value()) {
-        co_await validate_linked_user(pool, *input.linked_user_id);
+        co_await validate_linked_user(pool, actor, *input.linked_user_id);
     }
     auto rows = co_await pool.query(
         "INSERT INTO contacts (space_id, name, organization, emails, phones, address, "
@@ -244,7 +252,7 @@ net::awaitable<contact> update_contact(db::pool& pool, const auth::user& actor,
     }
     validate_contact(input);
     if (input.linked_user_id.has_value()) {
-        co_await validate_linked_user(pool, *input.linked_user_id);
+        co_await validate_linked_user(pool, actor, *input.linked_user_id);
     }
     auto existing = co_await pool.query("SELECT author FROM contacts "
                                         "WHERE id = $1::uuid AND space_id = $2::uuid",

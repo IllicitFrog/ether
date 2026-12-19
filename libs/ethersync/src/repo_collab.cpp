@@ -4,6 +4,7 @@
 #include "repo_shared.hpp"
 
 #include <ether/http/problem.hpp>
+#include <ether/sync/federation.hpp>
 
 #include <boost/json.hpp>
 
@@ -16,6 +17,7 @@ namespace ether::sync {
 
 namespace auth = ether::auth;
 namespace db = ether::db;
+namespace fed = ether::fed;
 namespace http = ether::http;
 namespace json = boost::json;
 
@@ -57,7 +59,7 @@ net::awaitable<void> require_space_owner(db::pool& pool, const auth::user& actor
 }
 
 // Seeing the space (owner, or a grant — direct or via a group) is the bar
-// for the grant-read paths and for a member re-sharing with their groups.
+// for the grant-read paths.
 net::awaitable<void> require_space_access(db::pool& pool, const auth::user& actor,
                                           const std::string& space_id) {
     if ((co_await role_on_space(pool, actor, space_id)) < access_role::viewer) {
@@ -66,7 +68,50 @@ net::awaitable<void> require_space_access(db::pool& pool, const auth::user& acto
     co_return;
 }
 
+// Space grants for federated principals ride the outbox: the grantee's home
+// learns the space and lists it under Shared with me. Emits one event per
+// federated principal (group grants fan out per member).
+net::awaitable<void> emit_grant_events(db::pool& pool, std::string_view kind, std::string_view sid,
+                                       std::string_view space_name, std::string_view space_kind,
+                                       std::string_view owner, std::string_view role,
+                                       std::string_view group_name) {
+    auto principals = co_await space_grant_federated_principals(pool, sid);
+    for (const auto& [principal, domain] : principals) {
+        json::object payload{{"space_id", std::string{sid}},
+                             {"space_name", std::string{space_name}},
+                             {"space_kind", std::string{space_kind}},
+                             {"owner_username", std::string{owner}},
+                             {"principal", principal}};
+        if (kind == "grant") {
+            payload["role"] = std::string{role};
+            if (!group_name.empty()) {
+                payload["group_name"] = std::string{group_name};
+            }
+        }
+        co_await fed::outbox_append(pool, domain, kind, payload);
+    }
+}
 } // namespace
+} // namespace
+
+net::awaitable<std::vector<std::pair<std::string, std::string>>>
+space_grant_federated_principals(db::pool& pool, std::string_view sid) {
+    auto rows = co_await pool.query(
+        "SELECT u.username || '@' || u.domain, u.domain FROM grants g "
+        "JOIN users u ON u.id = g.principal_id "
+        "WHERE g.space_id = $1::uuid AND g.principal_type = 'user' AND u.domain <> '' "
+        "UNION "
+        "SELECT u.username || '@' || u.domain, u.domain FROM grants g "
+        "JOIN group_members m ON m.group_id = g.principal_id AND g.principal_type = 'group' "
+        "JOIN users u ON u.id = m.user_id "
+        "WHERE g.space_id = $1::uuid AND u.domain <> ''",
+        params_of(std::string{sid}));
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& row : rows.rows) {
+        out.emplace_back(*row.cells[0], *row.cells[1]);
+    }
+    co_return out;
+}
 
 bool looks_like_uuid(std::string_view text) {
     static constexpr char kHex[] = "0123456789abcdefABCDEF";
@@ -82,8 +127,6 @@ bool looks_like_uuid(std::string_view text) {
     }
     return true;
 }
-
-} // namespace
 
 // Inserts the grant row and notifies the grantee(s) — the one landing spot
 // for every create_grant entry point once the target is resolved.
@@ -119,10 +162,16 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
     grant.created_at = *inserted.rows[0].cells[1];
     // Notify the grantee(s): "cory shared Pictures with you".
     {
-        auto space_row = co_await pool.query("SELECT name FROM spaces WHERE id = $1::uuid",
-                                             {std::string{space_id}});
+        auto space_row = co_await pool.query(
+            "SELECT s.name, s.kind, (SELECT username FROM users WHERE id = s.owner_id) "
+            "FROM spaces s WHERE s.id = $1::uuid",
+            {std::string{space_id}});
         const std::string space_name =
             space_row.rows.empty() ? std::string{"a space"} : *space_row.rows[0].cells[0];
+        const std::string space_kind =
+            space_row.rows.empty() ? std::string{"files"} : *space_row.rows[0].cells[1];
+        const std::string space_owner =
+            space_row.rows.empty() ? actor.username : *space_row.rows[0].cells[2];
         const std::string link = "#/s/" + std::string{space_id};
         if (grant.principal_type == "user") {
             co_await notify_user(pool, std::string{principal_id}, "space",
@@ -141,6 +190,12 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
                                   actor.username + " shared " + space_name + " with your group",
                                   "role: " + std::string{role}, link, grant.space_id);
         }
+        // Grants for federated principals ride the outbox: the grantee's
+        // home lists the space under Shared with me and proxies access to
+        // this origin, which enforces the grant live.
+        co_await emit_grant_events(pool, "grant", space_id, space_name, space_kind, space_owner,
+                                   role,
+                                   grant.principal_type == "group" ? grant.principal_name : "");
     }
     co_return grant;
 }
@@ -176,8 +231,8 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
     std::string principal_id;
     std::string principal_name;
     if (principal_type == "user") {
-        // Sharing a space with an individual stays with the owner: a grantee
-        // re-sharing to users would hand out access they were never given.
+        // Sharing stays with the owner: a space shared with you is for your
+        // use, not for handing onward.
         co_await require_space_owner(pool, actor, space_id);
         const auto record = co_await auth::find_user_by_username(pool, principal);
         if (!record.has_value()) {
@@ -194,32 +249,11 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         principal_id = record->u.id;
         principal_name = record->u.username;
     } else if (principal_type == "group") {
-        // A group member knows the group's people, so they may extend a space
-        // they can already see to it — a stake on both sides: access to the
-        // space, and a place in the group. A non-owner cannot share above
-        // their own role.
-        const access_role mine = co_await role_on_space(pool, actor, space_id);
-        if (mine < access_role::viewer) {
-            throw http::http_error{http::status::forbidden, "Forbidden",
-                                   "you cannot see this space"};
-        }
-        auto group = co_await pool.query(
-            "SELECT name, (owner_id = $2::uuid)::int, EXISTS (SELECT 1 FROM group_members m "
-            "WHERE m.group_id = g.id AND m.user_id = $2::uuid)::int FROM groups g "
-            "WHERE g.id = $1::uuid",
-            params_of(std::string{principal}, actor.id));
+        co_await require_space_owner(pool, actor, space_id);
+        auto group = co_await pool.query("SELECT name FROM groups WHERE id = $1::uuid",
+                                         params_of(std::string{principal}));
         if (group.rows.empty()) {
             throw http::http_error{http::status::not_found, "Unknown group"};
-        }
-        const bool owns_group = *group.rows[0].cells[1] == "1";
-        const bool in_group = *group.rows[0].cells[2] == "1";
-        if (!owns_group && !in_group) {
-            throw http::http_error{http::status::forbidden, "Forbidden",
-                                   "you are not part of that group"};
-        }
-        if (role == "editor" && mine < access_role::editor) {
-            throw http::http_error{http::status::forbidden, "Forbidden",
-                                   "you can only share with your own role"};
         }
         principal_id = std::string{principal};
         principal_name = *group.rows[0].cells[0];
@@ -301,13 +335,35 @@ net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::
     const std::string pid = *rows.rows[0].cells[2];
     const std::string granted_by = *rows.rows[0].cells[3];
 
-    // The space owner revokes any grant; a direct grantee can remove
-    // themselves; whoever created a share (a member re-sharing with their
-    // own group) can undo it. Group shares are otherwise left by removing
-    // yourself from the group.
+    // The space owner revokes any grant; a grantee can remove themselves.
+    // granted_by == actor also covers re-share grants from before sharing
+    // became owner-only, so operators can still clean those up.
     if ((co_await role_on_space(pool, actor, space_id)) >= access_role::owner ||
         (ptype == "user" && pid == actor.id) || granted_by == actor.id) {
+        // Federated principals covered by this grant lose their listing.
+        std::vector<std::pair<std::string, std::string>> fed_principals;
+        if (ptype == "user") {
+            auto fed = co_await pool.query("SELECT username || '@' || domain, domain FROM users "
+                                           "WHERE id = $1::uuid AND domain <> ''",
+                                           {pid});
+            for (const auto& row : fed.rows) {
+                fed_principals.emplace_back(*row.cells[0], *row.cells[1]);
+            }
+        } else {
+            auto fed = co_await pool.query(
+                "SELECT u.username || '@' || u.domain, u.domain FROM group_members m "
+                "JOIN users u ON u.id = m.user_id WHERE m.group_id = $1::uuid AND u.domain <> ''",
+                {pid});
+            for (const auto& row : fed.rows) {
+                fed_principals.emplace_back(*row.cells[0], *row.cells[1]);
+            }
+        }
         co_await pool.query("DELETE FROM grants WHERE id = $1::uuid", {std::string{id}});
+        for (const auto& [principal, domain] : fed_principals) {
+            co_await fed::outbox_append(
+                pool, domain, "grant-revoked",
+                json::object{{"space_id", space_id}, {"principal", principal}});
+        }
         co_return;
     }
     throw http::http_error{http::status::forbidden, "Forbidden", "not your grant"};
@@ -346,6 +402,28 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         entry.grant_id = row.cells.size() > 9 ? row.cells[9].value_or("") : "";
         entry.group_name = row.cells.size() > 10 ? row.cells[10] : std::nullopt;
         entry.notify = row.cells.size() > 11 && *row.cells[11] == "1";
+        out.push_back(entry);
+    }
+    // Spaces shared from federated origins: the access registry rides the
+    // grant outbox, and the origin enforces the live grant per request.
+    auto remote = co_await pool.query(
+        "SELECT origin_space_id::text, space_name, role, owner_username, space_kind "
+        "FROM federation_space_access WHERE user_id = $1::uuid ORDER BY space_name",
+        {actor.id});
+    for (const auto& row : remote.rows) {
+        shared_entry entry;
+        entry.space_id = *row.cells[0];
+        entry.space_name = *row.cells[1];
+        entry.node_id = std::nullopt;
+        entry.node_name = "";
+        entry.is_dir = false;
+        entry.size = 0;
+        entry.role = *row.cells[2];
+        entry.owner_username = *row.cells[3];
+        entry.space_kind = row.cells[4].value_or("files");
+        entry.grant_id = "";
+        entry.group_name = std::nullopt;
+        entry.notify = false;
         out.push_back(entry);
     }
     co_return out;
@@ -654,54 +732,6 @@ net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth:
                                                   .created_at = *row.cells[3]});
     }
     co_return out;
-}
-
-net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
-                                                   std::string_view gid,
-                                                   std::string_view username) {
-    const auto record = co_await auth::find_user_by_username(pool, username);
-    if (!record.has_value()) {
-        throw http::http_error{http::status::not_found, "Unknown user",
-                               "no account with that username exists on this instance"};
-    }
-    co_return co_await add_group_member_by_id(pool, actor, gid, record->u.id);
-}
-
-// Accepts local users and federation shadows alike (any users row). Returns
-// the display name qualified for federated members.
-net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
-                                                         std::string_view gid,
-                                                         std::string_view user_id) {
-    co_await require_group_access(pool, actor, gid, true);
-    auto record = co_await pool.query(
-        "SELECT username::text, domain::text, CASE WHEN domain = '' THEN username::text ELSE "
-        "(username || '@' || domain)::text END AS shown FROM users WHERE id = $1::uuid "
-        "AND NOT disabled AND deleted_at IS NULL",
-        {std::string{user_id}});
-    if (record.rows.empty()) {
-        throw http::http_error{http::status::not_found, "Unknown user",
-                               "no account with that id exists on this instance"};
-    }
-    // Adding to a group grants space access: respect the invitee's blocks.
-    if (co_await is_blocked(pool, user_id, actor.id)) {
-        throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
-    }
-    std::string added_at;
-    try {
-        auto inserted = co_await pool.query(
-            "INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid) "
-            "RETURNING added_at::text",
-            {std::string{gid}, std::string{user_id}});
-        added_at = *inserted.rows[0].cells[0];
-    } catch (const db::error& err) {
-        if (err.sqlstate() == "23505") {
-            throw http::http_error{http::status::conflict, "Already a member"};
-        }
-        throw;
-    }
-    co_return group_member_info{.user_id = std::string{user_id},
-                                .username = *record.rows[0].cells[2],
-                                .added_at = added_at};
 }
 
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,

@@ -15,10 +15,12 @@ Design for the admin-driven request/approve pairing that replaced
   that claimed key — the approve click is the trust act). B's admin sees the
   request (domain, fingerprint) and approves or denies. A polls
   `/federation/v1/pair/status`; the approved payload carries B's public key.
-- There is always exactly one human approval. A mutual request (both admins
-  asked) is not auto-paired: the peer's POST lands on A's own outbound row
-  and keys it, making it approvable on either side — one click anywhere
-  completes the pair, and both sides converge via the status poll.
+- There is always exactly one human approval for a one-directional
+  request. A mutual request (both admins asked) pairs automatically: the
+  peer's POST landing on our own pending outbound row IS the peer admin's
+  consent (their server signed it), and the domain-name tie-break (smaller
+  dials) gives both sides complementary roles without conferring. The
+  sender never sees an approve prompt for their own request.
 - Roles derive from a domain-name tie-break both sides compute identically:
   the lexicographically smaller domain dials (`pair = "client"`), the other
   serves (`pair = "server"`). Complementary by construction, no conferring.

@@ -10,6 +10,7 @@
 #include <boost/json.hpp>
 #include <ether/http/server.hpp>
 #include <ether/sync/federation.hpp>
+#include <ether/sync/repo.hpp>
 
 #include "support.hpp"
 
@@ -437,4 +438,189 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     REQUIRE(notes.rows.size() == 1);
     CHECK(*notes.rows[0].cells[0] == "from friend");
     // The poison event did not halt the batch: everything above was applied.
+}
+
+TEST_CASE("federation applier applies friend events and keeps the social graph", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, friendships, notifications, user_blocks CASCADE"));
+
+    // bob is b.ca-local; alice@a.ca resolves to a fresh shadow.
+    ether::test::run(
+        pool.query("INSERT INTO users (username, domain, pass_hash) VALUES ('bob', '', 'x')"));
+
+    const auto request_events = boost::json::parse(R"([
+      {"kind": "friend-request",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca", "state": "pending"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", request_events));
+
+    // Pending row in the receiver's orientation (shadow requester, local
+    // addressee) plus the notification that pulled bob's attention.
+    auto row = ether::test::run(
+        pool.query("SELECT state, (SELECT count(*) FROM users s WHERE s.id = f.requester "
+                   "AND s.domain = 'a.ca'), addressee = "
+                   "(SELECT id FROM users WHERE username = 'bob' AND domain = '') "
+                   "FROM friendships f"));
+    REQUIRE(row.rows.size() == 1);
+    CHECK(*row.rows[0].cells[0] == "pending");
+    CHECK(std::stoi(*row.rows[0].cells[1]) == 1);
+    CHECK(*row.rows[0].cells[2] == "t");
+    auto notes =
+        ether::test::run(pool.query("SELECT title FROM notifications WHERE kind = 'friend'"));
+    REQUIRE(notes.rows.size() == 1);
+    CHECK(*notes.rows[0].cells[0] == "alice sent you a friend request");
+
+    // Acceptance flips the row; the acceptance notification goes to the
+    // requester on THEIR side, not here.
+    const auto accepted = boost::json::parse(R"([
+      {"kind": "friend-response",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca", "state": "accepted"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", accepted));
+    row = ether::test::run(pool.query("SELECT state FROM friendships"));
+    REQUIRE(row.rows.size() == 1);
+    CHECK(*row.rows[0].cells[0] == "accepted");
+    notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
+    CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
+
+    // Removal deletes the pair — either orientation.
+    const auto removed = boost::json::parse(R"([
+      {"kind": "friend-remove",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", removed));
+    auto count = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
+    CHECK(std::stoi(*count.rows[0].cells[0]) == 0);
+
+    // A block always outranks the graph: a re-request after a block is
+    // skipped, not stored.
+    ether::test::run(pool.query("INSERT INTO user_blocks (blocker, blocked) "
+                                "SELECT u1.id, u2.id FROM users u1, users u2 "
+                                "WHERE (u1.username, u1.domain) = ('bob', '') "
+                                "AND (u2.username, u2.domain) = ('alice', 'a.ca')"));
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", request_events));
+    count = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
+    CHECK(std::stoi(*count.rows[0].cells[0]) == 0);
+}
+
+TEST_CASE("federation keep-list preserves friend and group domains", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, friendships, groups, group_members, "
+                               "conversations, conversation_members, notifications CASCADE"));
+
+    // A friend shadow on gone.ca, plus a group membership to a second shadow
+    // on the same domain — neither has any chat footprint.
+    ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
+                                "('local', '', 'x'), ('oldfriend', 'gone.ca', '!shadow'), "
+                                "('groupmate', 'gone.ca', '!shadow')"));
+    ether::test::run(
+        pool.query("INSERT INTO friendships (requester, addressee, state) "
+                   "SELECT (SELECT id FROM users WHERE username = 'local' AND domain = ''), "
+                   "(SELECT id FROM users WHERE username = 'oldfriend'), 'accepted'"));
+    ether::test::run(
+        pool.query("INSERT INTO groups (name, owner_id) SELECT 'g', (SELECT id FROM users WHERE "
+                   "username = 'local')"));
+    ether::test::run(pool.query("INSERT INTO group_members (group_id, user_id) "
+                                "SELECT g.id, u.id FROM groups g, users u WHERE g.name = 'g' "
+                                "AND u.username = 'groupmate'"));
+
+    const auto kept = ether::test::run(ether::sync::federation_keep_domains(pool));
+    CHECK(std::find(kept.begin(), kept.end(), "gone.ca") != kept.end());
+
+    // Pruning with the computed keep-list preserves both shadows: the social
+    // graph outlives the revoke, so a later re-pair reconnects them.
+    const auto pruned = ether::test::run(ether::sync::prune_federation_shadows(pool, kept));
+    CHECK(pruned == 0);
+    auto alive =
+        ether::test::run(pool.query("SELECT count(*) FROM users WHERE domain = 'gone.ca'"));
+    CHECK(std::stoi(*alive.rows[0].cells[0]) == 2);
+}
+
+TEST_CASE("federation applier maintains remote space access", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, federation_space_access, notifications CASCADE"));
+
+    ether::test::run(
+        pool.query("INSERT INTO users (username, domain, pass_hash) VALUES ('bob', '', 'x')"));
+
+    const auto granted = boost::json::parse(R"([
+      {"kind": "grant",
+       "payload": {"space_id": "11111111-1111-4111-8111-111111111111",
+                   "space_name": "photos", "space_kind": "gallery",
+                   "owner_username": "alice", "principal": "bob@b.ca", "role": "editor"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", granted));
+
+    auto row = ether::test::run(pool.query(
+        "SELECT space_name, space_kind, owner_username, role FROM federation_space_access"));
+    REQUIRE(row.rows.size() == 1);
+    CHECK(*row.rows[0].cells[0] == "photos");
+    CHECK(*row.rows[0].cells[1] == "gallery");
+    CHECK(*row.rows[0].cells[2] == "alice");
+    CHECK(*row.rows[0].cells[3] == "editor");
+    auto notes =
+        ether::test::run(pool.query("SELECT title FROM notifications WHERE kind = 'space'"));
+    REQUIRE(notes.rows.size() == 1);
+    CHECK(*notes.rows[0].cells[0] == "alice shared photos with you");
+
+    // Rename meta updates the row; deletion clears it.
+    const auto meta = boost::json::parse(R"([
+      {"kind": "space-meta",
+       "payload": {"space_id": "11111111-1111-4111-8111-111111111111",
+                   "space_name": "photos-old", "owner_username": "alice",
+                   "principal": "bob@b.ca"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", meta));
+    row = ether::test::run(pool.query("SELECT space_name FROM federation_space_access"));
+    REQUIRE(row.rows.size() == 1);
+    CHECK(*row.rows[0].cells[0] == "photos-old");
+
+    const auto deleted = boost::json::parse(R"([
+      {"kind": "space-deleted",
+       "payload": {"space_id": "11111111-1111-4111-8111-111111111111",
+                   "principal": "bob@b.ca"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", deleted));
+    row = ether::test::run(pool.query("SELECT count(*) FROM federation_space_access"));
+    CHECK(std::stoi(*row.rows[0].cells[0]) == 0);
+
+    // Re-grant restores; a revoke for another principal leaves ours alone.
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", granted));
+    const auto other_revoked = boost::json::parse(R"([
+      {"kind": "grant-revoked",
+       "payload": {"space_id": "11111111-1111-4111-8111-111111111111",
+                   "principal": "trudy@b.ca"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", other_revoked));
+    row = ether::test::run(pool.query("SELECT count(*) FROM federation_space_access"));
+    CHECK(std::stoi(*row.rows[0].cells[0]) == 1);
+    const auto revoked = boost::json::parse(R"([
+      {"kind": "grant-revoked",
+       "payload": {"space_id": "11111111-1111-4111-8111-111111111111",
+                   "principal": "bob@b.ca"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", revoked));
+    row = ether::test::run(pool.query("SELECT count(*) FROM federation_space_access"));
+    CHECK(std::stoi(*row.rows[0].cells[0]) == 0);
+}
+
+TEST_CASE("federation keep-list preserves space-access domains", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, federation_space_access CASCADE"));
+
+    ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
+                                "('bob', '', 'x'), ('remotesally', 'gone.ca', '!fed-shadow')"));
+    ether::test::run(
+        pool.query("INSERT INTO federation_space_access (user_id, origin_domain, origin_space_id) "
+                   "VALUES ((SELECT id FROM users WHERE username = 'bob'), 'gone.ca', "
+                   "'11111111-1111-4111-8111-111111111111')"));
+
+    const auto kept = ether::test::run(ether::sync::federation_keep_domains(pool));
+    CHECK(std::find(kept.begin(), kept.end(), "gone.ca") != kept.end());
+    const auto pruned = ether::test::run(ether::sync::prune_federation_shadows(pool, kept));
+    CHECK(pruned == 0);
 }

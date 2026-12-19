@@ -291,7 +291,12 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             }
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
-            if (federated) {
+            // Federation responses are signed — both the /federation/v1
+            // channel and the cross-federation space proxy, whose requests
+            // carry the same X-Ether-Nonce header on their way to /api/v1
+            // routes (the nonce is peer-generated per request, so this is
+            // not a signature oracle for forged responses).
+            if (ctx.fed != nullptr && (!req["X-Ether-Nonce"].empty() || federated)) {
                 ctx.fed->sign_response(res.plain(), req["X-Ether-Nonce"]);
             }
             // Fresh write budget: the deadline armed for reading must not

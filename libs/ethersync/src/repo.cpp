@@ -5,6 +5,7 @@
 #include "repo_shared.hpp"
 
 #include <ether/http/problem.hpp>
+#include <ether/sync/federation.hpp>
 
 #include <optional>
 #include <string>
@@ -23,6 +24,7 @@ namespace store = ether::store;
 namespace ether::sync {
 
 namespace auth = ether::auth;
+namespace json = boost::json;
 namespace db = ether::db;
 namespace http = ether::http;
 
@@ -172,10 +174,16 @@ net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mo
 net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
                                        std::string_view sid) {
     // Checks ownership directly: role_on_space returns none once deleted.
+    auto federated = co_await space_grant_federated_principals(pool, sid);
     auto rows = co_await pool.query(
         "UPDATE spaces SET deleted_at = now() "
         "WHERE id = $1::uuid AND owner_id = $2::uuid AND deleted_at IS NULL RETURNING name",
         {std::string{sid}, actor.id});
+    for (const auto& [principal, domain] : federated) {
+        co_await fed::outbox_append(
+            pool, domain, "space-deleted",
+            json::object{{"space_id", std::string{sid}}, {"principal", principal}});
+    }
     if (rows.rows.empty()) {
         auto still = co_await pool.query(
             "SELECT 1 FROM spaces WHERE id = $1::uuid AND owner_id = $2::uuid AND "
@@ -286,7 +294,16 @@ net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Space not found"};
     }
-    co_return parse_space(rows.rows[0]);
+    // Federated grantees keep their listing label in sync.
+    const space_info renamed = parse_space(rows.rows[0]);
+    for (const auto& [principal, domain] : co_await space_grant_federated_principals(pool, sid)) {
+        co_await fed::outbox_append(pool, domain, "space-meta",
+                                    json::object{{"space_id", std::string{sid}},
+                                                 {"space_name", renamed.name},
+                                                 {"owner_username", actor.username},
+                                                 {"principal", principal}});
+    }
+    co_return renamed;
 }
 
 net::awaitable<std::vector<deleted_space>> list_deleted_spaces(db::pool& pool,

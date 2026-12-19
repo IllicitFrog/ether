@@ -12,6 +12,15 @@ export interface PersonPick {
   name: string;
 }
 
+export interface PersonPickerOptions {
+  // Restrict the list to accepted friends (chats and direct shares): no
+  // domain dropdown, no free-text handle — friendship is pre-established.
+  friendsOnly?: boolean;
+  // Local accounts only (group invites): federated members cannot use space
+  // grants across domains, so there is nothing to invite them into.
+  localOnly?: boolean;
+}
+
 export interface PersonPicker {
   // A .field div: Domain + User selects, the hand-entry input, error line.
   element: HTMLElement;
@@ -22,7 +31,9 @@ export interface PersonPicker {
   onChange(callback: () => void): void;
 }
 
-export function personPicker(): PersonPicker {
+export function personPicker(options: PersonPickerOptions = {}): PersonPicker {
+  const friendsOnly = options.friendsOnly === true;
+  const localOnly = options.localOnly === true;
   let domains: Array<{ domain: string; label: string }> = [{ domain: '', label: 'Local' }];
   const listeners: Array<() => void> = [];
   const domainSelect = h('select') as HTMLSelectElement;
@@ -41,17 +52,23 @@ export function personPicker(): PersonPicker {
   const selects = h('div', { class: 'grid-2' }, domainSelect, peopleSelect);
 
   const loadPeople = async () => {
-    const domain = domainSelect.value;
     handleInput.classList.add('hidden');
     peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
     try {
       const options = [h('option', { value: '' }, '— pick a user —')];
-      if (domain === '') {
+      if (friendsOnly) {
+        for (const f of await api.friendList()) {
+          options.push(h('option', { value: f.id }, f.handle));
+        }
+        if (options.length === 1) {
+          options.push(h('option', { value: '' }, '— no friends yet — add some in Social —'));
+        }
+      } else if (localOnly || domainSelect.value === '') {
         for (const user of await api.listUsers('')) {
           options.push(h('option', { value: user.id }, user.username));
         }
       } else {
-        for (const handle of await api.chatPeople(domain)) {
+        for (const handle of await api.chatPeople(domainSelect.value)) {
           options.push(h('option', { value: `__handle__:${handle}` }, handle));
         }
         options.push(h('option', { value: '__handle__' }, 'name@domain by hand…'));
@@ -76,6 +93,17 @@ export function personPicker(): PersonPicker {
   handleInput.addEventListener('input', notify);
 
   void (async () => {
+    if (localOnly) {
+      selects.replaceChildren(peopleSelect);
+      void loadPeople();
+      return;
+    }
+    if (friendsOnly) {
+      // One flat list: friends carry their own uuid, no resolution needed.
+      selects.replaceChildren(peopleSelect);
+      void loadPeople();
+      return;
+    }
     try {
       const listed = await api.chatDomains();
       if (listed.length > 0) domains = listed;
@@ -102,6 +130,9 @@ export function personPicker(): PersonPicker {
       }
       const value = peopleSelect.value;
       if (!value) return null;
+      if (friendsOnly) {
+        return { id: value, name: peopleSelect.selectedOptions[0]?.textContent ?? value };
+      }
       if (value.startsWith('__handle__:')) {
         const handle = value.slice('__handle__:'.length);
         const user = await api.chatResolve(handle);

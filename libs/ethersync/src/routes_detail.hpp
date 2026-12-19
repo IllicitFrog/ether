@@ -38,11 +38,20 @@ void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_contacts_routes(http::router& routes, db::pool& pool);
 void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr);
+void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr);
+// Cross-federation space proxy: intercepts requests for spaces whose origin
+// is a federation peer and forwards them over the signed channel.
+http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed);
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_backup_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_admin_routes(http::router& routes, db::pool& pool, store::store& storage);
 
 // ---- shared helpers (routes_detail.cpp) --------------------------------------
+// Resolves "username" (a local account) or "user@domain" (a federation
+// shadow, upserted through the peer's directory — requires a pinned peer)
+// to {id, username, domain}. Throws http_error on bad input.
+http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed::instance* fed,
+                                                            const std::string& handle);
 std::optional<std::string> query_param(const request& req, std::string_view key);
 std::int64_t query_int(const request& req, std::string_view key, std::int64_t fallback);
 json::value space_json(const space_info& space);
