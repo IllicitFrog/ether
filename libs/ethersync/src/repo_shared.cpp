@@ -2,6 +2,8 @@
 
 #include <ether/http/problem.hpp>
 
+#include <boost/json.hpp>
+
 #include <algorithm>
 
 namespace ether::sync {
@@ -9,6 +11,7 @@ namespace ether::sync {
 namespace auth = ether::auth;
 namespace db = ether::db;
 namespace http = ether::http;
+namespace json = boost::json;
 
 net::awaitable<void> notify_user(db::pool& pool, std::string_view user_id, std::string_view kind,
                                  std::string_view title, std::string_view body,
@@ -82,6 +85,11 @@ space_info parse_space(const db::row& row) {
     info.created_at = *row.cells[4];
     info.kind = row.cells.size() > 5 ? row.cells[5].value_or("files") : "files";
     info.notify = row.cells.size() > 6 && *row.cells[6] == "1";
+    if (row.cells.size() > 7) {
+        for (const auto& name : json::parse(row.cells[7].value_or("[]")).as_array()) {
+            info.groups.emplace_back(name.as_string().c_str());
+        }
+    }
     return info;
 }
 

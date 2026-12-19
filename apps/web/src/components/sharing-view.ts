@@ -107,6 +107,11 @@ export async function sharingView(root: HTMLElement): Promise<void> {
                   await api.revokeGrant(grant.id);
                   toast('Access revoked');
                   await renderGrants();
+                  // Revoking a whole-space group grant files the space back
+                  // into the sidebar's own Spaces list.
+                  if (grant.node_id == null && grant.principal_type === 'group') {
+                    emit('spaces-changed');
+                  }
                 } catch (err) {
                   toast((err as Error).message, 'error');
                 }
@@ -169,6 +174,8 @@ export async function sharingView(root: HTMLElement): Promise<void> {
                 await api.createGrant(space.id, null, 'group', groupSelect.value,
                   role.value as 'viewer' | 'editor');
                 groupSelect.value = '';
+                // The space files under the group in the sidebar.
+                emit('spaces-changed');
               } else {
                 const pick = await person.picked();
                 if (pick == null) return;
@@ -336,6 +343,9 @@ export async function sharingView(root: HTMLElement): Promise<void> {
               try {
                 await api.deleteGroup(group.id);
                 toast(`Group “${group.name}” deleted`);
+                // The group's grants cascade: spaces it held file back into
+                // the owner's own Spaces list.
+                emit('spaces-changed');
                 await renderGroups();
                 await renderSpaces();
               } catch (err) {

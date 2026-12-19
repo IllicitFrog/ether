@@ -51,13 +51,15 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
 
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
-        "SELECT s.id::text, s.name, s.retention_versions::text, "
-        "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind, "
-        "EXISTS (SELECT 1 FROM space_notify n WHERE n.user_id = $1::uuid "
-        "AND n.space_id = s.id)::int::text FROM spaces s "
-        "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
-        "ORDER BY s.position, s.created_at",
+        std::string{"SELECT s.id::text, s.name, s.retention_versions::text, "} +
+            "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
+            "s.created_at::text, s.kind, "
+            "EXISTS (SELECT 1 FROM space_notify n WHERE n.user_id = $1::uuid "
+            "AND n.space_id = s.id)::int::text, " +
+            std::string{kSpaceGroupsSelect} +
+            " FROM spaces s "
+            "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
+            "ORDER BY s.position, s.created_at",
         {actor.id});
     std::vector<space_info> out;
     for (const auto& row : rows.rows) {
@@ -282,7 +284,12 @@ net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
         "UPDATE spaces SET name = $2 WHERE id = $1::uuid AND deleted_at IS NULL "
         "RETURNING id::text, name, retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = $1::uuid)::text, "
-        "created_at::text, kind",
+        "created_at::text, kind, "
+        // RETURNING has no `s` alias, so the groups subselect correlates by
+        // parameter instead of kSpaceGroupsSelect.
+        "COALESCE((SELECT json_agg(gr.name ORDER BY gr.name)::text FROM grants g "
+        "JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
+        "WHERE g.space_id = $1::uuid AND g.node_id IS NULL), '[]')",
         {std::string{sid}, std::string{name}});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Space not found"};

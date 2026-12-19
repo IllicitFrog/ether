@@ -614,6 +614,19 @@ TEST_CASE("grants let groups and friends share spaces") {
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
                                                   json::serialize(json::object{{"name", "team"}})));
     s.space_id = std::string{body_json(space).at("id").as_string()};
+    // The groups alice's own listing files the team space under.
+    const auto own_groups = [&] {
+        const auto listed = request(s.port, authorized(http::verb::get, "/api/v1/spaces", alice));
+        REQUIRE(listed.result_int() == 200);
+        const auto rows = json::parse(listed.body()).as_array();
+        REQUIRE(rows.size() == 1);
+        REQUIRE(std::string{rows.at(0).as_object().at("id").as_string()} == s.space_id);
+        std::vector<std::string> names;
+        for (const auto& name : rows.at(0).as_object().at("groups").as_array()) {
+            names.emplace_back(name.as_string());
+        }
+        return names;
+    };
 
     SECTION("public links are read-only") {
         const std::string hash = upload_plain(s, make_random(2048, 9));
@@ -641,6 +654,7 @@ TEST_CASE("grants let groups and friends share spaces") {
             s.port, authorized(http::verb::get,
                                "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
         CHECK(before.result_int() == 403);
+        CHECK(own_groups().empty());
 
         const auto granted =
             request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
@@ -658,6 +672,9 @@ TEST_CASE("grants let groups and friends share spaces") {
         REQUIRE(entries.size() == 1);
         CHECK(entries.at(0).as_object().at("role").as_string() == "editor");
         CHECK(entries.at(0).as_object().at("owner_username").as_string() == "alice");
+
+        // the grant files the space under the group in alice's own listing
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
 
         // bob browses and writes inside alice's space
         const auto listed = request(
@@ -681,6 +698,33 @@ TEST_CASE("grants let groups and friends share spaces") {
         CHECK(escalate.result_int() == 403);
         (void)bob_file;
 
+        // A direct user share files nothing: only group grants move a space
+        // in the owner's listing. Revoke it again so the grant-count checks
+        // below stay exact.
+        const auto erin = register_and_login(s, "erin");
+        (void)erin;
+        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                           json::serialize(json::object{{"space_id", s.space_id},
+                                                                        {"principal_type", "user"},
+                                                                        {"principal", "erin"},
+                                                                        {"role", "viewer"}})))
+                    .result_int() == 201);
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
+        const auto with_user = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", alice));
+        REQUIRE(with_user.result_int() == 200);
+        std::string user_grant_id;
+        for (const auto& row : json::parse(with_user.body()).as_array()) {
+            const auto& obj = row.as_object();
+            if (obj.at("principal_type").as_string() == "user") {
+                user_grant_id = std::string{obj.at("id").as_string()};
+            }
+        }
+        REQUIRE(!user_grant_id.empty());
+        REQUIRE(request(s.port,
+                        authorized(http::verb::delete_, "/api/v1/grants/" + user_grant_id, alice))
+                    .result_int() == 204);
+
         // A member can extend a space they can see to a group they belong to:
         // bob (editor via friends) re-shares with carol's-and-bob's group.
         const auto bobs_group =
@@ -699,6 +743,8 @@ TEST_CASE("grants let groups and friends share spaces") {
                                                                     {"principal", bobs_group_id},
                                                                     {"role", "editor"}})));
         REQUIRE(reshared.result_int() == 201);
+        // the re-share files alice's space under bob's group too
+        CHECK(own_groups() == std::vector<std::string>{"bobs", "friends"});
         // carol now sees the space through bob's re-share.
         const auto carol_listed = request(
             s.port, authorized(http::verb::get,
@@ -741,6 +787,7 @@ TEST_CASE("grants let groups and friends share spaces") {
         const auto undone =
             request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + bob_grant_id, bob));
         CHECK(undone.result_int() == 204);
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
         const auto carol_after = request(
             s.port, authorized(http::verb::get,
                                "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
@@ -759,6 +806,7 @@ TEST_CASE("grants let groups and friends share spaces") {
             s.port, authorized(http::verb::get,
                                "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
         CHECK(after.result_int() == 403);
+        CHECK(own_groups().empty());
     }
 
     SECTION("the group owner is a member: shares through the group reach them") {

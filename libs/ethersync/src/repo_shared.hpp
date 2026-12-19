@@ -63,6 +63,14 @@ inline constexpr const char* kNodeSelect =
     "n.current_version_id), 0)::text, (n.deleted_at IS NOT NULL)::int, n.created_at::text "
     "FROM nodes n ";
 
+// Names of the groups the whole space is granted to, as a json array. The
+// sidebar files a space under its groups instead of the owner's own list;
+// folder-scoped grants don't file. Needs the outer row aliased `spaces s`.
+inline constexpr const char* kSpaceGroupsSelect =
+    "COALESCE((SELECT json_agg(gr.name ORDER BY gr.name)::text FROM grants g "
+    "JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
+    "WHERE g.space_id = s.id AND g.node_id IS NULL), '[]')";
+
 space_info parse_space(const ether::db::row& row);
 node_info parse_node(const ether::db::row& row);
 net::awaitable<node_info> fetch_node(ether::db::pool& pool, std::string_view nid);

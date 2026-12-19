@@ -46,23 +46,29 @@ let sharedSectionsRefresher: ((entries: SharedEntry[]) => void) | null = null;
 export function appShell(
   root: HTMLElement,
   nav: Nav,
-  spaces: Array<{ id: string; name: string; kind: string }>,
+  spaces: Array<{ id: string; name: string; kind: string; groups?: string[] }>,
   user: UserInfo | null,
   shared: SharedEntry[],
 ): HTMLElement {
-  const spaceList = h('div', { class: 'spaces' });
-  for (const space of spaces) {
-    spaceList.append(
-      h(
-        'button',
-        {
-          class: `space-item${space.id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
-          onClick: () => go(`#/s/${space.id}`),
-        },
-        icon(spaceKindIcon(space.kind)),
-        h('span', null, space.name),
-      ),
+  // A space shared to a group is filed under that group's sidebar section
+  // and leaves the owner's own Spaces list; dropping the share files it back.
+  const plainSpaces = spaces.filter((space) => (space.groups ?? []).length === 0);
+  const filedSpaces = spaces.filter((space) => (space.groups ?? []).length > 0);
+
+  const spaceRow = (space: { id: string; name: string; kind: string }): HTMLElement =>
+    h(
+      'button',
+      {
+        class: `space-item${space.id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
+        onClick: () => go(`#/s/${space.id}`),
+      },
+      icon(spaceKindIcon(space.kind)),
+      h('span', null, space.name),
     );
+
+  const spaceList = h('div', { class: 'spaces' });
+  for (const space of plainSpaces) {
+    spaceList.append(spaceRow(space));
   }
 
   // Sidebar rows are pure navigation — removal lives in Settings' Shared
@@ -97,8 +103,22 @@ export function appShell(
       list.push(entry);
       groupShares.set(entry.group_name, list);
     }
+    // Own group-filed spaces ride the same group sections, after the entries
+    // shared with you; unlike shared rows they are never capped away — a
+    // sidebar that hides your own spaces is a lost space.
+    const groupRows = new Map<string, HTMLElement[]>();
+    for (const [groupName, list] of groupShares) {
+      groupRows.set(groupName, list.slice(0, 8).map(sharedRow));
+    }
+    for (const space of filedSpaces) {
+      for (const groupName of space.groups ?? []) {
+        const rows = groupRows.get(groupName) ?? [];
+        rows.push(spaceRow(space));
+        groupRows.set(groupName, rows);
+      }
+    }
     const sections: HTMLElement[] = [];
-    if (directShares.length > 0 || groupShares.size === 0) {
+    if (directShares.length > 0 || groupRows.size === 0) {
       const directList = h('div', { class: 'spaces' });
       if (directShares.length > 0) {
         for (const entry of directShares.slice(0, 8)) {
@@ -109,10 +129,11 @@ export function appShell(
       }
       sections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
     }
-    for (const [groupName, list] of groupShares) {
+    const names = [...groupRows.keys()].sort((a, b) => a.localeCompare(b));
+    for (const groupName of names) {
       const box = h('div', { class: 'spaces' });
-      for (const entry of list.slice(0, 8)) {
-        box.append(sharedRow(entry));
+      for (const row of groupRows.get(groupName) ?? []) {
+        box.append(row);
       }
       sections.push(h('div', { class: 'side-label' }, groupName), box);
     }

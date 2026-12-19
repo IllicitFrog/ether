@@ -46,10 +46,14 @@ std::int64_t query_int(const request& req, std::string_view key, std::int64_t fa
 }
 
 json::value space_json(const space_info& space) {
-    return json::object{{"id", space.id},        {"name", space.name},
-                        {"kind", space.kind},    {"retention_versions", space.retention_versions},
-                        {"seq", space.seq},      {"created_at", space.created_at},
-                        {"notify", space.notify}};
+    json::array groups;
+    for (const auto& name : space.groups) {
+        groups.emplace_back(name);
+    }
+    return json::object{{"id", space.id},         {"name", space.name},
+                        {"kind", space.kind},     {"retention_versions", space.retention_versions},
+                        {"seq", space.seq},       {"created_at", space.created_at},
+                        {"notify", space.notify}, {"groups", std::move(groups)}};
 }
 
 json::value node_json(const node_info& node) {

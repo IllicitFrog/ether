@@ -27,6 +27,9 @@ struct space_info {
     std::int64_t seq{0};
     std::string created_at;
     bool notify{false}; // space notifications are off unless enabled
+    // Names of groups the whole space is granted to: the sidebar files a
+    // space under its groups instead of the owner's own list.
+    std::vector<std::string> groups;
 };
 
 struct node_info {

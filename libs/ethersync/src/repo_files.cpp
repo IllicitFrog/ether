@@ -81,9 +81,10 @@ net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
     auto rows = co_await pool.query(
-        "SELECT s.id::text, s.name, s.retention_versions::text, "
-        "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind FROM spaces s WHERE s.id = $1::uuid",
+        std::string{"SELECT s.id::text, s.name, s.retention_versions::text, "} +
+            "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
+            "s.created_at::text, s.kind, " +
+            std::string{kSpaceGroupsSelect} + " FROM spaces s WHERE s.id = $1::uuid",
         {std::string{sid}});
     if (rows.rows.empty()) {
         auto exists =

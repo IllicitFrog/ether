@@ -121,6 +121,9 @@ export interface SpaceInfo {
   seq: number;
   created_at: string;
   notify: boolean;
+  // Groups the space is shared to: the sidebar files it under these instead
+  // of the owner's own Spaces list.
+  groups: string[];
 }
 
 export interface CalendarEvent {
@@ -533,6 +536,7 @@ const space = (value: unknown): SpaceInfo => {
     seq: Number(o.seq ?? 0),
     created_at: String(o.created_at ?? ''),
     notify: o.notify === true,
+    groups: asArr(o.groups ?? []).map((g) => String(g)),
   };
 };
 

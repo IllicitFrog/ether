@@ -221,10 +221,28 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         REQUIRE(json::parse(send(s.port, http::verb::get, "/api/v1/shared-with-me", gil).body())
                     .as_array()
                     .size() == 1);
+        // The owner's own listing files the space under the group.
+        const auto filed =
+            json::parse(send(s.port, http::verb::get, "/api/v1/spaces", token).body())
+                .as_array()
+                .at(0)
+                .as_object()
+                .at("groups")
+                .as_array();
+        REQUIRE(filed.size() == 1);
+        CHECK(filed.at(0).as_string() == "Pals");
         // Deleting the group removes its grants; the space itself survives.
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/groups/" + gid, token).result_int() ==
                 204);
         CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/shared-with-me", gil).body())
+                  .as_array()
+                  .empty());
+        // ...and the space files back into the owner's own list.
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/spaces", token).body())
+                  .as_array()
+                  .at(0)
+                  .as_object()
+                  .at("groups")
                   .as_array()
                   .empty());
         const auto grants =
