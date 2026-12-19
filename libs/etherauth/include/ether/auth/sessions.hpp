@@ -31,8 +31,8 @@ struct user_record {
 std::string new_session_token();
 std::string sha256_hex(std::string_view data);
 
-// `email` may be empty. `domain` is '' for local accounts (remote principals
-// arrive with federation and never carry a usable password).
+// `email` may be empty. `domain` is '' for local accounts (legacy remote
+// principals never carried a usable password).
 net::awaitable<user> create_user(db::pool& pool, std::string_view username, std::string_view email,
                                  std::string_view pass_hash, bool approved = true,
                                  bool must_change_password = false, std::string_view domain = "");

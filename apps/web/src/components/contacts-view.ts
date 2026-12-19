@@ -1,7 +1,7 @@
 // Contacts space view: an address book of people bars with the standard
 // fields, grouped by name letter with a side rail that jumps to a letter.
-// Bars optionally carry a linked account (this server or a friend domain)
-// with presence and an open-chat action.
+// Bars optionally carry a linked account (this server) with presence and an
+// open-chat action.
 
 import { api, type Contact, type LinkedAccount } from '../api';
 import { confirmDialog } from './dialog';
@@ -17,13 +17,11 @@ interface PickedAccount {
 
 interface Suggestion {
   handle: string;
-  domain: string; // '' for local accounts
-  id: string | null; // null = a friend-domain handle that needs chat/resolve
+  id: string;
 }
 
-// The contact editor dialog: standard fields plus the account link picker.
-// Locals carry their id already; friend-domain handles resolve through this
-// server (which dials the friend's directory and materializes the shadow).
+// The contact editor dialog: standard fields plus the account link picker
+// over this server's users.
 function contactDialog(
   spaceId: string,
   existing: Contact | null,
@@ -61,37 +59,22 @@ function contactDialog(
   };
   renderBadge();
 
-  // Account dropdown: every addressable account in one place — locals with
-  // their ids, friend-domain users as user@domain handles (resolved through
-  // this server on pick). A filter box narrows the list; a domain select
-  // appears alongside it when a friend server is configured.
+  // Account dropdown: this server's users, with a filter box narrowing the
+  // list.
   const accounts: Suggestion[] = [];
   let accountsLoaded = false;
   let dropOpen = false;
   let query = '';
-  let domainFilter: string | null = null; // null = all domains
-  let pickerDomains: Array<{ domain: string; label: string }> = [];
 
   const dropSearch = h('input', { type: 'search',
     placeholder: 'Filter accounts…' }) as HTMLInputElement;
-  const dropDomains = h('select', { class: 'contacts-domain-select' }) as HTMLSelectElement;
   const dropList = h('div', { class: 'contacts-drop-list' });
   const dropRow = h('div', { class: 'contacts-drop-row' });
   const dropdown = h('div', { class: 'contacts-dropdown', style: { display: 'none' } },
     dropRow, dropList);
 
-  const pick = async (s: Suggestion): Promise<void> => {
-    if (s.id == null) {
-      try {
-        const resolved = await api.chatResolve(s.handle);
-        picked = { id: resolved.id, handle: resolved.handle };
-      } catch (err) {
-        toast((err as Error).message, 'error');
-        return;
-      }
-    } else {
-      picked = { id: s.id, handle: s.handle };
-    }
+  const pick = (s: Suggestion): void => {
+    picked = { id: s.id, handle: s.handle };
     renderBadge();
     renderSelectLabel();
     closeDropdown();
@@ -99,33 +82,15 @@ function contactDialog(
 
   const renderPanel = (): void => {
     const visible = accounts.filter((a) =>
-      (domainFilter === null || a.domain === domainFilter) &&
       a.handle.toLowerCase().includes(query.toLowerCase()));
     dropList.replaceChildren(
       ...(visible.length > 0
         ? visible.map((s) => h('button', {
           type: 'button', // a submit default would save the whole form
           class: 'contacts-drop-item',
-          onClick: () => void pick(s),
+          onClick: () => pick(s),
         }, s.handle))
         : [h('span', { class: 'p-muted contacts-drop-empty' }, 'No accounts match')]));
-  };
-
-  // The domain selector appears only when a friend server is configured:
-  // an offline friend still lists its domain, it just has no people.
-  const renderDomains = (): void => {
-    const hasFriend = pickerDomains.some((d) => d.domain !== '');
-    if (!hasFriend) {
-      dropDomains.replaceChildren();
-      dropDomains.style.display = 'none';
-      return;
-    }
-    dropDomains.style.display = '';
-    dropDomains.replaceChildren(
-      h('option', { value: '__all__' }, 'All domains'),
-      ...pickerDomains.map((d) => h('option',
-        { value: d.domain }, d.domain === '' ? 'Local' : d.domain)));
-    dropDomains.value = domainFilter === null ? '__all__' : domainFilter;
   };
 
   // The panel is fixed-positioned at the trigger: inside the scrolling modal
@@ -149,9 +114,7 @@ function contactDialog(
     dropOpen = false;
     dropdown.style.display = 'none';
     query = '';
-    domainFilter = null;
     dropSearch.value = '';
-    dropDomains.value = '__all__';
     window.removeEventListener('scroll', reposition, true);
     window.removeEventListener('resize', reposition);
     document.removeEventListener('click', onOutside);
@@ -182,26 +145,9 @@ function contactDialog(
     if (!accountsLoaded) {
       dropList.replaceChildren(h('span', { class: 'p-muted contacts-drop-empty' }, 'Loading…'));
       try {
-        pickerDomains = await api.chatDomains();
-        const groups = await Promise.all(pickerDomains.map(async (d) => {
-          try {
-            if (d.domain === '') {
-              // Locals carry their id; no resolve round-trip needed.
-              const users = await api.listUsers('');
-              return users.map((u) => ({ handle: u.username, domain: '', id: u.id }));
-            }
-            const handles = await api.chatPeople(d.domain);
-            return handles.map((handle) => ({ handle, domain: d.domain, id: null }));
-          } catch {
-            return []; // an offline friend just contributes nobody
-          }
-        }));
-        for (const group of groups) {
-          for (const entry of group) {
-            if (accounts.every((a) => a.handle !== entry.handle)) {
-              accounts.push(entry);
-            }
-          }
+        const users = await api.listUsers();
+        for (const u of users) {
+          accounts.push({ handle: u.username, id: u.id });
         }
         accounts.sort((a, b) => a.handle.toLowerCase().localeCompare(b.handle.toLowerCase()));
         accountsLoaded = true;
@@ -211,7 +157,6 @@ function contactDialog(
         return;
       }
     }
-    renderDomains();
     renderPanel();
   };
 
@@ -219,11 +164,7 @@ function contactDialog(
     query = dropSearch.value.trim().toLowerCase();
     renderPanel();
   });
-  dropDomains.addEventListener('change', () => {
-    domainFilter = dropDomains.value === '__all__' ? null : dropDomains.value;
-    renderPanel();
-  });
-  dropRow.append(dropSearch, dropDomains);
+  dropRow.append(dropSearch);
 
   const selectBtn = h('button', {
     type: 'button', class: 'contacts-select',

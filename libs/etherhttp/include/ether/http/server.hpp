@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include <ether/http/federation.hpp>
 #include <ether/http/metrics.hpp>
 #include <ether/http/proxy.hpp>
 #include <ether/http/router.hpp>
@@ -45,8 +44,7 @@ class server {
     server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
            std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls = std::nullopt,
            ws_hub* hub = nullptr, const ws_config* ws = nullptr,
-           std::size_t max_body_bytes = 1024 * 1024, const proxy::target* proxy = nullptr,
-           federation_hooks* fed = nullptr);
+           std::size_t max_body_bytes = 1024 * 1024, const proxy::target* proxy = nullptr);
     ~server();
 
     server(const server&) = delete;
@@ -66,7 +64,6 @@ class server {
     ws_hub* hub_;
     std::optional<ws_config> ws_;
     const proxy::target* proxy_ = nullptr;
-    federation_hooks* fed_ = nullptr;
     std::size_t max_body_bytes_;
     std::shared_ptr<std::atomic<std::size_t>> live_sessions_{
         std::make_shared<std::atomic<std::size_t>>(0)};

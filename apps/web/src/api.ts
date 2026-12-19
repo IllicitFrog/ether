@@ -724,43 +724,14 @@ export const api = {
   async adminDelete(path: string): Promise<void> {
     await req('DELETE', path);
   },
-  // Resolves name@friend through this server: the server dials the friend's
-  // directory, creates the shadow principal, and returns a normal member id.
-  async chatResolve(
-    handle: string,
-  ): Promise<{ id: string; username: string; domain: string; handle: string }> {
-    return req('POST', '/api/v1/chat/resolve', { handle }) as Promise<
-      { id: string; username: string; domain: string; handle: string }
-    >;
-  },
-
-  async listUsers(domain = ''): Promise<
-    Array<{ id: string; username: string; email?: string; domain: string }>
-  > {
-    const params = new URLSearchParams({ domain });
-    return (await req(
-      'GET',
-      `/api/v1/users?${params.toString()}`,
-    )) as Array<{ id: string; username: string; email?: string; domain: string }>;
-  },
-
-  // People addressable on a domain: local users, or the friend server's
-  // own user list (fetched live, returned as name@domain handles).
-  async chatPeople(domain: string): Promise<string[]> {
-    const params = new URLSearchParams({ domain });
-    const res = (await req(
-      'GET',
-      `/api/v1/chat/people?${params.toString()}`,
-    )) as { people: string[] };
-    return res.people;
-  },
-
-  // Addressable chat domains: local plus direct friends (new-message picker).
-  async chatDomains(): Promise<Array<{ domain: string; label: string }>> {
-    const res = (await req('GET', '/api/v1/chat/domains')) as {
-      domains: Array<{ domain: string; label: string }>;
-    };
-    return res.domains;
+  // Active accounts on this server (sharing, group and chat pickers): id,
+  // name and the admin-only email.
+  async listUsers(): Promise<Array<{ id: string; username: string; email?: string }>> {
+    return (await req('GET', '/api/v1/users')) as Array<{
+      id: string;
+      username: string;
+      email?: string;
+    }>;
   },
 
   async logout(): Promise<void> {
@@ -1582,7 +1553,7 @@ export const api = {
     return asArr(await req('GET', `/api/v1/spaces/${spaceId}/grants`)).map(grant);
   },
   // principal is a username for legacy local shares; pass userId instead to
-  // address a local user or a federation shadow by id.
+  // address a local user by id.
   async createGrant(
     spaceId: string,
     nodeId: string | null,

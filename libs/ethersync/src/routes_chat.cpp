@@ -13,67 +13,12 @@
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
 #include <ether/image/image.hpp>
-#include <ether/sync/federation.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
 
 namespace ether::sync {
 
-void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) {
-    // Resolve a user@domain handle against a friend's directory: creates the
-    // shadow principal locally (with the remote ECDH public key) and returns
-    // its uuid so the normal conversation/keys flows work unchanged.
-    routes.add(
-        http::verb::post, "/api/v1/chat/resolve",
-        [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            if (fed == nullptr || fed->domain().empty()) {
-                throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain and [[friends]]"};
-            }
-            const std::string handle = http::require_string(http::require_object(req), "handle");
-            const auto at = handle.find('@');
-            if (at == std::string::npos || at == 0 || at + 1 == handle.size()) {
-                throw http::http_error{http::status::bad_request, "Invalid handle",
-                                       "expected user@domain"};
-            }
-            const std::string username = handle.substr(0, at);
-            const std::string domain = handle.substr(at + 1);
-            const auto* friend_ = fed->friend_by_domain(domain);
-            if (friend_ == nullptr) {
-                throw http::http_error{http::status::forbidden, "Not a friend",
-                                       "no [[friends]] entry for " + domain};
-            }
-            auto executor = co_await net::this_coro::executor;
-            const auto entry = co_await fed::call(executor, *fed, *friend_, "GET",
-                                                  "/federation/v1/directory/" + username);
-            const std::string public_key{entry.as_object().at("public_key").as_string()};
-            // A key the browser cannot base64-decode turns into a cryptic
-            // client-side InvalidCharacterError minutes later — reject it here.
-            if (public_key.empty() || public_key.size() > 512 ||
-                public_key.find_first_not_of(
-                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") !=
-                    std::string::npos) {
-                throw http::http_error{http::status::bad_gateway, "Bad remote key",
-                                       "the friend returned an unusable public key for " + handle};
-            }
-            // Upsert the shadow principal + its chat identity.
-            auto shadow = co_await pool.query(
-                "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, "
-                "'!fed-shadow') ON CONFLICT (username, domain) DO UPDATE SET username = $1 "
-                "RETURNING id::text, username, domain",
-                std::vector<std::optional<std::string>>{username, domain});
-            const std::string user_id{*shadow.rows[0].cells[0]};
-            co_await pool.query(
-                "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
-                "ON CONFLICT (user_id) DO UPDATE SET public_key = $2",
-                std::vector<std::optional<std::string>>{user_id, public_key});
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"id", user_id},
-                                                   {"username", *shadow.rows[0].cells[1]},
-                                                   {"domain", *shadow.rows[0].cells[2]},
-                                                   {"handle", username + "@" + domain}});
-        });
+void wire_chat_routes(http::router& routes, db::pool& pool) {
     // ---- private messages -------------------------------------------------------
 
     const auto convo_json = [](const conversation_summary& c) {
@@ -100,36 +45,35 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             co_return http::make_json(http::status::ok, out);
         });
 
-    routes.add(http::verb::post, "/api/v1/messages",
-               [&pool, convo_json, fed](const request& req,
-                                        const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   std::vector<std::string> member_ids;
-                   if (const auto* value = body.if_contains("member_ids");
-                       value != nullptr && value->is_array()) {
-                       for (const auto& id : value->as_array()) {
-                           if (id.is_string()) {
-                               member_ids.push_back(std::string{id.as_string()});
-                           }
-                       }
-                   }
-                   if (member_ids.empty()) {
-                       co_return http::make_problem(http::status::bad_request, "Invalid request",
-                                                    "member_ids must list at least one user");
-                   }
-                   std::string title;
-                   if (const auto* value = body.if_contains("title");
-                       value != nullptr && value->is_string()) {
-                       title = std::string{value->get_string()};
-                   }
-                   bool existing = false;
-                   const auto convo =
-                       co_await create_conversation(pool, actor, member_ids, title, &existing,
-                                                    fed != nullptr ? fed->domain() : "");
-                   co_return http::make_json(existing ? http::status::ok : http::status::created,
-                                             convo_json(convo));
-               });
+    routes.add(
+        http::verb::post, "/api/v1/messages",
+        [&pool, convo_json](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::vector<std::string> member_ids;
+            if (const auto* value = body.if_contains("member_ids");
+                value != nullptr && value->is_array()) {
+                for (const auto& id : value->as_array()) {
+                    if (id.is_string()) {
+                        member_ids.push_back(std::string{id.as_string()});
+                    }
+                }
+            }
+            if (member_ids.empty()) {
+                co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                             "member_ids must list at least one user");
+            }
+            std::string title;
+            if (const auto* value = body.if_contains("title");
+                value != nullptr && value->is_string()) {
+                title = std::string{value->get_string()};
+            }
+            bool existing = false;
+            const auto convo =
+                co_await create_conversation(pool, actor, member_ids, title, &existing);
+            co_return http::make_json(existing ? http::status::ok : http::status::created,
+                                      convo_json(convo));
+        });
 
     routes.add(http::verb::get, "/api/v1/messages/{cid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -149,7 +93,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
 
     routes.add(
         http::verb::post, "/api/v1/messages/{cid}",
-        [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             // Omitted key_generation (the tray) lands on the current era.
@@ -160,8 +104,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             }
             const auto message =
                 co_await send_message(pool, actor, p.at("cid"), http::require_string(body, "body"),
-                                      http::require_string(body, "iv"), key_generation,
-                                      fed != nullptr ? fed->domain() : "");
+                                      http::require_string(body, "iv"), key_generation);
             co_return http::make_json(http::status::created,
                                       json::object{{"id", message.id},
                                                    {"sender_id", message.sender_id},
@@ -173,98 +116,28 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
         });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/read",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   co_await mark_conversation_read(pool, actor, p.at("cid"),
-                                                   fed != nullptr ? fed->domain() : "");
+                   co_await mark_conversation_read(pool, actor, p.at("cid"));
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
     routes.add(http::verb::delete_, "/api/v1/messages/{cid}",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   co_await leave_conversation(pool, actor, p.at("cid"),
-                                               fed != nullptr ? fed->domain() : "");
+                   co_await leave_conversation(pool, actor, p.at("cid"));
                    response res{http::status::no_content, 11};
                    res.prepare_payload();
                    co_return res;
                });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/members",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    co_await add_conversation_member(pool, actor, p.at("cid"),
-                                                    http::require_string(body, "user_id"),
-                                                    fed != nullptr ? fed->domain() : "");
+                                                    http::require_string(body, "user_id"));
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
-               });
-
-    // People on a domain: our own keyed users for local, or the friend
-    // server's live directory listing (as name@domain handles) so the
-    // picker offers that server's actual users. Federation off still serves
-    // the local listing — only friend domains need it.
-    routes.add(
-        http::verb::get, "/api/v1/chat/people",
-        [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const std::string domain = query_param(req, "domain").value_or("");
-            if (domain.empty()) {
-                // Local domain: our own users.
-                auto rows = co_await pool.query(
-                    "SELECT u.username FROM users u WHERE u.domain = '' AND u.id <> $1::uuid "
-                    "AND NOT u.disabled AND u.deleted_at IS NULL AND EXISTS "
-                    "(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id) "
-                    "ORDER BY u.username",
-                    std::vector<std::optional<std::string>>{actor.id});
-                json::array people;
-                for (const auto& row : rows.rows) {
-                    people.push_back(json::string(*row.cells[0]));
-                }
-                co_return http::make_json(http::status::ok,
-                                          json::object{{"people", std::move(people)}});
-            }
-            if (fed == nullptr || fed->domain().empty()) {
-                throw http::http_error{http::status::service_unavailable, "Federation is off",
-                                       "set server.domain and [[friends]]"};
-            }
-            const auto* friend_ = fed->friend_by_domain(domain);
-            if (friend_ == nullptr) {
-                throw http::http_error{http::status::forbidden, "Not a friend",
-                                       "no [[friends]] entry for " + domain};
-            }
-            // An offline friend must not break the picker: it just
-            // contributes nobody this time.
-            json::array people;
-            try {
-                auto executor = co_await net::this_coro::executor;
-                const auto listing =
-                    co_await fed::call(executor, *fed, *friend_, "GET", "/federation/v1/directory");
-                for (const auto& name : listing.as_object().at("users").as_array()) {
-                    people.push_back(json::string(std::string{name.as_string()} + "@" + domain));
-                }
-            } catch (const std::exception& err) {
-                spdlog::warn("directory dial to {} failed: {}", domain, err.what());
-            }
-            co_return http::make_json(http::status::ok,
-                                      json::object{{"people", std::move(people)}});
-        });
-
-    // Domains the caller can address: local plus direct friends. Feeds the
-    // new-message picker's domain dropdown.
-    routes.add(http::verb::get, "/api/v1/chat/domains",
-               [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
-                   (void)co_await auth::require_user(pool, req);
-                   json::array domains;
-                   domains.push_back(json::object{{"domain", ""}, {"label", "Local"}});
-                   if (fed != nullptr) {
-                       for (const auto& friend_ : fed->friends()) {
-                           domains.push_back(
-                               json::object{{"domain", friend_.domain}, {"label", friend_.domain}});
-                       }
-                   }
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"domains", std::move(domains)}});
                });
 
     // ---- chat end-to-end encryption (blobs only, like the vault) -----------------
@@ -343,7 +216,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
     // highest). replace (default) is the hard cut on a chat-key change;
     // extend appends without touching prior eras — membership additions.
     routes.add(http::verb::put, "/api/v1/conversations/{cid}/keys",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    const auto* bags = body.if_contains("bags");
@@ -376,8 +249,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                                    .blob = std::string{blob->as_string()},
                                                    .iv = std::string{iv->as_string()}});
                    }
-                   const int era = co_await put_conversation_keys(
-                       pool, actor, p.at("cid"), parsed, mode, fed != nullptr ? fed->domain() : "");
+                   const int era =
+                       co_await put_conversation_keys(pool, actor, p.at("cid"), parsed, mode);
                    co_return http::make_json(http::status::ok,
                                              json::object{{"ok", true}, {"generation", era}});
                });

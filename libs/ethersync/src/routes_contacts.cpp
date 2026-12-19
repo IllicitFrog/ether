@@ -4,6 +4,8 @@
 #include "routes_detail.hpp"
 
 #include <ether/auth/http.hpp>
+#include <ether/http/json.hpp>
+#include <ether/http/problem.hpp>
 
 #include <optional>
 #include <string>

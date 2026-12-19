@@ -32,7 +32,6 @@ add_library(ether_sync STATIC
   src/scraper.cpp
   src/backup.cpp
   src/wopi.cpp
-  src/federation.cpp
   src/jwt.cpp
   src/zip.cpp)
 add_library(ether::sync ALIAS ether_sync)

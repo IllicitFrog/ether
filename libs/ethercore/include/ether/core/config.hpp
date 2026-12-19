@@ -9,15 +9,6 @@
 
 namespace ether::core {
 
-// A paired etherd instance (`[[friends]]`). Parsed and validated today;
-// federation traffic comes later. `pair` is who initiates the connection:
-// "client" dials out (for boxes behind firewalls), "server" listens.
-struct friend_server {
-    std::string domain;
-    std::string keys;           // key material location; empty = default
-    std::string pair{"client"}; // "client" or "server"
-};
-
 // Runtime configuration, loaded from a TOML file (`ether.toml`).
 // Absent fields keep their defaults; bad configs fail fast.
 struct config {
@@ -27,18 +18,12 @@ struct config {
     unsigned workers{0}; // 0 = one worker per hardware thread
     // [server] explicit TLS request; true without cert/key fails validation
     bool server_tls{false};
-    // [server] this instance's federated domain (hostname or IP). Empty =
-    // local-only instance; users render as name@domain once set.
-    std::string server_domain;
     // [server] closed signups: POST /api/v1/auth/register returns 403 when
     // false (the admin console creates users instead).
     bool open_registration{true};
     // [server] minimum accepted password length for new passwords
     // (8..128). Existing passwords are unaffected — only new sets.
     unsigned min_password_len{10};
-
-    // [[friends]] paired instances (validated, not yet acted upon)
-    std::vector<friend_server> friends;
 
     // [log]
     std::string log_level{"info"};

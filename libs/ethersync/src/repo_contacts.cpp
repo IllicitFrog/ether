@@ -1,6 +1,5 @@
 // Contacts domain: the address-book space kind — people cards with the
-// standard fields, optionally linked to an account on this server or a
-// friend domain (shadow users live in the same users table with a domain).
+// standard fields, optionally linked to an account on this server.
 #include "ether/sync/repo.hpp"
 #include "repo_shared.hpp"
 
@@ -83,8 +82,7 @@ contact parse_contact(const db::row& row) {
     return c;
 }
 
-// The linked account joins for its display handle (user@domain for
-// friend-domain shadows, the bare username for locals) and presence.
+// The linked account joins for its display handle and presence.
 std::string contact_select() {
     return "SELECT c.id::text, c.name, c.organization, array_to_string(c.emails, chr(10)), "
            "array_to_string(c.phones, chr(10)), c.address, c.birthday, c.notes, "
@@ -148,8 +146,7 @@ const contact_input& validate_contact(const contact_input& input) {
     return input;
 }
 
-// The linked account must exist and be active: locals and federation shadows
-// alike (shadows are rows in the same users table with a non-empty domain).
+// The linked account must exist and be active on this server.
 net::awaitable<void> validate_linked_user(db::pool& pool, const std::string& user_id) {
     // Shape-check before the uuid cast: a malformed id would surface as an
     // opaque 500 from Postgres instead of a clean 400.
@@ -166,8 +163,7 @@ net::awaitable<void> validate_linked_user(db::pool& pool, const std::string& use
         {user_id});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::bad_request, "Invalid contact",
-                               "linked_user_id must be an account on this server or a friend "
-                               "domain"};
+                               "linked_user_id must be an account on this server"};
     }
 }
 

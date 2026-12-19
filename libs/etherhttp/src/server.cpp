@@ -38,7 +38,6 @@ struct session_ctx {
     ws_hub* hub;
     const ws_config* ws;
     const proxy::target* proxy;
-    federation_hooks* fed;
     std::size_t max_body_bytes;
     std::shared_ptr<std::atomic<std::size_t>> live;
 };
@@ -181,35 +180,6 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
                 }
             }
 
-            // Federation endpoints authenticate by pinned-key signature, not
-            // by session; unsigned or failed requests get a signed 401. The
-            // gate matches on the normalized path — the raw target can spell
-            // the same route as "//federation/v1/x" or "/federation%2Fv1%2Fx",
-            // which the router would still serve.
-            bool federated = false;
-            if (ctx.fed != nullptr && router::normalized_path(req).starts_with("/federation/v1/")) {
-                const auto sender = ctx.fed->verify_request(req);
-                if (!sender.has_value()) {
-                    // The friend had a key once; tell the operator which one died.
-                    spdlog::warn("federation request rejected (key {} ts {} nonce {})",
-                                 std::string_view{req["X-Ether-Key"]},
-                                 std::string_view{req["X-Ether-Timestamp"]},
-                                 std::string_view{req["X-Ether-Nonce"]});
-                    response reject{http::status::unauthorized, 11};
-                    reject.set(http::field::content_type, "application/problem+json");
-                    reject.body() = R"({"type":"about:blank","title":"Unauthorized",)"
-                                    R"("status":401,"detail":"signature verification failed"})";
-                    reject.prepare_payload();
-                    ctx.fed->sign_response(reject.plain(), req["X-Ether-Nonce"]);
-                    co_await http::async_write(stream, reject.plain());
-                    continue;
-                }
-                // Hand the verified sender to the handlers: client-supplied
-                // headers are never trusted for identity (set() overwrites).
-                req.set("X-Ether-Verified-Domain", *sender);
-                federated = true;
-            }
-
             if (ctx.hub != nullptr && ctx.ws != nullptr && websocket::is_upgrade(req)) {
                 const auto parsed = boost::urls::parse_origin_form(req.target());
                 if (parsed.has_value() && parsed->path() == ctx.ws->path) {
@@ -285,9 +255,6 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             }
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
-            if (federated) {
-                ctx.fed->sign_response(res.plain(), req["X-Ether-Nonce"]);
-            }
             // Fresh write budget: the deadline armed for reading must not
             // bound the response too, or long transfers get cut mid-stream.
             set_idle_timeout(stream);
@@ -357,9 +324,8 @@ net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session
 
 server::server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
                std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls, ws_hub* hub,
-               const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy,
-               federation_hooks* fed)
-    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy), fed_(fed),
+               const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy)
+    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy),
       max_body_bytes_(max_body_bytes) {
     if (ws != nullptr) {
         ws_ = *ws;
@@ -404,14 +370,9 @@ net::awaitable<void> server::accept_loop() {
             }
             continue;
         }
-        const session_ctx ctx{std::cref(routes_),
-                              std::ref(metrics_),
-                              hub_,
-                              ws_.has_value() ? &*ws_ : nullptr,
-                              proxy_,
-                              fed_,
-                              max_body_bytes_,
-                              live_sessions_};
+        const session_ctx ctx{
+            std::cref(routes_), std::ref(metrics_), hub_, ws_.has_value() ? &*ws_ : nullptr, proxy_,
+            max_body_bytes_,    live_sessions_};
         // Refuse (don't queue) beyond the cap: an attacker with 16k silent
         // sockets must not exhaust descriptors for real users.
         if (ctx.live->load(std::memory_order_relaxed) >= kMaxSessions) {

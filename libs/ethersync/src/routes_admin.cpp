@@ -60,35 +60,27 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                                           {"storage_bytes", std::stoll(*c[4])}});
                });
 
-    // Directory of active accounts on this instance (for sharing & group dropdowns).
-    // Directory for pickers. ?domain= filters (absent/empty = local only);
-    // federation shadows carry their domain so chat can list per-domain.
-    routes.add(http::verb::get, "/api/v1/users",
-               [&pool](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const std::string domain = query_param(req, "domain").value_or("");
-                   // "all" = local users plus federation shadows (pickers list
-                   // everyone addressable; shadows carry their domain).
-                   const bool all_domains = domain == "all";
-                   auto rows = co_await pool.query(
-                       "SELECT id::text, username::text, email::text, domain::text FROM users "
-                       "WHERE NOT disabled AND approved AND deleted_at IS NULL "
-                       "AND (domain = $2 OR $3) AND id <> $1::uuid ORDER BY username",
-                       std::vector<std::optional<std::string>>{actor.id, domain,
-                                                               all_domains ? "true" : "false"});
-                   json::array out;
-                   // Email addresses stay admin-visible: pickers need id,
-                   // name and domain, not contact data for everyone.
-                   const bool show_email = actor.role == "admin";
-                   for (const auto& r : rows.rows) {
-                       out.push_back(
-                           json::object{{"id", *r.cells[0]},
-                                        {"username", *r.cells[1]},
-                                        {"email", show_email ? r.cells[2].value_or("") : ""},
-                                        {"domain", *r.cells[3]}});
-                   }
-                   co_return http::make_json(http::status::ok, out);
-               });
+    // Directory of active accounts on this instance (for sharing, group and
+    // chat pickers). Email addresses stay admin-visible: pickers need id and
+    // name, not contact data for everyone.
+    routes.add(
+        http::verb::get, "/api/v1/users",
+        [&pool](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            auto rows =
+                co_await pool.query("SELECT id::text, username::text, email::text FROM users "
+                                    "WHERE NOT disabled AND approved AND deleted_at IS NULL "
+                                    "AND id <> $1::uuid ORDER BY username",
+                                    std::vector<std::optional<std::string>>{actor.id});
+            json::array out;
+            const bool show_email = actor.role == "admin";
+            for (const auto& r : rows.rows) {
+                out.push_back(json::object{{"id", *r.cells[0]},
+                                           {"username", *r.cells[1]},
+                                           {"email", show_email ? r.cells[2].value_or("") : ""}});
+            }
+            co_return http::make_json(http::status::ok, out);
+        });
 
     routes.add(
         http::verb::get, "/api/v1/admin/users",

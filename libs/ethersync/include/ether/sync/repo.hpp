@@ -626,22 +626,19 @@ list_conversations(db::pool& pool, const auth::user& actor,
                    const std::optional<std::string>& only_id = std::nullopt);
 net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
                                                          const std::vector<std::string>& member_ids,
-                                                         std::string_view title, bool* existing,
-                                                         std::string_view my_domain = "");
+                                                         std::string_view title, bool* existing);
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid);
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
                                          std::string_view iv,
-                                         std::optional<int> key_generation = std::nullopt,
-                                         std::string_view my_domain = "");
+                                         std::optional<int> key_generation = std::nullopt);
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
-                                            std::string_view cid, std::string_view my_domain = "");
+                                            std::string_view cid);
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
-                                        std::string_view cid, std::string_view my_domain = "");
+                                        std::string_view cid);
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
-                                             std::string_view cid, std::string_view user_id,
-                                             std::string_view my_domain = "");
+                                             std::string_view cid, std::string_view user_id);
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);
@@ -663,8 +660,7 @@ net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, cons
 net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& actor,
                                           std::string_view cid,
                                           const std::vector<std::pair<std::string, key_bag>>& bags,
-                                          std::string_view mode = "replace",
-                                          std::string_view my_domain = "");
+                                          std::string_view mode = "replace");
 
 // ---- office: WOPI host (in-browser document editing) ---------------------------
 
@@ -792,8 +788,8 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
                                         const std::optional<std::string>& node_id,
                                         std::string_view sid, std::string_view principal_type,
                                         std::string_view principal, std::string_view role);
-// Id-addressed user grant: works for federation shadows too (username
-// lookup cannot name them). Shadows display qualified in grant lists.
+// Id-addressed user grant (username lookup cannot express it). Grant
+// lists show the display name.
 net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::user& actor,
                                                     const std::optional<std::string>& node_id,
                                                     std::string_view sid, std::string_view user_id,
@@ -848,19 +844,12 @@ net::awaitable<void> cancel_space_ownership(db::pool& pool, const auth::user& ac
                                             std::string_view sid);
 net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth::user& actor);
 
-// Deletes federation shadows whose domain is no longer a current friend
-// (called at boot). Grants and mirrored conversations referencing removed
-// domains go with them; local users are never touched. Returns how many
-// shadows were pruned.
-net::awaitable<std::int64_t> prune_federation_shadows(db::pool& pool,
-                                                      const std::vector<std::string>& keep_domains);
 net::awaitable<std::vector<group_member_info>>
 list_group_members(db::pool& pool, const auth::user& actor, std::string_view gid);
 net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
                                                    std::string_view gid, std::string_view username);
 
-// Id-based variant: works for federation shadows too. Returns the display
-// name qualified for federated members.
+// Id-based variant. Returns the member's display name.
 net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
                                                          std::string_view gid,
                                                          std::string_view user_id);

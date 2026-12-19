@@ -245,7 +245,8 @@ net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::
         throw http::http_error{http::status::bad_request, "Redundant grant",
                                "user_id must be another user's id"};
     }
-    // Locals and federation shadows alike; shadows display qualified.
+    // Display name: bare for local accounts, qualified if a domain ever
+    // carried one (legacy rows).
     auto record = co_await pool.query(
         "SELECT CASE WHEN domain = '' THEN username::text ELSE (username || '@' || domain)::text "
         "END FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
@@ -667,8 +668,8 @@ net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::u
     co_return co_await add_group_member_by_id(pool, actor, gid, record->u.id);
 }
 
-// Accepts local users and federation shadows alike (any users row). Returns
-// the display name qualified for federated members.
+// Accepts any active users row. Returns the display name: bare for local
+// accounts, qualified if a domain ever carried one (legacy rows).
 net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
                                                          std::string_view gid,
                                                          std::string_view user_id) {

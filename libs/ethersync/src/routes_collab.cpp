@@ -32,8 +32,8 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    }
                    const auto sid = http::require_string(body, "space_id");
                    const auto role = http::require_string(body, "role");
-                   // user_id covers local users and federation shadows alike;
-                   // principal (username) remains for legacy callers (local only).
+                   // principal (username) remains for legacy callers; user_id is the
+                   // preferred form.
                    if (const auto* id = body.if_contains("user_id");
                        id != nullptr && id->is_string()) {
                        co_return http::make_json(

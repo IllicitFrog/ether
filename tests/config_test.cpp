@@ -159,34 +159,6 @@ TEST_CASE("office keys default to empty and reject half-set pairs") {
     CHECK_FALSE(ether::core::parse_config("[office]\nwopi_url = []\n").has_value());
 }
 
-TEST_CASE("parses [[friends]] entries with pair roles") {
-    const auto result = ether::core::parse_config(
-        "[[friends]]\ndomain = \"thefamilyq\"\nkeys = \"keys\"\npair = \"server\"\n\n"
-        "[[friends]]\ndomain = \"199.126.116.9\"\npair = \"client\"\n");
-    REQUIRE(result.has_value());
-    REQUIRE(result->friends.size() == 2);
-    CHECK(result->friends[0].domain == "thefamilyq");
-    CHECK(result->friends[0].keys == "keys");
-    CHECK(result->friends[0].pair == "server");
-    CHECK(result->friends[1].domain == "199.126.116.9");
-    CHECK(result->friends[1].keys.empty());
-    CHECK(result->friends[1].pair == "client");
-}
-
-TEST_CASE("friends default to empty and reject bad entries") {
-    const auto result = ether::core::parse_config("[storage]\nroot = \"/tmp/ether\"\n");
-    REQUIRE(result.has_value());
-    CHECK(result->friends.empty());
-
-    CHECK_FALSE(ether::core::parse_config("friends = 3\n").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("[[friends]]\ndomain = \"x\"\npair = \"both\"\n").has_value());
-    CHECK_FALSE(ether::core::parse_config("[[friends]]\npair = \"client\"\n").has_value());
-    CHECK_FALSE(
-        ether::core::parse_config("[[friends]]\ndomain = \"x\"\n\n[[friends]]\ndomain = \"x\"\n")
-            .has_value());
-}
-
 TEST_CASE("server.tls requires cert material") {
     const auto ok = ether::core::parse_config(
         "[server]\ntls = true\n[tls]\ncert = \"/x.pem\"\nkey = \"/y.pem\"\n");
@@ -209,32 +181,6 @@ TEST_CASE("office.jwt_secret parses and enforces length") {
 
     CHECK_FALSE(ether::core::parse_config("[office]\njwt_secret = \"short\"\n").has_value());
     CHECK_FALSE(ether::core::parse_config("[office]\njwt_secret = 42\n").has_value());
-}
-
-TEST_CASE("friends pair defaults to client") {
-    const auto result = ether::core::parse_config("[[friends]]\ndomain = \"box.lan\"\n");
-    REQUIRE(result.has_value());
-    REQUIRE(result->friends.size() == 1);
-    CHECK(result->friends[0].pair == "client");
-}
-
-TEST_CASE("server.domain parses as a bare host and rejects junk") {
-    const auto ok = ether::core::parse_config("[server]\ndomain = \"thefamilyt.ca\"\n");
-    REQUIRE(ok.has_value());
-    CHECK(ok->server_domain == "thefamilyt.ca");
-
-    const auto ip = ether::core::parse_config("[server]\ndomain = \"199.126.116.9\"\n");
-    REQUIRE(ip.has_value());
-    CHECK(ip->server_domain == "199.126.116.9");
-
-    CHECK(ether::core::parse_config("[server]\ndomain = \"https://x.ca\"\n").has_value() == false);
-    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = \"a b\"\n").has_value());
-    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = \".ca\"\n").has_value());
-    CHECK_FALSE(ether::core::parse_config("[server]\ndomain = 7\n").has_value());
-
-    const auto unset = ether::core::parse_config("[storage]\nroot = \"/tmp/e\"\n");
-    REQUIRE(unset.has_value());
-    CHECK(unset->server_domain.empty());
 }
 
 TEST_CASE("office.proxy gates on a plain-http upstream") {

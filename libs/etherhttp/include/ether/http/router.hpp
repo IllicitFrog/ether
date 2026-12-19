@@ -34,8 +34,8 @@ class router {
                                       std::string* matched_route = nullptr) const;
 
     // The path exactly as route matching sees it: percent-decoded, empty
-    // segments collapsed. Prefix-based gates (federation signatures,
-    // must-change-password) MUST use this, never the raw target — "/​/api/v1/x"
+    // segments collapsed. Prefix-based gates (must-change-password) MUST use
+    // this, never the raw target — "//api/v1/x"
     // and "/api%2Fv1%2Fx" both match routes while failing raw starts_with().
     static std::string normalized_path(const request& req);
 
