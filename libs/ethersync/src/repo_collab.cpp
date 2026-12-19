@@ -135,7 +135,11 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
             std::vector<std::string> member_ids;
             member_ids.reserve(members.rows.size());
             for (const auto& row : members.rows) {
-                member_ids.push_back(*row.cells[0]);
+                // The sharer is often a member too (the owner always is): a
+                // bell about your own share is noise, not news.
+                if (*row.cells[0] != actor.id) {
+                    member_ids.emplace_back(*row.cells[0]);
+                }
             }
             co_await notify_users(pool, member_ids, "space",
                                   actor.username + " shared " + space_name + " with your group",
@@ -326,7 +330,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         "JOIN users u ON u.id = s.owner_id "
         "LEFT JOIN nodes n ON n.id = g.node_id AND n.deleted_at IS NULL "
         "LEFT JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
-        "WHERE s.deleted_at IS NULL AND ("
+        "WHERE s.deleted_at IS NULL AND s.owner_id <> $1::uuid AND ("
         "  (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
         "  OR (g.principal_type = 'group' AND g.principal_id IN"
         "      (SELECT group_id FROM group_members WHERE user_id = $1::uuid))"
@@ -364,13 +368,18 @@ net::awaitable<group_info> create_group(db::pool& pool, const auth::user& actor,
     group.owned = true;
     group.members = 0;
     group.created_at = *rows.rows[0].cells[2];
+    // The owner is a member like anyone else: shares made through the group
+    // must reach them (see 049's backfill for groups created before this).
+    co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid)",
+                        {group.id, actor.id});
     co_return group;
 }
 
 net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
         "SELECT g.id::text, g.name, (g.owner_id = $1::uuid)::int, "
-        "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id)::text, "
+        "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id "
+        "AND m.user_id <> g.owner_id)::text, "
         "CASE WHEN ou.domain = '' THEN ou.username::text ELSE "
         "(ou.username || '@' || ou.domain)::text END AS owner_name, "
         "g.created_at::text FROM groups g JOIN users ou ON ou.id = g.owner_id "
@@ -712,6 +721,15 @@ net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor
         co_await require_group_access(pool, actor, gid, true);
     } else {
         co_await require_group_access(pool, actor, gid, false);
+    }
+    // The owner's membership row IS their share of the group's access — it
+    // cannot be dropped, only handed over with the group itself.
+    auto owner = co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM groups "
+                                     "WHERE id = $1::uuid",
+                                     params_of(std::string{gid}, std::string{uid}));
+    if (!owner.rows.empty() && *owner.rows[0].cells[0] == "1") {
+        throw http::http_error{http::status::bad_request, "Owner cannot leave",
+                               "transfer the group to leave it"};
     }
     co_await pool.query(
         "DELETE FROM group_members WHERE group_id = $1::uuid AND user_id = $2::uuid",

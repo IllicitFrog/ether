@@ -760,6 +760,85 @@ TEST_CASE("grants let groups and friends share spaces") {
         CHECK(after.result_int() == 403);
     }
 
+    SECTION("the group owner is a member: shares through the group reach them") {
+        const auto group =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups", alice,
+                                       json::serialize(json::object{{"name", "friends"}})));
+        REQUIRE(group.result_int() == 201);
+        const std::string group_id = std::string{body_json(group).at("id").as_string()};
+        // The owner's membership row exists from creation — shares and access
+        // reach them without a special case in any consumer.
+        REQUIRE(
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "carol"}})))
+                .result_int() == 201);
+
+        // carol owns her own space and shares it through alice's group (she
+        // is a member, alice the owner).
+        const auto carols_space =
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces", carol,
+                                       json::serialize(json::object{{"name", "carols"}})));
+        REQUIRE(carols_space.result_int() == 201);
+        const std::string carols_id = std::string{body_json(carols_space).at("id").as_string()};
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", carol,
+                                       json::serialize(json::object{{"space_id", carols_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", group_id},
+                                                                    {"role", "viewer"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        // alice — the group owner, never the space owner — sees the share and
+        // can open the space.
+        const auto mine =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", alice));
+        REQUIRE(mine.result_int() == 200);
+        const auto entries = json::parse(mine.body()).as_array();
+        REQUIRE(entries.size() == 1);
+        CHECK(entries.at(0).as_object().at("space_id").as_string() == carols_id);
+        CHECK(entries.at(0).as_object().at("group_name").as_string() == "friends");
+        const auto listed = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", alice));
+        CHECK(listed.result_int() == 200);
+
+        // carol does not get her own space back as "shared with her".
+        const auto carols_mine =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", carol));
+        REQUIRE(carols_mine.result_int() == 200);
+        CHECK(json::parse(carols_mine.body()).as_array().empty());
+
+        // the owner's membership is the share itself: it cannot be dropped,
+        // only handed over with the group.
+        const std::string alice_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", alice)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        CHECK(request(s.port,
+                      authorized(http::verb::delete_,
+                                 "/api/v1/groups/" + group_id + "/members/" + alice_id, alice))
+                  .result_int() == 400);
+        // members can still leave: carol does, and loses the space.
+        const std::string carol_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", carol)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        REQUIRE(request(s.port,
+                        authorized(http::verb::delete_,
+                                   "/api/v1/groups/" + group_id + "/members/" + carol_id, carol))
+                    .result_int() == 204);
+        const auto after_leave = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", alice));
+        CHECK(after_leave.result_int() == 200); // alice still holds the grant
+        const auto carol_after_leave = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_after_leave.result_int() == 200); // she owns the space
+    }
+
     SECTION("folder grants scope to the subtree and viewers cannot write") {
         const auto folder = request(
             s.port,
