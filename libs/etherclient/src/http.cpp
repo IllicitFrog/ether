@@ -157,48 +157,45 @@ http_response http_transport::request(std::string_view method, std::string_view 
                                       const std::map<std::string, std::string>& headers) {
     net::io_context io;
     tcp::resolver::results_type endpoints;
-    // async_resolve's helper thread can outlive a timed-out frame and write
-    // through dead stack (the windows post-login crash) — resolve instead on
-    // a self-owning thread, abandoned by flag rather than unwound under.
-    {
-        enum class resolve_state { waiting, done, abandoned };
+    // async_resolve's helper thread can outlive a timed-out frame (the windows
+    // post-login crash) — resolve instead on a self-owning thread. The state
+    // lives in the heap and is owned jointly with the thread, so an abandoned
+    // (detached) resolver destroys the last copy itself and never touches this
+    // frame: a by-reference flag would die with the throw below (the tray
+    // aborted on exactly that — system_error out of a lock_guard on a dead
+    // mutex once the frame was gone).
+    struct resolve_state {
         std::mutex m;
         std::condition_variable cv;
-        resolve_state st = resolve_state::waiting;
-        boost::system::error_code resolve_ec;
-        std::thread resolver_thread{
-            [host = host_, port = port_, &m, &cv, &st, &resolve_ec, &endpoints] {
-                net::io_context thread_io;
-                tcp::resolver resolver{thread_io};
-                boost::system::error_code ec;
-                auto results = resolver.resolve(host, port, ec);
-                {
-                    std::lock_guard lock{m};
-                    if (st == resolve_state::waiting) {
-                        resolve_ec = ec;
-                        endpoints = std::move(results);
-                        st = resolve_state::done;
-                    } // else abandoned: the waiter is gone, drop the result
-                }
-                cv.notify_one();
-            }};
-        bool ready = false;
-        {
-            std::unique_lock lock{m};
-            ready = cv.wait_for(lock, kResolveBudget, [&] { return st == resolve_state::done; });
-        }
-        if (!ready) {
-            {
-                std::lock_guard lock{m};
-                st = resolve_state::abandoned;
-            }
-            resolver_thread.detach();
-            throw std::runtime_error{"resolving the server timed out — the server did not answer"};
-        }
-        resolver_thread.join();
-        if (resolve_ec) {
-            throw boost::system::system_error{resolve_ec};
-        }
+        bool done{false};
+        boost::system::error_code ec;
+        tcp::resolver::results_type endpoints;
+    };
+    auto state = std::make_shared<resolve_state>();
+    std::thread resolver_thread{[host = host_, port = port_, state] {
+        net::io_context thread_io;
+        tcp::resolver resolver{thread_io};
+        boost::system::error_code ec;
+        auto results = resolver.resolve(host, port, ec);
+        std::lock_guard lock{state->m};
+        state->ec = ec;
+        state->endpoints = std::move(results);
+        state->done = true;
+        state->cv.notify_one();
+    }};
+    bool ready = false;
+    {
+        std::unique_lock lock{state->m};
+        ready = state->cv.wait_for(lock, kResolveBudget, [&] { return state->done; });
+    }
+    if (!ready) {
+        resolver_thread.detach(); // its shared_ptr keeps the state alive; result is dropped
+        throw std::runtime_error{"resolving the server timed out — the server did not answer"};
+    }
+    resolver_thread.join();
+    endpoints = std::move(state->endpoints);
+    if (state->ec) {
+        throw boost::system::system_error{state->ec};
     }
 
     if (!tls_) {
