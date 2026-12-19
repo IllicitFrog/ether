@@ -1,5 +1,6 @@
 #include "sync_dialog.hpp"
 
+#include <QDir>
 #include <QSettings>
 
 #include <QBrush>
@@ -135,6 +136,8 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
         pause_button_->blockSignals(false);
     }
     tree_->clear();
+    bound_ids_.clear();
+    bound_folders_.clear();
     for (const auto& value : state["bindings"].toArray()) {
         const QJsonObject binding = value.toObject();
         QString status;
@@ -156,6 +159,8 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
                                .arg(static_cast<int>(binding["uploaded"].toDouble()))
                                .arg(static_cast<int>(binding["deduped"].toDouble())));
         row->setData(0, Qt::UserRole, binding["space_id"].toString());
+        bound_ids_.insert(binding["space_id"].toString());
+        bound_folders_.insert(QDir{binding["folder"].toString()}.absolutePath());
         if (!binding["error"].toString().isEmpty()) {
             row->setForeground(2, QBrush{QColor{"#D92B2B"}});
         }
@@ -180,18 +185,27 @@ void SyncDialog::add_binding() {
         return;
     }
     QStringList names;
+    bool syncable = false;
     for (const auto& space : spaces) {
         // Only folder-shaped kinds make sense on disk; board, calendar and
         // recipe spaces are database-backed pages, not file trees.
         if (space.kind != "files" && space.kind != "gallery" && space.kind != "office") {
             continue;
         }
+        syncable = true;
+        // Already bound: re-binding one space to two folders would just fight
+        // itself, so the picker skips it.
+        if (bound_ids_.contains(QString::fromStdString(space.id))) {
+            continue;
+        }
         names << QString::fromStdString(space.name);
     }
     if (names.isEmpty()) {
-        QMessageBox::information(this, tr("Bind a space"),
-                                 tr("No syncable spaces yet — folder sync covers files, gallery "
-                                    "and office spaces."));
+        QMessageBox::information(
+            this, tr("Bind a space"),
+            syncable ? tr("Every syncable space already has a folder — unbind one first.")
+                     : tr("No syncable spaces yet — folder sync covers files, gallery "
+                          "and office spaces."));
         return;
     }
     QDialog picker{this};
@@ -218,6 +232,13 @@ void SyncDialog::add_binding() {
     const QString chosen = combo->currentText();
     const QString folder = QFileDialog::getExistingDirectory(this, tr("Folder to sync"));
     if (folder.isEmpty()) {
+        return;
+    }
+    // Two spaces syncing one directory would push each other's files back and
+    // forth forever; an already-bound root is refused outright.
+    if (bound_folders_.contains(QDir{folder}.absolutePath())) {
+        QMessageBox::warning(this, tr("Bind a space"),
+                             tr("That folder is already syncing a space — pick another one."));
         return;
     }
     for (const auto& space : spaces) {
