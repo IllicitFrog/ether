@@ -6,7 +6,7 @@ import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit, on, state, type UserInfo } from '../state';
 import { watchUser } from '../ws';
-import { confirmDialog, newSpaceDialog } from './dialog';
+import { newSpaceDialog} from './dialog';
 import { toast } from './toast';
 
 export interface Nav {
@@ -65,37 +65,10 @@ export function appShell(
     );
   }
 
-  const sharedRow = (entry: SharedEntry, removable: boolean) => {
+  // Sidebar rows are pure navigation — removal lives in Settings' Shared
+  // spaces card.
+  const sharedRow = (entry: SharedEntry) => {
     const label = entry.node_id ? entry.node_name : entry.space_name;
-    let leave: HTMLElement | null = null;
-    if (removable) {
-      leave = h('button', {
-        type: 'button',
-        class: 'shared-leave',
-        title: 'Remove from Shared with me',
-        'aria-label': `Remove ${label} from Shared with me`,
-      }, icon('close'));
-      leave.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        const ok = await confirmDialog(
-          'Remove shared item',
-          `You will lose access to “${label}” unless ${entry.owner_username} shares it again.`,
-          'Remove',
-        );
-        if (!ok) return;
-        try {
-          await api.revokeGrant(entry.grant_id);
-          toast(`Removed “${label}”`, 'success');
-          if (nav.spaceId === entry.space_id) {
-            go('#/'); // the ensuing render refetches spaces and shares
-          } else {
-            emit('spaces-changed');
-          }
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-    }
     return h(
       'div',
       {
@@ -108,7 +81,6 @@ export function appShell(
       },
       icon(entry.node_id ? 'folder' : spaceKindIcon(entry.space_kind)),
       h('span', { class: 'shared-name' }, label),
-      leave,
     );
   };
 
@@ -130,7 +102,7 @@ export function appShell(
       const directList = h('div', { class: 'spaces' });
       if (directShares.length > 0) {
         for (const entry of directShares.slice(0, 8)) {
-          directList.append(sharedRow(entry, true));
+          directList.append(sharedRow(entry));
         }
       } else {
         directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
@@ -140,7 +112,7 @@ export function appShell(
     for (const [groupName, list] of groupShares) {
       const box = h('div', { class: 'spaces' });
       for (const entry of list.slice(0, 8)) {
-        box.append(sharedRow(entry, false));
+        box.append(sharedRow(entry));
       }
       sections.push(h('div', { class: 'side-label' }, groupName), box);
     }
