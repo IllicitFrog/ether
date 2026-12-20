@@ -6,6 +6,23 @@ import { fmtBytes } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
 
+import { downloadNode, go, sharedTag } from './app-shell';
+import { bulkRenameDialog } from './bulk-rename-dialog';
+import { confirmDialog, promptDialog } from './dialog';
+import { makeFolderTree } from './folder-tree';
+import { moveDialog } from './move-dialog';
+import { dropdown } from './dropdown';
+import { shareDialog } from './share-dialog';
+
+// .drawio nodes open the draw.io editor in diagrams spaces.
+const DIAG_EXT = /\.drawio$/i;
+const DIAGRAM_SEED =
+  '<mxfile host="ether"><diagram id="d1" name="Page-1">' +
+  '<mxGraphModel dx="800" dy="600" grid="1" gridSize="10" guides="1" tooltips="1" ' +
+  'connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="850" ' +
+  'pageHeight="1100" math="0" shadow="0"><root><mxCell id="0" />' +
+  '<mxCell id="1" parent="0" /></root></mxGraphModel></diagram></mxfile>';
+
 // Write access: owned space, a space-level grant, or a grant on the dir or an
 // ancestor. The server enforces the same rule; this only grooms the UI.
 export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
@@ -18,13 +35,6 @@ export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   }
   return false;
 }
-import { downloadNode, go, sharedTag } from './app-shell';
-import { bulkRenameDialog } from './bulk-rename-dialog';
-import { makeFolderTree } from './folder-tree';
-import { moveDialog } from './move-dialog';
-import { confirmDialog, promptDialog } from './dialog';
-import { dropdown } from './dropdown';
-import { shareDialog } from './share-dialog';
 import { toast } from './toast';
 
 interface UploadJob {
@@ -72,6 +82,7 @@ export async function browserView(
   root: HTMLElement,
   spaceId: string,
   dirId: string | null,
+  spaceKind = 'files',
 ): Promise<void> {
   state.spaceId = spaceId;
   let sortMode: FileSort = 'name';
@@ -266,11 +277,32 @@ export async function browserView(
   const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
     go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined);
 
+  const newDiagramBtn =
+    writable && spaceKind === 'diagrams'
+      ? h('button', {
+          class: 'btn primary',
+          onClick: () => {
+            void (async () => {
+              const name = await promptDialog('New diagram', 'Diagram name');
+              if (!name) return;
+              const finalName = DIAG_EXT.test(name) ? name : name + '.drawio';
+              const file = new File([DIAGRAM_SEED], finalName, { type: 'application/xml' });
+              try {
+                await api.uploadFile(spaceId, dirId, file);
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            })();
+          },
+        }, icon('diagrams'), 'New diagram')
+      : null;
   const toolbarButtons = h('div', { class: 'row-between' },
     writable ? h('button', {
       class: 'btn',
       onClick: () => (fileInput as HTMLInputElement).click(),
     }, icon('upload'), 'Upload') : h('span', { class: 'badge soft' }, 'view-only'),
+    newDiagramBtn,
   );
   // The toolbar spans the header width (page-head is itself a flex row and
   // would otherwise shrink this row to its content), so the spacer can push
@@ -320,6 +352,17 @@ export async function browserView(
     const actions = h(
       'td',
       { class: 'cell-actions' },
+      // Diagrams open the draw.io editor instead of the download pane.
+      spaceKind === 'diagrams' && !node.is_dir && DIAG_EXT.test(node.name)
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Edit diagram',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              go(`#/s/${spaceId}/n/${node.id}`);
+            },
+          }, icon('diagrams'))
+        : null,
       h('button', {
         class: 'icon-btn',
         title: 'Download',

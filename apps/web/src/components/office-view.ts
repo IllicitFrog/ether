@@ -26,6 +26,16 @@ const OFFICE_EXT = new RegExp(`\\.(${OFFICE_EXTS.join('|')})$`, 'i');
 const OFFICE_ACCEPT = OFFICE_EXTS.map((ext) => `.${ext}`).join(',');
 const isDocument = (n: NodeInfo) => !n.is_dir && OFFICE_EXT.test(n.name);
 
+// Diagrams spaces (draw.io flavor of this grid): .drawio files, a seeded
+// mxfile for New, editor served from the server's [diagrams] static_root.
+export const DIAG_EXT = /\.drawio$/i;
+const DIAGRAM_SEED =
+  '<mxfile host="ether"><diagram id="d1" name="Page-1">' +
+  '<mxGraphModel dx="800" dy="600" grid="1" gridSize="10" guides="1" tooltips="1" ' +
+  'connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="850" ' +
+  'pageHeight="1100" math="0" shadow="0"><root><mxCell id="0" />' +
+  '<mxCell id="1" parent="0" /></root></mxGraphModel></diagram></mxfile>';
+
 const extension = (name: string): string => {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
@@ -122,8 +132,21 @@ export async function officeView(
   main: HTMLElement,
   spaceId: string,
   dirId: string | null,
+  kind: 'office' | 'diagrams' = 'office',
 ): Promise<void> {
   state.spaceId = spaceId;
+  // diagrams: same grid, draw.io documents — .drawio files, seeded mxfile
+  // for New, editor enabled by [diagrams] static_root instead of [office].
+  const diagrams = kind === 'diagrams';
+  const entryFilter = diagrams
+    ? (n: NodeInfo) => !n.is_dir && DIAG_EXT.test(n.name)
+    : isDocument;
+  const accept = diagrams ? '.drawio' : OFFICE_ACCEPT;
+  const entryIcon = (name: string): ReturnType<typeof icon> =>
+    diagrams ? icon('diagrams') : documentIcon(name);
+  const entryExt = (name: string): string => (diagrams ? 'drawio' : extension(name));
+  const sectionLabel = diagrams ? 'Diagrams' : 'Documents';
+  const emptyIcon = diagrams ? 'diagrams' : 'office';
   const body = h('div', { class: 'office' });
   let documents: NodeInfo[] = [];
   let editingEnabled = true;
@@ -146,7 +169,7 @@ export async function officeView(
       class: `crumb${dirId ? '' : ' here'}`,
       onClick: () => go(`#/s/${spaceId}`),
     },
-    'Documents',
+    sectionLabel,
   ));
   chain.forEach((entry, index) => {
     const last = index === chain.length - 1;
@@ -178,8 +201,8 @@ export async function officeView(
       }
     },
   }, 'Create') : null;
-  const tree = makeFolderTree(spaceId, 'Documents', 'office', dirId, (id) =>
-    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined);
+  const tree = makeFolderTree(spaceId, sectionLabel, diagrams ? 'diagrams' : 'office', dirId,
+    (id) => go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined);
 
   // Mass selection over the checked document tiles: bulk move, rename and
   // trash ride the same per-node endpoints as the tile hover buttons.
@@ -291,7 +314,7 @@ export async function officeView(
     // The grid lists documents by extension, so a rename keeps the original's
     // extension no matter what was typed — otherwise the document silently
     // vanishes from Documents.
-    const kept = `${stem(to)}.${extension(node.name)}`;
+    const kept = `${stem(to)}.${entryExt(node.name)}`;
     if (kept === node.name) return;
     try {
       await api.renameNode(node.id, kept);
@@ -306,6 +329,14 @@ export async function officeView(
   const tileActions = (node: NodeInfo): HTMLElement | null =>
     writable
       ? h('span', { class: 'office-tile-actions' },
+          diagrams ? h('button', {
+            class: 'icon-btn',
+            title: 'View diagram',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              location.hash = `#/s/${spaceId}/n/${node.id}?view=1`;
+            },
+          }, icon('eye')) : null,
           h('button', {
             class: 'icon-btn',
             title: 'Rename',
@@ -368,9 +399,9 @@ export async function officeView(
         ? [h('span', { class: 'office-tile-top' }, check, actions)]
         : []),
       h('span', { class: 'office-tile-head' },
-        h('span', { class: 'office-tile-icon' }, documentIcon(node.name)),
+        h('span', { class: 'office-tile-icon' }, entryIcon(node.name)),
         h('span', { class: 'office-tile-name' }, node.name)),
-      h('span', { class: 'office-tile-meta' }, `${extension(node.name)} · ${fmtBytes(node.size)}`),
+      h('span', { class: 'office-tile-meta' }, `${entryExt(node.name)} · ${fmtBytes(node.size)}`),
       h('span', { class: 'office-tile-meta' }, fmtWhen(node.created_at)));
     tile.addEventListener('click', () => {
       location.hash = `#/s/${spaceId}/n/${node.id}`;
@@ -387,7 +418,7 @@ export async function officeView(
   const refresh = async (): Promise<void> => {
     try {
       const children = await api.listChildren(spaceId, dirId);
-      documents = children.filter(isDocument)
+      documents = children.filter(entryFilter)
         .sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
@@ -403,14 +434,14 @@ export async function officeView(
   const uploadInput = h('input', {
     type: 'file',
     multiple: 'true',
-    accept: OFFICE_ACCEPT,
+    accept,
     class: 'hidden',
   }) as HTMLInputElement;
   uploadInput.addEventListener('change', async () => {
     const files = [...uploadInput.files ?? []];
     uploadInput.value = '';
     for (const file of files) {
-      if (!OFFICE_EXT.test(file.name)) {
+      if (diagrams ? !DIAG_EXT.test(file.name) : !OFFICE_EXT.test(file.name)) {
         toast(`${file.name}: not a document type`, 'error');
         continue;
       }
@@ -424,14 +455,34 @@ export async function officeView(
   });
   const uploadBtn = h('button', { class: 'btn soft' }, icon('upload'), 'Upload');
   uploadBtn.addEventListener('click', () => uploadInput.click());
-  const newBtn = h('button', { class: 'btn primary' }, icon('plus'), 'New document');
-  newBtn.addEventListener('click', () => newDocumentDialog(spaceId, dirId));
+  const newBtn = h('button', { class: 'btn primary' }, icon('plus'),
+    diagrams ? 'New diagram' : 'New document');
+  newBtn.addEventListener('click', () => {
+    if (diagrams) {
+      void (async () => {
+        // Draw.io documents seed from a minimal mxfile and open straight
+        // into the editor, like the office templates do.
+        const name = await promptDialog('New diagram', 'Diagram name');
+        if (!name) return;
+        const finalName = DIAG_EXT.test(name) ? name : name + '.drawio';
+        const file = new File([DIAGRAM_SEED], finalName, { type: 'application/xml' });
+        try {
+          const node = await api.uploadFile(spaceId, dirId, file);
+          location.hash = `#/s/${spaceId}/n/${node.id}`;
+        } catch (err) {
+          toast(`${name}: ${(err as Error).message}`, 'error');
+        }
+      })();
+      return;
+    }
+    newDocumentDialog(spaceId, dirId);
+  });
 
   const render = (): void => {
     const grid = h('div', { class: 'office-grid' });
     for (const doc of documents) grid.append(tileFor(doc));
     if (documents.length === 0) {
-      grid.append(h('div', { class: 'empty-state' }, icon('office'),
+      grid.append(h('div', { class: 'empty-state' }, icon(emptyIcon),
         h('strong', null, 'No documents here yet'),
         h('span', { class: 'drop-hint' },
           writable ? 'Create one above, upload, or drop files in a synced folder.'
@@ -441,8 +492,12 @@ export async function officeView(
     const note = editingEnabled
       ? []
       : [h('div', { class: 'card office-note' },
-          'In-browser editing is not configured on this server — documents open as downloads. ',
-          h('span', { class: 'p-muted' }, 'Set the [office] section in ether.toml to enable it.'))];
+          diagrams
+            ? 'Diagram editing is not configured on this server — diagrams open as downloads. '
+            : 'In-browser editing is not configured on this server — documents open as downloads. ',
+          h('span', { class: 'p-muted' }, diagrams
+            ? 'Set the [diagrams] section in ether.toml to enable it.'
+            : 'Set the [office] section in ether.toml to enable it.'))];
     // Folder delete lives in the header, only inside a folder (same as the
     // file browser and gallery — the tree itself carries no actions).
     const deleteFolder = writable && dirId && chain.length > 0
@@ -468,7 +523,7 @@ export async function officeView(
       : null;
     body.replaceChildren(
       h('div', { class: 'vault-head' },
-        h('h1', { class: 'page-title' }, icon('office'), ' Documents'),
+        h('h1', { class: 'page-title' }, icon(emptyIcon), ` ${sectionLabel}`),
         h('span', { class: 'spacer' }),
         writable ? uploadBtn : null,
         writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
@@ -482,11 +537,20 @@ export async function officeView(
           ...(writable ? [selbar] : []), grid)));
   };
 
-  try {
-    await api.officeEditorInfo('docx');
-  } catch (err) {
-    if ((err as ApiError).status === 503) {
+  if (diagrams) {
+    try {
+      editingEnabled =
+        (await fetch('/diagrams/index.html', { method: 'HEAD' })).ok;
+    } catch {
       editingEnabled = false;
+    }
+  } else {
+    try {
+      await api.officeEditorInfo('docx');
+    } catch (err) {
+      if ((err as ApiError).status === 503) {
+        editingEnabled = false;
+      }
     }
   }
   await refresh();

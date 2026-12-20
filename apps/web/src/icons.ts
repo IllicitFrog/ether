@@ -35,6 +35,7 @@ const ICONS = {
   office: `<svg viewBox="0 0 24 24" ${stroke}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/><path d="M9 9h1"/></svg>`,
   notes: `<svg viewBox="0 0 24 24" ${stroke}><path d="M15 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10l6-6V5a2 2 0 0 0-2-2Z"/><path d="M15 21v-4a2 2 0 0 1 2-2h4"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>`,
   rss: `<svg viewBox="0 0 24 24" ${stroke}><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1" fill="currentColor" stroke="none"/></svg>`,
+  diagrams: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h8v7.5"/><path d="m18 14-3 3"/></svg>`,
   contacts: `<svg viewBox="0 0 24 24" ${stroke}><path d="M16 19h6"/><path d="M16 8h6"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><circle cx="10" cy="9" r="2"/><path d="m6.5 17.5c0-1.5 2-3 3.5-3s3.5 1.5 3.5 3"/></svg>`,
   video: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>`,
   rotateCw: `<svg viewBox="0 0 24 24" ${stroke}><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
@@ -78,6 +79,7 @@ export function spaceKindIcon(kind: string): IconName {
     case 'contacts': return 'contacts';
     case 'notes': return 'notes';
     case 'rss': return 'rss';
+    case 'diagrams': return 'diagrams';
     case 'office': return 'office';
     default: return 'folder';
   }

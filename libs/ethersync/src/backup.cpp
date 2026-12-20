@@ -328,7 +328,7 @@ net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) 
             sp.grants.push_back(json::object{{"username", g.cells[0].value_or("")},
                                              {"role", g.cells[1].value_or("")}});
         }
-        if (kind == "files" || kind == "gallery" || kind == "office") {
+        if (kind == "files" || kind == "gallery" || kind == "office" || kind == "diagrams") {
             sp.items = co_await file_items(pool, sid, sp.zip_prefix);
         } else if (kind == "board") {
             plan_item item;
@@ -636,8 +636,8 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
         const std::string space_kind = std::string{kind->as_string()};
         const std::string zip_prefix = std::string{prefix->as_string()};
 
-        const bool node_kind =
-            space_kind == "files" || space_kind == "gallery" || space_kind == "office";
+        const bool node_kind = space_kind == "files" || space_kind == "gallery" ||
+                               space_kind == "office" || space_kind == "diagrams";
         const std::string restore_name =
             std::format("Restored {} ({})", space_name, date_compact());
         const auto space =

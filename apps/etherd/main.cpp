@@ -18,6 +18,7 @@
 #include <ether/db/migrations.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/http/metrics.hpp>
+#include <ether/http/problem.hpp>
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
 #include <ether/store/store.hpp>
@@ -168,6 +169,32 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         spdlog::info("office editing via {} (wopi {})", cfg.office_url, cfg.office_wopi_url);
     }
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
+        // The draw.io editor webapp is placed inside the web root by the web
+        // build (scripts/sync-drawio.sh) and served as a frameable subtree.
+        // Registered before serve_directory: routes match by order and the
+        // web root's /{a} catch-alls would otherwise swallow it.
+        const std::filesystem::path diagrams_root = std::filesystem::path(cfg.web_root) / "drawio";
+        if (std::filesystem::is_directory(diagrams_root)) {
+            ether::http::serve_subtree(api_routes, "/diagrams", diagrams_root);
+            spdlog::info("diagrams editor served from {}", diagrams_root.string());
+        } else {
+            // Keep the subtree out of the SPA catch-alls so the web UI's
+            // editor probe sees a clean miss instead of index.html.
+            for (const char* pattern :
+                 {"/diagrams", "/diagrams/{a}", "/diagrams/{a}/{b}", "/diagrams/{a}/{b}/{c}",
+                  "/diagrams/{a}/{b}/{c}/{d}", "/diagrams/{a}/{b}/{c}/{d}/{e}"}) {
+                const auto unavailable = [](const ether::http::request&,
+                                            const ether::http::router::params&)
+                    -> asio::awaitable<ether::http::response> {
+                    co_return ether::http::make_problem(
+                        boost::beast::http::status::not_implemented,
+                        "Diagram editing not configured",
+                        "this server has no draw.io webapp in its web root");
+                };
+                api_routes.add(boost::beast::http::verb::get, pattern, unavailable);
+                api_routes.add(boost::beast::http::verb::head, pattern, unavailable);
+            }
+        }
         // The editor service is the one CSP exception: its origin is allowed
         // as a frame src / form action so the SPA can embed it.
         std::string editor_origin;

@@ -48,7 +48,9 @@ struct config {
     // [server] 0 disables the plain ops listener
     std::uint16_t health_port{8444};
 
-    // [web] filesystem root of the built SPA; empty = web ui disabled
+    // [web] filesystem root of the built SPA; empty = web ui disabled. The
+    // draw.io editor for diagrams spaces is served from web_root/drawio when
+    // the build placed it there (scripts/sync-drawio.sh).
     std::string web_root;
 
     // [office] external WOPI editor service (OnlyOffice/Collabora). Both

@@ -187,9 +187,10 @@ void SyncDialog::add_binding() {
     QStringList names;
     bool syncable = false;
     for (const auto& space : spaces) {
-        // Only folder-shaped kinds make sense on disk; board, calendar and
-        // recipe spaces are database-backed pages, not file trees.
-        if (space.kind != "files" && space.kind != "gallery" && space.kind != "office") {
+        // Only folder-shaped kinds make sense on disk; board, calendar,
+        // recipe and feed spaces are database-backed pages, not file trees.
+        if (space.kind != "files" && space.kind != "gallery" && space.kind != "office" &&
+            space.kind != "diagrams") {
             continue;
         }
         syncable = true;
@@ -204,8 +205,8 @@ void SyncDialog::add_binding() {
         QMessageBox::information(
             this, tr("Bind a space"),
             syncable ? tr("Every syncable space already has a folder — unbind one first.")
-                     : tr("No syncable spaces yet — folder sync covers files, gallery "
-                          "and office spaces."));
+                     : tr("No syncable spaces yet — folder sync covers files, gallery, "
+                          "office and diagrams spaces."));
         return;
     }
     QDialog picker{this};

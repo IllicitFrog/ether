@@ -5202,3 +5202,13 @@ button {
   background: transparent;
   border-style: dashed;
 }
+
+/* Diagrams: the draw.io editor frame fills the content area. */
+.diagrams-frame {
+  display: block;
+  width: 100%;
+  height: max(560px, calc(100vh - 220px));
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  background: #fff;
+}

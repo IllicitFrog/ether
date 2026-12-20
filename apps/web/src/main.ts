@@ -24,6 +24,7 @@ import { authView } from './components/auth-view';
 import { boardView } from './components/board-view';
 import { notesView } from './components/notes-view';
 import { feedsView } from './components/feeds-view';
+import { diagramsDocView } from './components/diagrams-view';
 import { contactsView } from './components/contacts-view';
 import { browserView } from './components/browser-view';
 import { calendarView } from './components/calendar-view';
@@ -54,6 +55,8 @@ interface Route {
   | 'settings' | 'messages' | 'vault';
   token?: string;
   query?: string;
+  // Deep link carries ?view=1: open the node's editor in read-only mode.
+  nodeView?: boolean;
 }
 
 // Last space the user actually visited: keeps the sidebar Trash link pointing
@@ -95,7 +98,12 @@ function parseHash(): Route {
       return { view: 'search', space: segments[1], query: query.get('q') ?? '' };
     }
     if (segments[2] === 'n' && segments[3]) {
-      return { view: 'files', space: segments[1], node: segments[3] };
+      return {
+        view: 'files',
+        space: segments[1],
+        node: segments[3],
+        nodeView: query.get('view') === '1',
+      };
     }
     if (segments[2] === 'r') {
       if (segments[3] === 'new') {
@@ -339,6 +347,12 @@ async function renderInner(): Promise<void> {
     await notesView(main, nav.spaceId);
   } else if (route.node == null && spaceKind === 'rss') {
     await feedsView(main, nav.spaceId);
+  } else if (spaceKind === 'diagrams') {
+    if (route.node == null) {
+      await officeView(main, nav.spaceId, null, 'diagrams');
+    } else {
+      await diagramsDocView(main, nav.spaceId, route.node, route.nodeView);
+    }
   } else if (spaceKind === 'office') {
     if (route.node == null) {
       await officeView(main, nav.spaceId, null);

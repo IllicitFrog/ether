@@ -33,7 +33,7 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
         throw http::http_error{
             http::status::bad_request, "Unknown space kind",
             "kind must be one of: files, gallery, board, calendar, recipe, notes, "
-            "office, contacts, rss"};
+            "office, contacts, rss, diagrams"};
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -775,7 +775,7 @@ net::awaitable<std::vector<search_hit>> search_all_nodes(db::pool& pool, const a
 bool known_space_kind(std::string_view kind) {
     return kind == "files" || kind == "gallery" || kind == "board" || kind == "calendar" ||
            kind == "recipe" || kind == "office" || kind == "contacts" || kind == "notes" ||
-           kind == "rss";
+           kind == "rss" || kind == "diagrams";
 }
 
 } // namespace ether::sync
