@@ -110,6 +110,29 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
     }
 }
 
+// Feed poller: every minute, offer each due feed a fetch. fetch_due_feeds
+// records per-feed trouble in the feed row itself, so a broken feed shows on
+// the page; an escaping error here would only mean the database hiccuped,
+// and the next tick retries. Cancelled on shutdown like the retention sweep.
+asio::awaitable<void> feed_loop(ether::db::pool& pool, std::shared_ptr<asio::steady_timer> timer) {
+    for (;;) {
+        timer->expires_after(std::chrono::minutes{1});
+        boost::system::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec == asio::error::operation_aborted) {
+            co_return;
+        }
+        try {
+            const auto fetched = co_await ether::sync::fetch_due_feeds(pool);
+            if (fetched > 0) {
+                spdlog::info("feeds: fetched {} due feeds", fetched);
+            }
+        } catch (const std::exception& err) {
+            spdlog::error("feeds: pass failed: {}", err.what());
+        }
+    }
+}
+
 asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                            ether::db::pool& pool, ether::store::store& storage,
                            ether::http::registry& metrics, ether::http::ws_hub& hub,
@@ -192,6 +215,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
     auto retention_timer = std::make_shared<asio::steady_timer>(io);
     asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
+    auto feeds_timer = std::make_shared<asio::steady_timer>(io);
+    asio::co_spawn(io, feed_loop(pool, feeds_timer), asio::detached);
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
                  tls.has_value() ? "tls" : "plain",
                  cfg.health_port != 0 ? std::to_string(ops_server.port()) : "disabled");
@@ -199,6 +224,7 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     co_await wait_for_stop();
     spdlog::info("shutdown signal received — stopping");
     retention_timer->cancel();
+    feeds_timer->cancel();
     api_server.stop();
     if (cfg.health_port != 0) {
         ops_server.stop();

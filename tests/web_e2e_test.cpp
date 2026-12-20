@@ -1599,3 +1599,222 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
         CHECK(out.find("unknown or truncated flag") != std::string::npos);
     }
 }
+
+TEST_CASE("feed spaces: server-fetched rss with per-user reads") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, feeds, "
+                               "feed_items, feed_reads CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    s.token = alice;
+    const auto space = request(
+        s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                           json::serialize(json::object{{"name", "news"}, {"kind", "rss"}})));
+    REQUIRE(space.result_int() == 201);
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    // bob reads as a viewer; feeds are editor moves.
+    REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "bob"},
+                                                                    {"role", "viewer"}})))
+                .result_int() == 201);
+
+    SECTION("feed management is editor-only and validates urls") {
+        CHECK(request(s.port,
+                      authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", bob))
+                  .result_int() == 200);
+        // A viewer's listing reads fine and shows no edit power — even with
+        // zero feeds the add form must stay hidden.
+        const auto viewer_list = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", bob));
+        CHECK(body_json(viewer_list).at("can_edit").as_bool() == false);
+        CHECK(body_json(viewer_list).at("feeds").as_array().empty());
+        const auto refused = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", bob,
+                       json::serialize(json::object{{"url", "https://example.org/feed.xml"}})));
+        CHECK(refused.result_int() == 403);
+        CHECK(
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds",
+                                       alice, json::serialize(json::object{{"url", "ftp://x"}})))
+                .result_int() == 400);
+        CHECK(
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds",
+                                       alice, json::serialize(json::object{{"url", ""}})))
+                .result_int() == 400);
+    }
+
+    SECTION("a loopback url adds fine and the fetch refusal lands in last_error") {
+        // The scraper's SSRF guard refuses loopback before any connection is
+        // made — deterministic offline proof that fetch failures are feed
+        // state, not failed adds.
+        const auto added = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                       json::serialize(json::object{{"url", "http://127.0.0.1:9/no-feed.xml"}})));
+        REQUIRE(added.result_int() == 201);
+        const std::string feed_id = std::string{body_json(added).at("id").as_string()};
+        CHECK(body_json(added).at("last_error").as_string() != "");
+        CHECK(body_json(added).at("can_edit").as_bool() == true);
+        CHECK(request(s.port,
+                      authorized(
+                          http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                          json::serialize(json::object{{"url", "http://127.0.0.1:9/no-feed.xml"}})))
+                  .result_int() == 409);
+        // Viewer cannot refresh or remove.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id + "/refresh",
+                                 bob, "{}"))
+                  .result_int() == 403);
+        CHECK(request(s.port, authorized(http::verb::delete_,
+                                         "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id, bob))
+                  .result_int() == 403);
+        // Owner refresh keeps it broken; remove cascades the (empty) items.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id + "/refresh",
+                                 alice, "{}"))
+                  .result_int() == 200);
+        CHECK(
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id, alice))
+                .result_int() == 204);
+        CHECK(request(s.port,
+                      authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", alice))
+                  .result_int() == 200);
+        // The listing also carries the space-level can_edit so the page can
+        // show the add form with zero feeds.
+        const auto relisted = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", alice));
+        CHECK(body_json(relisted).at("can_edit").as_bool() == true);
+        CHECK(body_json(relisted).at("feeds").as_array().empty());
+    }
+
+    SECTION("items merge across feeds with per-user read marks") {
+        // Two feeds whose fetches are refused offline (loopback via the SSRF
+        // guard) with items seeded directly: this asserts the timeline and
+        // read mechanics; the networked fetch path is verified live.
+        const std::string feed_a = std::string{
+            body_json(request(s.port, authorized(http::verb::post,
+                                                 "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                                                 json::serialize(json::object{
+                                                     {"url", "http://127.0.0.1:9/a.xml"}}))))
+                .at("id")
+                .as_string()};
+        const std::string feed_b = std::string{
+            body_json(request(s.port, authorized(http::verb::post,
+                                                 "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                                                 json::serialize(json::object{
+                                                     {"url", "http://127.0.0.1:9/b.xml"}}))))
+                .at("id")
+                .as_string()};
+        ether::test::run(pool.query(
+            "INSERT INTO feed_items (feed_id, guid, title, link, author, summary, published_at) "
+            "VALUES ($1::uuid, 'a1', 'older', 'https://x/1', 'ada', '<p>one</p>', "
+            "        now() - interval '2 hours'), "
+            "       ($1::uuid, 'a2', 'newer', 'https://x/2', '', '<p>two</p>', now())",
+            {feed_a}));
+        ether::test::run(
+            pool.query("INSERT INTO feed_items (feed_id, guid, title, link, summary, published_at) "
+                       "VALUES ($1::uuid, 'b1', 'between', 'https://x/3', '<p>three</p>', "
+                       "        now() - interval '1 hour')",
+                       {feed_b}));
+
+        const auto items =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        REQUIRE(items.result_int() == 200);
+        const auto rows = json::parse(items.body()).as_array();
+        REQUIRE(rows.size() == 3);
+        CHECK(rows.at(0).as_object().at("title").as_string() == "newer");
+        CHECK(rows.at(1).as_object().at("title").as_string() == "between");
+        // feed_title rides the feed row; these fetches never succeeded.
+        CHECK(rows.at(1).as_object().at("feed_title").as_string() == "");
+        CHECK(rows.at(2).as_object().at("title").as_string() == "older");
+        CHECK(rows.at(0).as_object().at("read").as_bool() == false);
+
+        // alice reads one item; bob sees nothing read. Re-marking read stays
+        // 204 (idempotent), but an unknown item id 404s in both directions.
+        const std::string first_id = std::string{rows.at(0).as_object().at("id").as_string()};
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id +
+                                             "/feed-items/00000000-0000-"
+                                             "0000-0000-000000000000/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 404);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id +
+                                             "/feed-items/00000000-0000-"
+                                             "0000-0000-000000000000/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 404);
+        const auto after =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        CHECK(json::parse(after.body()).as_array().at(0).as_object().at("read").as_bool() == true);
+        CHECK(json::parse(after.body()).as_array().at(1).as_object().at("read").as_bool() == false);
+        const auto bobs =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", bob));
+        CHECK(json::parse(bobs.body()).as_array().at(0).as_object().at("read").as_bool() == false);
+
+        // unread -> read transition 404s: nothing to delete.
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 404);
+
+        // read-all is per user too.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/read-all", alice, "{}"))
+                  .result_int() == 204);
+        const auto done =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        for (const auto& row : json::parse(done.body()).as_array()) {
+            CHECK(row.as_object().at("read").as_bool() == true);
+        }
+        const auto bobs_fresh =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", bob));
+        for (const auto& row : json::parse(bobs_fresh.body()).as_array()) {
+            CHECK(row.as_object().at("read").as_bool() == false);
+        }
+
+        // Feed removal cascades its items out of the timeline.
+        CHECK(
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_a, alice))
+                .result_int() == 204);
+        const auto remaining =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        CHECK(json::parse(remaining.body()).as_array().size() == 1);
+    }
+}

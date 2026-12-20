@@ -248,9 +248,17 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
         const auto settings = send(s.port, http::verb::get, "/api/v1/admin/settings", token);
         REQUIRE(settings.result_int() == 200);
         CHECK(json::parse(settings.body()).as_object().at("trash_grace_days").as_int64() == 30);
+        CHECK(json::parse(settings.body()).as_object().at("feed_poll_minutes").as_int64() == 30);
         CHECK(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
                    json::serialize(json::object{{"trash_grace_days", 9999}}))
                   .result_int() == 400);
+        // The feed poll interval clamps to 5..1440 like the day-based knobs.
+        CHECK(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                   json::serialize(json::object{{"feed_poll_minutes", 1}}))
+                  .result_int() == 400);
+        CHECK(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                   json::serialize(json::object{{"feed_poll_minutes", 90}}))
+                  .result_int() == 200);
 
         // purge=1 refuses live nodes but deletes trashed ones outright.
         const auto live = send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,

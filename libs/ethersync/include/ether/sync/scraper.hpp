@@ -59,4 +59,22 @@ struct fetched_image {
 
 net::awaitable<std::optional<fetched_image>> fetch_recipe_image(std::string_view url);
 
+// A fetched document: 200 carries the body plus the validator headers to
+// resend next round, 304 means nothing changed. mime is the content type
+// with any parameters stripped (the recipe paths use it).
+struct fetched_doc {
+    int status{200};
+    std::string mime;
+    std::string body;
+    std::string etag;
+    std::string last_modified;
+};
+
+// Outward-only conditional GET sharing scraper's guard (public hosts only,
+// per-hop re-validation, timeouts, body limit, redirect cap). A stale 304 is
+// a success; anything else non-200 returns nullopt with `why` set.
+net::awaitable<std::optional<fetched_doc>> fetch_doc(const std::string& url, std::string_view etag,
+                                                     std::string_view last_modified,
+                                                     std::string& why);
+
 } // namespace ether::sync

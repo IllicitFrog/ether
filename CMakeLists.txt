@@ -40,6 +40,17 @@ if(NOT spdlog_FOUND)
   FetchContent_MakeAvailable(spdlog)
 endif()
 
+find_package(pugixml CONFIG QUIET)
+if(NOT pugixml_FOUND)
+  message(STATUS "pugixml not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    pugixml
+    GIT_REPOSITORY https://github.com/zeux/pugixml.git
+    GIT_TAG main)
+  FetchContent_MakeAvailable(pugixml)
+endif()
+
 # ---- Vendored (submodules) ---------------------------------------------------
 
 add_subdirectory(external/blake3/c blake3-build EXCLUDE_FROM_ALL)

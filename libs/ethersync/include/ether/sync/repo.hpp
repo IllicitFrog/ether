@@ -112,6 +112,7 @@ struct instance_settings {
     int user_grace_days{30};
     int trash_grace_days{30};                // 0 = keep trashed nodes until deleted manually
     std::string registration_mode{"public"}; // "public" | "approval"
+    int feed_poll_minutes{30};               // how often the feed loop offers feeds a fetch
 };
 
 net::awaitable<instance_settings> read_settings(db::pool& pool);
@@ -119,6 +120,7 @@ net::awaitable<void> write_space_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_user_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_trash_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode);
+net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes);
 
 // Owner-only soft delete: hides the space until restored or purged.
 net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,
@@ -267,7 +269,8 @@ net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id
 // ---- native space kinds -------------------------------------------------------
 
 // Native kinds shipped by etherd: "files" (plain browser), "gallery" (EXIF
-// indexing + media clients), "board" (markdown message board).
+// indexing + media clients), "board" (markdown message board), "rss"
+// (server-fetched RSS/Atom news page).
 bool known_space_kind(std::string_view kind);
 
 // Message board: threads are posts with no parent; replies reference one.
@@ -903,5 +906,62 @@ net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const a
                                                          std::string_view user_id);
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
                                          std::string_view gid, std::string_view uid);
+
+// ---- rss spaces ---------------------------------------------------------------
+
+// Feeds: editors subscribe a space to RSS/Atom URLs, the server fetches
+// outward (scraper's guard applies) and stores items; the space renders a
+// merged news timeline. Summaries keep the feed's raw HTML — sanitized at
+// render, never trusted.
+struct feed {
+    std::string id;
+    std::string url;
+    std::string title;
+    std::string last_error;
+    std::string last_fetched_at; // '' until the first successful or attempted fetch
+    bool can_edit{false};        // add/remove/refresh are editor moves
+};
+
+struct feed_item {
+    std::string id;
+    std::string feed_id;
+    std::string feed_title;
+    std::string title;
+    std::string link;
+    std::string author;
+    std::string summary;
+    std::string published_at; // '' when the feed gave no usable date
+    bool read{false};
+};
+
+net::awaitable<feed> add_feed(db::pool& pool, const auth::user& actor, std::string_view sid,
+                              std::string_view url);
+// Feeds plus the space-level editability: with zero feeds the page still has
+// to know whether the add form belongs.
+struct feed_listing {
+    std::vector<feed> feeds;
+    bool can_edit{false};
+};
+net::awaitable<feed_listing> list_feeds(db::pool& pool, const auth::user& actor,
+                                        std::string_view sid);
+net::awaitable<void> remove_feed(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                 std::string_view fid);
+// Fetch one feed right now and return it refreshed.
+net::awaitable<feed> refresh_feed(db::pool& pool, const auth::user& actor, std::string_view sid,
+                                  std::string_view fid);
+// `before` is an RFC3339-ish published_at cursor ('' = newest page); rows come
+// newest first across the space's feeds, with the actor's read marks joined on.
+net::awaitable<std::vector<feed_item>> list_feed_items(db::pool& pool, const auth::user& actor,
+                                                       std::string_view sid,
+                                                       std::string_view before);
+net::awaitable<void> mark_feed_item_read(db::pool& pool, const auth::user& actor,
+                                         std::string_view sid, std::string_view iid, bool read);
+net::awaitable<void> mark_all_feed_items_read(db::pool& pool, const auth::user& actor,
+                                              std::string_view sid);
+
+// One poll pass: fetch every feed whose next_fetch_at is due, merge items,
+// prune to the newest per feed, schedule the next round. The feed loop in
+// etherd calls this; per-feed failures land in last_error, not an exception.
+net::awaitable<int> fetch_due_feeds(db::pool& pool);
 
 } // namespace ether::sync

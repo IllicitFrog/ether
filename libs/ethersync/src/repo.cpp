@@ -33,7 +33,7 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
         throw http::http_error{
             http::status::bad_request, "Unknown space kind",
             "kind must be one of: files, gallery, board, calendar, recipe, notes, "
-            "office, contacts"};
+            "office, contacts, rss"};
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -108,7 +108,7 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
     auto rows = co_await pool.query(
         "SELECT key, value #>> '{}' FROM settings "
         "WHERE key IN ('space_grace_days', 'user_grace_days', 'trash_grace_days', "
-        "'registration_mode')");
+        "'registration_mode', 'feed_poll_minutes')");
     for (const auto& row : rows.rows) {
         if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
             continue;
@@ -132,11 +132,17 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
             }
         } else if (key == "registration_mode" && (val == "public" || val == "approval")) {
             out.registration_mode = val;
+        } else if (key == "feed_poll_minutes") {
+            try {
+                out.feed_poll_minutes = std::stoi(val);
+            } catch (const std::exception&) {
+            }
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
     out.user_grace_days = std::clamp(out.user_grace_days, 0, 3650);
     out.trash_grace_days = std::clamp(out.trash_grace_days, 0, 3650);
+    out.feed_poll_minutes = std::clamp(out.feed_poll_minutes, 5, 1440);
     co_return out;
 }
 
@@ -153,6 +159,14 @@ net::awaitable<void> write_user_grace_days(db::pool& pool, int days) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('user_grace_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes) {
+    minutes = std::clamp(minutes, 5, 1440);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('feed_poll_minutes', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(minutes)});
     co_return;
 }
 
@@ -760,7 +774,8 @@ net::awaitable<std::vector<search_hit>> search_all_nodes(db::pool& pool, const a
 
 bool known_space_kind(std::string_view kind) {
     return kind == "files" || kind == "gallery" || kind == "board" || kind == "calendar" ||
-           kind == "recipe" || kind == "office" || kind == "contacts" || kind == "notes";
+           kind == "recipe" || kind == "office" || kind == "contacts" || kind == "notes" ||
+           kind == "rss";
 }
 
 } // namespace ether::sync

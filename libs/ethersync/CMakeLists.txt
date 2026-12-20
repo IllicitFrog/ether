@@ -11,6 +11,7 @@ add_library(ether_sync STATIC
   src/repo_calendar.cpp
   src/repo_chat.cpp
   src/repo_collab.cpp
+  src/repo_feeds.cpp
   src/repo_files.cpp
   src/repo_notes.cpp
   src/repo_notifications.cpp
@@ -27,11 +28,13 @@ add_library(ether_sync STATIC
   src/routes_client.cpp
   src/routes_collab.cpp
   src/routes_detail.cpp
+  src/routes_feeds.cpp
   src/routes_notes.cpp
   src/routes_files.cpp
   src/routes_recipes.cpp
   src/routes_contacts.cpp
   src/routes_vault.cpp
+  src/feeds_parse.cpp
   src/scraper.cpp
   src/backup.cpp
   src/wopi.cpp
@@ -45,6 +48,6 @@ target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
   PUBLIC ether::core ether::http ether::db ether::store ether::auth ether::image
-  PRIVATE OpenSSL::Crypto ${PQ_LIBRARY})
+  PRIVATE OpenSSL::Crypto ${PQ_LIBRARY} pugixml::pugixml)
 
 ether_enable_warnings(ether_sync)

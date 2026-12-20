@@ -10,6 +10,7 @@ add_executable(ether_tests
   config_test.cpp
   crypt_test.cpp
   db_test.cpp
+  feeds_test.cpp
   hash_test.cpp
   image_test.cpp
   jwt_test.cpp

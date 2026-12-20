@@ -395,7 +395,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
         return json::object{{"space_grace_days", s.space_grace_days},
                             {"user_grace_days", s.user_grace_days},
                             {"trash_grace_days", s.trash_grace_days},
-                            {"registration_mode", s.registration_mode}};
+                            {"registration_mode", s.registration_mode},
+                            {"feed_poll_minutes", s.feed_poll_minutes}};
     };
 
     routes.add(http::verb::get, "/api/v1/admin/settings",
@@ -453,6 +454,16 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 co_await write_registration_mode(pool, mode->as_string());
                 co_await record_audit(actor, "admin.settings.update", "registration_mode",
                                       json::object{{"value", mode->as_string()}});
+                changed = true;
+            }
+            if (const auto* minutes = body.if_contains("feed_poll_minutes"); minutes != nullptr) {
+                if (!minutes->is_int64() || minutes->as_int64() < 5 || minutes->as_int64() > 1440) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "feed_poll_minutes must be 5..1440");
+                }
+                co_await write_feed_poll_minutes(pool, static_cast<int>(minutes->as_int64()));
+                co_await record_audit(actor, "admin.settings.update", "feed_poll_minutes",
+                                      json::object{{"value", minutes->as_int64()}});
                 changed = true;
             }
             if (!changed) {

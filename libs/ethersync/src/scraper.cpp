@@ -99,9 +99,13 @@ const json::value& field(const json::object& obj, const char* key) {
     return value == nullptr ? null : *value;
 }
 
-struct fetched_page {
-    std::string mime;
-    std::string body; // binary-safe: also carries image bytes
+// Request knobs for the shared GET; feeds add the previous round's
+// validators so unchanged feeds come back as a cheap 304.
+struct get_query {
+    std::string_view etag;
+    std::string_view last_modified;
+    std::string_view user_agent = "EtherRecipeBot/1.0";
+    std::string_view accept = "text/html,application/xhtml+xml";
 };
 
 // SSRF guard: scraping faces outward only. Loopback (the ops listener,
@@ -128,9 +132,11 @@ bool address_public(const asio::ip::address& address) {
     return (bytes[0] & 0xFE) != 0xFC; // unique-local fc00::/7 out too
 }
 
-// GET with redirects; returns nullopt with `why` set on failure.
-net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int hops,
-                                                     std::string& why) {
+// GET with redirects; returns nullopt with `why` set on failure. A stale
+// 304 counts as a success with no body (feeds only; the recipe path passes
+// empty validators and treats anything but 200 as a miss).
+net::awaitable<std::optional<fetched_doc>> http_get(const std::string& url, int hops,
+                                                    std::string& why, const get_query& q) {
     const auto parts = parse_url(url);
     if (!parts.has_value()) {
         why = "URL must start with http:// or https://";
@@ -157,8 +163,14 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
     beast::flat_buffer buffer;
     http::request<http::empty_body> req{http::verb::get, parts->target, 11};
     req.set(http::field::host, parts->host);
-    req.set(http::field::user_agent, "EtherRecipeBot/1.0");
-    req.set(http::field::accept, "text/html,application/xhtml+xml");
+    req.set(http::field::user_agent, std::string{q.user_agent});
+    req.set(http::field::accept, std::string{q.accept});
+    if (!q.etag.empty()) {
+        req.set(http::field::if_none_match, std::string{q.etag});
+    }
+    if (!q.last_modified.empty()) {
+        req.set(http::field::if_modified_since, std::string{q.last_modified});
+    }
 
     // Pass a parser to async_read: the message overload re-imposes Beast's
     // tiny default body limit and would reject large pages.
@@ -201,7 +213,10 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
             why = "too many redirects";
             co_return std::nullopt;
         }
-        const std::string location = std::string{res[http::field::location]};
+        // find() first: a null-data view from a missing header would throw
+        // in the std::string construction before the emptiness check below.
+        const auto loc = res.find(http::field::location);
+        const std::string location = loc == res.end() ? std::string{} : std::string{loc->value()};
         if (location.empty()) {
             why = "redirect without a location";
             co_return std::nullopt;
@@ -211,19 +226,31 @@ net::awaitable<std::optional<fetched_page>> http_get(const std::string& url, int
             next = (parts->https ? "https://" : "http://") + parts->host +
                    (next.front() == '/' ? "" : "/") + next;
         }
-        co_return co_await http_get(next, hops + 1, why);
+        co_return co_await http_get(next, hops + 1, why, q);
     }
-    if (status != 200) {
+    if (status != 200 && status != 304) {
         why = "the site answered HTTP " + std::to_string(status);
         co_return std::nullopt;
     }
-    fetched_page out;
-    out.mime = std::string{res[http::field::content_type]};
+    fetched_doc out;
+    out.status = static_cast<int>(status);
+    // res[field] hands back a null-data view when the header is absent and
+    // std::string(nullptr) throws — find() first. ETag/Last-Modified are
+    // near-universally absent on plain pages, present on feed responses.
+    const auto header = [&res](http::field name) {
+        const auto it = res.find(name);
+        return it == res.end() ? std::string{} : std::string{it->value()};
+    };
+    out.mime = header(http::field::content_type);
     if (const auto semicolon = out.mime.find(';'); semicolon != std::string::npos) {
         out.mime.resize(semicolon);
     }
-    out.body = std::move(res.body());
-    co_return std::optional<fetched_page>{std::move(out)};
+    out.etag = header(http::field::etag);
+    out.last_modified = header(http::field::last_modified);
+    if (status == 200) {
+        out.body = std::move(res.body());
+    }
+    co_return std::optional<fetched_doc>{std::move(out)};
 }
 
 // Sites HTML-encode their JSON-LD text ("Chef John&#39;s", "&nbsp;", "&#8211;").
@@ -728,6 +755,23 @@ connect_order(const std::vector<asio::ip::tcp::endpoint>& resolved) {
     return v4;
 }
 
+// Exported conditional GET for feeds: feed-flavoured accept header and UA.
+// This must be a coroutine, not a plain return of http_get's awaitable: the
+// query temporary would die in fetch_doc's stack frame before the suspended
+// coroutine ever resumes and reads its parameters.
+net::awaitable<std::optional<fetched_doc>> fetch_doc(const std::string& url, std::string_view etag,
+                                                     std::string_view last_modified,
+                                                     std::string& why) {
+    const get_query query{
+        .etag = etag,
+        .last_modified = last_modified,
+        .user_agent = "EtherFeedsBot/1.0",
+        .accept = "application/rss+xml, application/atom+xml, "
+                  "application/xml, text/xml, */*",
+    };
+    co_return co_await http_get(url, 0, why, query);
+}
+
 scraped_recipe parse_recipe_json_ld(std::string_view html) {
     return from_json_ld(std::string{html});
 }
@@ -751,9 +795,10 @@ net::awaitable<scraped_recipe> scrape_recipe(std::string_view url) {
         co_return out;
     }
     std::string why = "could not reach the site";
-    const auto page = co_await http_get(std::string{url}, 0, why);
-    if (!page.has_value()) {
-        out.error = why;
+    const auto page = co_await http_get(std::string{url}, 0, why, {});
+    if (!page.has_value() || page->status != 200) {
+        out.error =
+            page.has_value() ? "the site answered HTTP " + std::to_string(page->status) : why;
         co_return out;
     }
     co_return from_json_ld(page->body);
@@ -764,8 +809,8 @@ net::awaitable<std::optional<fetched_image>> fetch_recipe_image(std::string_view
         co_return std::nullopt;
     }
     std::string why;
-    const auto fetched = co_await http_get(std::string{url}, 0, why);
-    if (!fetched.has_value()) {
+    const auto fetched = co_await http_get(std::string{url}, 0, why, {});
+    if (!fetched.has_value() || fetched->status != 200) {
         co_return std::nullopt;
     }
     co_return fetched_image{.mime = std::move(fetched->mime), .bytes = std::move(fetched->body)};
