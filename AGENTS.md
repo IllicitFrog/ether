@@ -11,6 +11,8 @@ Hard constraints for anyone (human or agent) working in this repository.
   (build output, logs, failing test) before changing code; no speculative
   fixes.
 - **No commits unless explicitly asked.** Never push.
+- **Commit messages stay under 20 words.** The code carries the detail; the
+  message says what changed and why in one breath. No essays.
 - **No version pinning.** Track upstream: FetchContent uses branch refs
   (`GIT_TAG main`), vcpkg manifests carry no `builtin-baseline`, CI does not
   pin tool versions. Git submodules are the one mechanical exception (they
