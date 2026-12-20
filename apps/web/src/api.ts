@@ -756,6 +756,54 @@ function feedItem(value: unknown): FeedItem {
   };
 }
 
+// ---- audio -------------------------------------------------------------------------------
+
+export interface AudioTrack {
+  id: string;
+  name: string;
+  size: number;
+  // 0 until measured (the uploader measures; tray-synced files fill in on
+  // the first visit — see setAudioDuration).
+  duration_ms: number;
+}
+
+export interface AudioPlayerState {
+  node_id: string | null;
+  position_ms: number;
+  playing: boolean;
+  version: number;
+  // Server-clock anchor: expected position = position_ms + (now - updated_at_ms)
+  // using the caller's estimated offset against server_now_ms.
+  updated_at_ms: number;
+  server_now_ms: number;
+  duration_ms: number;
+  can_edit: boolean;
+}
+
+function audioTrack(value: unknown): AudioTrack {
+  const o = asObj(value);
+  return {
+    id: String(o.id ?? ''),
+    name: String(o.name ?? ''),
+    size: Number(o.size ?? 0),
+    duration_ms: Number(o.duration_ms ?? 0),
+  };
+}
+
+function audioPlayer(value: unknown): AudioPlayerState {
+  const o = asObj(value);
+  return {
+    node_id: o.node_id == null || o.node_id === '' ? null : String(o.node_id),
+    position_ms: Number(o.position_ms ?? 0),
+    playing: o.playing === true,
+    version: Number(o.version ?? 0),
+    updated_at_ms: Number(o.updated_at_ms ?? 0),
+    server_now_ms: Number(o.server_now_ms ?? 0),
+    duration_ms: Number(o.duration_ms ?? 0),
+    can_edit: o.can_edit === true,
+  };
+}
+
 function boardPost(value: unknown): BoardPost {
   const o = asObj(value);
   return {
@@ -918,6 +966,31 @@ export const api = {
   // The space's owner pins note cards; pinned cards float to the top.
   async pinNote(spaceId: string, noteId: string, pinned: boolean): Promise<Note> {
     return note(await req('POST', `/api/v1/spaces/${spaceId}/notes/${noteId}/pin`, { pinned }));
+  },
+
+  // ---- audio spaces ------------------------------------------------------------
+  // The shared transport: editors write it, everyone reads it. version is
+  // the optimistic-concurrency token — send back the one you saw, and a 409
+  // means another control landed first (refetch and snap).
+  async getAudioPlayer(
+    spaceId: string,
+  ): Promise<AudioPlayerState> {
+    return audioPlayer(await req('GET', `/api/v1/spaces/${spaceId}/player`));
+  },
+  async setAudioPlayer(
+    spaceId: string,
+    body: { node_id: string | null; position_ms: number; playing: boolean; expected_version: number },
+  ): Promise<AudioPlayerState> {
+    return audioPlayer(await req('PUT', `/api/v1/spaces/${spaceId}/player`, body));
+  },
+  async audioTracks(spaceId: string): Promise<AudioTrack[]> {
+    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/audio/tracks`));
+    return asArr(o.tracks ?? []).map(audioTrack);
+  },
+  // Durations are derived data any member may record (upload measurement,
+  // lazy fill for tray-synced files).
+  async setAudioDuration(nodeId: string, durationMs: number): Promise<void> {
+    await req('PUT', `/api/v1/nodes/${nodeId}/audio-duration`, { duration_ms: durationMs });
   },
 
   // ---- rss spaces ------------------------------------------------------------
@@ -1454,6 +1527,11 @@ export const api = {
   },
   async trash(nodeId: string): Promise<void> {
     await req('DELETE', `/api/v1/nodes/${nodeId}`);
+  },
+  // Audio: the content URL <audio> plays (media elements cannot send
+  // headers, so the token rides the query — same arrangement as thumbs).
+  audioSrc(nodeId: string): string {
+    return mediaSrc(`/api/v1/nodes/${nodeId}/content`);
   },
   async purgeTrashed(nodeId: string): Promise<void> {
     await req('DELETE', `/api/v1/nodes/${nodeId}?purge=1`);

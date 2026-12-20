@@ -42,6 +42,16 @@ net::awaitable<void> journal_append(db::session& tx, const std::string& space_id
                       {space_id + ":" + *res.rows[0].cells[0]});
 }
 
+std::string conflict_suffix() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+    localtime_r(&time, &tm);
+    return std::format(" (conflicted copy {:04}-{:02}-{:02})", tm.tm_year + 1900, tm.tm_mon + 1,
+                       tm.tm_mday);
+}
+} // namespace
+
 // True when any ancestor of the node is soft-deleted. Trashing a folder
 // marks only the folder row; its children keep their flags clear, so
 // node.trashed alone does not mean "hidden under the trash".
@@ -58,16 +68,6 @@ net::awaitable<bool> under_trashed_ancestor(db::pool& pool, const node_info& nod
         {*node.parent_id});
     co_return !rows.rows.empty();
 }
-
-std::string conflict_suffix() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t time = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-    localtime_r(&time, &tm);
-    return std::format(" (conflicted copy {:04}-{:02}-{:02})", tm.tm_year + 1900, tm.tm_mon + 1,
-                       tm.tm_mday);
-}
-} // namespace
 
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
                                      std::string_view sid) {

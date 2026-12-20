@@ -3,6 +3,7 @@ list(APPEND CMAKE_MODULE_PATH ${Catch2_DIR})
 
 add_executable(ether_tests
   admin_e2e_test.cpp
+  audio_e2e_test.cpp
   auth_e2e_test.cpp
   chunker_test.cpp
   client_crypto_test.cpp

@@ -74,7 +74,8 @@ export type SpaceKind =
   | 'contacts'
   | 'notes'
   | 'rss'
-  | 'diagrams';
+  | 'diagrams'
+  | 'audio';
 
 const SPACE_KINDS: Array<{ kind: SpaceKind; label: string; meta: string; glyph: IconName }> = [
   { kind: 'files', label: 'Files', meta: 'folders & documents', glyph: 'folder' },
@@ -87,6 +88,7 @@ const SPACE_KINDS: Array<{ kind: SpaceKind; label: string; meta: string; glyph: 
   { kind: 'notes', label: 'Notes', meta: 'note cards & discussion', glyph: 'notes' },
   { kind: 'rss', label: 'Feeds', meta: 'rss news page', glyph: 'rss' },
   { kind: 'diagrams', label: 'Diagrams', meta: 'draw.io diagram editing', glyph: 'diagrams' },
+  { kind: 'audio', label: 'Audio', meta: 'music with a shared player', glyph: 'audio' },
 ];
 
 export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | null> {

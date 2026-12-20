@@ -6,6 +6,7 @@ import { fmtBytes } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
 
+import { audioBarPlay, AUDIO_EXT, measureUploadedAudio } from './audio-player';
 import { downloadNode, go, sharedTag } from './app-shell';
 import { bulkRenameDialog } from './bulk-rename-dialog';
 import { confirmDialog, promptDialog } from './dialog';
@@ -139,6 +140,7 @@ export async function browserView(
     type: 'file',
     multiple: 'multiple',
     class: 'hidden',
+    ...(spaceKind === 'audio' ? { accept: '.mp3,.m4a,.m4b,.aac,.ogg,.oga,.opus,.wav,.flac,.webm,.weba' } : {}),
     onChange: () => {
       void handleFiles(Array.from((fileInput as HTMLInputElement).files ?? []));
       (fileInput as HTMLInputElement).value = '';
@@ -344,10 +346,12 @@ export async function browserView(
         syncSelection();
       });
     }
+    const isTrack = spaceKind === 'audio' && !node.is_dir && AUDIO_EXT.test(node.name);
     const nameCell = h(
       'td',
       null,
-      h('span', { class: 'node-name' }, icon('file'), h('span', null, node.name)),
+      h('span', { class: 'node-name' }, icon(isTrack ? 'audio' : 'file'),
+        h('span', null, node.name)),
     );
     const actions = h(
       'td',
@@ -362,6 +366,17 @@ export async function browserView(
               go(`#/s/${spaceId}/n/${node.id}`);
             },
           }, icon('diagrams'))
+        : null,
+      // Audio rows play in the space's player bar.
+      isTrack
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Play',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              audioBarPlay(node.id);
+            },
+          }, icon('play'))
         : null,
       h('button', {
         class: 'icon-btn',
@@ -424,7 +439,11 @@ export async function browserView(
           }, icon('trash'))
         : null,
     );
-    const row = h('tr', { class: 'row' },
+    const row = h('tr', {
+      class: 'row',
+      // A track row plays itself; other rows keep the actions-only flow.
+      ...(isTrack ? { onClick: () => audioBarPlay(node.id) } : {}),
+    },
       ...(check != null ? [h('td', { class: 'cell-check' }, check)] : []),
       nameCell,
       h('td', { class: 'cell-size' }, fmtBytes(node.size)), actions);
@@ -477,6 +496,8 @@ export async function browserView(
           const created = await api.uploadFile(spaceId, dirId, file,
             withProgress(job, file.name));
           existingNames.set(created.name, created.id);
+          // The uploader holds the bytes: measure the duration now.
+          measureUploadedAudio(created.id, file);
         }
         job.label.textContent = `${file.name} · done`;
         setTimeout(() => job.el.remove(), 1800);

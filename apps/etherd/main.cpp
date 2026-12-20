@@ -134,6 +134,26 @@ asio::awaitable<void> feed_loop(ether::db::pool& pool, std::shared_ptr<asio::ste
     }
 }
 
+// Audio transport: every second, advance playing players whose extrapolated
+// position passed their track's end. State changes stay editor-driven; the
+// loop only fires the transition no editor is around to press (track ended).
+// Cancelled on shutdown like the other sweeps.
+asio::awaitable<void> audio_loop(ether::db::pool& pool, std::shared_ptr<asio::steady_timer> timer) {
+    for (;;) {
+        timer->expires_after(std::chrono::seconds{1});
+        boost::system::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec == asio::error::operation_aborted) {
+            co_return;
+        }
+        try {
+            co_await ether::sync::advance_audio_players(pool);
+        } catch (const std::exception& err) {
+            spdlog::error("audio: advance pass failed: {}", err.what());
+        }
+    }
+}
+
 asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                            ether::db::pool& pool, ether::store::store& storage,
                            ether::http::registry& metrics, ether::http::ws_hub& hub,
@@ -244,6 +264,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     asio::co_spawn(io, retention_loop(pool, storage, retention_timer), asio::detached);
     auto feeds_timer = std::make_shared<asio::steady_timer>(io);
     asio::co_spawn(io, feed_loop(pool, feeds_timer), asio::detached);
+    auto audio_timer = std::make_shared<asio::steady_timer>(io);
+    asio::co_spawn(io, audio_loop(pool, audio_timer), asio::detached);
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
                  tls.has_value() ? "tls" : "plain",
                  cfg.health_port != 0 ? std::to_string(ops_server.port()) : "disabled");
@@ -252,6 +274,7 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     spdlog::info("shutdown signal received — stopping");
     retention_timer->cancel();
     feeds_timer->cancel();
+    audio_timer->cancel();
     api_server.stop();
     if (cfg.health_port != 0) {
         ops_server.stop();

@@ -19,6 +19,8 @@ import { api, clearAuth, getToken, setAuth } from './api';
 import { clearChatSession } from './chat-session';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
+import { syncAudioBar } from './components/audio-player';
+import { canWriteIn } from './components/browser-view';
 import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
 import { boardView } from './components/board-view';
@@ -251,14 +253,25 @@ async function renderInner(): Promise<void> {
   };
   if (nav.spaceId) lastSpaceId = nav.spaceId;
   if (stale()) return;
+  // Every route outside an audio space's file/search view drops the player
+  // bar; the space path below remounts (same space = no-op, playback keeps).
+  const inAudioSpace = (): string | null => {
+    if (route.view !== 'files' && route.view !== 'search') return null;
+    const kind = spaces.find((sp) => sp.id === nav.spaceId)?.kind
+      ?? shared.find((e) => e.space_id === nav.spaceId)?.space_kind;
+    return kind === 'audio' ? nav.spaceId : null;
+  };
+  const dropAudioBar = (): void => syncAudioBar(null, false);
   if (route.view === 'trash') {
     disconnect();
+    dropAudioBar();
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'trash' }, spaces, state.user, shared);
     await trashView(main);
     return;
   }
   if (route.view === 'sharing') {
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'sharing' }, spaces, state.user, shared);
     await sharingView(main);
@@ -266,6 +279,7 @@ async function renderInner(): Promise<void> {
   }
   if (route.view === 'admin') {
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await adminView(main, state.user);
@@ -273,6 +287,7 @@ async function renderInner(): Promise<void> {
   }
   if (route.view === 'settings') {
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await settingsView(main, state.user!);
@@ -280,6 +295,7 @@ async function renderInner(): Promise<void> {
   }
   if (route.view === 'messages') {
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await messagesView(main);
@@ -287,12 +303,14 @@ async function renderInner(): Promise<void> {
   }
   if (route.view === 'vault') {
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await vaultView(main);
     return;
   }
   if (!nav.spaceId) {
+    dropAudioBar();
     // Fresh account: an empty sidebar invites creating the first space.
     const main = appShell(appRoot, { spaceId: '', view: 'files' }, spaces, state.user, shared);
     clear(main);
@@ -306,6 +324,7 @@ async function renderInner(): Promise<void> {
   if (route.view === 'search' && !route.space) {
     // Global search across every visible space, shared ones included.
     disconnect();
+    dropAudioBar();
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'search' }, spaces, state.user, shared);
     await searchView(main, null, route.query ?? '');
@@ -322,6 +341,10 @@ async function renderInner(): Promise<void> {
   const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind
     ?? shared.find((e) => e.space_id === nav.spaceId)?.space_kind
     ?? 'files';
+  // The audio player bar lives outside the re-rendered shell so folder
+  // navigation never restarts playback: mount it for audio-space views,
+  // drop it everywhere else (same-space calls are no-ops).
+  syncAudioBar(inAudioSpace(), canWriteIn(nav.spaceId, []));
   if (nav.view === 'search') {
     // The routed space, never the first-space fallback: a stale or foreign
     // sid must 403 the search, not silently search someone else's space.
@@ -353,6 +376,10 @@ async function renderInner(): Promise<void> {
     } else {
       await diagramsDocView(main, nav.spaceId, route.node, route.nodeView);
     }
+  } else if (spaceKind === 'audio') {
+    // Audio spaces ride the file browser grid (folders, upload, trash —
+    // tracks are ordinary files); the player bar below is the space's own.
+    await browserView(main, nav.spaceId, route.node ?? null, 'audio');
   } else if (spaceKind === 'office') {
     if (route.node == null) {
       await officeView(main, nav.spaceId, null);

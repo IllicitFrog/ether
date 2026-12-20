@@ -5243,3 +5243,123 @@ button {
   border-radius: var(--radius);
   background: #fff;
 }
+
+/* ---- audio spaces ---------------------------------------------------------------- */
+
+/* The player bar floats over the main column and outlives SPA re-renders
+   (folder navigation must not restart playback); main grows bottom padding
+   so content never hides beneath it. */
+.audio-bar {
+  position: fixed;
+  left: 264px;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  background: var(--c-surface);
+  border-top: 1px solid var(--c-line);
+  box-shadow: 0 -6px 18px rgb(45 28 21 / 0.08);
+}
+
+body.has-audio-bar .main {
+  padding-bottom: 76px;
+}
+
+.audio-bar .icon {
+  width: 18px;
+  height: 18px;
+  color: var(--c-ink-soft);
+  flex: none;
+}
+
+.audio-bar .audio-play .icon {
+  width: 22px;
+  height: 22px;
+  color: var(--c-primary);
+}
+
+.audio-bar .icon-btn:disabled .icon {
+  color: var(--c-ink-soft);
+  opacity: 0.45;
+}
+
+.audio-name {
+  flex: 0 1 220px;
+  min-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.audio-time {
+  flex: none;
+  font-size: 12px;
+  color: var(--c-ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-seek {
+  flex: 1 1 200px;
+  min-width: 80px;
+  accent-color: var(--c-primary);
+}
+
+.audio-vol {
+  width: 80px;
+  flex: none;
+  accent-color: var(--c-primary);
+}
+
+.audio-sync.on {
+  background: var(--c-primary);
+  color: #fff;
+  border-color: var(--c-primary);
+}
+
+.audio-sync .icon {
+  color: currentColor;
+  width: 15px;
+  height: 15px;
+}
+
+/* Blocked autoplay: the one-click way into a running room. */
+.audio-join {
+  display: none;
+  position: absolute;
+  inset: 0;
+  border: 0;
+  cursor: pointer;
+  background: rgb(255 255 255 / 0.92);
+  color: var(--c-primary);
+  font: inherit;
+  font-weight: 700;
+}
+
+.audio-join.show {
+  display: block;
+}
+
+@media (max-width: 760px) {
+  .audio-bar {
+    left: 0;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .audio-name {
+    flex: 1 1 100%;
+  }
+
+  .audio-seek {
+    flex: 1 1 100%;
+  }
+
+  body.has-audio-bar .main {
+    padding-bottom: 120px;
+  }
+}

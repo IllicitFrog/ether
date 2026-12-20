@@ -14,11 +14,12 @@ let attempts = 0;
 // space context, like messages. Every socket carries the personal channel
 // server-side; this just opens one without a space subscription.
 export function watchUser(): void {
+  // A space socket already rides the personal channel server-side, so only
+  // connect a dedicated one when no socket exists (space-less views like
+  // settings or messages). Tearing down the space socket here used to leave
+  // the first view of a page load deaf to journal pings and player frames.
+  if (socket?.readyState === WebSocket.OPEN || retryTimer) return;
   userOnly = true;
-  if (spaceId) {
-    spaceId = '';
-    disconnect();
-  }
   connect();
 }
 
@@ -72,10 +73,17 @@ async function connect(): Promise<void> {
         space?: string;
         chat?: boolean;
         notif?: boolean;
+        player?: unknown;
       };
       if (message.chat) emit('chat');
       if (message.notif) emit('notif');
       if (message.space === spaceId && spaceId) emit('refresh');
+      // Data-carrying audio transport update: the frame only exists on a
+      // space-scoped socket, so it is always for the viewed space. The bar
+      // applies it verbatim.
+      if (message.player != null) {
+        emit('player', message.player);
+      }
     } catch {
       /* ignore malformed frames */
     }

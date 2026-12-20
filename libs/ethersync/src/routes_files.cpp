@@ -508,7 +508,8 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
             }
             const node_info node = co_await get_node(pool, *actor, p.at("nid"));
             // Media elements refuse to play unknown types; map common ones.
-            co_return co_await streamed_content(pool, storage, node, content_mime(node.name));
+            co_return co_await streamed_content_ranged(pool, storage, node, content_mime(node.name),
+                                                       req);
         });
 
     routes.add(
@@ -666,7 +667,8 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 password = std::string{header};
             }
             const node_info node = co_await share_node(pool, p.at("token"), p.at("nid"), password);
-            co_return co_await streamed_content(pool, storage, node, content_mime(node.name));
+            co_return co_await streamed_content_ranged(pool, storage, node, content_mime(node.name),
+                                                       req);
         });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/search",

@@ -37,6 +37,13 @@ const ICONS = {
   rss: `<svg viewBox="0 0 24 24" ${stroke}><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1" fill="currentColor" stroke="none"/></svg>`,
   diagrams: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h8v7.5"/><path d="m18 14-3 3"/></svg>`,
   contacts: `<svg viewBox="0 0 24 24" ${stroke}><path d="M16 19h6"/><path d="M16 8h6"/><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><circle cx="10" cy="9" r="2"/><path d="m6.5 17.5c0-1.5 2-3 3.5-3s3.5 1.5 3.5 3"/></svg>`,
+  audio: `<svg viewBox="0 0 24 24" ${stroke}><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+  play: `<svg viewBox="0 0 24 24"><path d="M7 4.5v15l13-7.5z" fill="currentColor"/></svg>`,
+  pause: `<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4.5" height="16" rx="1" fill="currentColor"/><rect x="13.5" y="4" width="4.5" height="16" rx="1" fill="currentColor"/></svg>`,
+  prev: `<svg viewBox="0 0 24 24"><path d="M6 5v14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M20 6v12a1 1 0 0 1-1.6.8L9 12l9.4-6.8A1 1 0 0 1 20 6z" fill="currentColor"/></svg>`,
+  next: `<svg viewBox="0 0 24 24"><path d="M18 5v14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M4 6v12a1 1 0 0 0 1.6.8L15 12 5.6 5.2A1 1 0 0 0 4 6z" fill="currentColor"/></svg>`,
+  volume: `<svg viewBox="0 0 24 24" ${stroke}><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>`,
+  sync: `<svg viewBox="0 0 24 24" ${stroke}><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/><path d="m3 16 3 3 3-3"/></svg>`,
   video: `<svg viewBox="0 0 24 24" ${stroke}><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/></svg>`,
   rotateCw: `<svg viewBox="0 0 24 24" ${stroke}><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>`,
   rotateCcw: `<svg viewBox="0 0 24 24" ${stroke}><path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5"/></svg>`,
@@ -81,6 +88,7 @@ export function spaceKindIcon(kind: string): IconName {
     case 'rss': return 'rss';
     case 'diagrams': return 'diagrams';
     case 'office': return 'office';
+    case 'audio': return 'audio';
     default: return 'folder';
   }
 }

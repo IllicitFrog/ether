@@ -7,6 +7,7 @@ endif()
 add_library(ether_sync STATIC
   src/notifier.cpp
   src/repo.cpp
+  src/repo_audio.cpp
   src/repo_board.cpp
   src/repo_calendar.cpp
   src/repo_chat.cpp
@@ -22,6 +23,7 @@ add_library(ether_sync STATIC
   src/routes.cpp
   src/routes_admin.cpp
   src/routes_backup.cpp
+  src/routes_audio.cpp
   src/routes_board.cpp
   src/routes_calendar.cpp
   src/routes_chat.cpp

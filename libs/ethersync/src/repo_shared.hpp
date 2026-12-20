@@ -74,6 +74,7 @@ inline constexpr const char* kSpaceGroupsSelect =
 space_info parse_space(const ether::db::row& row);
 node_info parse_node(const ether::db::row& row);
 net::awaitable<node_info> fetch_node(ether::db::pool& pool, std::string_view nid);
+net::awaitable<bool> under_trashed_ancestor(ether::db::pool& pool, const node_info& node);
 
 // The elevated-rights gate, spelled once: space owners and instance admins
 // run the board/calendar/recipe management endpoints.

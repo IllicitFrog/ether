@@ -20,6 +20,14 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 http::net::awaitable<http::response> streamed_content(db::pool& pool, store::store& storage,
                                                       const node_info& node, std::string_view mime);
 
+// The same streamer honoring a single-byte Range header (206 slices, 416 on
+// unsatisfiable): audio/video elements seek by re-requesting ranges. The
+// plain form above stays for protocols that never ask for ranges (WOPI).
+http::net::awaitable<http::response> streamed_content_ranged(db::pool& pool, store::store& storage,
+                                                             const node_info& node,
+                                                             std::string_view mime,
+                                                             const http::request& req);
+
 // Registers the WOPI host endpoints (/wopi/files/...) plus the SPA's office
 // helper routes. Empty `office_url` keeps editing disabled (editor-info and
 // editor-config answer 503) while the protocol endpoints stay mounted.

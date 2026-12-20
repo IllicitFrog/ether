@@ -965,4 +965,47 @@ net::awaitable<void> mark_all_feed_items_read(db::pool& pool, const auth::user& 
 // etherd calls this; per-feed failures land in last_error, not an exception.
 net::awaitable<int> fetch_due_feeds(db::pool& pool);
 
+// ---- audio spaces ---------------------------------------------------------------
+
+// The audio kind is files-shaped: tracks are ordinary nodes (tray sync and
+// backups unchanged) plus per-file durations and one shared transport per
+// space. Editors write the transport; listeners extrapolate its position
+// from updated_at, so a control is one write and no heartbeat traffic.
+struct audio_track {
+    std::string id;
+    std::string name;
+    std::int64_t size{0};
+    std::int64_t duration_ms{0}; // 0 until measured (see audio_meta)
+};
+
+struct audio_player_state {
+    std::string node_id; // '' when nothing is queued
+    std::int64_t position_ms{0};
+    bool playing{false};
+    std::int64_t version{0};       // optimistic-concurrency token for editor writes
+    std::int64_t updated_at_ms{0}; // server clock anchor for position extrapolation
+    std::int64_t server_now_ms{0}; // lets clients estimate their clock offset
+    std::int64_t duration_ms{0};   // queued track's duration, 0 when unknown/absent
+    bool can_edit{false};
+};
+
+net::awaitable<std::vector<audio_track>> audio_tracks(db::pool& pool, const auth::user& actor,
+                                                      std::string_view sid);
+net::awaitable<audio_player_state> get_audio_player(db::pool& pool, const auth::user& actor,
+                                                    std::string_view sid);
+net::awaitable<audio_player_state> set_audio_player(db::pool& pool, const auth::user& actor,
+                                                    std::string_view sid,
+                                                    const std::optional<std::string>& node_id,
+                                                    std::int64_t position_ms, bool playing,
+                                                    std::int64_t expected_version);
+// Durations arrive from clients (upload measurement, lazy fill for
+// tray-synced files); any space member may record one, it is derived data.
+net::awaitable<void> set_audio_duration(db::pool& pool, const auth::user& actor,
+                                        std::string_view nid, std::int64_t duration_ms);
+
+// Advance players whose extrapolated position passed their track's end.
+// The audio loop in etherd ticks this; each advance is version-guarded, so
+// an editor acting in the same instant wins and the loop moves on.
+net::awaitable<int> advance_audio_players(db::pool& pool);
+
 } // namespace ether::sync
