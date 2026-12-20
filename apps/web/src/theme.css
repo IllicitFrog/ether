@@ -82,6 +82,18 @@ button {
   overflow-y: auto;
 }
 
+/* The spaces region scrolls on its own so the logo, search, Trash/Sharing
+   links and user footer stay in view; only when even those fixed parts
+   outweigh a very short viewport does the sidebar scroll as a whole. */
+.side-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
 .logo {
   display: flex;
   align-items: center;
@@ -1018,6 +1030,12 @@ button {
 
   .spaces {
     width: 100%;
+  }
+
+  /* Mobile lays the sidebar out as a wrapping row: dissolve the scroll region
+     so its children stay direct flex items (whole sidebar scrolls, as before). */
+  .side-scroll {
+    display: contents;
   }
 
   .main {

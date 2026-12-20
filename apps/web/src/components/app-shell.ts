@@ -182,10 +182,16 @@ export function appShell(
         { class: 'sidebar' },
         h('div', { class: 'logo' }, icon('ether'), h('span', null, 'eth', h('em', null, 'er'))),
         h('div', { class: 'side-search' }, icon('search'), searchInput),
-        h('div', { class: 'side-label' }, 'Spaces'),
-        spaceList,
-        newSpace,
-        sharedBox,
+        // Everything between the search box and the Trash/Sharing links
+        // scrolls as one region; logo, search and the user footer stay put.
+        h(
+          'div',
+          { class: 'side-scroll' },
+          h('div', { class: 'side-label' }, 'Spaces'),
+          spaceList,
+          newSpace,
+          sharedBox,
+        ),
         h(
           'div',
           { class: 'side-links' },
