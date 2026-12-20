@@ -7,7 +7,7 @@
 import { api, type Note, type NoteLine } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
-import { confirmDialog } from './dialog';
+import { confirmDialog, promptDialog } from './dialog';
 import { sharedTag } from './app-shell';
 import { toast } from './toast';
 
@@ -277,8 +277,12 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
 
   newBtn.addEventListener('click', () => {
     void (async () => {
+      // Cards are named at creation and the heading never changes after, so
+      // ask now — a pile of cards all called "New note" is unlivable.
+      const name = await promptDialog('New note', 'Note name');
+      if (!name) return;
       try {
-        const created = await api.createNote(spaceId, 'New note', '');
+        const created = await api.createNote(spaceId, name.trim(), '');
         selected = created.id;
         toast('Note created', 'success');
         await refresh();
