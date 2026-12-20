@@ -1,8 +1,5 @@
-// Notes space view: a two-pane workspace — orange note rows on the left (a
-// hover X to delete, "last edited by" plain), the open note on the right as a
-// line editor: every line keeps whoever wrote it, a collaborator's lines read
-// in the theme orange with a "- name" tag, and a single composer field below
-// appends new lines. Edits save live (debounced) — no save button.
+// Notes space view: note rows on the left, the open card on the right as a
+// line editor. Lines save live (debounced); the composer commits on Enter.
 
 import { api, type Note, type NoteLine } from '../api';
 import { clear, h } from '../dom';
@@ -154,24 +151,29 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         Date.parse(b.updated_at) - Date.parse(a.updated_at);
       renderList([...notes].sort(byPin));
     };
-    // Each save claims a generation; a superseded save's response is dropped
-    // wholesale — otherwise a line deleted mid-flight would be resurrected by
-    // the stale top-up below.
+    // Single-flight: overlapping saves fold into one rerun, so a line edited
+    // mid-flight is never resurrected and a commit is never duplicated.
     let saveSeq = 0;
-    const save = async (): Promise<void> => {
+    let saving = false;
+    let resave = false;
+    let resaveCommit = false;
+    const save = async (commitComposer: boolean): Promise<void> => {
+      if (saving) {
+        resave = true;
+        resaveCommit = resaveCommit || commitComposer;
+        return;
+      }
+      saving = true;
       const seq = ++saveSeq;
-      // The composer's text becomes a line on this save; it clears only when
-      // the user has not typed further during the request.
       const composerText = composer.value;
       const text = [...lineInputs.map((l) => l.value),
-                    ...(composerText ? [composerText] : [])].join('\n');
+                    ...(commitComposer && composerText ? [composerText] : [])].join('\n');
       try {
         const updated = await api.updateNote(spaceId, n.id, n.title, text);
         if (seq !== saveSeq) return; // superseded: the newer save owns the view
         Object.assign(n, updated);
-        // Sync authorship in place: the server returns lines in the order
-        // they were sent, so input values stay untouched — only the foreign
-        // classes and "- name" tags refresh.
+        // Inputs keep their values; only foreign classes and "- name" tags
+        // refresh from the response.
         lineInputs.forEach((input, i) => {
           const line = updated.lines[i];
           if (line == null) return;
@@ -181,8 +183,6 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
             tag.textContent = line.a !== n.author ? `- ${line.a}` : '';
           }
         });
-        // The composer's committed lines arrive as extra server lines: give
-        // each a real input so it stays visible (the composer itself clears).
         for (let i = lineInputs.length; i < updated.lines.length; ++i) {
           addLineInput(updated.lines[i]);
         }
@@ -191,7 +191,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
           rowTags.pop();
           lastInput.closest('.note-line-row')?.remove();
         }
-        if (composer.value === composerText) {
+        if (commitComposer && composer.value === composerText) {
           composer.value = '';
         }
         status.textContent = 'saved';
@@ -202,12 +202,20 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       } catch (err) {
         status.textContent = '';
         toast((err as Error).message, 'error');
+      } finally {
+        saving = false;
+        if (resave) {
+          const again = resaveCommit;
+          resave = false;
+          resaveCommit = false;
+          void save(again);
+        }
       }
     };
     const scheduleSave = (): void => {
       window.clearTimeout(saveTimer.id);
       status.textContent = 'saving…';
-      saveTimer.id = window.setTimeout(() => void save(), 600);
+      saveTimer.id = window.setTimeout(() => void save(false), 600);
     };
 
     const lineInputs: HTMLInputElement[] = [];
@@ -251,20 +259,18 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       addLineInput(line);
     }
 
-    // One edit field for new lines: Enter or the debounced live save commits
-    // it, and it clears itself once the server has filed the line.
+    // Enter is the only way the composer becomes a line.
     const composer = h('input', {
       type: 'text',
-      placeholder: n.can_edit ? 'Add a line…' : '',
+      placeholder: n.can_edit ? 'Add a line… (Enter)' : '',
       class: 'note-line note-composer',
     }) as HTMLInputElement;
     composer.disabled = !n.can_edit;
-    composer.addEventListener('input', scheduleSave);
     composer.addEventListener('keydown', (ev) => {
       if ((ev as KeyboardEvent).key === 'Enter') {
         ev.preventDefault();
         window.clearTimeout(saveTimer.id);
-        void save();
+        void save(true);
       }
     });
 
@@ -277,8 +283,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
 
   newBtn.addEventListener('click', () => {
     void (async () => {
-      // Cards are named at creation and the heading never changes after, so
-      // ask now — a pile of cards all called "New note" is unlivable.
+      // Cards are named at creation and never renamed.
       const name = await promptDialog('New note', 'Note name');
       if (!name) return;
       try {

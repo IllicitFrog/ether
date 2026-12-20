@@ -1,9 +1,5 @@
-// Feeds space view: the left rail lists the space's subscriptions (title,
-// error badge, hover-revealed refresh/remove, click to narrow the stream),
-// the right side is the merged news timeline — unread items carry a lit
-// toggle and a bold title, summaries are sanitized like board bodies with
-// aggregator comment noise stripped, and opening an item's link marks it
-// read. "Load older" pages by published_at cursor.
+// Feeds space view: subscriptions in the rail (click to narrow the stream),
+// the merged news timeline on the right. Links out mark items read.
 
 import DOMPurify from 'dompurify';
 import { api, type FeedInfo, type FeedItem } from '../api';
@@ -23,9 +19,8 @@ function when(stamp: string): string {
   return new Date(ts).toLocaleDateString();
 }
 
-// Feed summaries are someone else's HTML: the same restrictive allowlist as
-// board bodies (the DOMPurify default keeps class/id/style, which is enough
-// to fake app chrome). Links open out in a new tab.
+// Feed summaries are someone else's HTML — the restrictive board allowlist,
+// not DOMPurify's default (it keeps class/style, enough to fake app chrome).
 function renderSummary(html: string): HTMLElement {
   const box = h('div', { class: 'board-md feed-summary' });
   box.innerHTML = DOMPurify.sanitize(html, {
@@ -35,9 +30,7 @@ function renderSummary(html: string): HTMLElement {
     ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'target', 'rel'],
     ADD_ATTR: ['target'],
   });
-  // Aggregator feeds (hnrss & co) pad every item with comment-thread links
-  // and score lines; drop comment anchors and the leaf paragraphs left
-  // carrying only that boilerplate, so the page reads like news.
+  // Aggregator boilerplate (hnrss comment links) goes; real paragraphs stay.
   const commentish = /comment/i;
   const noiseBlock = /^(\s*#\s*comments\b|\s*comments url\s*:)/i;
   box.querySelectorAll('a[href]').forEach((a) => {
@@ -50,8 +43,7 @@ function renderSummary(html: string): HTMLElement {
     anchor.rel = 'noopener noreferrer';
   });
   box.querySelectorAll('p, li').forEach((block) => {
-    // Leaf blocks only: never nuke a wrapper that carries the whole body,
-    // and never drop a real paragraph that merely mentions comments.
+    // Leaf blocks only: wrappers carry the whole body.
     if (block.querySelector('p, div, li, blockquote')) return;
     const text = (block.textContent || '').trim();
     if (!text || noiseBlock.test(text)) block.remove();
@@ -295,9 +287,8 @@ export async function feedsView(main: HTMLElement, spaceId: string): Promise<voi
           const btn = ev.target as HTMLButtonElement;
           btn.disabled = true;
           try {
-            // Server pages span every feed; while narrowed, keep pulling
-            // (bounded) until a page actually adds something this feed or
-            // runs dry, so the button never looks like a no-op.
+            // While narrowed, keep pulling (bounded) until a page adds
+            // something of this feed's or runs dry.
             let added = 0;
             let cursor = items[items.length - 1].published_at;
             for (let round = 0; round < 5 && added === 0; round++) {
