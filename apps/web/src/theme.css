@@ -4725,6 +4725,19 @@ button {
   padding: 4px 0 12px;
 }
 
+/* The space-kind picker widens its modal (the 520px one leaves only ~457px
+   under its scrollbar — enough for 3 tiles, not 4) and drops the tile floor
+   to 140px so auto-fill lays out exactly 4 tiles per row at that width;
+   narrow screens still fall back gracefully. The office template picker
+   keeps the roomy 3-wide tiles of the shared .office-new-grid. */
+.kind-modal {
+  width: min(680px, 100%);
+}
+
+.kind-grid {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+}
+
 .office-new-tile {
   align-items: center;
   text-align: center;
