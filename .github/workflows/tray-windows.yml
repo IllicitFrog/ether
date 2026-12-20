@@ -93,8 +93,6 @@ jobs:
           # root (round 11: path not found).
           Copy-Item build\ci-release\vcpkg_installed\x64-windows\bin\*.dll $dist
           windeployqt --release --compiler-runtime "$dist\ether_tray.exe"
-      - name: Portable zip
-        run: Compress-Archive -Path build\ci-release\apps\ether-tray\dist\ether-tray -DestinationPath ether-tray-windows-x64.zip
       - name: Build the installer
         run: >
           iscc /DEtherVersion=$env:ETHER_VERSION
@@ -109,9 +107,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ether-tray-windows-x64
-          path: |
-            ether-tray-windows-x64.zip
-            ether-tray-setup-x64.exe
+          path: ether-tray-setup-x64.exe
           if-no-files-found: error
       - name: Save the vcpkg binary cache
         # Runs even when the build failed, so iteration rounds keep their work.

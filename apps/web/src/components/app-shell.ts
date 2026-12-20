@@ -206,9 +206,12 @@ export function appShell(
             { class: 'user-chip' },
             h('span', { class: 'avatar' }, user ? (user.username || user.email).slice(0, 2) : '?'),
             h('span', null, user?.username || user?.email || ''),
-            // Windows browsers get the tray installer right beside the name;
-            // the exe is served from the web root next to dist (operators
-            // drop ether-tray-setup-x64.exe there when they publish a build).
+            // The tray installer rides beside the name on desktop platforms:
+            // Windows browsers get ether-tray-setup-x64.exe, Mac browsers get
+            // ether-tray-mac.dmg. Both are served from the web root next to
+            // dist (operators drop the CI artifacts there when they publish a
+            // build); Safari UAs don't reveal the chip, so the mac link is
+            // arm64 and Intel users fetch the x64 dmg from the release.
             ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Windows')
               ? [h('a', {
                   class: 'icon-btn',
@@ -216,6 +219,15 @@ export function appShell(
                   download: 'ether-tray-setup-x64.exe',
                   title: 'Download the Windows tray app',
                   'aria-label': 'Download the Windows tray app',
+                }, icon('etherBadge'))]
+              : []),
+            ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Mac OS X')
+              ? [h('a', {
+                  class: 'icon-btn',
+                  href: 'ether-tray-mac.dmg',
+                  download: 'ether-tray-mac.dmg',
+                  title: 'Download the macOS tray app',
+                  'aria-label': 'Download the macOS tray app',
                 }, icon('etherBadge'))]
               : []),
           ),

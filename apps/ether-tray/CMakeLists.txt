@@ -14,6 +14,23 @@ set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
 # The tray compares this against the connected server's version to warn
 # when it is out of date.
 target_compile_definitions(ether_tray PRIVATE ETHER_VERSION="${PROJECT_VERSION}")
+if(APPLE)
+  # QtWebEngine spawns Chromium helper processes and refuses to run outside
+  # an app bundle. CI generates packaging/macos/ether.icns from ether.ico
+  # before configuring; a local mac build without it just gets no icon.
+  set(icns ${CMAKE_CURRENT_SOURCE_DIR}/../../packaging/macos/ether.icns)
+  if(EXISTS ${icns})
+    target_sources(ether_tray PRIVATE ${icns})
+    set_source_files_properties(${icns} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  endif()
+  set_target_properties(ether_tray PROPERTIES
+    MACOSX_BUNDLE TRUE
+    MACOSX_BUNDLE_BUNDLE_NAME "Ether Tray"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.ether.ether-tray"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_ICON_FILE "ether.icns")
+endif()
 if(WIN32)
   # GUI subsystem (no console window behind the tray) plus the embedded icon.
   set_target_properties(ether_tray PROPERTIES WIN32_EXECUTABLE TRUE)

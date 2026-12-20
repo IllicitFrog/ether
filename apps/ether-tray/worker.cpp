@@ -91,10 +91,16 @@ void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
     binding.space_name = space_name;
     binding.folder = folder;
     bindings_[space_id] = binding;
+    // Narrow UTF-8 paths everywhere but Windows, where native wide is the
+    // only lossless spelling (std::filesystem reads narrow as the ANSI codepage).
+#if defined(_WIN32)
+    const std::filesystem::path root{folder.toStdWString()};
+#else
+    const std::filesystem::path root{folder.toStdString()};
+#endif
     engines_[space_id] = std::make_unique<ether::client::sync_engine>(
         *api_,
-        ether::client::sync_engine::options{.root = std::filesystem::path{folder.toStdWString()},
-                                            .space_id = space_id.toStdString()});
+        ether::client::sync_engine::options{.root = root, .space_id = space_id.toStdString()});
     emit bindings_changed(bindings_description());
     sync_all();
 }
