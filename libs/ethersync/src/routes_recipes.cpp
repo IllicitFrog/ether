@@ -13,6 +13,7 @@
 #include <ether/content/hash.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/sync/recipes_bundle.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
 
@@ -137,7 +138,7 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
                    }
                    json::array out;
                    for (const auto& r :
-                        co_await list_recipes(pool, actor, p.at("sid"), q, tag, book)) {
+                        co_await list_recipes(pool, actor, p.at("sid"), q, tag, book, 500)) {
                        out.push_back(recipe_json(r));
                    }
                    co_return http::make_json(http::status::ok, out);
@@ -154,6 +155,39 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
                        http::status::created,
                        recipe_json(co_await create_recipe(pool, actor, p.at("sid"), input)));
                });
+
+    // Bundle import/export: literal segments before /{rid}, which would
+    // otherwise swallow them by registration order.
+    routes.add(
+        http::verb::get, "/api/v1/spaces/{sid}/recipes/export",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            co_return co_await recipes_bundle::export_zip(pool, storage, actor, p.at("sid"),
+                                                          "ether");
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/recipes/import",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto report = co_await recipes_bundle::import_zip(
+                pool, storage, actor, p.at("sid"),
+                std::as_bytes(std::span{req.body().data(), req.body().size()}));
+            json::array skipped;
+            for (const auto& title : report.skipped) {
+                skipped.emplace_back(title);
+            }
+            json::array failed;
+            for (const auto& [title, error] : report.failed) {
+                failed.emplace_back(json::object{{"title", title}, {"error", error}});
+            }
+            co_return http::make_json(http::status::ok,
+                                      json::object{{"format", report.format},
+                                                   {"imported", report.imported},
+                                                   {"images", report.images},
+                                                   {"skipped", std::move(skipped)},
+                                                   {"failed", std::move(failed)}});
+        });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/recipes/{rid}",
                [&pool, recipe_json](const request& req,

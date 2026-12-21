@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <ether/http/metrics.hpp>
@@ -41,10 +42,13 @@ class server {
         std::uint16_t port{0}; // 0 = bind an ephemeral port
     };
 
+    // body_limit_overrides: target-suffix -> cap, for routes that carry
+    // bundles too big for the default request cap (e.g. recipe imports).
     server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
            std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls = std::nullopt,
            ws_hub* hub = nullptr, const ws_config* ws = nullptr,
-           std::size_t max_body_bytes = 1024 * 1024, const proxy::target* proxy = nullptr);
+           std::size_t max_body_bytes = 1024 * 1024, const proxy::target* proxy = nullptr,
+           std::vector<std::pair<std::string, std::size_t>> body_limit_overrides = {});
     ~server();
 
     server(const server&) = delete;
@@ -65,6 +69,7 @@ class server {
     std::optional<ws_config> ws_;
     const proxy::target* proxy_ = nullptr;
     std::size_t max_body_bytes_;
+    std::vector<std::pair<std::string, std::size_t>> body_limit_overrides_;
     std::shared_ptr<std::atomic<std::size_t>> live_sessions_{
         std::make_shared<std::atomic<std::size_t>>(0)};
     std::shared_ptr<boost::asio::ip::tcp::acceptor> acceptor_;

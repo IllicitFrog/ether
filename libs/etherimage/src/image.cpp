@@ -9,6 +9,7 @@
 #include <stb_image.h>
 #include <stb_image_resize.h>
 #include <stb_image_write.h>
+#include <webp/decode.h>
 #pragma GCC diagnostic pop
 
 namespace ether::image {
@@ -257,6 +258,12 @@ std::optional<std::vector<std::byte>> box_encode(const unsigned char* pixels, in
     return out;
 }
 
+// stb has no WebP decoder; imports (Recipya) and galleries arrive as WebP.
+bool is_webp(std::span<const std::byte> bytes) {
+    return bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+           std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+}
+
 } // namespace
 
 bool image_extension(std::string_view name) {
@@ -278,6 +285,12 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
     if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) != 0) {
         meta.width = w;
         meta.height = h;
+    } else if (is_webp(bytes)) {
+        // stb cannot probe WebP; the header is enough for dimensions (EXIF
+        // fields stay empty — WebP carries no orientation to apply).
+        if (WebPGetInfo(u8(bytes), bytes.size(), &meta.width, &meta.height) == 0) {
+            return std::nullopt;
+        }
     } else if (bytes.size() < 4 || bytes[0] != std::byte{0xFF} || bytes[1] != std::byte{0xD8}) {
         return std::nullopt; // not JPEG and not decodable header info
     }
@@ -370,13 +383,31 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
     int w = 0;
     int h = 0;
     int comp = 0;
+    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
+    if (is_webp(bytes)) {
+        // Header first — same decode-bomb guard as the stb path below.
+        if (WebPGetInfo(u8(bytes), bytes.size(), &w, &h) == 0) {
+            return std::nullopt;
+        }
+        if (w <= 0 || h <= 0 || static_cast<std::int64_t>(w) * h > kMaxPixels) {
+            return std::nullopt;
+        }
+        auto* rgba = WebPDecodeRGBA(u8(bytes), bytes.size(), &w, &h);
+        if (rgba == nullptr) {
+            return std::nullopt;
+        }
+        // WebP carries no EXIF orientation; the JPEG writer drops the alpha
+        // channel that decoding at RGBA brings.
+        auto thumb = box_encode(rgba, w, h, 4, target);
+        WebPFree(rgba);
+        return thumb;
+    }
     // Read the header first and refuse absurd dimensions BEFORE decoding:
     // stbi_load allocates w*h*channels up front, and a kilobyte PNG can
     // declare 65536x65536 (~12 GiB).
     if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) == 0) {
         return std::nullopt;
     }
-    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
     if (w <= 0 || h <= 0 || static_cast<std::int64_t>(w) * h > kMaxPixels) {
         return std::nullopt;
     }

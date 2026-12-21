@@ -159,13 +159,22 @@ bool valid_tag(std::string_view tag) {
                std::string_view::npos;
 }
 
-std::string tags_array_literal(const std::vector<std::string>& tags) {
+// A postgres text[] literal, elements always quoted and escaped: image_urls
+// are arbitrary http links where a bare comma or quote would corrupt the array.
+std::string text_array_literal(const std::vector<std::string>& items) {
     std::string out = "{";
-    for (std::size_t i = 0; i < tags.size(); i++) {
+    for (std::size_t i = 0; i < items.size(); i++) {
         if (i > 0) {
-            out += ",";
+            out += ',';
         }
-        out += tags[i];
+        out += '"';
+        for (const char c : items[i]) {
+            if (c == '"' || c == '\\') {
+                out += '\\';
+            }
+            out += c;
+        }
+        out += '"';
     }
     return out + "}";
 }
@@ -330,11 +339,16 @@ net::awaitable<void> forget_recipe_image(db::pool& pool, store::store& storage,
     if (last == std::string_view::npos || last + 37 != url.size()) {
         co_return; // not an id-shaped recipe-images path
     }
+    const std::string image_id{url.substr(last + 1)};
+    // Lowercase uuids only: a crafted 36-character suffix would fail the
+    // query's uuid cast as a 500 on update or delete.
+    if (image_id.find_first_not_of("0123456789abcdef-") != std::string::npos) {
+        co_return;
+    }
     // Only drop the picture when no recipe in the space still references it:
     // image ids travel in recipe bodies, and dropping a sibling recipe's
     // picture by id was an editor-visible destruct act. Billing follows the
     // same decision.
-    const std::string image_id{url.substr(last + 1)};
     auto rows =
         co_await pool.query("DELETE FROM recipe_images WHERE id = $1::uuid AND space_id = $2::uuid "
                             "AND NOT EXISTS (SELECT 1 FROM recipes r WHERE r.space_id = $2::uuid "
@@ -363,7 +377,8 @@ json::value string_list(const std::vector<std::string>& items) {
 
 net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::user& actor,
                                                  std::string_view sid, std::string_view q,
-                                                 std::string_view tag, std::string_view book) {
+                                                 std::string_view tag, std::string_view book,
+                                                 std::int64_t limit) {
     const access_role role = co_await role_on_space(pool, actor, sid);
     if (role < access_role::viewer) {
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
@@ -381,14 +396,15 @@ net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::use
             "AND ($4 = 'all' OR ($4 = 'none' AND NOT EXISTS (SELECT 1 FROM recipe_book_members m "
             "WHERE m.recipe_id = r.id)) OR EXISTS (SELECT 1 FROM recipe_book_members m WHERE "
             "m.recipe_id = r.id AND m.book_id::text = $4)) "
-            "ORDER BY r.created_at DESC LIMIT 500",
+            "ORDER BY r.created_at DESC LIMIT $5::bigint",
         {[&] {
             std::vector<std::optional<std::string>> params;
-            params.reserve(4);
+            params.reserve(5);
             params.emplace_back(std::string{sid});
             params.emplace_back(std::string{q});
             params.emplace_back(std::string{tag});
             params.emplace_back(std::move(book_filter));
+            params.emplace_back(std::to_string(limit));
             return params;
         }()});
     std::vector<recipe> out;
@@ -424,7 +440,7 @@ net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, st
                 params.emplace_back(input.description);
                 params.emplace_back(json::serialize(string_list(input.ingredients)));
                 params.emplace_back(json::serialize(string_list(input.steps)));
-                params.emplace_back(tags_array_literal(input.tags));
+                params.emplace_back(text_array_literal(input.tags));
                 params.emplace_back(input.servings);
                 params.emplace_back(
                     input.prep_minutes.has_value()
@@ -435,7 +451,7 @@ net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, st
                         ? std::optional<std::string>{std::to_string(*input.cook_minutes)}
                         : std::nullopt);
                 params.emplace_back(input.source_url);
-                params.emplace_back(tags_array_literal(input.image_urls));
+                params.emplace_back(text_array_literal(input.image_urls));
                 params.emplace_back(nutrition_json(input.nutrition));
                 params.emplace_back(actor.username);
                 return params;
@@ -506,7 +522,7 @@ net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, cons
                 params.emplace_back(input.description);
                 params.emplace_back(json::serialize(string_list(input.ingredients)));
                 params.emplace_back(json::serialize(string_list(input.steps)));
-                params.emplace_back(tags_array_literal(input.tags));
+                params.emplace_back(text_array_literal(input.tags));
                 params.emplace_back(input.servings);
                 params.emplace_back(
                     input.prep_minutes.has_value()
@@ -517,7 +533,7 @@ net::awaitable<recipe> update_recipe(db::pool& pool, store::store& storage, cons
                         ? std::optional<std::string>{std::to_string(*input.cook_minutes)}
                         : std::nullopt);
                 params.emplace_back(input.source_url);
-                params.emplace_back(tags_array_literal(input.image_urls));
+                params.emplace_back(text_array_literal(input.image_urls));
                 params.emplace_back(nutrition_json(input.nutrition));
                 params.emplace_back(std::string{rid});
                 params.emplace_back(std::string{sid});

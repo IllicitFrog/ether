@@ -262,6 +262,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
 
     // Chunk uploads carry one compressed chunk (<= max chunk + envelope slack).
+    // Recipe import bundles ride the same listener with a bigger body cap:
+    // the override applies only to the import suffix, not the API at large.
     ether::http::server api_server{io,
                                    {cfg.host, cfg.port},
                                    api_routes,
@@ -270,7 +272,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                                    &hub,
                                    &events_ws,
                                    (cfg.chunk_max_kib + 1024u) * 1024u,
-                                   office_proxy.has_value() ? &*office_proxy : nullptr};
+                                   office_proxy.has_value() ? &*office_proxy : nullptr,
+                                   {{"/recipes/import", 256u * 1024u * 1024u}}};
     ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
     api_server.start();
     if (cfg.health_port != 0) {

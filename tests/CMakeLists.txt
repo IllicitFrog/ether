@@ -31,7 +31,7 @@ add_executable(ether_tests
   zip_test.cpp)
 target_link_libraries(ether_tests
   PRIVATE ether::core ether::http ether::db ether::auth ether::api ether::store ether::sync
-          ether::client ether::image Catch2::Catch2WithMain)
+          ether::client ether::image Catch2::Catch2WithMain ZLIB::ZLIB ${ETHER_WEBP_TARGET})
 target_include_directories(ether_tests PRIVATE ${PROJECT_SOURCE_DIR}/external/stb)
 target_compile_definitions(ether_tests PRIVATE ETHER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 ether_enable_warnings(ether_tests)

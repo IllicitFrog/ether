@@ -48,7 +48,7 @@ async function req(
   method: string,
   path: string,
   body?: unknown,
-  opts: { raw?: BodyInit; headers?: Record<string, string> } = {},
+  opts: { raw?: BodyInit; headers?: Record<string, string>; stream?: boolean } = {},
 ): Promise<unknown> {
   const headers: Record<string, string> = { ...opts.headers };
   const token = getToken();
@@ -78,6 +78,9 @@ async function req(
     }
     throw new ApiError(res.status, title, detail);
   }
+  // Streaming callers pipe the body themselves (e.g. into a save-file
+  // writable) — the Response must come back unread.
+  if (opts.stream) return res;
   if (res.status === 204) return null;
   const type = res.headers.get('Content-Type') ?? '';
   return type.includes('json') ? res.json() : res.blob();
@@ -287,6 +290,14 @@ export interface MemberKeyRow {
   user_id: string;
   username: string;
   public_key: string;
+}
+
+export interface RecipeImportReport {
+  format: string;
+  imported: number;
+  images: number;
+  skipped: string[];
+  failed: Array<{ title: string; error: string }>;
 }
 
 export interface KeyBagRow {
@@ -1136,6 +1147,26 @@ export const api = {
       { raw: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } }));
     return String(o.url ?? '');
   },
+  // Whole-space recipe bundles: export streams an ether-recipes zip;
+  // import accepts ether, Recipya, Mealie and Tandoor exports.
+  async exportRecipes(spaceId: string): Promise<Response> {
+    return (await req('GET', `/api/v1/spaces/${spaceId}/recipes/export`, undefined,
+      { stream: true })) as Response;
+  },
+  async importRecipes(spaceId: string, file: File): Promise<RecipeImportReport> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipes/import`, undefined,
+      { raw: file, headers: { 'Content-Type': 'application/zip' } }));
+    return {
+      format: String(o.format ?? ''),
+      imported: Number(o.imported ?? 0),
+      images: Number(o.images ?? 0),
+      skipped: asArr(o.skipped).map((t) => String(t)),
+      failed: asArr(o.failed).map((f) => {
+        const fo = asObj(f);
+        return { title: String(fo.title ?? ''), error: String(fo.error ?? '') };
+      }),
+    };
+  },
   async scrapeRecipe(
     spaceId: string,
     url: string,
@@ -1863,11 +1894,60 @@ export const api = {
   },
 };
 
-export function saveBlob(name: string, blob: Blob): void {
+// Minimal File System Access API surface: showSaveFilePicker is the Save-As
+// dialog (xdg-desktop-portal on Linux desktops) and is not in lib.dom yet.
+interface save_file_handle {
+  createWritable: () => Promise<WritableStream<Uint8Array>>;
+}
+type save_file_picker = (options?: { suggestedName?: string }) => Promise<save_file_handle>;
+
+function anchor_download(name: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = name;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+// Save the bytes `start` produces where the user chooses; resolve true when
+// saved, false on cancel. The dialog opens BEFORE `start` — Chromium only
+// allows a picker within the click's ~5 s gesture window, and picking first
+// also means a cancel fetches nothing. Anchor download is the fallback for
+// engines without the API.
+export async function saveAs(name: string, start: () => Promise<Response>): Promise<boolean> {
+  const picker = (window as Window & { showSaveFilePicker?: save_file_picker })
+    .showSaveFilePicker;
+  if (picker) {
+    let handle: save_file_handle | null = null;
+    try {
+      handle = await picker({ suggestedName: name });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return false; // dialog dismissed — nothing fetched, nothing saved
+      }
+      // Picker refused (e.g. activation already gone): anchor fallback below.
+    }
+    if (handle) {
+      const out = await handle.createWritable();
+      try {
+        const res = await start();
+        if (!res.body) throw new Error('Empty download');
+        await res.body.pipeTo(out); // closes the file when the stream ends
+      } catch (err) {
+        // pipeTo aborts the file on a mid-stream failure itself; the abort
+        // here covers failures before any byte moved (e.g. fetch errors).
+        void out.abort(err).catch(() => {});
+        throw err;
+      }
+      return true;
+    }
+  }
+  anchor_download(name, await (await start()).blob());
+  return true;
+}
+
+// Convenience over saveAs for bytes already in memory.
+export async function saveBlob(name: string, blob: Blob): Promise<boolean> {
+  return saveAs(name, () => Promise.resolve(new Response(blob)));
 }

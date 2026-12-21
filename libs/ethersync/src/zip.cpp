@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <zlib.h>
 
 namespace ether::sync::zip {
 namespace {
@@ -11,6 +12,7 @@ namespace {
 constexpr std::uint32_t kLocalHeaderSig = 0x04034b50;
 constexpr std::uint32_t kCentralSig = 0x02014b50;
 constexpr std::uint32_t kEocdSig = 0x06054b50;
+constexpr std::uint64_t kMaxEntrySize = 256ull * 1024 * 1024; // deflate-bomb guard
 
 void put16(std::vector<std::byte>& out, std::uint16_t v) {
     out.push_back(static_cast<std::byte>(v & 0xFF));
@@ -214,9 +216,9 @@ net::awaitable<std::expected<reader, std::string>> reader::parse(read_at fetch,
             co_return std::unexpected("corrupt central directory");
         }
         const std::byte* entry_rec = dir->data() + pos;
-        if (get16(entry_rec + 10) != 0) {
-            co_return std::unexpected(
-                "archive uses compression; only stored backups are supported");
+        const std::uint16_t method = get16(entry_rec + 10);
+        if (method != 0 && method != 8) {
+            co_return std::unexpected("unsupported zip compression method");
         }
         const std::uint16_t name_len = get16(entry_rec + 28);
         const std::uint16_t extra_len = get16(entry_rec + 30);
@@ -226,9 +228,14 @@ net::awaitable<std::expected<reader, std::string>> reader::parse(read_at fetch,
         }
         entry e;
         e.name.assign(reinterpret_cast<const char*>(entry_rec + 46), name_len);
-        e.size = get32(entry_rec + 20);
+        e.compressed_size = get32(entry_rec + 20);
+        e.size = get32(entry_rec + 24);
+        e.method = method;
         e.crc = get32(entry_rec + 16);
         e.offset = get32(entry_rec + 42);
+        if (e.size > kMaxEntrySize) {
+            co_return std::unexpected("entry too large");
+        }
         r.entries_.push_back(std::move(e));
         pos += 46 + static_cast<std::size_t>(name_len) + extra_len + comment_len;
     }
@@ -245,18 +252,41 @@ reader::entry_data(const entry& e) const {
     }
     const std::uint16_t name_len = get16(head->data() + 26);
     const std::uint16_t extra_len = get16(head->data() + 28);
-    if (e.size > 0xFFFFFFF0u) {
+    if (e.compressed_size > kMaxEntrySize) {
         co_return std::unexpected("entry too large");
     }
-    auto data =
-        co_await read(e.offset + 30 + name_len + extra_len, static_cast<std::uint32_t>(e.size));
-    if (!data.has_value()) {
-        co_return std::unexpected(data.error());
+    auto stored = co_await read(e.offset + 30 + name_len + extra_len,
+                                static_cast<std::uint32_t>(e.compressed_size));
+    if (!stored.has_value()) {
+        co_return std::unexpected(stored.error());
     }
-    if (crc32(*data) != e.crc) {
+    if (e.method == 0) {
+        if (crc32(*stored) != e.crc) {
+            co_return std::unexpected("crc mismatch for " + e.name);
+        }
+        co_return std::move(*stored);
+    }
+    // Method 8: raw deflate (zip skips zlib's own header and checksum), so
+    // inflate with a negative window size. The output size comes from the
+    // central directory; the CRC of the result is verified below.
+    std::vector<std::byte> out(static_cast<std::size_t>(e.size));
+    z_stream strm{};
+    strm.next_in = reinterpret_cast<Bytef*>(stored->data());
+    strm.avail_in = static_cast<uInt>(stored->size());
+    strm.next_out = reinterpret_cast<Bytef*>(out.data());
+    strm.avail_out = static_cast<uInt>(out.size());
+    if (inflateInit2(&strm, -15) != Z_OK) {
+        co_return std::unexpected("inflate init failed for " + e.name);
+    }
+    const int rc = inflate(&strm, Z_FINISH);
+    inflateEnd(&strm);
+    if (rc != Z_STREAM_END || strm.total_out != e.size) {
+        co_return std::unexpected("inflate failed for " + e.name);
+    }
+    if (crc32(out) != e.crc) {
         co_return std::unexpected("crc mismatch for " + e.name);
     }
-    co_return data;
+    co_return out;
 }
 
 } // namespace ether::sync::zip

@@ -505,9 +505,11 @@ struct recipe_image_data {
 };
 
 // `book` is "all", "none" (unfiled) or a book id; empty `q`/`tag` skip filters.
+// The list route caps at 500; bundle export/import must see every recipe.
 net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::user& actor,
                                                  std::string_view sid, std::string_view q,
-                                                 std::string_view tag, std::string_view book);
+                                                 std::string_view tag, std::string_view book,
+                                                 std::int64_t limit);
 net::awaitable<recipe> create_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,
                                      recipe_input input);
 net::awaitable<recipe> get_recipe(db::pool& pool, const auth::user& actor, std::string_view sid,

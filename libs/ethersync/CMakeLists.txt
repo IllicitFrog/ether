@@ -41,7 +41,8 @@ add_library(ether_sync STATIC
   src/backup.cpp
   src/wopi.cpp
   src/jwt.cpp
-  src/zip.cpp)
+  src/zip.cpp
+  src/recipes_bundle.cpp)
 add_library(ether::sync ALIAS ether_sync)
 
 target_include_directories(ether_sync PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -50,6 +51,6 @@ target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
   PUBLIC ether::core ether::http ether::db ether::store ether::auth ether::image
-  PRIVATE OpenSSL::Crypto ${PQ_LIBRARY} pugixml::pugixml)
+  PRIVATE OpenSSL::Crypto ${PQ_LIBRARY} pugixml::pugixml yaml-cpp::yaml-cpp ZLIB::ZLIB)
 
 ether_enable_warnings(ether_sync)

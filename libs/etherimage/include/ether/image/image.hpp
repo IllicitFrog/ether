@@ -20,7 +20,8 @@ struct photo_meta {
 };
 
 // Parses JPEG APP1/EXIF (DateTimeOriginal, GPS, Make/Model) and falls back to
-// the image header for dimensions. Returns nullopt for non-JPEG data.
+// the image header for dimensions (stb formats plus WebP). Returns nullopt
+// for data it cannot probe at all.
 std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes);
 
 // True when the extension looks like an image this library can handle.

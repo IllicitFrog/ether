@@ -10,6 +10,7 @@
     "boost-url",
     "catch2",
     "libpq",
+    "libwebp",
     "openssl",
     "pugixml",
     "spdlog",

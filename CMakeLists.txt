@@ -15,6 +15,8 @@ set(BUILD_SHARED_LIBS OFF)
 option(ETHER_BUILD_TESTS "Build the test suite" ON)
 
 enable_language(C) # vendored blake3 is C
+
+find_package(ZLIB REQUIRED) # zip reader inflates deflate entries (imports)
 if(WIN32)
   enable_language(RC) # ether_tray.rc embeds the exe icon
 endif()
@@ -49,6 +51,58 @@ if(NOT pugixml_FOUND)
     GIT_REPOSITORY https://github.com/zeux/pugixml.git
     GIT_TAG main)
   FetchContent_MakeAvailable(pugixml)
+endif()
+
+# Tandoor recipe exports are YAML; the import adapter reads them with
+# yaml-cpp. System copy preferred, fetch on the fallback path.
+find_package(yaml-cpp CONFIG QUIET)
+if(NOT yaml-cpp_FOUND)
+  message(STATUS "yaml-cpp not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    yaml-cpp
+    GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
+    GIT_TAG master)
+  set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(yaml-cpp)
+endif()
+
+# Recipe imports (Recipya exports) and galleries carry WebP, which stb cannot
+# decode. CMake config covers vcpkg and distros that ship one; pkg-config
+# covers the rest; upstream source is the fresh-clone fallback.
+find_package(WebP CONFIG QUIET)
+if(TARGET WebP::webp)
+  set(ETHER_WEBP_TARGET WebP::webp)
+else()
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(WEBP_PC QUIET IMPORTED_TARGET libwebp)
+  endif()
+  if(TARGET PkgConfig::WEBP_PC)
+    set(ETHER_WEBP_TARGET PkgConfig::WEBP_PC)
+  else()
+    message(STATUS "libwebp not found on system — fetching it")
+    include(FetchContent)
+    FetchContent_Declare(
+      libwebp
+      GIT_REPOSITORY https://github.com/webmproject/libwebp.git
+      GIT_TAG main)
+    set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(libwebp)
+    if(TARGET webp)
+      set(ETHER_WEBP_TARGET webp)
+    else()
+      set(ETHER_WEBP_TARGET WebP::webp)
+    endif()
+  endif()
 endif()
 
 # ---- Vendored (submodules) ---------------------------------------------------
