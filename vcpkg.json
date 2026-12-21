@@ -15,6 +15,7 @@
     "pugixml",
     "spdlog",
     "tomlplusplus",
+    "yaml-cpp",
     "zstd"
   ]
 }
