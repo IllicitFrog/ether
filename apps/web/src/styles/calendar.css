@@ -1,0 +1,284 @@
+/* ---- calendar view (calendar spaces) ---- */
+
+.calendar {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.cal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cal-head .page-title {
+  margin: 0;
+  min-width: 190px;
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: 12px;
+  padding: 10px;
+}
+
+.cal-weekday {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #9e8a7c;
+  text-align: center;
+  padding: 4px 0 8px;
+}
+
+.cal-day {
+  min-height: 92px;
+  border: 1px solid #f0e2d6;
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.cal-day:hover {
+  border-color: #e8b99a;
+  background: #fffdfb;
+}
+
+.cal-day.other {
+  background: #faf5f0;
+  border-style: dashed;
+  cursor: default;
+}
+
+.cal-day.other:hover {
+  border-color: #f0e2d6;
+  background: #faf5f0;
+}
+
+.cal-day.today {
+  border-color: var(--c-orange);
+  box-shadow: 0 0 0 2px rgb(255 131 64 / 0.15);
+}
+
+.cal-day-num {
+  font-size: 12px;
+  font-weight: 700;
+  color: #6b5a4f;
+}
+
+.cal-day.today .cal-day-num {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--c-orange);
+  color: #fff;
+}
+
+.cal-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  border-left: 3px solid #c74126;
+  border-radius: 5px;
+  background: #fdeee6;
+  color: #7a3a22;
+  font-size: 11.5px;
+  padding: 3px 6px;
+  cursor: pointer;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.cal-chip:hover {
+  background: #fbdfd0;
+}
+
+.cal-chip.all-day {
+  border-left-color: #5a8a5a;
+  background: #eaf3ea;
+  color: #3d5c3d;
+}
+
+/* Continuation days of a multi-day event read as one faded thread. */
+.cal-chip.cont {
+  border-left-color: #b9cdc9;
+  background: #eef3f1;
+  color: #6d7f78;
+}
+
+.cal-chip.cont.all-day {
+  border-left-color: #a9c2a9;
+  background: #f2f7f2;
+  color: #6d826d;
+}
+
+.cal-chip-mark {
+  font-weight: 700;
+  opacity: 0.55;
+  flex: none;
+}
+
+.cal-chip-time {
+  font-weight: 700;
+  flex: none;
+}
+
+.cal-chip span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cal-all-day {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--c-ink-soft);
+}
+
+.cal-event-desc {
+  white-space: pre-wrap;
+  background: #f8f1ea;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.cal-polls-title {
+  margin: 8px 0 0;
+}
+
+.cal-polls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cal-poll {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cal-poll-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cal-poll-question {
+  margin: 0;
+  font-size: 16px;
+}
+
+.cal-poll-author {
+  font-size: 12.5px;
+  margin-left: auto;
+}
+
+.cal-poll-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cal-poll-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.cal-poll-row input[type='checkbox'] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  accent-color: #c74126;
+}
+
+.cal-poll-date {
+  min-width: 110px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+
+.cal-poll-track {
+  flex: 1;
+  min-width: 80px;
+  height: 10px;
+  border-radius: 999px;
+  background: #f5ece4;
+  overflow: hidden;
+}
+
+.cal-poll-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #e8b99a;
+}
+
+.cal-poll-fill.won {
+  background: #5a8a5a;
+}
+
+.cal-poll-count {
+  min-width: 52px;
+  text-align: right;
+  color: #6b5a4f;
+  font-weight: 600;
+}
+
+.cal-poll-voters {
+  font-size: 11.5px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cal-poll-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.poll-dates {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.poll-dates input {
+  border: 1px solid var(--c-line);
+  border-radius: 9px;
+  padding: 9px 12px;
+  font: inherit;
+  background: #fffdfb;
+  color: var(--c-ink);
+  outline: none;
+}
+
+.poll-dates .btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+

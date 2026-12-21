@@ -1,0 +1,84 @@
+/* ---- forms ---------------------------------------------------------------------------- */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink-soft);
+}
+
+.field input,
+.field select,
+.field textarea {
+  border: 1px solid var(--c-line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  font: inherit;
+  background: #fffdfb;
+  color: var(--c-ink);
+  outline: none;
+  resize: vertical;
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  border-color: var(--c-orange);
+  box-shadow: 0 0 0 3px rgb(255 131 64 / 0.18);
+}
+
+.input-eye-wrap {
+  position: relative;
+}
+
+.input-eye-wrap input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.input-eye {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9e8a7c;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.input-eye:hover {
+  color: var(--c-orange);
+}
+
+.input-eye .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.form-error {
+  border-radius: 9px;
+  background: #fdecec;
+  color: var(--c-danger);
+  font-size: 13px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+}
+
+.form-error:empty {
+  display: none;
+}
+

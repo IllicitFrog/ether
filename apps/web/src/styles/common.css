@@ -1,0 +1,107 @@
+/* ---- shared UI primitives (settings, board, admin) -------------------------- */
+
+/* Async-filling settings rows keep their height so the cards around them
+   never jump when the content lands. */
+.settings-async-slot {
+  min-height: 56px;
+}
+
+/* The bell toggle in Settings: muted grey until enabled, then orange. */
+.notify-btn {
+  color: #b6a394;
+}
+
+.notify-btn.on {
+  color: var(--c-orange);
+}
+
+.notify-btn .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.presence-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin: 0 5px 1px 0;
+  vertical-align: middle;
+  flex: none;
+}
+
+.presence-dot.online {
+  background: #57a15a;
+  box-shadow: 0 0 0 3px rgb(87 161 90 / 0.18);
+}
+
+.presence-dot.away {
+  background: #d0533d;
+  box-shadow: 0 0 0 3px rgb(208 83 61 / 0.15);
+}
+
+/* In chat the dot trails the name, so the gap goes on its left instead. */
+.dm-item-name .presence-dot,
+.dm-head-info .presence-dot {
+  margin: 0 0 1px 5px;
+}
+
+.shared-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--c-ink-soft);
+  font-size: 13px;
+  font-weight: normal;
+  margin-left: 10px;
+  white-space: nowrap;
+}
+
+.shared-inline .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.p-muted {
+  color: var(--c-ink-soft);
+  font-size: 13px;
+  margin: 0;
+}
+
+.p-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--c-peach);
+  color: var(--c-ink);
+}
+
+.p-form {
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.p-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink-soft);
+}
+
+.p-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
