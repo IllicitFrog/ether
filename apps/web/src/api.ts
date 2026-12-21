@@ -262,6 +262,8 @@ export interface Conversation {
   title: string;
   last_at: string;
   unread: number;
+  /** Membership changed after the last era write; a key holder must rotate. */
+  keys_stale: boolean;
   members: ConversationMember[];
 }
 
@@ -1204,6 +1206,7 @@ export const api = {
         title: String(o.title ?? ''),
         last_at: String(o.last_at ?? ''),
         unread: Number(o.unread ?? 0),
+        keys_stale: o.keys_stale === true,
         members: asArr(o.members).map((m) => {
           const mo = asObj(m);
           return {
@@ -1224,6 +1227,7 @@ export const api = {
       title: String(o.title ?? ''),
       last_at: '',
       unread: 0,
+      keys_stale: false,
       members: asArr(o.members).map((m) => {
         const mo = asObj(m);
         return {

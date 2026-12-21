@@ -128,16 +128,10 @@ struct chat_identity_row {
     std::string iv;
 };
 
-// One entry of the new-chat picker: local users carry their id right away;
-// people on a friend domain arrive as name@domain handles and need resolve.
+// One entry of the new-chat picker: a local user, id and username together.
 struct chat_person {
-    std::string id;     // '' for handles until resolved
-    std::string handle; // username, or name@domain for remote
-};
-
-struct chat_domain {
-    std::string domain; // '' = local
-    std::string label;
+    std::string id;
+    std::string handle;
 };
 
 // Typed wrapper over the etherd REST API. All calls throw client_error on
@@ -254,14 +248,10 @@ class api_client {
                                    const std::optional<int>& key_generation = std::nullopt);
     void mark_conversation_read(std::string_view cid);
 
-    // New-chat picker: domains ('' = local), the addressable people on one
-    // (ids for local, name@domain handles for friends), handle resolution,
-    // and creation (member ids, optional group title). Creating a DM that
-    // already exists returns it (200) instead of duplicating.
-    std::vector<chat_domain> chat_domains();
-    std::vector<chat_person> chat_people(std::string_view domain);
+    // New-chat picker: the local user directory and creation (member ids,
+    // optional group title). Creating a DM that already exists returns it
+    // (200) instead of duplicating.
     std::vector<chat_person> list_chat_users();
-    chat_person resolve_chat_handle(std::string_view handle);
     chat_conversation create_conversation(const std::vector<std::string>& member_ids,
                                           std::string_view title);
 

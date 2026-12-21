@@ -102,14 +102,23 @@ export async function checkKey(key: CryptoKey, checkBlob: Sealed): Promise<boole
 const UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const LOWER = 'abcdefghijkmnopqrstuvwxyz';
 const DIGITS = '23456789';
-const SYMBOLS = '!@#$%^&*()-_=+';
+const SYMBOLS = '!@#$%^&*()-_=';
+
+// Rejection sampling keeps every character equally likely: a raw byte would
+// bias the first 256 % length letters (modulo bias).
+function randomIndex(length: number): number {
+  const limit = 256 - (256 % length);
+  const byte = new Uint8Array(1);
+  do {
+    crypto.getRandomValues(byte);
+  } while (byte[0] >= limit);
+  return byte[0] % length;
+}
 
 export function generatePassword(length = 20, symbols = true): string {
   const alphabet = symbols ? UPPER + LOWER + DIGITS + SYMBOLS : UPPER + LOWER + DIGITS;
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
   let out = '';
-  for (const byte of bytes) out += alphabet[byte % alphabet.length];
+  for (let i = 0; i < length; i += 1) out += alphabet[randomIndex(alphabet.length)];
   return out;
 }
 
@@ -119,10 +128,8 @@ export function generatePassword(length = 20, symbols = true): string {
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
 export function generateRecoveryCode(): string {
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
   let raw = '';
-  for (const byte of bytes) raw += CODE_ALPHABET[byte % CODE_ALPHABET.length];
+  for (let i = 0; i < 20; i += 1) raw += CODE_ALPHABET[randomIndex(CODE_ALPHABET.length)];
   return (raw.match(/.{4}/g) ?? []).join('-');
 }
 

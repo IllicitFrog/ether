@@ -1,6 +1,5 @@
 #include "chat_dialog.hpp"
 
-#include <QComboBox>
 #include <QDate>
 #include <QDialog>
 #include <QFrame>
@@ -672,31 +671,18 @@ void ChatDialog::send() {
     }
 }
 
-// New chat: pick one person (local or a friend server's directory) and start
-// the DM. Groups are started — and grown — in the web UI, which has the
-// add-member flow. The creator owns the first key: generate one, wrap it for
-// both sides with their public keys, and store the bag set.
+// New chat: pick one person from the local directory and start the DM.
+// Groups are started — and grown — in the web UI, which has the add-member
+// flow. The creator owns the first key: generate one, wrap it for both sides
+// with their public keys, and store the bag set.
 void ChatDialog::create_chat() {
     if (!identity_loaded_) {
-        return;
-    }
-    std::vector<ether::client::chat_domain> domains;
-    try {
-        domains = api_->chat_domains();
-    } catch (const std::exception& err) {
-        show_send_error(err.what());
         return;
     }
     QDialog dialog{this};
     dialog.setWindowTitle(tr("New chat"));
     dialog.setMinimumWidth(420);
     auto* box = new QVBoxLayout{&dialog};
-    auto* domain_pick = new QComboBox;
-    for (const auto& domain : domains) {
-        domain_pick->addItem(domain.domain.empty() ? tr("Local users")
-                                                   : QString::fromStdString(domain.label),
-                             QString::fromStdString(domain.domain));
-    }
     auto* people = new QListWidget;
     people->setSelectionMode(QAbstractItemView::SingleSelection);
     people->setMinimumHeight(220);
@@ -714,37 +700,24 @@ void ChatDialog::create_chat() {
     buttons->addWidget(cancel);
     buttons->addStretch();
     buttons->addWidget(create);
-    box->addWidget(domain_pick);
     box->addWidget(people, 1);
     box->addWidget(error);
     box->addLayout(buttons);
 
-    const auto load_people = [this, domain_pick, people, error]() {
+    const auto load_people = [this, people, error]() {
         people->clear();
         error->hide();
-        const QString domain = domain_pick->currentData().toString();
         try {
-            if (domain.isEmpty()) {
-                // Local users arrive with their member ids already attached.
-                for (const auto& person : api_->list_chat_users()) {
-                    auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
-                    item->setData(Qt::UserRole, QString::fromStdString(person.id));
-                }
-            } else {
-                // Friend-domain people are handles; resolving happens on
-                // create (it also creates the shadow user server-side).
-                for (const auto& person : api_->chat_people(domain.toStdString())) {
-                    auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
-                    item->setData(Qt::UserRole,
-                                  QStringLiteral("@") + QString::fromStdString(person.handle));
-                }
+            // Local users arrive with their member ids already attached.
+            for (const auto& person : api_->list_chat_users()) {
+                auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
+                item->setData(Qt::UserRole, QString::fromStdString(person.id));
             }
         } catch (const std::exception& err) {
             error->setText(QString::fromUtf8(err.what()));
             error->show();
         }
     };
-    connect(domain_pick, &QComboBox::currentIndexChanged, &dialog, load_people);
     connect(people, &QListWidget::itemSelectionChanged, &dialog,
             [create, people]() { create->setEnabled(people->selectedItems().size() > 0); });
     load_people();
@@ -754,13 +727,7 @@ void ChatDialog::create_chat() {
         if (selected.isEmpty()) {
             return;
         }
-        // Friend-domain people are handles: resolving creates the shadow
-        // user server-side.
-        const QString marker = selected.first()->data(Qt::UserRole).toString();
-        const std::string member_id =
-            marker.startsWith(QLatin1Char('@'))
-                ? api_->resolve_chat_handle(marker.mid(1).toStdString()).id
-                : marker.toStdString();
+        const std::string member_id = selected.first()->data(Qt::UserRole).toString().toStdString();
         try {
             const ether::client::chat_conversation convo =
                 api_->create_conversation({member_id}, "");
@@ -787,7 +754,6 @@ void ChatDialog::create_chat() {
             open_convo_ = convo.id;
             rendered_key_.clear();
             dialog.accept();
-            refresh();
             refresh();
             input_->setFocus();
         } catch (const std::exception& err) {

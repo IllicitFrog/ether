@@ -168,6 +168,18 @@ std::string upload_file(const std::string& port, const std::string& token, const
         json::parse(created.body()).as_object().at("node").as_object().at("id").as_string()};
 }
 
+// Real ECDH P-256 SPKI DER, base64: the identity route enforces the fixed
+// 91-byte shape. Blobs stay opaque; crypto is pinned in client_crypto_test.
+constexpr std::string_view kSpkiA =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEF5ntWIesiR3toOnn+vo1vdDQRp3Ld+yecWKmMCKB1XWPd9fUB2zaKF"
+    "+AxCnNBSJHu77TSY0cqfeRTHBu3+yXUQ==";
+constexpr std::string_view kSpkiB =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFnRdyuKzQbi+mcfhKbHDNhuFmKsxJct2kxQwlMoV0ZIRVhYXirMXUQ7"
+    "mttQUIrR1pskkylabINTjjdB8QQAYYQ==";
+constexpr std::string_view kSpkiC =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEDepfgnSaNWVnVAyu1Ox7sNnjfyEolbVpjYhYU/QMe/Zy879cCIJV9j1"
+    "ew0jVE+k1Tz23BS8YrRldupEb3vW74Q==";
+
 } // namespace
 
 TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
@@ -1401,11 +1413,11 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         // here — the crypto is pinned in the client crypto tests).
         REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
                      json::serialize(json::object{
-                         {"public_key", "bXNnLWEtcHVi"}, {"blob", "YQ=="}, {"iv", "aTE="}}))
+                         {"public_key", json::string(kSpkiA)}, {"blob", "YQ=="}, {"iv", "aTE="}}))
                     .result_int() == 200);
         REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
                      json::serialize(json::object{
-                         {"public_key", "bXNnLWItcHVi"}, {"blob", "Yg=="}, {"iv", "aTI="}}))
+                         {"public_key", json::string(kSpkiB)}, {"blob", "Yg=="}, {"iv", "aTI="}}))
                     .result_int() == 200);
 
         // DM created, then reused on the second attempt.
@@ -1893,20 +1905,22 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
 
         // Identity: 404 before creation, opaque round-trip, re-seal overwrites.
         CHECK(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).result_int() == 404);
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
-                     json::serialize(json::object{
-                         {"public_key", "cHViLWE="}, {"blob", "YmxvYjE="}, {"iv", "aXYx"}}))
-                    .result_int() == 200);
+        REQUIRE(
+            send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiA)}, {"blob", "YmxvYjE="}, {"iv", "aXYx"}}))
+                .result_int() == 200);
         auto identity =
             json::parse(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).body())
                 .as_object();
-        CHECK(identity.at("public_key").as_string() == "cHViLWE=");
+        CHECK(identity.at("public_key").as_string() == kSpkiA);
         CHECK(identity.at("blob").as_string() == "YmxvYjE=");
         // A vault rekey re-seals the same public key under the new vault key.
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
-                     json::serialize(json::object{
-                         {"public_key", "cHViLWE="}, {"blob", "YmxvYjI="}, {"iv", "aXYy"}}))
-                    .result_int() == 200);
+        REQUIRE(
+            send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiA)}, {"blob", "YmxvYjI="}, {"iv", "aXYy"}}))
+                .result_int() == 200);
         identity = json::parse(send(s.port, http::verb::get, "/api/v1/chat/identity", alice).body())
                        .as_object();
         CHECK(identity.at("blob").as_string() == "YmxvYjI=");
@@ -1916,17 +1930,24 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .result_int() == 400);
         // Chat keys are always vault-sealed: no device-only identities.
         CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
-                   json::serialize(
-                       json::object{{"public_key", "cHViLWI="}, {"blob", ""}, {"iv", "aXYx"}}))
+                   json::serialize(json::object{
+                       {"public_key", json::string(kSpkiB)}, {"blob", ""}, {"iv", "aXYx"}}))
                   .result_int() == 400);
         CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
-                   json::serialize(
-                       json::object{{"public_key", "cHViLWI="}, {"blob", "Yg=="}, {"iv", ""}}))
+                   json::serialize(json::object{
+                       {"public_key", json::string(kSpkiB)}, {"blob", "Yg=="}, {"iv", ""}}))
                   .result_int() == 400);
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
-                     json::serialize(json::object{
-                         {"public_key", "cHViLWI="}, {"blob", "YmxvYg=="}, {"iv", "aXZ2"}}))
-                    .result_int() == 200);
+        // Only real ECDH P-256 SPKIs register: junk keys would fail at every
+        // peer's importKey and poison the member list.
+        CHECK(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                   json::serialize(
+                       json::object{{"public_key", "cHViLWI="}, {"blob", "Yg=="}, {"iv", "aXYx"}}))
+                  .result_int() == 400);
+        REQUIRE(
+            send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiB)}, {"blob", "YmxvYg=="}, {"iv", "aXZ2"}}))
+                .result_int() == 200);
 
         // Conversation: nobody messages an account without a chat key.
         CHECK(send(s.port, http::verb::post, "/api/v1/messages", alice,
@@ -1953,10 +1974,11 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/members", alice,
                    json::serialize(json::object{{"user_id", carol_id}}))
                   .result_int() == 404);
-        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", carol,
-                     json::serialize(json::object{
-                         {"public_key", "cHViLWM="}, {"blob", "Y2Fyb2w="}, {"iv", "aXZj"}}))
-                    .result_int() == 200);
+        REQUIRE(
+            send(s.port, http::verb::put, "/api/v1/chat/identity", carol,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiC)}, {"blob", "Y2Fyb2w="}, {"iv", "aXZj"}}))
+                .result_int() == 200);
 
         // Key eras: replace seeds era 0, extend appends era 1 keeping the old
         // wraps, replace hard-cuts everything but the new era. The server
@@ -1968,6 +1990,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
             return send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", who,
                         json::serialize(body));
         };
+        const auto stale_of = [&](const std::string& who) {
+            for (const auto& c :
+                 json::parse(send(s.port, http::verb::get, "/api/v1/messages", who).body())
+                     .as_array()) {
+                if (c.as_object().at("id").as_string() == cid) {
+                    return c.as_object().at("keys_stale").as_bool();
+                }
+            }
+            return false;
+        };
         auto res = put_keys(alice, json::object{{"bags", bags}});
         REQUIRE(res.result_int() == 200);
         CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 0);
@@ -1978,11 +2010,17 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                 send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
                 .as_array();
         REQUIRE(with_wrapper_key.size() == 2);
-        CHECK(with_wrapper_key.at(0).as_object().at("wrapped_by_key").as_string() == "cHViLWE=");
+        CHECK(with_wrapper_key.at(0).as_object().at("wrapped_by_key").as_string() == kSpkiA);
         CHECK(put_keys(bob, json::object{{"bags", json::array{json::object{{"user_id", carol_id},
                                                                            {"blob", "Qw=="},
                                                                            {"iv", "Mw=="}}}}})
                   .result_int() == 400); // non-member target
+        // Coverage: partial or duplicated writes would lock someone out of
+        // the new era, so any mode is refused unless bags map 1:1 to members.
+        CHECK(put_keys(alice, json::object{{"bags", json::array{bags.at(0)}}}).result_int() == 400);
+        CHECK(put_keys(alice, json::object{{"bags", json::array{bags.at(0), bags.at(0)}},
+                                           {"mode", "extend"}})
+                  .result_int() == 400);
         res = put_keys(alice, json::object{{"bags", bags}, {"mode", "extend"}});
         REQUIRE(res.result_int() == 200);
         CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 1);
@@ -2033,12 +2071,14 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                      json::serialize(json::object{{"body", "Ym9iIHNheXM="}, {"iv", "aXY4"}}))
                     .result_int() == 201);
 
-        // Group growth: add a member, then extend the current era to every
-        // member — old eras stay (history intact), the newcomer reads forward
-        // only, and the newest era takes over sends.
+        // Group growth: add a member, then rotate — the newcomer is wrapped
+        // only for the fresh era (no history); the add flags the eras stale
+        // until a key holder rotates.
         REQUIRE(send(s.port, http::verb::post, "/api/v1/messages/" + cid + "/members", alice,
                      json::serialize(json::object{{"user_id", carol_id}}))
                     .result_int() == 200);
+        CHECK(stale_of(alice));
+        CHECK(stale_of(bob));
         const auto grown_keys =
             json::parse(send(s.port, http::verb::get,
                              "/api/v1/conversations/" + cid + "/member-keys", alice)
@@ -2052,6 +2092,8 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         res = put_keys(alice, json::object{{"bags", extend_bags}, {"mode", "extend"}});
         REQUIRE(res.result_int() == 200);
         CHECK(json::parse(res.body()).as_object().at("generation").as_int64() == 3);
+        CHECK(!stale_of(alice)); // the covered rotation cleared the flag
+        CHECK(!stale_of(bob));
         bob_bags =
             json::parse(
                 send(s.port, http::verb::get, "/api/v1/conversations/" + cid + "/keys", bob).body())
@@ -2097,27 +2139,98 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         CHECK(rows.at(1).as_object().at("key_generation").as_int64() == 2);
         CHECK(rows.at(2).as_object().at("key_generation").as_int64() == 3);
 
-        // Leaving drops the leaver's wraps: alice keeps hers, bob holds no
-        // era anymore; the last one out deletes the conversation entirely
-        // (no zero-member zombie rows). Bob's final era stays behind wrapped
-        // by a now-departed member — the bag carries his key so alice's
-        // history still opens.
-        REQUIRE(put_keys(bob, json::object{{"bags", bags}}).result_int() == 200);
+        // Leaving drops the leaver's wraps and flags the eras stale (the
+        // leaver walked away holding the era key). Bob's era stays behind
+        // wrapped by him so the history still opens.
+        REQUIRE(put_keys(bob, json::object{{"bags", extend_bags}}).result_int() == 200);
+        CHECK(!stale_of(alice)); // bob's covered write cleared it
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, bob).result_int() ==
                 204);
+        CHECK(stale_of(alice));
+        CHECK(stale_of(carol));
+        // Alice rotates (extend — history survives for those still here);
+        // the flag clears and the leaver's key stops decrypting the future.
+        const auto pair_bags =
+            json::array{json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
+                        json::object{{"user_id", carol_id}, {"blob", "Qw=="}, {"iv", "Mw=="}}};
+        REQUIRE(
+            put_keys(alice, json::object{{"bags", pair_bags}, {"mode", "extend"}}).result_int() ==
+            200);
+        CHECK(!stale_of(alice));
+        CHECK(!stale_of(carol));
         bob_bags = json::parse(send(s.port, http::verb::get,
                                     "/api/v1/conversations/" + cid + "/keys", alice)
                                    .body())
                        .as_array();
-        REQUIRE(bob_bags.size() == 1);
-        CHECK(bob_bags.at(0).as_object().at("user_id").as_string() == alice_id);
-        CHECK(bob_bags.at(0).as_object().at("wrapped_by").as_string() == bob_id);
-        CHECK(bob_bags.at(0).as_object().at("wrapped_by_key").as_string() == "cHViLWI=");
+        // The rotate kept history (old eras) and bob's era now covers only
+        // the members that remain.
+        bool saw_bob_era_alice = false;
+        for (const auto& bag : bob_bags) {
+            if (bag.as_object().at("wrapped_by").as_string() == bob_id) {
+                saw_bob_era_alice = true;
+                CHECK(bag.as_object().at("wrapped_by_key").as_string() == kSpkiB);
+            }
+            CHECK(bag.as_object().at("user_id").as_string() != bob_id);
+        }
+        CHECK(saw_bob_era_alice);
         REQUIRE(send(s.port, http::verb::get, "/api/v1/messages", alice).body().find(cid) !=
                 std::string::npos);
         REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, alice).result_int() ==
                 204);
         CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, alice).result_int() == 404);
+    }
+
+    SECTION("chunk routes: no plaintext reads, HEAD is access-scoped") {
+        for (const auto& [user, password] :
+             std::array{std::pair{"chunk-a", "chunk pass 1"}, std::pair{"chunk-b", "chunk pass 2"},
+                        std::pair{"chunk-c", "chunk pass 3"}}) {
+            REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                         json::serialize(json::object{{"username", user}, {"password", password}}))
+                        .result_int() == 201);
+        }
+        const std::string owner = login_token(s.port, "chunk-a", "chunk pass 1");
+        const std::string other = login_token(s.port, "chunk-b", "chunk pass 2");
+        const std::string mate = login_token(s.port, "chunk-c", "chunk pass 3");
+        REQUIRE(!owner.empty());
+        REQUIRE(!other.empty());
+        REQUIRE(!mate.empty());
+        const std::string sid = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/spaces", owner,
+                             json::serialize(json::object{{"name", "Chunky"}, {"kind", "files"}}))
+                            .body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        const std::string hash = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/chunks", owner, "ether").body())
+                .as_object()
+                .at("hash")
+                .as_string()};
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", owner,
+                     json::serialize(json::object{
+                         {"name", "secret.txt"},
+                         {"kind", "file"},
+                         {"size", 5},
+                         {"chunks",
+                          json::array{json::object{{"hash", hash}, {"size", 5}, {"offset", 0}}}}}))
+                    .result_int() == 201);
+        // The content GET is gone: the path answers 405 to reads — downloads
+        // go through node routes with access checks.
+        CHECK(send(s.port, http::verb::get, "/api/v1/chunks/" + hash, owner).result_int() == 405);
+        // HEAD: the owner probes their chunk, a stranger learns nothing, and
+        // a granted viewer may probe (sync clients skip re-uploads they can
+        // already read).
+        CHECK(send(s.port, http::verb::head, "/api/v1/chunks/" + hash, owner).result_int() == 200);
+        CHECK(send(s.port, http::verb::head, "/api/v1/chunks/" + hash, other).result_int() == 404);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", owner,
+                     json::serialize(json::object{{"space_id", sid},
+                                                  {"principal_type", "user"},
+                                                  {"principal", "chunk-c"},
+                                                  {"role", "viewer"}}))
+                    .result_int() == 201);
+        CHECK(send(s.port, http::verb::head, "/api/v1/chunks/" + hash, mate).result_int() == 200);
+        // An unknown hash stays a clean miss for everyone.
+        CHECK(send(s.port, http::verb::head, "/api/v1/chunks/deadbeef", owner).result_int() == 404);
     }
 
     SECTION("password vault: zero-knowledge storage and master rules") {
@@ -2300,6 +2413,18 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                   .at("recovery_salt")
                   .as_string()
                   .empty());
+        // The KDF floor: a client asking for fewer iterations is clamped up
+        // to the 600k default — no account can be talked into a cheap KDF.
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                     json::serialize(json::object{{"salt", "aabb"},
+                                                  {"iterations", 100000},
+                                                  {"check_blob", "n3"},
+                                                  {"items", json::array{}}}))
+                    .result_int() == 200);
+        CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
+                  .as_object()
+                  .at("iterations")
+                  .as_int64() == 600000);
         const auto rekeyed =
             json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
                 .as_array();

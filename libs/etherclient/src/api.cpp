@@ -683,28 +683,6 @@ void api_client::mark_conversation_read(std::string_view cid) {
     check(res);
 }
 
-std::vector<chat_domain> api_client::chat_domains() {
-    const auto res = send("GET", "/api/v1/chat/domains", {}, "");
-    check(res);
-    std::vector<chat_domain> out;
-    for (const auto& item : field(json::parse(res.body).as_object(), "domains").as_array()) {
-        const auto obj = item.as_object();
-        out.push_back(
-            chat_domain{.domain = opt_string(obj, "domain"), .label = opt_string(obj, "label")});
-    }
-    return out;
-}
-
-std::vector<chat_person> api_client::chat_people(std::string_view domain) {
-    const auto res = send("GET", "/api/v1/chat/people?domain=" + std::string{domain}, {}, "");
-    check(res);
-    std::vector<chat_person> out;
-    for (const auto& name : field(json::parse(res.body).as_object(), "people").as_array()) {
-        out.push_back(chat_person{.id = "", .handle = std::string{name.as_string()}});
-    }
-    return out;
-}
-
 std::vector<chat_person> api_client::list_chat_users() {
     const auto res = send("GET", "/api/v1/users?domain=", {}, "");
     check(res);
@@ -715,16 +693,6 @@ std::vector<chat_person> api_client::list_chat_users() {
             chat_person{.id = opt_string(obj, "id"), .handle = opt_string(obj, "username")});
     }
     return out;
-}
-
-chat_person api_client::resolve_chat_handle(std::string_view handle) {
-    const json::object body{{"handle", handle}};
-    const auto res = send_json("/api/v1/chat/resolve", json::serialize(body));
-    check(res);
-    const auto obj = json::parse(res.body).as_object();
-    const std::string name = opt_string(obj, "handle");
-    return chat_person{.id = opt_string(obj, "id"),
-                       .handle = name.empty() ? std::string{handle} : name};
 }
 
 chat_conversation api_client::create_conversation(const std::vector<std::string>& member_ids,

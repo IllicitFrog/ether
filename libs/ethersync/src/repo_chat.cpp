@@ -118,7 +118,8 @@ list_conversations(db::pool& pool, const auth::user& actor,
         "          ORDER BY created_at DESC LIMIT 1), ''), "
         "(SELECT count(*) FROM messages m WHERE m.conversation_id = c.id "
         " AND m.sender_id <> $1::uuid "
-        " AND m.created_at > COALESCE(cm.last_read_at, to_timestamp(0)))::text "
+        " AND m.created_at > COALESCE(cm.last_read_at, to_timestamp(0)))::text, "
+        "c.keys_stale::int::text "
         "FROM conversations c "
         "JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $1::uuid "
         "AND ($2::uuid IS NULL OR c.id = $2::uuid) "
@@ -163,6 +164,7 @@ list_conversations(db::pool& pool, const auth::user& actor,
         convo.title = *row.cells[2];
         convo.last_at = *row.cells[3];
         convo.unread = std::stoll(*row.cells[4]);
+        convo.keys_stale = *row.cells[5] == "1";
         convo.members = members[convo.id];
         out.push_back(std::move(convo));
     }
@@ -323,12 +325,13 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Conversation not found"};
     }
-    // The leaver's wraps go with them: no key re-write is needed, remaining
-    // members keep every era they hold, and the leaver keeps only whatever
-    // era keys are still in their own session.
+    // The leaver's wraps go with them; the era itself is flagged stale for
+    // the next key-holding session to rotate (the server cannot mint keys).
     co_await pool.query(
         "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
         params_of(std::string{cid}, actor.id));
+    co_await pool.query("UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
+                        params_of(std::string{cid}));
     // The last member out deletes the conversation: nobody can see (or
     // decrypt) it anymore, so the row would only linger as cruft.
     co_await pool.query(
@@ -359,9 +362,16 @@ net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& a
         throw http::http_error{http::status::not_found, "No chat key",
                                "this user has not generated a chat key yet"};
     }
-    co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
-                        "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
-                        params_of(std::string{cid}, std::string{user_id}));
+    auto inserted =
+        co_await pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                            "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING RETURNING 1",
+                            params_of(std::string{cid}, std::string{user_id}));
+    // A genuinely new member must never receive wraps covering history: flag
+    // the eras for rotation. Re-adding an existing member is a no-op.
+    if (!inserted.rows.empty()) {
+        co_await pool.query("UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
+                            params_of(std::string{cid}));
+    }
     co_return;
 }
 
@@ -466,21 +476,42 @@ net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& acto
                 co_await tx.query("DELETE FROM conversation_keys WHERE conversation_id = $1::uuid",
                                   params_of(std::string{cid}));
             }
-            // Every bag must target a current member; wrapped_by is always the actor.
+            // Bags must map 1:1 onto the current members — a partial write
+            // would lock the excluded out of the new era.
+            auto member_rows = co_await tx.query(
+                "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
+                params_of(std::string{cid}));
+            if (member_rows.rows.size() != bags.size()) {
+                throw http::http_error{
+                    http::status::bad_request, "Invalid coverage",
+                    "key bags must cover every current conversation member exactly once"};
+            }
+            const auto covered = [&bags](const std::string& member_id) {
+                for (const auto& [user_id, bag] : bags) {
+                    if (user_id == member_id) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             for (const auto& [user_id, bag] : bags) {
                 if (bag.user_id != user_id || bag.blob.empty() || bag.blob.size() > 4096 ||
-                    bag.iv.empty() || bag.iv.size() > 64) {
-                    throw http::http_error{http::status::bad_request, "Invalid bag"};
-                }
-                auto member = co_await tx.query(
-                    "SELECT 1 FROM conversation_members WHERE conversation_id = $1::uuid "
-                    "AND user_id = $2::uuid",
-                    params_of(std::string{cid}, user_id));
-                if (member.rows.empty()) {
-                    throw http::http_error{http::status::bad_request, "Not a member",
-                                           "key bags must target current conversation members"};
+                    bag.iv.empty() || bag.iv.size() > 64 || !covered(user_id)) {
+                    throw http::http_error{
+                        http::status::bad_request, "Invalid coverage",
+                        "key bags must cover every current conversation member exactly once"};
                 }
             }
+            for (const auto& row : member_rows.rows) {
+                if (!covered(*row.cells[0])) {
+                    throw http::http_error{
+                        http::status::bad_request, "Invalid coverage",
+                        "key bags must cover every current conversation member exactly once"};
+                }
+            }
+            // A fresh era is the rotation the stale flag asked for.
+            co_await tx.query("UPDATE conversations SET keys_stale = false WHERE id = $1::uuid",
+                              params_of(std::string{cid}));
             for (const auto& [user_id, bag] : bags) {
                 co_await tx.query(
                     "INSERT INTO conversation_keys "

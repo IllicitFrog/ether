@@ -1,16 +1,16 @@
 // Private messages: text-app-style DMs and group chats, end-to-end encrypted
 // (see chat-crypto.ts — the server stores only opaque ciphertext and wrapped
 // conversation keys). Conversation keys live in eras: every bag write mints
-// the next era; membership additions extend (old eras stay), a member's new
-// chat key replaces (the hard cut — messages sealed under earlier eras lock
-// for everyone). A reader decrypts exactly the eras it holds wraps for;
-// anything else renders as a sealed placeholder with a divider above. The
-// composer never locks: a session that cannot unwrap the newest era mints the
-// replacement itself.
+// the next era; a member's new chat key replaces (the hard cut). A reader
+// decrypts exactly the eras it holds wraps for; anything else renders sealed.
+// The composer never locks: a session that cannot unwrap the newest era mints
+// the replacement itself. Membership changes rotate the key: an added member
+// is wrapped only for the fresh era (no history), a departed member's key
+// dies at the next holder's rotation.
 
 import { api, ApiError, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
 import {
-  makeConversationKey, openMessage, sealMessage, unwrapConversationKey,
+  fingerprint, makeConversationKey, openMessage, sealMessage, unwrapConversationKey,
   wrapConversationKey,
 } from '../chat-crypto';
 import type { ChatIdentity } from '../chat-crypto';
@@ -319,26 +319,24 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }
   }
 
-  // Appends the held conversation key as a new era for every current member:
-  // a joined member reads forward from here, everyone else keeps their
-  // history (old eras stay). Re-adopts the era map afterwards — the new
-  // generation number is the server's to assign.
-  async function extendEraToCurrentMembers(cid: string): Promise<void> {
+  // Fresh key, new era, every current member: an added member reads only
+  // forward, a departed member's held key dies here. Raced writes are
+  // adopted via the unwrap below.
+  async function rotateEra(cid: string): Promise<void> {
+    if (identity == null) return;
     const held = eraKeys.get(cid);
-    const ck = held != null && held.size > 0 ? held.get(Math.max(...held.keys())) : null;
-    if (ck == null) return;
+    if (held == null || held.size === 0) return;
+    const ck = await makeConversationKey();
     await writeEra(cid, ck, 'extend');
     eraKeys.delete(cid);
     await unwrapMyEras(cid, await api.listConversationKeys(cid));
   }
 
-  // Adds a member to a group and extends the era so they can read forward.
-  // The add and the extend are two calls on purpose: the server only ever
-  // holds opaque blobs, so the wrap for the newcomer must come from a
-  // session that holds the key.
+  // Adds a member, then immediately rotates: the newcomer is wrapped only
+  // for the fresh era, so joining never grants history.
   async function addMember(cid: string, userId: string): Promise<void> {
     await api.addConversationMember(cid, userId);
-    await extendEraToCurrentMembers(cid);
+    await rotateEra(cid);
   }
 
   // The conversation key for the newest era this session holds, recovering
@@ -524,6 +522,40 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
   };
 
+  // Per-member key fingerprints for out-of-band comparison — the one check
+  // that keeps the server-trusted key distribution honest.
+  async function verifyKeysDialog(cid: string, title: string): Promise<void> {
+    const rows: HTMLElement[] = [];
+    for (const member of await api.listMemberKeys(cid)) {
+      let code = 'unreadable';
+      try {
+        code = await fingerprint(member.public_key);
+      } catch {
+        /* the server stored junk: show it as unreadable */
+      }
+      rows.push(h('div', { class: 'field' },
+        h('strong', null, member.user_id === me ? `${member.username} (you)` : member.username),
+        h('code', { class: 'p-muted' }, code)));
+    }
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const done = (): void => {
+      backdrop.remove();
+    };
+    const close = h('button', { class: 'btn primary', type: 'button' }, 'Done');
+    close.addEventListener('click', done);
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, `Verify keys — ${title}`)),
+      h('p', { class: 'p-muted' },
+        'Compare these codes with each member over a channel other than this chat ',
+        '(in person, a call). Matching codes mean nobody has swapped a key in between.'),
+      ...rows,
+      h('div', { class: 'row-between' }, h('span', null), close)));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done();
+    });
+    document.body.append(backdrop);
+  }
+
   const buildPane = (convo: Conversation) => {
     const isGroup = convo.kind === 'group';
     const leave = h('button', {
@@ -566,6 +598,16 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         }
       });
     }
+    // Key verification rides every conversation: fingerprints for out-of-band
+    // comparison are how the E2EE stays honest against a swapping server.
+    const verifyBtn = h('button', {
+      class: 'icon-btn', title: 'Verify member keys',
+      'aria-label': 'Verify member keys',
+    }, icon('shield'));
+    verifyBtn.addEventListener('click', () => {
+      void verifyKeysDialog(convo.id, convoName(convo, me)).catch(
+        (err) => toast((err as Error).message, 'error'));
+    });
     const pane = h('div', { class: 'dm-pane' },
       h('div', { class: 'dm-head' },
         h('span', { class: 'avatar' }, convoInitials(convoName(convo, me))),
@@ -574,6 +616,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             // A DM's dot belongs to the other person; a group speaks as a whole.
             presenceDot(otherMember(convo, me)?.presence ?? '')),
           isGroup ? membersLabel(convo, me) : ''),
+        verifyBtn,
         ...(addBtn != null ? [addBtn] : []),
         leave),
       scrollEl,
@@ -754,6 +797,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     if (active != null && identity != null) {
       await ensureConversationKey(active);
       if (epoch !== refreshEpoch) return;
+      // Membership changed without a rotation: re-key so the departed
+      // member's held key stops decrypting the future.
+      const activeConvo = conversations.find((c) => c.id === active);
+      if (activeConvo != null && activeConvo.keys_stale) {
+        await rotateEra(active);
+        if (epoch !== refreshEpoch) return;
+      }
       messages = await api.listMessages(active);
       if (epoch !== refreshEpoch) return;
       const prevIds = new Set(texts.keys());

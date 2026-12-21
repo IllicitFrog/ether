@@ -108,6 +108,19 @@ export async function openMessage(
     await openBytes(conversationKey, sealed, messageAad(conversationId)));
 }
 
+// Public SPKI belonging to a private key: the JWK export of an EC private
+// key carries its public point, so sessions can verify the server's row.
+export async function publicKeySpkiOf(privateKey: CryptoKey): Promise<string> {
+  const jwk = await crypto.subtle.exportKey('jwk', privateKey);
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || jwk.x == null || jwk.y == null) {
+    throw new Error('not an ECDH P-256 private key');
+  }
+  const pub = await crypto.subtle.importKey(
+    'jwk', { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+    { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+  return toBase64(new Uint8Array(await crypto.subtle.exportKey('spki', pub)));
+}
+
 // ---- fingerprints ---------------------------------------------------------------
 
 // Eyeball-verification hash of a public key (SHA-256, hex, grouped by 4).

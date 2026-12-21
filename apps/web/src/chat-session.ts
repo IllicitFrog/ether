@@ -1,14 +1,13 @@
 // Chat identity lifecycle: the one ECDH identity per user lives in memory for
-// the page session only. Every session asks for the vault password once — the
-// private key is recovered from its vault-sealed server copy, used, and never
-// persisted, so a device copy can never go stale against the server. No key,
-// no chat: generation is an explicit action, and the server refuses
-// conversations involving anyone without a key. Changing the key starts a
-// fresh era in every conversation (see messages-view.ts).
+// the page session only, recovered from its vault-sealed server copy. The
+// vault key is dropped after the unlock so the vault's auto-lock survives. No
+// key, no chat; changing the key starts a fresh era (see messages-view.ts).
 
 import { api, VaultMeta } from './api';
 import { h } from './dom';
-import { generateIdentity, sealIdentityForVault, unwrapIdentityFromVault } from './chat-crypto';
+import {
+  generateIdentity, publicKeySpkiOf, sealIdentityForVault, unwrapIdentityFromVault,
+} from './chat-crypto';
 import type { ChatIdentity } from './chat-crypto';
 import { checkKey, deriveKey } from './vault-crypto';
 import type { Sealed } from './vault-crypto';
@@ -16,7 +15,6 @@ import { confirmDialog } from './components/dialog';
 
 interface ChatSession {
   identity: ChatIdentity;
-  vaultKey: CryptoKey;
 }
 
 let session: ChatSession | null = null;
@@ -97,11 +95,32 @@ async function vaultKeyOnce(meta: VaultMeta): Promise<CryptoKey | null> {
   return derived ?? (await deriveKey(password, meta.salt, false, meta.iterations));
 }
 
-async function installSession(identity: ChatIdentity, vaultKey: CryptoKey): Promise<ChatIdentity> {
+// Seals the fresh identity under the vault key and registers it. The vault
+// key is used here and then dropped — it is not kept in the session.
+async function installSession(identity: ChatIdentity, vaultKey: CryptoKey):
+  Promise<ChatIdentity> {
   const sealed = await sealIdentityForVault(identity.privateKey, vaultKey);
   await api.putChatIdentity(identity.publicKeySpki, sealed.blob, sealed.iv);
-  session = { identity, vaultKey };
+  session = { identity };
   return identity;
+}
+
+// Recovers the sealed private key, verifying it pairs with the server's
+// public_key row (a swap would make peers wrap for a key we cannot open).
+// Returns null when unrecoverable.
+async function recoverIdentity(sealed: Sealed, vaultKey: CryptoKey,
+  serverSpki: string): Promise<CryptoKey | null> {
+  let privateKey: CryptoKey;
+  try {
+    privateKey = await unwrapIdentityFromVault(sealed, vaultKey);
+  } catch {
+    return null;
+  }
+  try {
+    return await publicKeySpkiOf(privateKey) === serverSpki ? privateKey : null;
+  } catch {
+    return null;
+  }
 }
 
 // The session entry point: cached identity, or recover the vault-sealed one
@@ -114,20 +133,21 @@ export async function getChatSession(userId: string): Promise<ChatSessionResult>
   if (meta == null) return { kind: 'none' };
   const vaultKey = await vaultKeyOnce(meta);
   if (vaultKey == null) return { kind: 'locked' };
-  try {
-    const privateKey = await unwrapIdentityFromVault({ blob: row.blob, iv: row.iv }, vaultKey);
-    session = { identity: { userId, privateKey, publicKeySpki: row.public_key }, vaultKey };
+  const privateKey = await recoverIdentity({ blob: row.blob, iv: row.iv }, vaultKey,
+    row.public_key);
+  if (privateKey != null) {
+    session = { identity: { userId, privateKey, publicKeySpki: row.public_key } };
     return { kind: 'ready', identity: session.identity };
-  } catch {
-    // The seal does not match this vault (rekeyed without a re-seal, or the
-    // vault was reset). Nothing recovers it: only a replacement moves forward.
-    const ok = await confirmDialog('Replace your chat key?',
-      'The stored chat key cannot be unwrapped with this vault. A new key starts a fresh era: messages sent before it become sealed for everyone.',
-      'Replace key');
-    if (!ok) return { kind: 'locked' };
-    const identity = await newChatKey(userId, vaultKey);
-    return identity != null ? { kind: 'ready', identity } : { kind: 'locked' };
   }
+  // The seal does not match this vault (rekeyed without a re-seal, or the
+  // vault was reset), or the stored public key does not pair with the
+  // sealed private key. Nothing recovers it: only a replacement moves forward.
+  const ok = await confirmDialog('Replace your chat key?',
+    'The stored chat key cannot be unwrapped with this vault. A new key starts a fresh era: messages sent before it become sealed for everyone.',
+    'Replace key');
+  if (!ok) return { kind: 'locked' };
+  const identity = await newChatKey(userId, vaultKey);
+  return identity != null ? { kind: 'ready', identity } : { kind: 'locked' };
 }
 
 // First key for this account, sealed at birth.
@@ -159,13 +179,11 @@ async function unlockChatWithVaultKey(userId: string, vaultKey: CryptoKey):
   if (session != null) return session.identity;
   const row = await api.getChatIdentity();
   if (row == null) return null;
-  try {
-    const privateKey = await unwrapIdentityFromVault({ blob: row.blob, iv: row.iv }, vaultKey);
-    session = { identity: { userId, privateKey, publicKeySpki: row.public_key }, vaultKey };
-    return session.identity;
-  } catch {
-    return null;
-  }
+  const privateKey = await recoverIdentity({ blob: row.blob, iv: row.iv }, vaultKey,
+    row.public_key);
+  if (privateKey == null) return null;
+  session = { identity: { userId, privateKey, publicKeySpki: row.public_key } };
+  return session.identity;
 }
 
 // Vault rekey: re-seal the chat identity under the new vault key so the next
@@ -177,5 +195,4 @@ export async function resealChatIdentityForRekey(userId: string, oldKey: CryptoK
   if (identity == null) return;
   const sealed = await sealIdentityForVault(identity.privateKey, newKey);
   await api.putChatIdentity(identity.publicKeySpki, sealed.blob, sealed.iv);
-  if (session != null) session.vaultKey = newKey;
 }

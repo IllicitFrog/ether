@@ -1,7 +1,7 @@
 // Password manager: zero-knowledge vault. Entries are encrypted in the
 // browser (see vault-crypto.ts); the key lives in tab memory until the vault
-// is locked explicitly or after 5 minutes of inactivity — navigating away
-// alone does not drop it.
+// is locked explicitly or after 5 minutes of inactivity anywhere in the app
+// — navigating away alone does not drop it, idling does.
 
 import { api, safeUrl, VaultMeta } from '../api';
 import { resealChatIdentityForRekey } from '../chat-session';
@@ -39,6 +39,10 @@ interface DecryptedFolder {
 }
 
 const AUTO_LOCK_MS = 5 * 60 * 1000;
+
+// One vault view lives at a time; the next mount tears the previous one's
+// document-level idle listeners down so they never accumulate.
+let activeVaultTeardown: (() => void) | null = null;
 
 // Generator preferences stick across entry dialogs within the tab.
 const GEN_LENGTHS = [12, 16, 20, 24, 32, 40];
@@ -325,6 +329,8 @@ function vaultPasswordDialog(): Promise<string | null> {
 }
 
 export async function vaultView(main: HTMLElement): Promise<void> {
+  activeVaultTeardown?.();
+  activeVaultTeardown = null;
   const body = h('div', { class: 'vault' });
   let key: CryptoKey | null = null;
   let items: DecryptedItem[] = [];
@@ -346,8 +352,10 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   const armAutoLock = (): void => {
     window.clearTimeout(autoLockTimer);
     if (key == null) return;
+    // Fires wherever the user is — the key must not outlive idleness just
+    // because the vault view itself was unmounted.
     autoLockTimer = window.setTimeout(() => {
-      if (document.body.contains(body)) {
+      if (key != null) {
         lock();
         toast('Vault locked after inactivity');
       }
@@ -359,6 +367,12 @@ export async function vaultView(main: HTMLElement): Promise<void> {
   for (const eventName of ['pointerdown', 'keydown']) {
     document.addEventListener(eventName, armAutoLock, { capture: true });
   }
+  activeVaultTeardown = () => {
+    window.clearTimeout(autoLockTimer);
+    for (const eventName of ['pointerdown', 'keydown']) {
+      document.removeEventListener(eventName, armAutoLock, { capture: true });
+    }
+  };
 
   const renderSetup = () => {
     const master = h('input', { type: 'password' }) as HTMLInputElement;

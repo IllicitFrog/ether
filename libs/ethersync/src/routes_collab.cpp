@@ -235,12 +235,28 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
                    co_return res;
                });
 
-    // Cheap existence probe so sync clients skip uploading known chunks.
+    // Cheap upload-skip probe, scoped to content the caller can read: an
+    // unscoped one would be a server-wide "who holds this file" oracle.
     routes.add(http::verb::head, "/api/v1/chunks/{hash}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   co_await auth::require_user(pool, req);
+                   const auto actor = co_await auth::require_user(pool, req);
                    auto known = co_await pool.query(
-                       "SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')", {p.at("hash")});
+                       "SELECT 1 FROM chunk_refs cr "
+                       "JOIN versions v ON v.id = cr.version_id "
+                       "JOIN nodes n ON n.id = v.node_id "
+                       "JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
+                       "WHERE cr.chunk_id = decode($1, 'hex') "
+                       "AND (s.owner_id = $2::uuid "
+                       "  OR EXISTS (SELECT 1 FROM grants g "
+                       "             WHERE g.space_id = s.id "
+                       "               AND (g.node_id IS NULL OR g.node_id = n.id) "
+                       "               AND ((g.principal_type = 'user' AND g.principal_id = "
+                       "$2::uuid) "
+                       "                 OR (g.principal_type = 'group' AND g.principal_id IN "
+                       "                     (SELECT group_id FROM group_members "
+                       "                      WHERE user_id = $2::uuid))))) "
+                       "LIMIT 1",
+                       {p.at("hash"), actor.id});
                    response res{known.rows.empty() ? http::status::not_found : http::status::ok,
                                 11};
                    res.prepare_payload();

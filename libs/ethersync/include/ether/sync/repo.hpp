@@ -617,6 +617,9 @@ struct conversation_summary {
     std::string title;
     std::string last_at;
     std::int64_t unread{0};
+    // Membership changed since the last era write: a session holding the
+    // newest era key should rotate (a departed member kept that key).
+    bool keys_stale{false};
     std::vector<conversation_member_summary> members;
 };
 
