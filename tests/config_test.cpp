@@ -200,6 +200,25 @@ TEST_CASE("office.proxy gates on a plain-http upstream") {
     CHECK_FALSE(unset->office_proxy);
 }
 
+TEST_CASE("web paths parse with defaults") {
+    const auto defaults = ether::core::parse_config("[storage]\nroot = \"/tmp/e\"\n");
+    REQUIRE(defaults.has_value());
+    CHECK(defaults->web_root.empty());
+    CHECK(defaults->drawio_dir.empty());
+    CHECK(defaults->tray_exe.empty());
+
+    const auto custom =
+        ether::core::parse_config("[web]\nroot = \"dist\"\ndrawio_dir = \"run/drawio\"\n"
+                                  "tray_exe = \"run/ether-tray-setup-x64.exe\"\n");
+    REQUIRE(custom.has_value());
+    CHECK(custom->web_root == "dist");
+    CHECK(custom->drawio_dir == "run/drawio");
+    CHECK(custom->tray_exe == "run/ether-tray-setup-x64.exe");
+
+    CHECK_FALSE(ether::core::parse_config("[web]\ndrawio_dir = 7\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[web]\ntray_exe = []\n").has_value());
+}
+
 TEST_CASE("login hardening knobs parse and validate") {
     const auto defaults = ether::core::parse_config("[server]\nport = 8080\n");
     REQUIRE(defaults.has_value());

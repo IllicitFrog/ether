@@ -189,11 +189,11 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         spdlog::info("office editing via {} (wopi {})", cfg.office_url, cfg.office_wopi_url);
     }
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
-        // The draw.io editor webapp is placed inside the web root by the web
-        // build (scripts/sync-drawio.sh) and served as a frameable subtree.
-        // Registered before serve_directory: routes match by order and the
-        // web root's /{a} catch-alls would otherwise swallow it.
-        const std::filesystem::path diagrams_root = std::filesystem::path(cfg.web_root) / "drawio";
+        // The draw.io webapp as a frameable subtree (web.drawio_dir, default
+        // web_root/drawio); registered first — /{a} catch-alls would swallow it.
+        const std::filesystem::path diagrams_root =
+            cfg.drawio_dir.empty() ? std::filesystem::path(cfg.web_root) / "drawio"
+                                   : std::filesystem::path(cfg.drawio_dir);
         if (std::filesystem::is_directory(diagrams_root)) {
             ether::http::serve_subtree(api_routes, "/diagrams", diagrams_root);
             spdlog::info("diagrams editor served from {}", diagrams_root.string());
@@ -213,6 +213,16 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                 };
                 api_routes.add(boost::beast::http::verb::get, pattern, unavailable);
                 api_routes.add(boost::beast::http::verb::head, pattern, unavailable);
+            }
+        }
+        // The Windows tray installer, served at the filename the web ui's
+        // download chip links so it can live outside the web root.
+        if (!cfg.tray_exe.empty()) {
+            if (std::filesystem::is_regular_file(cfg.tray_exe)) {
+                ether::http::serve_file(api_routes, "/ether-tray-setup-x64.exe", cfg.tray_exe);
+                spdlog::info("windows tray installer served from {}", cfg.tray_exe);
+            } else {
+                spdlog::warn("web.tray_exe points at a missing file: {}", cfg.tray_exe);
             }
         }
         // The editor service is the one CSP exception: its origin is allowed

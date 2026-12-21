@@ -265,6 +265,18 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         cfg.web_root = **v;
     }
 
+    if (auto v = opt_string(tbl, "web.drawio_dir"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.drawio_dir = **v;
+    }
+
+    if (auto v = opt_string(tbl, "web.tray_exe"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.tray_exe = **v;
+    }
+
     if (auto v = opt_string(tbl, "office.url"); !v) {
         return std::unexpected(v.error());
     } else if (v->has_value()) {

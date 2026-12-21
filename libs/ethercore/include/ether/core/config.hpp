@@ -49,9 +49,13 @@ struct config {
     std::uint16_t health_port{8444};
 
     // [web] filesystem root of the built SPA; empty = web ui disabled. The
-    // draw.io editor for diagrams spaces is served from web_root/drawio when
-    // the build placed it there (scripts/sync-drawio.sh).
+    // draw.io editor is served from drawio_dir (default web_root/drawio,
+    // where the web build places it).
     std::string web_root;
+    std::string drawio_dir;
+    // [web] Windows tray installer; when set, etherd serves it at
+    // /ether-tray-setup-x64.exe (the web ui's download link).
+    std::string tray_exe;
 
     // [office] external WOPI editor service (OnlyOffice/Collabora). Both
     // empty = in-browser editing disabled (office spaces still list and

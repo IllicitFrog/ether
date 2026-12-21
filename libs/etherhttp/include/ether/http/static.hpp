@@ -23,4 +23,8 @@ void serve_directory(router& routes, const std::filesystem::path& root,
 // its /{a} patterns would otherwise swallow the subtree.
 void serve_subtree(router& routes, const std::string& prefix, const std::filesystem::path& root);
 
+// Serves a single file at a literal url (get + head, no SPA fallback).
+// Register BEFORE serve_directory: its /{a} catch-alls would swallow it.
+void serve_file(router& routes, const std::string& url, const std::filesystem::path& path);
+
 } // namespace ether::http

@@ -77,6 +77,21 @@ std::optional<std::vector<std::byte>> read_file(const std::filesystem::path& pat
     return out;
 }
 
+// Disk reads run off the event loop; the shared pool is owned by the
+// handler closures and joins when the router goes away.
+auto disk_reader() {
+    const auto files = std::make_shared<net::thread_pool>(2);
+    return [files](const std::filesystem::path& path)
+               -> net::awaitable<std::optional<std::vector<std::byte>>> {
+        co_return co_await net::co_spawn(
+            files->get_executor(),
+            [path]() -> net::awaitable<std::optional<std::vector<std::byte>>> {
+                co_return read_file(path);
+            },
+            net::use_awaitable);
+    };
+}
+
 // Resolved target must sit inside root — a plain string prefix would accept
 // sibling directories that merely share the root's name (web -> web-evil).
 bool inside_root(const std::filesystem::path& root, const std::filesystem::path& resolved) {
@@ -121,18 +136,7 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
     // resolved target look like an escape.
     const std::filesystem::path root = std::filesystem::weakly_canonical(web_root);
     const std::string origin = frame_origin; // captured per-route below
-    // Disk reads run off the event loop; the shared pool is owned by the
-    // handler closures and joins when the router goes away.
-    const auto files = std::make_shared<net::thread_pool>(2);
-    const auto read = [files](const std::filesystem::path& path)
-        -> net::awaitable<std::optional<std::vector<std::byte>>> {
-        co_return co_await net::co_spawn(
-            files->get_executor(),
-            [path]() -> net::awaitable<std::optional<std::vector<std::byte>>> {
-                co_return read_file(path);
-            },
-            net::use_awaitable);
-    };
+    const auto read = disk_reader();
     const auto serve = [&routes](const char* pattern, auto handler) {
         routes.add(http::verb::get, pattern, handler);
         routes.add(http::verb::head, pattern, handler);
@@ -212,16 +216,7 @@ void serve_subtree(router& routes, const std::string& prefix, const std::filesys
     // arbitrary depth, frameable responses (the SPA embeds it in an iframe),
     // and no SPA fallback — a missing file in the subtree is a real 404.
     const std::filesystem::path canon = std::filesystem::weakly_canonical(root);
-    const auto files = std::make_shared<net::thread_pool>(2);
-    const auto read = [files](const std::filesystem::path& path)
-        -> net::awaitable<std::optional<std::vector<std::byte>>> {
-        co_return co_await net::co_spawn(
-            files->get_executor(),
-            [path]() -> net::awaitable<std::optional<std::vector<std::byte>>> {
-                co_return read_file(path);
-            },
-            net::use_awaitable);
-    };
+    const auto read = disk_reader();
     const auto serve = [&routes](const std::string& pattern, auto handler) {
         routes.add(http::verb::get, pattern, handler);
         routes.add(http::verb::head, pattern, handler);
@@ -265,6 +260,22 @@ void serve_subtree(router& routes, const std::string& prefix, const std::filesys
             pattern += std::string{"/{"} + static_cast<char>('a' + depth) + "}";
         }
     }
+}
+
+void serve_file(router& routes, const std::string& url, const std::filesystem::path& path) {
+    // One literal url wired before serve_directory's catch-alls; a file
+    // deleted after boot answers a real 404, not index.html-as-download.
+    const auto read = disk_reader();
+    const auto handle = [path, url, read](const request& req,
+                                          const router::params&) -> net::awaitable<response> {
+        if (!std::filesystem::is_regular_file(path)) {
+            co_return make_problem(http::status::not_found, "Not Found");
+        }
+        co_return file_response(path, url, {}, co_await read(path),
+                                req.method() == http::verb::head);
+    };
+    routes.add(http::verb::get, url, handle);
+    routes.add(http::verb::head, url, handle);
 }
 
 } // namespace ether::http
