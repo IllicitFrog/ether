@@ -2361,7 +2361,16 @@ button {
 
 .rich-area p + p,
 .board-md p + p {
-  margin-top: 6px;
+  margin-top: 10px;
+}
+
+/* Enter-Enter makes an empty paragraph — an intended blank line. The margin
+   reset collapsed it to zero height: ProseMirror's view keeps a line box in
+   the editor (trailing break), but the stored HTML is <p></p>, so rendered
+   posts dropped the blank lines the author typed. */
+.rich-area p:empty,
+.board-md p:empty {
+  min-height: 1.55em;
 }
 
 .rich-area h1,
