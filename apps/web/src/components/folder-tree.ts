@@ -7,11 +7,22 @@ import { api, ApiError, type NodeInfo } from '../api';
 import { h } from '../dom';
 import { icon, type IconName } from '../icons';
 
+import { confirmDialog } from './dialog';
+import { toast } from './toast';
+
 export interface FolderTree {
   el: HTMLElement;
   refresh(): Promise<void>;
   reveal(id: string | null): Promise<void>;
   setSelected(id: string | null): void;
+}
+
+// Per-row trash: when canDelete holds, every folder row carries the delete
+// action; onDeleted runs after the trash round-trip so the view can navigate
+// off a folder it is currently browsing.
+export interface FolderTreeRowDelete {
+  canDelete: () => boolean;
+  onDeleted: (folder: NodeInfo) => Promise<void> | void;
 }
 
 const expandedBySpace = new Map<string, Set<string>>();
@@ -23,6 +34,7 @@ export function makeFolderTree(
   selectedId: string | null,
   onSelect: (id: string | null) => void,
   headAction?: HTMLElement,
+  rowDelete?: FolderTreeRowDelete,
 ): FolderTree {
   const expanded = expandedBySpace.get(spaceId) ?? new Set<string>();
   expandedBySpace.set(spaceId, expanded);
@@ -68,8 +80,29 @@ export function makeFolderTree(
       },
     }, icon('chevron'));
 
-  const folderRow = (folder: NodeInfo, depth: number) =>
+  const rowTrash = (folder: NodeInfo) =>
     h('button', {
+      class: 'tree-row-delete',
+      title: 'Delete folder',
+      onClick: async (event: Event) => {
+        event.stopPropagation();
+        const ok = await confirmDialog('Delete folder',
+          `“${folder.name}” and everything inside move to the trash and can be restored from there.`,
+          'Delete folder');
+        if (!ok) return;
+        try {
+          await api.trash(folder.id);
+          toast(`Folder “${folder.name}” deleted`, 'success');
+          await refresh();
+          await rowDelete?.onDeleted(folder);
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      },
+    }, icon('close'));
+
+  const folderRow = (folder: NodeInfo, depth: number) => {
+    const row = h('button', {
       class: `tree-row${selected === folder.id ? ' active' : ''}`,
       style: { '--depth': String(depth) },
       title: folder.name,
@@ -83,6 +116,9 @@ export function makeFolderTree(
         render();
       },
     }, caret(folder.id), icon('folder'), h('span', { class: 'tree-name' }, folder.name));
+    if (rowDelete?.canDelete()) row.append(rowTrash(folder));
+    return row;
+  };
 
   const rowsFor = (parent: string, depth: number): HTMLElement[] => {
     const out: HTMLElement[] = [];

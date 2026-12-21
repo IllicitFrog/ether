@@ -255,7 +255,18 @@ export async function photosView(
       }
       await refresh();
     })();
-  }, createBtn);
+  }, createBtn, {
+    canDelete: () => writable,
+    // Browsing a deleted folder leaves the grid orphaned: fall back to its
+    // nearest surviving ancestor (All media above it).
+    onDeleted: async (folder) => {
+      const index = path.findIndex((p) => p.id === folder.id);
+      if (index < 0) return;
+      path = path.slice(0, index);
+      tree.setSelected(path.length > 0 ? path[path.length - 1].id : null);
+      await refresh();
+    },
+  });
 
   const renderFolder = async (parent: string | null) => {
     const nodes = await api.listChildren(spaceId, parent, false, true);
@@ -515,33 +526,6 @@ export async function photosView(
       },
     });
 
-    // The delete action lives in the header bar, only inside a folder.
-    let deleteFolderBtn: HTMLElement | null = null;
-    if (path.length > 0 && writable) {
-      const current = path[path.length - 1];
-      deleteFolderBtn = h('button', {
-        class: 'btn soft danger-hover browser-delete',
-        title: 'Delete folder',
-      }, icon('trash'), 'Delete');
-      deleteFolderBtn.addEventListener('click', async () => {
-        const ok = await confirmDialog(
-          'Delete folder',
-          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
-          'Delete folder',
-        );
-        if (!ok || !current.id) return;
-        try {
-          await api.trash(current.id);
-          toast(`Folder “${current.name}” deleted`, 'success');
-          path.pop();
-          await refresh();
-          void tree.reveal(path.length > 0 ? path[path.length - 1].id : null);
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-    }
-
     // The tree-head Create follows the current folder's writability.
     createBtn.hidden = !writable;
     syncSelection();
@@ -549,8 +533,7 @@ export async function photosView(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
         h('div', { class: 'browser-actions' },
-          writable ? upload : h('span', { class: 'badge soft' }, 'view-only'),
-          deleteFolderBtn)),
+          writable ? upload : h('span', { class: 'badge soft' }, 'view-only'))),
       h('div', { class: 'sort-row' }, sortSelect),
       h('div', { class: 'browser-split' },
         tree.el,

@@ -202,7 +202,16 @@ export async function officeView(
     },
   }, 'Create') : null;
   const tree = makeFolderTree(spaceId, sectionLabel, diagrams ? 'diagrams' : 'office', dirId,
-    (id) => go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined);
+    (id) => go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined, {
+    canDelete: () => writable,
+    // Browsing a deleted folder leaves the view orphaned: fall back to its
+    // nearest surviving ancestor (the space root above it).
+    onDeleted: (folder) => {
+      const index = chain.findIndex((c) => c.id === folder.id);
+      if (index < 0) return;
+      go(index > 0 ? `#/s/${spaceId}/n/${chain[index - 1].id}` : `#/s/${spaceId}`);
+    },
+  });
 
   // Mass selection over the checked document tiles: bulk move, rename and
   // trash ride the same per-node endpoints as the tile hover buttons.
@@ -498,36 +507,12 @@ export async function officeView(
           h('span', { class: 'p-muted' }, diagrams
             ? 'Set web.drawio_dir in ether.toml to a draw.io webapp to enable it.'
             : 'Set the [office] section in ether.toml to enable it.'))];
-    // Folder delete lives in the header, only inside a folder (same as the
-    // file browser and gallery — the tree itself carries no actions).
-    const deleteFolder = writable && dirId && chain.length > 0
-      ? h('button', {
-          class: 'btn soft danger-hover browser-delete',
-          title: 'Delete folder',
-          onClick: async () => {
-            const current = chain[chain.length - 1];
-            const ok = await confirmDialog('Delete folder',
-              `“${current.name}” and everything inside move to the trash and can be restored from there.`,
-              'Delete folder');
-            if (!ok) return;
-            try {
-              await api.trash(dirId);
-              toast(`Folder “${current.name}” deleted`, 'success');
-              go(chain.length > 1 ? `#/s/${spaceId}/n/${chain[chain.length - 2].id}` : `#/s/${spaceId}`);
-              void tree.refresh();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          },
-        }, icon('trash'), 'Delete')
-      : null;
     body.replaceChildren(
       h('div', { class: 'vault-head' },
         h('h1', { class: 'page-title' }, icon(emptyIcon), ` ${sectionLabel}`),
         h('span', { class: 'spacer' }),
         writable ? uploadBtn : null,
         writable ? newBtn : h('span', { class: 'badge soft' }, 'view-only'),
-        deleteFolder,
         uploadInput),
       h('div', { class: 'office-crumbs' }, crumbs),
       ...note,

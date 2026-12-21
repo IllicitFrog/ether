@@ -269,7 +269,16 @@ export async function browserView(
     },
   }, 'Create') : null;
   const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
-    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined);
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined, {
+    canDelete: () => writable,
+    // Browsing a deleted folder leaves the view orphaned: fall back to its
+    // nearest surviving ancestor (the space root above it).
+    onDeleted: (folder) => {
+      const index = chain.findIndex((c) => c.id === folder.id);
+      if (index < 0) return;
+      go(index > 0 ? `#/s/${spaceId}/n/${chain[index - 1].id}` : `#/s/${spaceId}`);
+    },
+  });
 
   const newDiagramBtn =
     writable && spaceKind === 'diagrams'
@@ -304,28 +313,6 @@ export async function browserView(
   toolbar.style.flex = '1';
   toolbar.append(h('span', { class: 'spacer' }), toolbarButtons);
   const pageHead = h('div', { class: 'page-head' }, toolbar);
-  if (writable && dirId) {
-    // Delete lives at the far right of the header, only inside a folder.
-    toolbarButtons.append(h('button', {
-      class: 'btn soft danger-hover browser-delete',
-      title: 'Delete folder',
-      onClick: async () => {
-        const current = chain[chain.length - 1];
-        const ok = await confirmDialog('Delete folder',
-          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
-          'Delete folder');
-        if (!ok) return;
-        try {
-          await api.trash(dirId);
-          toast(`Folder “${current.name}” deleted`, 'success');
-          tree.refresh();
-          go(`#/s/${spaceId}${chain.length > 1 ? `/n/${chain[chain.length - 2].id}` : ''}`);
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      },
-    }, icon('trash'), 'Delete'));
-  }
 
   function rowFor(node: NodeInfo): HTMLTableRowElement {
     const check = writable

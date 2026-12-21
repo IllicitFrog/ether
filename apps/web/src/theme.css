@@ -2524,10 +2524,6 @@ button {
   flex-wrap: wrap;
 }
 
-.browser-delete {
-  margin-left: auto;
-}
-
 /* ---- folder tree sidebar (files + gallery) ---- */
 
 .sort-select {
@@ -2822,9 +2818,43 @@ button {
 }
 
 .tree-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Row trash, vault-rail style: hidden until the row is hovered or is the
+   current selection — the delete lives on the folder, not in the header. */
+.tree-row-delete {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+}
+
+.tree-row:hover .tree-row-delete,
+.tree-row.active .tree-row-delete {
+  display: inline-flex;
+}
+
+.tree-row-delete:hover {
+  background: #fde3e3;
+  color: var(--c-danger);
+}
+
+.tree-row-delete .icon {
+  width: 15px;
+  height: 15px;
 }
 
 .tree-loading {
