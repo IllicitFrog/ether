@@ -166,6 +166,7 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
             commit_req.size = size;
             const auto result = co_await commit(pool, actor, p.at("sid"), commit_req);
             co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
+            co_await index_audio_meta(pool, storage, actor, p.at("sid"), result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
                                                    {"version_id", result.version_id},
@@ -374,6 +375,7 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
             }
             const auto result = co_await commit(pool, actor, "", commit_req);
             co_await index_photo_meta(pool, storage, actor, result.node.space_id, result.node);
+            co_await index_audio_meta(pool, storage, actor, result.node.space_id, result.node);
             co_return http::make_json(http::status::created,
                                       json::object{{"node", node_json(result.node)},
                                                    {"version_id", result.version_id},

@@ -64,7 +64,10 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
   media clients), board (sanitized HTML posts), calendar, recipes, messages
   (E2EE chat, federated across paired servers), vaults, notes (collaborative
   line cards) and feeds (server-fetched RSS/Atom news page — outbound fetches
-  honor the scraper's public-hosts-only SSRF guard). `apps/ether-tray`
+  honor the scraper's public-hosts-only SSRF guard). Audio spaces ride the
+  node tree too: TagLib tags on commit (057), playlists + queue-aware shared
+  transport (058), opt-in MusicBrainz lookup (verified TLS, 1 rps, side-table
+  only — never rewrite committed files). `apps/ether-tray`
   is a thin native shell (tray, server picker, folder sync) hosting the web
   UI in a QtWebEngine view — new kinds need server routes plus web pages only.
 - Design and roadmap: `docs/design/ether-design.drawio` (8 pages).

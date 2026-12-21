@@ -50,7 +50,7 @@ target_compile_features(ether_sync PUBLIC cxx_std_23)
 target_include_directories(ether_sync PRIVATE ${PQ_INCLUDE_DIR})
 
 target_link_libraries(ether_sync
-  PUBLIC ether::core ether::http ether::db ether::store ether::auth ether::image
+  PUBLIC ether::core ether::http ether::db ether::store ether::auth ether::image ether::audio
   PRIVATE OpenSSL::Crypto ${PQ_LIBRARY} pugixml::pugixml yaml-cpp::yaml-cpp ZLIB::ZLIB)
 
 ether_enable_warnings(ether_sync)

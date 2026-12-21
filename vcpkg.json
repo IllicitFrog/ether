@@ -14,6 +14,7 @@
     "openssl",
     "pugixml",
     "spdlog",
+    "taglib",
     "tomlplusplus",
     "yaml-cpp",
     "zstd"

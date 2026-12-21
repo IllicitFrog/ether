@@ -1,0 +1,741 @@
+// Library view for audio spaces: an albums grid, a full track table,
+// playlists and the folder tree as tabs. The metadata views read commit-time
+// tags, not folder structure — tracks stay ordinary nodes underneath (tray
+// sync and backups unchanged); the Folders tab embeds the file browser for
+// that side of life.
+
+import { api, type AudioPlaylist, type AudioTrack, type MbReleaseRef } from '../api';
+import { clear, h } from '../dom';
+import { icon } from '../icons';
+import { on, state } from '../state';
+import { audioBarCurrent, audioBarPlay, audioBarPlayQueue, fmtTime } from './audio-player';
+import { browserView, canWriteIn } from './browser-view';
+import { confirmDialog, promptDialog } from './dialog';
+import { dropdown } from './dropdown';
+import { toast } from './toast';
+
+type Tab = 'albums' | 'tracks' | 'playlists' | 'folders';
+type SortKey = 'album' | 'title' | 'artist' | 'duration';
+
+interface AlbumGroup {
+  artist: string;
+  album: string;
+  year: number;
+  tracks: AudioTrack[];
+}
+
+const UNKNOWN_ALBUM = 'Unknown album';
+const UNKNOWN_ARTIST = 'Unknown artist';
+
+const albumKey = (g: AlbumGroup): string => `${g.artist}\n${g.album}`;
+const displayTitle = (t: AudioTrack): string => t.title || t.name;
+const displayArtist = (t: AudioTrack): string => t.artist || t.album_artist;
+const discPos = (t: AudioTrack): number => (t.disc_no > 0 ? t.disc_no : 9999);
+const trackPos = (t: AudioTrack): number => (t.track_no > 0 ? t.track_no : 9999);
+
+// Album running order: disc, then track number; untagged files fall back to
+// their names so the order stays deterministic.
+const byAlbumOrder = (a: AudioTrack, b: AudioTrack): number =>
+  (a.album || '~').localeCompare(b.album || '~') ||
+  discPos(a) - discPos(b) ||
+  trackPos(a) - trackPos(b) ||
+  a.name.localeCompare(b.name);
+
+function groupAlbums(tracks: AudioTrack[]): AlbumGroup[] {
+  const groups = new Map<string, AlbumGroup>();
+  for (const t of tracks) {
+    const artist = displayArtist(t) || UNKNOWN_ARTIST;
+    const album = t.album || UNKNOWN_ALBUM;
+    const key = `${artist.toLowerCase()}\n${album.toLowerCase()}`;
+    let group = groups.get(key);
+    if (group == null) {
+      group = { artist, album, year: t.year, tracks: [] };
+      groups.set(key, group);
+    }
+    group.tracks.push(t);
+    if (group.year === 0 && t.year > 0) group.year = t.year;
+  }
+  const out = [...groups.values()];
+  for (const group of out) group.tracks.sort(byAlbumOrder);
+  out.sort((a, b) => a.artist.localeCompare(b.artist) || a.album.localeCompare(b.album));
+  return out;
+}
+
+export async function audioLibraryView(
+  root: HTMLElement,
+  spaceId: string,
+  dirId: string | null,
+): Promise<void> {
+  state.spaceId = spaceId;
+  let tracks: AudioTrack[] = [];
+  let playlists: AudioPlaylist[] = [];
+  let tab: Tab = dirId ? 'folders' : 'albums';
+  let query = '';
+  let keepSearchFocus = false;
+  let openAlbum: string | null = null;
+  let openPlaylistId: string | null = null;
+  let playlistEntries: Array<AudioTrack & { position: number }> = [];
+  let sortKey: SortKey = 'album';
+  let current = audioBarCurrent();
+  // Same rule the file browser grooms its UI by; the server enforces anyway.
+  const writable = canWriteIn(spaceId, []);
+
+  const body = h('div', { class: 'audio-library' });
+
+  async function reload(): Promise<void> {
+    try {
+      tracks = await api.audioTracks(spaceId);
+    } catch {
+      tracks = [];
+    }
+  }
+
+  async function reloadPlaylists(): Promise<void> {
+    try {
+      playlists = await api.audioPlaylists(spaceId);
+    } catch {
+      playlists = [];
+    }
+  }
+
+  async function reloadPlaylistEntries(): Promise<void> {
+    if (openPlaylistId == null) {
+      playlistEntries = [];
+      return;
+    }
+    try {
+      playlistEntries = (await api.audioPlaylist(spaceId, openPlaylistId)).tracks;
+    } catch {
+      playlistEntries = [];
+    }
+  }
+
+  const matches = (t: AudioTrack, q: string): boolean =>
+    [t.title, t.artist, t.album, t.album_artist, t.name, t.genre]
+      .some((field) => field.toLowerCase().includes(q));
+
+  function visibleTracks(): AudioTrack[] {
+    const q = query.trim().toLowerCase();
+    const sorted = [...tracks].sort((a, b) => {
+      switch (sortKey) {
+        case 'title':
+          return displayTitle(a).localeCompare(displayTitle(b)) || a.name.localeCompare(b.name);
+        case 'artist':
+          return (displayArtist(a) || '~').localeCompare(displayArtist(b) || '~') ||
+            byAlbumOrder(a, b);
+        case 'duration':
+          return b.duration_ms - a.duration_ms;
+        default:
+          return byAlbumOrder(a, b);
+      }
+    });
+    return q === '' ? sorted : sorted.filter((t) => matches(t, q));
+  }
+
+  // The table serves the All-tracks tab and album details; rows play in the
+  // space's player bar like the file browser's track rows do.
+  function trackTable(list: Array<AudioTrack & { position?: number }>, withAlbum: boolean,
+    drag = false, onReorder?: (from: number, to: number) => void,
+    onRemove?: (index: number) => void): HTMLElement {
+    const tbody = h('tbody');
+    let dragFrom = -1;
+    list.forEach((t, i) => {
+      const tooltip =
+        [t.codec, t.bitrate_kbps > 0 ? `${t.bitrate_kbps} kbps` : '',
+          t.sample_rate_hz > 0 ? `${(t.sample_rate_hz / 1000).toFixed(1)} kHz` : '', t.name]
+          .filter((part) => part.length > 0).join(' · ');
+      const row = h('tr', {
+        class: `row${current === t.id ? ' playing' : ''}`,
+        title: tooltip,
+        ...(drag ? { draggable: 'true' } : {}),
+        onClick: () => audioBarPlay(t.id),
+      },
+        h('td', { class: 'track-no' },
+          drag ? icon('listUl') : (t.track_no > 0 ? String(t.track_no) : '')),
+        h('td', null,
+          h('div', { class: 'track-title' }, displayTitle(t)),
+          t.title !== '' && t.name !== t.title
+            ? h('div', { class: 'track-filename' }, t.name)
+            : null),
+        h('td', null, displayArtist(t)),
+        ...(withAlbum ? [h('td', null, t.album)] : []),
+        h('td', { class: 'cell-size' }, t.duration_ms > 0 ? fmtTime(t.duration_ms) : ''));
+      if (!drag && writable) {
+        const lookup = h('button', {
+          class: 'icon-btn',
+          title: 'Find on MusicBrainz',
+          onClick: (ev: Event) => {
+            ev.stopPropagation();
+            mbLookupModal(t);
+          },
+        }, icon('search'));
+        row.append(h('td', { class: 'cell-actions' }, lookup));
+      }
+      if (drag) {
+        row.addEventListener('dragstart', () => {
+          dragFrom = i;
+        });
+        row.addEventListener('dragover', (ev) => ev.preventDefault());
+        row.addEventListener('drop', (ev) => {
+          ev.preventDefault();
+          if (dragFrom >= 0 && dragFrom !== i && onReorder != null) onReorder(dragFrom, i);
+          dragFrom = -1;
+        });
+        if (onRemove != null) {
+          const remove = h('button', {
+            class: 'icon-btn',
+            title: 'Remove from playlist',
+            onClick: (ev: Event) => {
+              ev.stopPropagation();
+              onRemove(i);
+            },
+          }, icon('close'));
+          row.append(h('td', { class: 'cell-actions' }, remove));
+        }
+      }
+      tbody.append(row);
+    });
+    if (list.length === 0) {
+      tbody.append(h('tr', null, h('td', { colspan: drag ? '5' : (withAlbum ? '5' : '4') },
+        h('div', { class: 'empty-state' }, icon('audio'),
+          h('strong', null, drag ? 'Empty playlist' : 'Nothing here yet'),
+          h('span', { class: 'drop-hint' }, drag
+            ? (writable ? 'Use “Add tracks” below the header.' : 'No tracks yet.')
+            : 'Add audio files in the Folders tab — or drop them anywhere there.')))));
+    }
+    if (!drag) {
+      return h('table', { class: 'file-table track-table' },
+        h('thead', null, h('tr', null,
+          h('th', {
+            class: 'track-no',
+            title: 'Album order',
+            onClick: () => {
+              sortKey = 'album';
+              render();
+            },
+          }, '#'),
+          h('th', {
+            onClick: () => {
+              sortKey = 'title';
+              render();
+            },
+          }, 'Title'),
+          h('th', {
+            onClick: () => {
+              sortKey = 'artist';
+              render();
+            },
+          }, 'Artist'),
+          ...(withAlbum ? [h('th')] : []),
+          h('th', {
+            class: 'cell-size',
+            onClick: () => {
+              sortKey = 'duration';
+              render();
+            },
+          }, 'Time'),
+          ...(writable ? [h('th', null, '')] : []),
+        )),
+        tbody);
+    }
+    return h('table', { class: 'file-table track-table' }, tbody);
+  }
+
+  function albumsEl(): HTMLElement {
+    if (openAlbum != null) {
+      const group = groupAlbums(tracks).find((g) => albumKey(g) === openAlbum);
+      if (group != null) {
+        const seconds = group.tracks.reduce((sum, t) => sum + t.duration_ms, 0);
+        return h('div', null,
+          h('div', { class: 'album-detail-head' },
+            h('button', {
+              class: 'btn soft',
+              onClick: () => {
+                openAlbum = null;
+                render();
+              },
+            }, icon('prev'), 'All albums'),
+            h('div', { class: 'album-detail-title' },
+              h('strong', null, group.album),
+              h('span', null,
+                `${group.artist} · ${group.tracks.length} track${group.tracks.length === 1 ? '' : 's'}`
+                + (seconds > 0 ? ` · ${fmtTime(seconds)}` : '')
+                + (group.year > 0 ? ` · ${group.year}` : '')))),
+          trackTable(group.tracks, false));
+      }
+      openAlbum = null; // stale key (files moved on): fall through to the grid
+    }
+    const q = query.trim().toLowerCase();
+    const grid = h('div', { class: 'album-grid' });
+    for (const group of groupAlbums(tracks)) {
+      if (q !== '' && !`${group.artist} ${group.album}`.toLowerCase().includes(q)) continue;
+      const coverTrack = group.tracks.find((t) => t.has_cover);
+      const tile = h('button', { class: 'album-tile' },
+        h('div', { class: 'album-art' },
+          coverTrack != null
+            ? h('img', { src: api.audioCoverSrc(coverTrack.id), alt: group.album, loading: 'lazy' })
+            : icon('audio')),
+        h('div', { class: 'album-name' }, group.album),
+        h('div', { class: 'album-artist' },
+          `${group.artist}${group.year > 0 ? ` · ${group.year}` : ''}`));
+      tile.addEventListener('click', () => {
+        openAlbum = albumKey(group);
+        render();
+      });
+      grid.append(tile);
+    }
+    if (grid.children.length === 0) {
+      grid.append(h('div', { class: 'empty-state' }, icon('audio'),
+        h('strong', null, 'No albums yet'),
+        h('span', { class: 'drop-hint' },
+          'Tagged files group into albums here; untagged ones land in “Unknown album”.')));
+    }
+    return grid;
+  }
+
+  // ---- playlists --------------------------------------------------------------------
+
+  // Items rewrite as a whole list: the ordered ids ARE the playlist.
+  async function savePlaylistOrder(ids: string[]): Promise<void> {
+    if (openPlaylistId == null) return;
+    try {
+      await api.audioPlaylistPut(spaceId, openPlaylistId, { node_ids: ids });
+      await Promise.all([reloadPlaylists(), reloadPlaylistEntries()]);
+      render();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+      await reloadPlaylistEntries();
+      render();
+    }
+  }
+
+  function addTracksModal(): void {
+    if (openPlaylistId == null) return;
+    const existing = new Set(playlistEntries.map((entry) => entry.id));
+    const picks = new Set<string>();
+    const list = h('div', { class: 'playlist-pick-list' });
+    for (const t of [...tracks].sort(byAlbumOrder)) {
+      if (existing.has(t.id)) continue;
+      const box = h('input', { type: 'checkbox' }) as HTMLInputElement;
+      box.addEventListener('change', () => {
+        if (box.checked) picks.add(t.id);
+        else picks.delete(t.id);
+      });
+      list.append(h('label', { class: 'playlist-pick-row' }, box,
+        h('span', { class: 'track-title' }, displayTitle(t)),
+        h('span', { class: 'playlist-pick-artist' }, displayArtist(t) || t.name)));
+    }
+    const cancel = h('button', { class: 'btn ghost' }, 'Cancel');
+    const add = h('button', { class: 'btn primary' }, icon('plus'),
+      `Add ${picks.size > 0 ? `(${picks.size})` : ''}`);
+    const refreshAdd = (): void => {
+      add.replaceChildren(icon('plus'), `Add ${picks.size > 0 ? `(${picks.size})` : ''}`);
+    };
+    for (const box of list.querySelectorAll<HTMLInputElement>('input[type=checkbox]')) {
+      box.addEventListener('change', refreshAdd);
+    }
+    cancel.addEventListener('click', () => overlay.remove());
+    add.addEventListener('click', () => {
+      void (async () => {
+        if (picks.size === 0) {
+          overlay.remove();
+          return;
+        }
+        const ids = [...playlistEntries.map((entry) => entry.id), ...picks];
+        overlay.remove();
+        await savePlaylistOrder(ids);
+      })();
+    });
+    const overlay = h('div', { class: 'lightbox playlist-pick' },
+      h('div', { class: 'playlist-pick-box' },
+        h('strong', null, 'Add tracks'),
+        list.children.length === 0
+          ? h('div', { class: 'empty-state' }, 'Every track is already in the playlist.')
+          : list,
+        h('div', { class: 'row-between' }, cancel, add)));
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay) overlay.remove();
+    });
+    document.body.append(overlay);
+  }
+
+  // Find on MusicBrainz: search (seeded from tags), pick a result, review
+  // the field mapping, apply. Only the side table changes — the file's bytes
+  // (and its measured duration) stay exactly as committed.
+  function mbLookupModal(track: AudioTrack): void {
+    const yearOf = (date: string): number => Number(date.slice(0, 4)) || 0;
+    const queryInput = h('input', {
+      class: 'input',
+      type: 'search',
+      value: [displayArtist(track), displayTitle(track)].filter((part) => part.length > 0)
+        .join(' '),
+    }) as HTMLInputElement;
+    const status = h('span', { class: 'p-muted' }, '');
+    const resultsBox = h('div', { class: 'mb-results' });
+
+    const titleIn = h('input', { class: 'input' }) as HTMLInputElement;
+    const artistIn = h('input', { class: 'input' }) as HTMLInputElement;
+    const albumIn = h('input', { class: 'input' }) as HTMLInputElement;
+    const albumArtistIn = h('input', { class: 'input' }) as HTMLInputElement;
+    const trackNoIn = h('input', { class: 'input mb-narrow', type: 'number', min: '0' }) as HTMLInputElement;
+    const yearIn = h('input', { class: 'input mb-narrow', type: 'number', min: '0', max: '2200' }) as HTMLInputElement;
+    const coverCheck = h('input', { type: 'checkbox' }) as HTMLInputElement;
+
+    let chosenRelease: MbReleaseRef | null = null;
+
+    const fillMapping = (sel: { title: string; artist: string; date: string }, release: MbReleaseRef | null,
+      albumTitle: string, coverable: boolean): void => {
+      titleIn.value = sel.title;
+      artistIn.value = sel.artist;
+      chosenRelease = release;
+      albumIn.value = albumTitle;
+      albumArtistIn.value = sel.artist;
+      trackNoIn.value = '';
+      yearIn.value = String(yearOf(sel.date));
+      coverCheck.disabled = !coverable || release == null;
+      coverCheck.checked = coverable && release != null;
+    };
+
+    let entityValue: 'recording' | 'release' = 'recording';
+    const entity = dropdown({
+      value: entityValue,
+      items: [
+        { value: 'recording', label: 'Recordings (tracks)' },
+        { value: 'release', label: 'Releases (albums)' },
+      ],
+      onChange: (value) => {
+        entityValue = value as 'recording' | 'release';
+      },
+      title: 'What to search',
+    });
+
+    const doSearch = (): void => {
+      void (async () => {
+        const q = queryInput.value.trim();
+        if (q === '') return;
+        status.textContent = 'Searching…';
+        clear(resultsBox);
+        try {
+          const found = await api.musicbrainzSearch(spaceId, q, entityValue);
+          status.textContent = '';
+          if (found.error != null) {
+            status.textContent = found.error;
+            return;
+          }
+          if (entityValue === 'release') {
+            for (const rel of found.releases ?? []) {
+              const row = h('button', { class: 'playlist-pick-row mb-row' },
+                h('span', { class: 'track-title' }, rel.title),
+                h('span', { class: 'playlist-pick-artist' },
+                  `${rel.artist}${rel.date ? ' · ' + rel.date : ''}`
+                  + (rel.has_cover ? ' · cover art' : '')));
+              row.addEventListener('click', () => {
+                fillMapping(rel, { id: rel.id, title: rel.title, date: rel.date }, rel.title,
+                  rel.has_cover);
+                status.textContent = `Selected release: ${rel.title}`;
+              });
+              resultsBox.append(row);
+            }
+          } else {
+            for (const rec of found.recordings ?? []) {
+              const row = h('button', { class: 'playlist-pick-row mb-row' },
+                h('span', { class: 'track-title' }, rec.title),
+                h('span', { class: 'playlist-pick-artist' },
+                  `${rec.artist}${rec.date ? ' · ' + rec.date : ''}`
+                  + ` · ${rec.releases.length} release${rec.releases.length === 1 ? '' : 's'}`));
+              row.addEventListener('click', () => {
+                const release = rec.releases[0] ?? null;
+                fillMapping(rec, release, release?.title ?? '', release != null);
+                status.textContent = release != null
+                  ? `Selected: ${rec.title} — from ${release.title}`
+                  : `Selected: ${rec.title}`;
+              });
+              resultsBox.append(row);
+            }
+          }
+          if (resultsBox.children.length === 0) {
+            status.textContent = 'Nothing found — try another spelling.';
+          }
+        } catch (err) {
+          status.textContent = (err as Error).message;
+        }
+      })();
+    };
+
+    const searchBtn = h('button', { class: 'btn soft' }, icon('search'), 'Search');
+    searchBtn.addEventListener('click', doSearch);
+    queryInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') doSearch();
+    });
+
+    const apply = h('button', { class: 'btn primary' }, icon('check'), 'Apply');
+    apply.addEventListener('click', () => {
+      void (async () => {
+        try {
+          await api.musicbrainzApply(spaceId, track.id, {
+            fields: {
+              title: titleIn.value.trim(),
+              artist: artistIn.value.trim(),
+              album: albumIn.value.trim(),
+              album_artist: albumArtistIn.value.trim(),
+              track_no: Number(trackNoIn.value) || 0,
+              year: Number(yearIn.value) || 0,
+            },
+            release_id: chosenRelease?.id ?? '',
+            cover: coverCheck.checked && !coverCheck.disabled,
+            duration_ms: track.duration_ms,
+          });
+          overlay.remove();
+          toast('Applied — the file itself was not touched', 'success');
+          await reload();
+          render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      })();
+    });
+
+    const close = h('button', { class: 'btn ghost' }, 'Cancel');
+    close.addEventListener('click', () => overlay.remove());
+
+    const mapping = h('div', { class: 'mb-mapping' },
+      h('label', null, 'Title', titleIn),
+      h('label', null, 'Artist', artistIn),
+      h('label', null, 'Album', albumIn),
+      h('label', null, 'Album artist', albumArtistIn),
+      h('label', null, 'Track #', trackNoIn),
+      h('label', null, 'Year', yearIn),
+      h('label', { class: 'mb-cover' }, coverCheck, 'Fetch cover art from the release'));
+
+    const overlay = h('div', { class: 'lightbox playlist-pick' },
+      h('div', { class: 'playlist-pick-box mb-box' },
+        h('strong', null, 'Find on MusicBrainz'),
+        h('div', { class: 'row-between' }, queryInput, entity, searchBtn),
+        status,
+        resultsBox,
+        h('div', { class: 'mb-mapping-head' }, 'Apply these fields'),
+        mapping,
+        h('div', { class: 'row-between' }, close, apply)));
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay) overlay.remove();
+    });
+    document.body.append(overlay);
+  }
+
+  function playlistsEl(): HTMLElement {
+    if (openPlaylistId != null) {
+      const head = playlists.find((pl) => pl.id === openPlaylistId);
+      const total = playlistEntries.reduce((sum, entry) => sum + entry.duration_ms, 0);
+      const detailBtns = h('div', { class: 'row-between' });
+      if (writable) {
+        if (playlistEntries.length > 0 && head != null) {
+          detailBtns.append(h('button', {
+            class: 'btn primary',
+            title: 'Play the playlist',
+            onClick: () => audioBarPlayQueue(head.id, {
+              track: playlistEntries[0],
+              position: playlistEntries[0].position,
+            }),
+          }, icon('play'), 'Play'));
+        }
+        detailBtns.append(
+          h('button', {
+            class: 'btn soft',
+            onClick: async () => {
+              const name = await promptDialog('Rename playlist', 'Playlist name', head?.name ?? '');
+              if (!name || name === head?.name) return;
+              try {
+                await api.audioPlaylistPut(spaceId, head!.id, { name });
+                await reloadPlaylists();
+                render();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('pencil'), 'Rename'),
+          h('button', {
+            class: 'btn soft',
+            onClick: () => addTracksModal(),
+          }, icon('plus'), 'Add tracks'),
+          h('button', {
+            class: 'btn soft danger-hover',
+            onClick: async () => {
+              const ok = await confirmDialog('Delete playlist',
+                `“${head?.name ?? ''}” and its track list go away. The tracks themselves stay.`,
+                'Delete');
+              if (!ok || head == null) return;
+              try {
+                await api.audioPlaylistDelete(spaceId, head.id);
+                openPlaylistId = null;
+                await reloadPlaylists();
+                render();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('trash'), 'Delete'));
+      }
+      return h('div', null,
+        h('div', { class: 'album-detail-head' },
+          h('button', {
+            class: 'btn soft',
+            onClick: () => {
+              openPlaylistId = null;
+              render();
+            },
+          }, icon('prev'), 'All playlists'),
+          h('div', { class: 'album-detail-title' },
+            h('strong', null, head?.name ?? '…'),
+            h('span', null,
+              `${playlistEntries.length} track${playlistEntries.length === 1 ? '' : 's'}`
+              + (total > 0 ? ` · ${fmtTime(total)}` : '')
+              + (writable ? ' · drag rows to reorder' : ''))),
+          h('span', { class: 'spacer' }),
+          detailBtns),
+        trackTable(playlistEntries, false, true,
+          (from, to) => {
+            const ids = playlistEntries.map((entry) => entry.id);
+            const [moved] = ids.splice(from, 1);
+            ids.splice(to, 0, moved);
+            void savePlaylistOrder(ids);
+          },
+          (index) => {
+            const ids = playlistEntries.map((entry) => entry.id);
+            ids.splice(index, 1);
+            void savePlaylistOrder(ids);
+          }));
+    }
+    const wrap = h('div', { class: 'playlist-list' });
+    if (writable) {
+      wrap.append(h('div', { class: 'row-between' },
+        h('button', {
+          class: 'btn primary',
+          onClick: async () => {
+            const name = await promptDialog('New playlist', 'Playlist name');
+            if (!name) return;
+            try {
+              await api.audioPlaylistCreate(spaceId, name);
+              await reloadPlaylists();
+              render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        }, icon('plus'), 'New playlist')));
+    }
+    const rows = h('div', { class: 'playlist-rows' });
+    for (const pl of playlists) {
+      const row = h('button', { class: 'playlist-row' },
+        h('strong', null, pl.name),
+        h('span', { class: 'playlist-count' },
+          `${pl.track_count} track${pl.track_count === 1 ? '' : 's'}`),
+        h('span', { class: 'spacer' }),
+        icon('chevron'));
+      row.addEventListener('click', () => void openPlaylist(pl.id));
+      rows.append(row);
+    }
+    if (playlists.length === 0) {
+      rows.append(h('div', { class: 'empty-state' }, icon('audio'),
+        h('strong', null, 'No playlists yet'),
+        h('span', { class: 'drop-hint' },
+          writable ? 'Create one, then add tracks from the library.'
+            : 'Playlist editing is editor territory.')));
+    }
+    wrap.append(rows);
+    return wrap;
+  }
+
+  async function openPlaylist(plid: string): Promise<void> {
+    openPlaylistId = plid;
+    await reloadPlaylistEntries();
+    render();
+  }
+
+  function headerEl(): HTMLElement {
+    const tabs = h('nav', { class: 'audio-tabs' });
+    for (const [value, label] of [['albums', 'Albums'], ['tracks', 'All tracks'],
+      ['playlists', 'Playlists'], ['folders', 'Folders']] as const) {
+      tabs.append(h('button', {
+        class: `audio-tab${tab === value ? ' on' : ''}`,
+        onClick: () => {
+          tab = value;
+          openAlbum = null;
+          openPlaylistId = null;
+          render();
+        },
+      }, label));
+    }
+    const search = h('input', {
+      class: 'audio-search',
+      type: 'search',
+      placeholder: 'Search title, artist, album…',
+      value: query,
+    }) as HTMLInputElement;
+    search.addEventListener('input', () => {
+      keepSearchFocus = true;
+      query = search.value;
+      render();
+    });
+    if (keepSearchFocus) queueMicrotask(() => search.focus());
+    const seconds = tracks.reduce((sum, t) => sum + t.duration_ms, 0);
+    const stat = h('span', { class: 'audio-stat' },
+      `${tracks.length} track${tracks.length === 1 ? '' : 's'}`
+      + (seconds > 0 ? ` · ${fmtTime(seconds)}` : ''));
+    return h('div', { class: 'audio-head' }, tabs, h('span', { class: 'spacer' }), stat, search);
+  }
+
+  function render(): void {
+    clear(body);
+    body.append(headerEl());
+    if (tab === 'folders') {
+      // The file browser owns this tab wholesale: crumbs, upload, drop, trash.
+      // It clears its host and fills it in once the node walk resolves.
+      const host = h('div', { class: 'audio-folders' });
+      body.append(host);
+      void browserView(host, spaceId, dirId, 'audio');
+      return;
+    }
+    if (tab === 'playlists') {
+      body.append(playlistsEl());
+      return;
+    }
+    body.append(tab === 'albums' ? albumsEl() : trackTable(visibleTracks(), true));
+  }
+
+  await Promise.all([reload(), reloadPlaylists()]);
+  clear(root);
+  root.append(body);
+  render();
+  const offRefresh = on('refresh', () => {
+    if (state.spaceId === spaceId) {
+      void (async () => {
+        await Promise.all([reload(), reloadPlaylistEntries()]);
+        render();
+      })();
+    }
+  });
+  // Playlist edits ping the space (ws): open tabs refetch their lists.
+  const offPlaylists = on('playlists', () => {
+    if (state.spaceId === spaceId) {
+      void (async () => {
+        await Promise.all([reloadPlaylists(), reloadPlaylistEntries()]);
+        render();
+      })();
+    }
+  });
+  // The transport highlight follows the room: repaint only when the track
+  // changes, not on every position frame.
+  const offPlayer = on('player', (data) => {
+    const next = ((data ?? {}) as { node_id?: string | null }).node_id ?? '';
+    if (next !== current) {
+      current = next;
+      render();
+    }
+  });
+  const offNav = on('nav-away', () => {
+    offRefresh();
+    offPlaylists();
+    offPlayer();
+    offNav();
+  });
+}

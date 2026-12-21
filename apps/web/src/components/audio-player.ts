@@ -6,7 +6,7 @@
 // <audio> element lives here; everything else is state application.
 
 import { api, ApiError, type AudioPlayerState, type AudioTrack } from '../api';
-import { h } from '../dom';
+import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { toast } from './toast';
@@ -20,18 +20,27 @@ export const AUDIO_EXT = /\.(mp3|m4a|m4b|aac|ogg|oga|opus|wav|flac|webm|weba)$/i
 // same way (on loadedmetadata), which lands everyone within the tolerance.
 const DRIFT_MS = 400;
 
-const fmtTime = (ms: number): string => {
+export const fmtTime = (ms: number): string => {
   const total = Math.max(0, Math.round(ms / 1000));
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
 };
 
+interface QueueEntry {
+  track: AudioTrack;
+  position: number;
+}
+
 let mountedFor: string | null = null;
 let canEditCurrent = false;
 let following = true;
 let tracks: AudioTrack[] = [];
 let state_: AudioPlayerState | null = null;
+// The room's queue, fetched when the transport's playlist_id changes; items
+// carry their stored positions (gaps survive hard-deleted tracks).
+let queue: { id: string; items: QueueEntry[] } | null = null;
+let detachedRepeat: AudioPlayerState['repeat_mode'] = 'off';
 let serverOffsetMs = 0; // server_now - local_now at the last application
 let scrubbing = false;
 let joined = true; // false while a blocked autoplay waits for a gesture
@@ -44,12 +53,15 @@ let audio: HTMLAudioElement | null = null;
 
 // ---- ui handles -----------------------------------------------------------------
 
+let cover: HTMLElement | null = null;
 let nameLabel: HTMLElement | null = null;
+let subLabel: HTMLElement | null = null;
 let timeLabel: HTMLElement | null = null;
 let seek: HTMLInputElement | null = null;
 let playBtn: HTMLButtonElement | null = null;
 let prevBtn: HTMLButtonElement | null = null;
 let nextBtn: HTMLButtonElement | null = null;
+let repeatBtn: HTMLButtonElement | null = null;
 let syncBtn: HTMLButtonElement | null = null;
 let volSlider: HTMLInputElement | null = null;
 let joinOverlay: HTMLElement | null = null;
@@ -63,9 +75,29 @@ const expectedPositionMs = (): number => {
   return state_.position_ms + (Date.now() + serverOffsetMs - state_.updated_at_ms);
 };
 
+// Fetches the queue the transport just joined; items map to the player's
+// step logic by their stored positions. A stale reply (the room moved to
+// another playlist meanwhile) is dropped.
+async function fetchQueue(): Promise<void> {
+  if (queue == null || mountedFor == null) return;
+  const wanted = queue.id;
+  try {
+    const full = await api.audioPlaylist(mountedFor, wanted);
+    if (queue?.id !== wanted) return;
+    queue.items = full.tracks.map((entry) => ({ track: entry, position: entry.position }));
+    renderBar();
+  } catch {
+    /* a failed fetch only costs prev/next their queue order */
+  }
+}
+
 function applyState(next: AudioPlayerState, autoPlay: boolean): void {
   state_ = next;
   serverOffsetMs = next.server_now_ms - Date.now();
+  if (next.playlist_id !== (queue?.id ?? null)) {
+    queue = next.playlist_id == null ? null : { id: next.playlist_id, items: [] };
+    void fetchQueue();
+  }
   if (!audio) return;
   const index = currentIndex();
   const trackChanged = index >= 0 && audio.dataset.nodeId !== next.node_id;
@@ -141,10 +173,17 @@ async function refetchAndFollow(): Promise<void> {
 
 // ---- editor controls (sync mode) --------------------------------------------------
 
+interface QueueFields {
+  playlist_id?: string | null;
+  playlist_pos?: number;
+  repeat_mode?: AudioPlayerState['repeat_mode'];
+}
+
 async function pushControl(
   nodeId: string | null,
   positionMs: number,
   playing: boolean,
+  fields: QueueFields = {},
   retried = false,
 ): Promise<void> {
   if (!mountedFor || state_ == null) return;
@@ -154,6 +193,7 @@ async function pushControl(
       position_ms: Math.max(0, Math.round(positionMs)),
       playing,
       expected_version: state_.version,
+      ...fields,
     });
     applyState(written, true);
   } catch (err) {
@@ -167,7 +207,7 @@ async function pushControl(
       }
       const fresh = await api.getAudioPlayer(mountedFor).catch(() => null);
       if (fresh != null) applyState(fresh, false);
-      await pushControl(nodeId, positionMs, playing, true);
+      await pushControl(nodeId, positionMs, playing, fields, true);
       return;
     }
     toast((err as Error).message, 'error');
@@ -176,16 +216,50 @@ async function pushControl(
 
 const canControl = (): boolean => following && canEditCurrent;
 
+// The queue's neighbor of `nodeId` under the given repeat mode; null when
+// there is none (or the node left the queue). The repeat toggle and both
+// transport modes (synced editor writes, detached local walk) share this.
+function queueStep(nodeId: string, delta: number, repeat: string): QueueEntry | null {
+  if (queue == null || queue.items.length === 0) return null;
+  const index = queue.items.findIndex((entry) => entry.track.id === nodeId);
+  if (index < 0) return null;
+  let next = index + delta;
+  if (repeat === 'one') {
+    next = index;
+  } else if (next >= queue.items.length) {
+    next = repeat === 'all' ? 0 : -1;
+  } else if (next < 0) {
+    next = repeat === 'all' ? queue.items.length - 1 : -1;
+  }
+  return next < 0 ? null : queue.items[next];
+}
+
 function step(delta: number): void {
-  const index = currentIndex();
-  const nextIndex = index < 0 ? (delta > 0 ? 0 : tracks.length - 1)
-    : Math.min(tracks.length - 1, Math.max(0, index + delta));
-  const next = tracks[nextIndex];
-  if (next == null) return;
   if (canControl()) {
+    const queued = state_?.playlist_id != null
+      ? queueStep(state_?.node_id ?? '', delta, state_?.repeat_mode ?? 'off')
+      : null;
+    if (queued != null) {
+      void pushControl(queued.track.id, 0, state_?.playing ?? false, {
+        playlist_id: state_?.playlist_id ?? null,
+        playlist_pos: queued.position,
+      });
+      return;
+    }
+    if (state_?.playlist_id != null) {
+      return; // queue in flight — a name-order step would clear the context
+    }
+    const index = currentIndex();
+    const nextIndex = index < 0 ? (delta > 0 ? 0 : tracks.length - 1)
+      : Math.min(tracks.length - 1, Math.max(0, index + delta));
+    const next = tracks[nextIndex];
+    if (next == null) return;
     void pushControl(next.id, 0, state_?.playing ?? false);
-  } else if (!following) {
-    playLocal(next);
+  } else if (!following && audio) {
+    const nowId = audio.dataset.nodeId ?? '';
+    const queued = queueStep(nowId, delta, detachedRepeat);
+    const next = queued?.track ?? tracks[tracks.findIndex((t) => t.id === nowId) + delta] ?? null;
+    if (next != null) playLocal(next);
   }
 }
 
@@ -199,6 +273,9 @@ function playLocal(track: AudioTrack, positionMs = 0): void {
     updated_at_ms: 0,
     server_now_ms: Date.now(),
     duration_ms: track.duration_ms,
+    playlist_id: null,
+    playlist_pos: 0,
+    repeat_mode: detachedRepeat,
     can_edit: canEditCurrent,
   };
   audio.src = api.audioSrc(track.id);
@@ -261,9 +338,26 @@ function renderBar(): void {
   const index = currentIndex();
   const track = index >= 0 ? tracks[index] : null;
   const controlled = following && !canEditCurrent;
+  if (cover != null) {
+    // The bar outlives view re-renders; rebuild the cover slot in place.
+    clear(cover);
+    if (track?.has_cover) {
+      cover.append(h('img', { src: api.audioCoverSrc(track.id), alt: '' }));
+    } else {
+      cover.append(icon('audio'));
+    }
+  }
   if (nameLabel) {
-    nameLabel.textContent =
-      track?.name ?? (following ? 'Nothing queued' : 'Pick a track from the files');
+    const heading = track == null
+      ? (following ? 'Nothing queued' : 'Pick a track from the files')
+      : (track.title || track.name);
+    nameLabel.textContent = heading;
+  }
+  if (subLabel) {
+    subLabel.textContent =
+      [track?.artist, track?.album].filter((part) => part != null && part.length > 0)
+        .join(' — ');
+    subLabel.hidden = (subLabel.textContent ?? '').length === 0;
   }
   if (playBtn) {
     const playingNow = following ? (state_?.playing ?? false) : !audio.paused;
@@ -275,6 +369,13 @@ function renderBar(): void {
   }
   if (prevBtn) prevBtn.disabled = controlled;
   if (nextBtn) nextBtn.disabled = controlled;
+  if (repeatBtn) {
+    repeatBtn.disabled = controlled;
+    const mode = following ? (state_?.repeat_mode ?? 'off') : detachedRepeat;
+    repeatBtn.classList.toggle('on', mode !== 'off');
+    repeatBtn.title = mode === 'one' ? 'Repeat one (click for off)'
+      : mode === 'all' ? 'Repeat all (click for one)' : 'Repeat off (click for all)';
+  }
   if (syncBtn) syncBtn.classList.toggle('on', following);
   if (seek) {
     seek.disabled = controlled || track == null;
@@ -312,6 +413,22 @@ function tick(): void {
   renderBar();
 }
 
+// Cycles off -> all -> one. In sync mode the room repeats together (the mode
+// rides the shared transport); detached it is local.
+function cycleRepeat(): void {
+  if (canControl() && state_ != null) {
+    const next: AudioPlayerState['repeat_mode'] =
+      state_.repeat_mode === 'off' ? 'all' : state_.repeat_mode === 'all' ? 'one' : 'off';
+    void pushControl(state_.node_id, expectedPositionMs(), state_.playing, {
+      repeat_mode: next,
+    });
+  } else if (!following) {
+    detachedRepeat = detachedRepeat === 'off' ? 'all' : detachedRepeat === 'all' ? 'one' : 'off';
+    if (state_ != null) state_.repeat_mode = detachedRepeat;
+    renderBar();
+  }
+}
+
 function toggleSync(): void {
   if (!mountedFor || !audio) return;
   following = !following;
@@ -323,6 +440,7 @@ function toggleSync(): void {
     toast('Following the space’s player', 'success');
   } else {
     // Detach keeps whatever is playing, now under local control.
+    detachedRepeat = state_?.repeat_mode ?? 'off';
     state_ = null;
     renderBar();
     toast('Player detached — local control', 'success');
@@ -361,7 +479,12 @@ function buildBar(): void {
     onClick: () => step(-1) }, icon('prev'));
   nextBtn = h('button', { class: 'icon-btn', title: 'Next track', 'aria-label': 'Next track',
     onClick: () => step(1) }, icon('next'));
+  repeatBtn = h('button', { class: 'icon-btn audio-repeat', title: 'Repeat off / all / one',
+    'aria-label': 'Cycle repeat mode', onClick: cycleRepeat }, icon('repeat'));
+  cover = h('div', { class: 'audio-cover' }, icon('audio'));
   nameLabel = h('span', { class: 'audio-name' }, 'Nothing queued');
+  subLabel = h('span', { class: 'audio-sub' }, '');
+  subLabel.hidden = true;
   timeLabel = h('span', { class: 'audio-time' }, '0:00 / 0:00');
   seek = h('input', { type: 'range', class: 'audio-seek', min: '0', max: '1', value: '0',
     title: 'Seek' }) as HTMLInputElement;
@@ -395,18 +518,23 @@ function buildBar(): void {
     else void audio?.play().catch(() => { /* still blocked */ });
   });
   bar.append(
-    prevBtn, playBtn, nextBtn, nameLabel, timeLabel, seek, syncBtn,
-    icon('volume'), volSlider, joinOverlay,
+    prevBtn, playBtn, nextBtn, repeatBtn, cover,
+    h('div', { class: 'audio-meta' }, nameLabel, subLabel),
+    timeLabel, seek, syncBtn, icon('volume'), volSlider, joinOverlay,
   );
   document.body.append(bar);
   audio = new Audio();
   audio.volume = 1;
   audio.addEventListener('ended', () => {
-    // Synced rooms advance server-side; a local player walks its list.
-    if (!following) {
-      const index = currentIndex();
-      const next = tracks[index + 1];
-      if (next) playLocal(next);
+    // Synced rooms advance server-side; a local player walks its list (queue
+    // first, name order when the transport had no queue).
+    if (!following && audio) {
+      const nowId = audio.dataset.nodeId ?? '';
+      const queued = queueStep(nowId, 1, detachedRepeat);
+      const next = queued?.track
+        ?? tracks[tracks.findIndex((t) => t.id === nowId) + 1]
+        ?? null;
+      if (next != null) playLocal(next);
     }
     renderBar();
   });
@@ -475,20 +603,51 @@ export function unmountAudioBar(): void {
   document.body.classList.remove('has-audio-bar');
   mountedFor = null;
   state_ = null;
+  queue = null;
+  detachedRepeat = 'off';
 }
 
 // Grid row click: editors move the shared clock, detached players load
-// locally, followers without edit rights get told why nothing happens.
+// locally, followers without edit rights get told why nothing happens. A
+// manual pick always leaves the queue — playing a playlist goes through it.
 export function audioBarPlay(nodeId: string): void {
   if (mountedFor == null) return;
   if (canControl()) {
-    void pushControl(nodeId, 0, true);
+    void pushControl(nodeId, 0, true, { playlist_id: null });
   } else if (!following) {
+    queue = null; // a manual pick leaves the queue locally, too
     const track = tracks.find((t) => t.id === nodeId);
     if (track) playLocal(track);
   } else {
     toast('Only editors control the synced player');
   }
+}
+
+// Playlist detail play: joins the queue at the given item. Editors move the
+// shared transport into the queue; detached players load it locally.
+export function audioBarPlayQueue(
+  playlistId: string,
+  entry: QueueEntry,
+): void {
+  if (mountedFor == null) return;
+  queue = { id: playlistId, items: [entry] };
+  void fetchQueue();
+  if (canControl()) {
+    void pushControl(entry.track.id, 0, true, {
+      playlist_id: playlistId,
+      playlist_pos: entry.position,
+    });
+  } else if (!following) {
+    playLocal(entry.track);
+  } else {
+    toast('Only editors control the synced player');
+  }
+}
+
+// What the shared transport is on right now ('' when nothing is queued) —
+// views use it to mark the playing row.
+export function audioBarCurrent(): string {
+  return state_?.node_id ?? '';
 }
 
 // Fire-and-forget duration measurement right after a browser upload: the

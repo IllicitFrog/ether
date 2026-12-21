@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <ether/audio/audio.hpp>
 #include <ether/auth/sessions.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/image/image.hpp>
@@ -113,6 +114,7 @@ struct instance_settings {
     int trash_grace_days{30};                // 0 = keep trashed nodes until deleted manually
     std::string registration_mode{"public"}; // "public" | "approval"
     int feed_poll_minutes{30};               // how often the feed loop offers feeds a fetch
+    std::string mb_contact;                  // contact riding the MusicBrainz UA (their policy)
 };
 
 net::awaitable<instance_settings> read_settings(db::pool& pool);
@@ -120,6 +122,7 @@ net::awaitable<void> write_space_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_user_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_trash_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode);
+net::awaitable<void> write_mb_contact(db::pool& pool, std::string_view contact);
 net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes);
 
 // Owner-only soft delete: hides the space until restored or purged.
@@ -981,6 +984,21 @@ struct audio_track {
     std::string name;
     std::int64_t size{0};
     std::int64_t duration_ms{0}; // 0 until measured (see audio_meta)
+    // Commit-time tag extraction (057): blank/false when the file carries no
+    // tags or was too big to index.
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string album_artist;
+    std::string genre;
+    std::string codec;
+    int track_no{0};
+    int disc_no{0};
+    int year{0};
+    int bitrate_kbps{0};
+    int sample_rate_hz{0};
+    int channels{0};
+    bool has_cover{false};
 };
 
 struct audio_player_state {
@@ -991,22 +1009,105 @@ struct audio_player_state {
     std::int64_t updated_at_ms{0}; // server clock anchor for position extrapolation
     std::int64_t server_now_ms{0}; // lets clients estimate their clock offset
     std::int64_t duration_ms{0};   // queued track's duration, 0 when unknown/absent
+    // Queue context: a playing playlist the advance loop walks. Empty when
+    // the transport rides the name-ordered list.
+    std::string playlist_id;
+    std::int64_t playlist_pos{0}; // the current item's position
+    std::string repeat_mode{"off"};
     bool can_edit{false};
 };
 
 net::awaitable<std::vector<audio_track>> audio_tracks(db::pool& pool, const auth::user& actor,
                                                       std::string_view sid);
+// Commit-time tag storage for one track: what etheraudio extracted, written
+// to audio_meta (and the deduped cover table). Call only for files a tag
+// format can parse; skipped files keep whatever their row already holds.
+net::awaitable<void> upsert_audio_meta(db::pool& pool, std::string_view nid, std::string_view sid,
+                                       const ether::audio::audio_meta_data& meta);
 net::awaitable<audio_player_state> get_audio_player(db::pool& pool, const auth::user& actor,
                                                     std::string_view sid);
-net::awaitable<audio_player_state> set_audio_player(db::pool& pool, const auth::user& actor,
-                                                    std::string_view sid,
-                                                    const std::optional<std::string>& node_id,
-                                                    std::int64_t position_ms, bool playing,
-                                                    std::int64_t expected_version);
+// The optional playlist fields: outer optional = the field was in the body
+// (inner nullopt clears the queue context); repeat_mode updates alone.
+net::awaitable<audio_player_state> set_audio_player(
+    db::pool& pool, const auth::user& actor, std::string_view sid,
+    const std::optional<std::string>& node_id, std::int64_t position_ms, bool playing,
+    std::int64_t expected_version, const std::optional<std::optional<std::string>>& playlist_id,
+    const std::optional<std::int64_t>& playlist_pos, const std::optional<std::string>& repeat_mode);
 // Durations arrive from clients (upload measurement, lazy fill for
 // tray-synced files); any space member may record one, it is derived data.
 net::awaitable<void> set_audio_duration(db::pool& pool, const auth::user& actor,
                                         std::string_view nid, std::int64_t duration_ms);
+
+// ---- audio playlists --------------------------------------------------------------
+
+struct audio_playlist {
+    std::string id;
+    std::string name;
+    std::int64_t track_count{0}; // live items only
+    std::string updated_at;
+};
+
+struct audio_playlist_entry {
+    audio_track track;
+    std::int64_t position{0}; // the item's stored position; gaps survive deletes
+};
+
+struct audio_playlist_full {
+    std::string id;
+    std::string name;
+    std::vector<audio_playlist_entry> tracks; // ordered; trashed tracks drop out
+};
+
+net::awaitable<std::vector<audio_playlist>>
+audio_playlists_list(db::pool& pool, const auth::user& actor, std::string_view sid);
+net::awaitable<audio_playlist> audio_playlist_create(db::pool& pool, const auth::user& actor,
+                                                     std::string_view sid, std::string_view name);
+net::awaitable<audio_playlist_full> audio_playlist_get(db::pool& pool, const auth::user& actor,
+                                                       std::string_view sid, std::string_view plid);
+// name and node_ids are independent: either one rewrites that aspect (items
+// are a full replace — send the complete ordered list).
+net::awaitable<audio_playlist>
+audio_playlist_put(db::pool& pool, const auth::user& actor, std::string_view sid,
+                   std::string_view plid, const std::optional<std::string>& name,
+                   const std::optional<std::vector<std::string>>& node_ids);
+net::awaitable<void> audio_playlist_delete(db::pool& pool, const auth::user& actor,
+                                           std::string_view sid, std::string_view plid);
+
+// ---- musicbrainz -------------------------------------------------------------------
+// Opt-in, review-then-apply enrichment: the server proxies MusicBrainz's
+// documented API (1 rps, verified TLS) and writes the CHOSEN fields to the
+// side table. Committed audio files are never rewritten.
+
+struct mb_fetch_result {
+    int status{0};
+    std::string mime;
+    std::string body;
+};
+
+// Injectable at this boundary so tests never touch the network; empty means
+// the real fetch_mb (allowlist + verified TLS + 1 rps spacing).
+using musicbrainz_fetcher =
+    std::function<net::awaitable<std::optional<mb_fetch_result>>(const std::string& url)>;
+
+struct musicbrainz_fields {
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string album_artist;
+    int track_no{0};
+    int year{0};
+};
+
+net::awaitable<std::string> musicbrainz_search(db::pool& pool, const auth::user& actor,
+                                               std::string_view sid, std::string_view query,
+                                               std::string_view entity,
+                                               const musicbrainz_fetcher& fetch = {});
+// Fields are optional (empty string / 0 = keep what the track has);
+// duration_ms seeds the row for untagged files (0 = placeholder).
+net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
+                                       std::string_view nid, const musicbrainz_fields& fields,
+                                       std::string_view release_id, std::int64_t duration_ms,
+                                       bool cover, const musicbrainz_fetcher& fetch = {});
 
 // Advance players whose extrapolated position passed their track's end.
 // The audio loop in etherd ticks this; each advance is version-guarded, so

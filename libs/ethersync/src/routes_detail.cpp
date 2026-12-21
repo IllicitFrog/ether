@@ -22,6 +22,8 @@
 
 namespace ether::sync {
 
+namespace audio = ether::audio;
+
 std::optional<std::string> query_param(const request& req, std::string_view key) {
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {
@@ -181,6 +183,42 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
         }
     } catch (const std::exception& err) {
         spdlog::warn("photo indexing failed for {}: {}", node.name, err.what());
+    }
+    co_return;
+}
+
+// Extracts tags for files committed into audio spaces, same warn-and-continue
+// contract as the photo indexer. webm/aac streams carry no tags; oversize
+// files fall back to the browser's measured duration instead of loading their
+// whole content into memory for a title.
+constexpr std::int64_t kMaxAudioIndexBytes = 128 * 1024 * 1024;
+
+bool audio_tag_extension(std::string_view name) {
+    static constexpr std::string_view kTaggedExts[] = {".mp3", ".m4a",  ".m4b", ".ogg",
+                                                       ".oga", ".opus", ".wav", ".flac"};
+    for (const auto ext : kTaggedExts) {
+        if (name.size() >= ext.size() && name.substr(name.size() - ext.size()) == ext) {
+            return true;
+        }
+    }
+    return false;
+}
+
+http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storage,
+                                            const auth::user& actor, const std::string& space_id,
+                                            const node_info& node) {
+    if (node.is_dir || node.size > kMaxAudioIndexBytes || !node.current_version_id.has_value() ||
+        !audio_tag_extension(node.name)) {
+        co_return;
+    }
+    try {
+        const auto content = co_await node_content(pool, storage, actor, node.id);
+        const auto meta = audio::extract_meta(content);
+        if (meta.has_value()) {
+            co_await upsert_audio_meta(pool, node.id, space_id, *meta);
+        }
+    } catch (const std::exception& err) {
+        spdlog::warn("audio indexing failed for {}: {}", node.name, err.what());
     }
     co_return;
 }

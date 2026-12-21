@@ -404,13 +404,16 @@ net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
         throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
     }
     // Billing was already settled when the node was trashed; descendants and
-    // dependent rows (versions, journal, shares, photo meta) cascade.
+    // dependent rows (versions, journal, shares, photo/audio meta) cascade.
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         auto res = co_await tx.query(
             "DELETE FROM nodes WHERE id = $1::uuid AND deleted_at IS NOT NULL", {node.id});
         if (res.affected != 1) {
             throw http::http_error{http::status::conflict, "Node is not trashed"};
         }
+        // audio_meta rows just cascaded; drop covers nothing references.
+        co_await tx.query("DELETE FROM audio_covers c WHERE NOT EXISTS (SELECT 1 FROM audio_meta m "
+                          "WHERE m.space_id = c.space_id AND m.cover_hash = c.hash)");
         co_await journal_append(tx, node.space_id, node.id, "purged", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;

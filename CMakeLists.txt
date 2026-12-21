@@ -53,6 +53,21 @@ if(NOT pugixml_FOUND)
   FetchContent_MakeAvailable(pugixml)
 endif()
 
+# Audio tag extraction (ID3v2 / MP4 atoms / FLAC / Ogg Vorbis-Opus, incl.
+# embedded cover art) uses TagLib 2 — its XiphComment picture support is the
+# 2.0 API. System copy preferred, fetch on the fallback path.
+find_package(TagLib CONFIG QUIET)
+if(NOT TagLib_FOUND)
+  message(STATUS "taglib not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    taglib
+    GIT_REPOSITORY https://github.com/taglib/taglib.git
+    GIT_TAG main)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(taglib)
+endif()
+
 # Tandoor recipe exports are YAML; the import adapter reads them with
 # yaml-cpp. System copy preferred, fetch on the fallback path.
 find_package(yaml-cpp CONFIG QUIET)
@@ -121,6 +136,7 @@ add_subdirectory(libs/etherhttp)
 add_subdirectory(libs/etherdb)
 add_subdirectory(libs/etherauth)
 add_subdirectory(libs/etherapi)
+add_subdirectory(libs/etheraudio)
 add_subdirectory(libs/etherimage)
 add_subdirectory(libs/ethercontent)
 add_subdirectory(libs/etherclient)

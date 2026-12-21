@@ -19,6 +19,7 @@ import { api, clearAuth, getToken, setAuth } from './api';
 import { clearChatSession } from './chat-session';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
+import { audioLibraryView } from './components/audio-library';
 import { syncAudioBar } from './components/audio-player';
 import { canWriteIn } from './components/browser-view';
 import { adminView } from './components/admin-view';
@@ -377,9 +378,10 @@ async function renderInner(): Promise<void> {
       await diagramsDocView(main, nav.spaceId, route.node, route.nodeView);
     }
   } else if (spaceKind === 'audio') {
-    // Audio spaces ride the file browser grid (folders, upload, trash —
-    // tracks are ordinary files); the player bar below is the space's own.
-    await browserView(main, nav.spaceId, route.node ?? null, 'audio');
+    // The library reads tags (albums, track table); the Folders tab keeps the
+    // file browser (upload, trash — tracks are ordinary files). The player
+    // bar below is the space's own.
+    await audioLibraryView(main, nav.spaceId, route.node ?? null);
   } else if (spaceKind === 'office') {
     if (route.node == null) {
       await officeView(main, nav.spaceId, null);

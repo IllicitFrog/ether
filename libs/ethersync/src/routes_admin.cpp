@@ -392,11 +392,10 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                });
 
     auto settings_json = [](const instance_settings& s) {
-        return json::object{{"space_grace_days", s.space_grace_days},
-                            {"user_grace_days", s.user_grace_days},
-                            {"trash_grace_days", s.trash_grace_days},
-                            {"registration_mode", s.registration_mode},
-                            {"feed_poll_minutes", s.feed_poll_minutes}};
+        return json::object{
+            {"space_grace_days", s.space_grace_days},   {"user_grace_days", s.user_grace_days},
+            {"trash_grace_days", s.trash_grace_days},   {"registration_mode", s.registration_mode},
+            {"feed_poll_minutes", s.feed_poll_minutes}, {"mb_contact", s.mb_contact}};
     };
 
     routes.add(http::verb::get, "/api/v1/admin/settings",
@@ -454,6 +453,16 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 co_await write_registration_mode(pool, mode->as_string());
                 co_await record_audit(actor, "admin.settings.update", "registration_mode",
                                       json::object{{"value", mode->as_string()}});
+                changed = true;
+            }
+            if (const auto* contact = body.if_contains("mb_contact"); contact != nullptr) {
+                if (!contact->is_string() || contact->as_string().size() > 300) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "mb_contact must be a short string");
+                }
+                co_await write_mb_contact(pool, contact->as_string());
+                co_await record_audit(actor, "admin.settings.update", "mb_contact",
+                                      json::object{{"value", contact->as_string()}});
                 changed = true;
             }
             if (const auto* minutes = body.if_contains("feed_poll_minutes"); minutes != nullptr) {

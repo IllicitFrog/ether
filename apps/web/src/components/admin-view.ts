@@ -31,6 +31,8 @@ interface AdminSettings {
   user_grace_days: number;
   trash_grace_days: number;
   registration_mode: 'public' | 'approval';
+  feed_poll_minutes: number;
+  mb_contact: string;
 }
 
 interface AuditRow {
@@ -123,6 +125,8 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     user_grace_days: 30,
     trash_grace_days: 30,
     registration_mode: 'public',
+    feed_poll_minutes: 30,
+    mb_contact: '',
   };
 
   // List paging state, kept at view scope so re-renders (any save/toggle
@@ -176,6 +180,13 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       value: String(currentSettings.trash_grace_days),
     }) as HTMLInputElement;
 
+    const mbContact = h('input', {
+      class: 'input admin-contact',
+      type: 'text',
+      placeholder: 'https://you.example.org or mailto:you@example.org',
+      value: currentSettings.mb_contact,
+    }) as HTMLInputElement;
+
     const save = h('button', { class: 'btn primary' }, 'Save settings');
     save.addEventListener('click', async () => {
       try {
@@ -184,6 +195,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           space_grace_days: Number(spaceDays.value),
           user_grace_days: Number(userDays.value),
           trash_grace_days: Number(trashDays.value),
+          mb_contact: mbContact.value.trim(),
         });
         toast('Instance settings saved', 'success');
       } catch (err) {
@@ -216,10 +228,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           '0 keeps items until deleted manually; otherwise purged hourly and on GC')),
       h('span', { class: 'admin-actions' }, trashDays, ' day(s)'));
 
+    const mbRow = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'MusicBrainz contact'),
+        h('span', { class: 'p-muted' },
+          'Rides the User-Agent of MusicBrainz lookups, per their API policy — a URL or email')),
+      h('span', { class: 'admin-actions' }, mbContact));
+
     const footRow = h('div', { class: 'settings-row settings-foot' }, save);
 
     wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow, trashRow,
-      footRow));
+      mbRow, footRow));
     return wrap;
   };
 

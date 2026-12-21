@@ -74,6 +74,7 @@ async function connect(): Promise<void> {
         chat?: boolean;
         notif?: boolean;
         player?: unknown;
+        playlists?: unknown;
       };
       if (message.chat) emit('chat');
       if (message.notif) emit('notif');
@@ -83,6 +84,10 @@ async function connect(): Promise<void> {
       // applies it verbatim.
       if (message.player != null) {
         emit('player', message.player);
+      }
+      // Playlist edits ping the space: open library tabs refetch their lists.
+      if (message.playlists != null) {
+        emit('playlists');
       }
     } catch {
       /* ignore malformed frames */

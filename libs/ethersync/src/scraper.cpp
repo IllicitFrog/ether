@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <mutex>
 
 #include <ether/image/image.hpp>
 
@@ -106,6 +107,9 @@ struct get_query {
     std::string_view last_modified;
     std::string_view user_agent = "EtherRecipeBot/1.0";
     std::string_view accept = "text/html,application/xhtml+xml";
+    // Scraping faces arbitrary sites (best-effort, no chain check); known
+    // API endpoints (MusicBrainz) verify against the system CA instead.
+    bool verify_tls = false;
 };
 
 // SSRF guard: scraping faces outward only. Loopback (the ops listener,
@@ -130,6 +134,20 @@ bool address_public(const asio::ip::address& address) {
         return !(v4 == 10 || v4 == 127 || v4 == 0);
     }
     return (bytes[0] & 0xFE) != 0xFC; // unique-local fc00::/7 out too
+}
+
+// Verified TLS path: system CA store, chain checked once at init, hostname
+// per request. Known API endpoints only (MusicBrainz); the scraper's
+// best-effort default stays verification-free against arbitrary sites.
+ssl::context& verified_tls() {
+    static ssl::context ctx{ssl::context::tls_client};
+    static const bool ready = [] {
+        ctx.set_default_verify_paths();
+        ctx.set_verify_mode(ssl::context::verify_peer);
+        return true;
+    }();
+    (void)ready;
+    return ctx;
 }
 
 // GET with redirects; returns nullopt with `why` set on failure. A stale
@@ -179,7 +197,7 @@ net::awaitable<std::optional<fetched_doc>> http_get(const std::string& url, int 
     http::response<http::string_body> res;
 
     if (parts->https) {
-        beast::ssl_stream<beast::tcp_stream> stream{ex, tls};
+        beast::ssl_stream<beast::tcp_stream> stream{ex, q.verify_tls ? verified_tls() : tls};
         // Most recipe-site CDNs reject ClientHellos without SNI. The OpenSSL
         // macro's C-style cast fires gcc -Wold-style-cast at the use site.
 #pragma GCC diagnostic push
@@ -190,6 +208,10 @@ net::awaitable<std::optional<fetched_doc>> http_get(const std::string& url, int 
             co_return std::nullopt;
         }
 #pragma GCC diagnostic pop
+        if (q.verify_tls) {
+            // verify_peer alone checks the chain, not the name.
+            stream.set_verify_callback(ssl::host_name_verification{parts->host});
+        }
         beast::get_lowest_layer(stream).expires_after(kTimeout);
         co_await beast::get_lowest_layer(stream).async_connect(*endpoints, asio::use_awaitable);
         co_await stream.async_handshake(ssl::stream_base::client, asio::use_awaitable);
@@ -768,6 +790,51 @@ net::awaitable<std::optional<fetched_doc>> fetch_doc(const std::string& url, std
         .user_agent = "EtherFeedsBot/1.0",
         .accept = "application/rss+xml, application/atom+xml, "
                   "application/xml, text/xml, */*",
+    };
+    co_return co_await http_get(url, 0, why, query);
+}
+
+// MusicBrainz's fair-use policy: at most 1 request per second, sustained.
+constexpr auto kMbInterval = std::chrono::milliseconds{1100};
+
+// The allowlist is the SSRF story for lookups: the URL is built from user
+// input (search terms), so only the two known API hosts may be reached, and
+// address_public re-checks every hop the redirect chain resolves.
+bool mb_host_allowed(std::string_view host) {
+    return host == "musicbrainz.org" || host == "coverartarchive.org";
+}
+
+net::awaitable<std::optional<fetched_doc>> fetch_mb(const std::string& url,
+                                                    std::string_view user_agent, std::string& why) {
+    const auto parts = parse_url(url);
+    if (!parts.has_value() || !parts->https || !mb_host_allowed(parts->host)) {
+        why = "MusicBrainz lookups reach https://musicbrainz.org and "
+              "https://coverartarchive.org only";
+        co_return std::nullopt;
+    }
+    // Reserve a slot serialized under a plain mutex (no io inside the lock):
+    // callers queue up and each waits for its own turn.
+    static std::mutex mb_gate;
+    static std::chrono::steady_clock::time_point mb_next{};
+    const auto ready = [&] {
+        const std::lock_guard lock{mb_gate};
+        const auto now = std::chrono::steady_clock::now();
+        const auto when = std::max(now, mb_next);
+        mb_next = when + kMbInterval;
+        return when;
+    }();
+    const auto wait = ready - std::chrono::steady_clock::now();
+    if (wait > std::chrono::steady_clock::duration::zero()) {
+        auto ex = co_await asio::this_coro::executor;
+        asio::steady_timer timer{ex, ready};
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    const get_query query{
+        .etag = {},
+        .last_modified = {},
+        .user_agent = user_agent,
+        .accept = "application/json",
+        .verify_tls = true,
     };
     co_return co_await http_get(url, 0, why, query);
 }

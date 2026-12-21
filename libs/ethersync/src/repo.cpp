@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/json.hpp>
+
 #include <argon2.h>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -19,6 +21,7 @@
 #include <set>
 
 namespace store = ether::store;
+namespace json = boost::json;
 
 namespace ether::sync {
 
@@ -108,7 +111,7 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
     auto rows = co_await pool.query(
         "SELECT key, value #>> '{}' FROM settings "
         "WHERE key IN ('space_grace_days', 'user_grace_days', 'trash_grace_days', "
-        "'registration_mode', 'feed_poll_minutes')");
+        "'registration_mode', 'feed_poll_minutes', 'mb_contact')");
     for (const auto& row : rows.rows) {
         if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
             continue;
@@ -137,6 +140,8 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
                 out.feed_poll_minutes = std::stoi(val);
             } catch (const std::exception&) {
             }
+        } else if (key == "mb_contact") {
+            out.mb_contact = val;
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
@@ -159,6 +164,14 @@ net::awaitable<void> write_user_grace_days(db::pool& pool, int days) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('user_grace_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_mb_contact(db::pool& pool, std::string_view contact) {
+    // Settings values are jsonb; a JSON string keeps quotes/escapes honest.
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('mb_contact', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {json::serialize(json::value{std::string{contact}})});
     co_return;
 }
 
@@ -387,6 +400,13 @@ net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool) {
     auto res = co_await pool.query("DELETE FROM nodes WHERE deleted_at IS NOT NULL "
                                    "AND deleted_at <= now() - ($1::int * interval '1 day')",
                                    {std::to_string(grace)});
+    if (res.affected > 0) {
+        // audio_meta rows cascade with their nodes; sweep the covers left
+        // with no track pointing at them.
+        co_await pool.query(
+            "DELETE FROM audio_covers c WHERE NOT EXISTS (SELECT 1 FROM "
+            "audio_meta m WHERE m.space_id = c.space_id AND m.cover_hash = c.hash)");
+    }
     co_return static_cast<std::int64_t>(res.affected);
 }
 

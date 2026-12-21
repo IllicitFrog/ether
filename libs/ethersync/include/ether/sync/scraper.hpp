@@ -77,4 +77,11 @@ net::awaitable<std::optional<fetched_doc>> fetch_doc(const std::string& url, std
                                                      std::string_view last_modified,
                                                      std::string& why);
 
+// MusicBrainz/Cover Art Archive fetch: the two hosts only, TLS verified
+// against the system CA (known endpoints, unlike the best-effort scrapers),
+// 1 rps process-wide per MusicBrainz's policy. `user_agent` carries the
+// instance's identity + contact; non-200 returns nullopt with `why` set.
+net::awaitable<std::optional<fetched_doc>> fetch_mb(const std::string& url,
+                                                    std::string_view user_agent, std::string& why);
+
 } // namespace ether::sync

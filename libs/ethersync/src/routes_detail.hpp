@@ -59,5 +59,8 @@ std::string_view content_mime(std::string_view name);
 http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storage,
                                             const auth::user& actor, const std::string& space_id,
                                             const node_info& node);
+http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storage,
+                                            const auth::user& actor, const std::string& space_id,
+                                            const node_info& node);
 
 } // namespace ether::sync
