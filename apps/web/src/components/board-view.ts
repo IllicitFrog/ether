@@ -420,12 +420,20 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         return;
       }
       try {
-        await api.createPost(spaceId, text, {
+        const created = await api.createPost(spaceId, text, {
           parentId: isReply && open ? open : undefined,
           title: isReply ? '' : title.value,
           coverNodeId: isReply ? undefined : coverNodeId,
           categoryId,
         });
+        // Own activity is read activity — stamp immediately, with the
+        // server's timestamp so a skewed clock cannot reopen the thread.
+        const marks = readMarks();
+        const stamp = Date.parse(created.created_at);
+        if (!Number.isNaN(stamp)) {
+          marks[`${spaceId}:${created.parent_id ?? created.id}`] = stamp;
+          writeMarks(marks);
+        }
         toast(isReply ? 'Reply posted' : 'Thread posted', 'success');
         title.value = '';
         coverNodeId = undefined;
