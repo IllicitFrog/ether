@@ -2305,6 +2305,12 @@ button {
   color: #c74126;
 }
 
+/* Formatting active at the caret: a pressed look, not just the hover. */
+.rich-btn.active {
+  background: #c74126;
+  color: #fff;
+}
+
 .rich-area {
   min-height: 96px;
   max-height: 320px;
@@ -2315,8 +2321,12 @@ button {
   outline: none;
 }
 
-.rich-area:empty::before {
+/* Placeholder comes from TipTap's extension: the empty first paragraph
+   carries data-placeholder and an is-editor-empty class. */
+.rich-area p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
+  float: left;
+  height: 0;
   color: #a9988a;
   pointer-events: none;
 }

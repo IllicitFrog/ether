@@ -24,8 +24,8 @@ function renderBody(html: string): HTMLElement {
   // whole UI (position:fixed modal backdrop is one class away).
   const box = h('div', { class: 'board-md' });
   box.innerHTML = DOMPurify.sanitize(html, {
-    // Must stay in sync with rich-editor's RICH_SANITIZE: b/i/strike/div are
-    // what document.execCommand actually emits.
+    // Must stay in sync with rich-editor's RICH_SANITIZE: b/i/strike/del are
+    // legacy aliases tiptap still parses, div carries pasted paragraphs.
     ALLOWED_TAGS: ['p', 'br', 'div', 'strong', 'em', 'b', 'i', 'u', 's', 'strike', 'del',
                    'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2',
                    'h3', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'],
@@ -129,7 +129,10 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     const editor = createRichEditor(spaceId, 'Edit the message… (rich text, images)');
     editor.setBody(post.body);
     const backdrop = h('div', { class: 'modal-backdrop' });
-    const done = () => backdrop.remove();
+    const done = () => {
+      editor.destroy();
+      backdrop.remove();
+    };
     const form = h('form', { class: 'board-compose' },
       editor.el,
       h('div', { class: 'row-between' },
@@ -149,7 +152,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       } catch (err) {
         toast((err as Error).message, 'error');
       }
-      backdrop.remove();
+      done();
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('pencil'), h('h2', null, 'Edit message')), form));
