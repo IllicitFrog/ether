@@ -458,8 +458,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
     routes.add(
         http::verb::get, "/api/v1/nodes/{nid}/thumb",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            // <img> tags cannot send headers; accept ?token= like the events socket
-            // Media elements cannot send headers: the token rides in the query string.
+            // Media elements cannot send headers; the token rides in the query.
             std::optional<std::string> bearer = auth::bearer_token(req);
             if (!bearer.has_value()) {
                 bearer = query_param(req, "token");

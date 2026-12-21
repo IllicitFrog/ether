@@ -10,6 +10,7 @@
 #include <stb_image_resize.h>
 #include <stb_image_write.h>
 #include <webp/decode.h>
+#include <webp/encode.h>
 #pragma GCC diagnostic pop
 
 namespace ether::image {
@@ -264,6 +265,50 @@ bool is_webp(std::span<const std::byte> bytes) {
            std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
 }
 
+// Payload of the first RIFF chunk with this fourcc (empty when absent).
+// Chunk sizes come from the file, so the walk is bounds-checked throughout.
+std::span<const std::byte> webp_chunk(std::span<const std::byte> bytes, const char* fourcc) {
+    std::size_t cursor = 12; // RIFF header
+    while (cursor + 8 <= bytes.size()) {
+        const std::size_t size = static_cast<std::size_t>(u8(bytes)[cursor + 4]) |
+                                 (static_cast<std::size_t>(u8(bytes)[cursor + 5]) << 8) |
+                                 (static_cast<std::size_t>(u8(bytes)[cursor + 6]) << 16) |
+                                 (static_cast<std::size_t>(u8(bytes)[cursor + 7]) << 24);
+        if (std::memcmp(bytes.data() + cursor, fourcc, 4) == 0) {
+            const std::size_t available = bytes.size() - cursor - 8;
+            return bytes.subspan(cursor + 8, std::min(size, available));
+        }
+        cursor += 8 + size + (size % 2); // payloads pad to even
+    }
+    return {};
+}
+
+// Lossless webp stores pixels as VP8L; lossy as VP8. A re-encode should
+// keep the class the author chose.
+bool webp_lossless(std::span<const std::byte> bytes) {
+    return !webp_chunk(bytes, "VP8L").empty();
+}
+
+// The EXIF chunk carries the same "Exif\0\0" + TIFF block a JPEG APP1
+// segment does; phones save orientation and capture data into webp too.
+std::optional<tiff_reader> webp_exif(std::span<const std::byte> bytes) {
+    const auto chunk = webp_chunk(bytes, "EXIF");
+    if (chunk.size() < 8) {
+        return std::nullopt;
+    }
+    const std::size_t tiff_off =
+        chunk.size() >= 6 && std::memcmp(chunk.data(), "Exif\0\0", 6) == 0 ? 6 : 0;
+    if (chunk.size() < tiff_off + 8) {
+        return std::nullopt;
+    }
+    const unsigned char* t = u8(chunk) + tiff_off;
+    const bool little = t[0] == 'I' && t[1] == 'I';
+    if (!little && !(t[0] == 'M' && t[1] == 'M')) {
+        return std::nullopt;
+    }
+    return tiff_reader{u8(chunk) + tiff_off, chunk.size() - tiff_off, little};
+}
+
 } // namespace
 
 bool image_extension(std::string_view name) {
@@ -286,8 +331,7 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
         meta.width = w;
         meta.height = h;
     } else if (is_webp(bytes)) {
-        // stb cannot probe WebP; the header is enough for dimensions (EXIF
-        // fields stay empty — WebP carries no orientation to apply).
+        // stb cannot probe WebP; the header is enough for dimensions.
         if (WebPGetInfo(u8(bytes), bytes.size(), &meta.width, &meta.height) == 0) {
             return std::nullopt;
         }
@@ -295,7 +339,9 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
         return std::nullopt; // not JPEG and not decodable header info
     }
 
-    const auto exif = find_exif(bytes);
+    const bool jpeg_exif =
+        bytes.size() >= 2 && bytes[0] == std::byte{0xFF} && bytes[1] == std::byte{0xD8};
+    const auto exif = jpeg_exif ? find_exif(bytes) : webp_exif(bytes);
     if (exif.has_value()) {
         const std::size_t ifd0 = exif->u32_at(4);
         const auto root = read_ifd(*exif, ifd0);
@@ -362,10 +408,9 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
 }
 
 int exif_orientation(std::span<const std::byte> bytes) {
-    if (bytes.size() < 4 || bytes[0] != std::byte{0xFF} || bytes[1] != std::byte{0xD8}) {
-        return 1; // not JPEG
-    }
-    const auto exif = find_exif(bytes);
+    const bool jpeg =
+        bytes.size() >= 2 && bytes[0] == std::byte{0xFF} && bytes[1] == std::byte{0xD8};
+    const auto exif = jpeg ? find_exif(bytes) : webp_exif(bytes);
     if (!exif.has_value()) {
         return 1;
     }
@@ -396,9 +441,16 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
         if (rgba == nullptr) {
             return std::nullopt;
         }
-        // WebP carries no EXIF orientation; the JPEG writer drops the alpha
-        // channel that decoding at RGBA brings.
-        auto thumb = box_encode(rgba, w, h, 4, target);
+        // The JPEG re-encode drops the EXIF chunk, so bake its orientation
+        // into the pixels like the stb path below does for JPEG.
+        const int orientation = exif_orientation(bytes);
+        std::optional<std::vector<std::byte>> thumb;
+        if (orientation == 1) {
+            thumb = box_encode(rgba, w, h, 4, target);
+        } else {
+            const remapped upright = rearrange(rgba, w, h, 4, orientation_geo(orientation));
+            thumb = box_encode(upright.pixels.data(), upright.width, upright.height, 4, target);
+        }
         WebPFree(rgba);
         return thumb;
     }
@@ -433,34 +485,48 @@ std::optional<std::vector<std::byte>> make_thumbnail(std::span<const std::byte> 
 
 std::optional<edit_result> edit_image(std::span<const std::byte> bytes, int turns,
                                       const std::optional<crop_rect>& crop) {
-    // JPEG and PNG only: stb cannot encode WebP, and a re-encode would destroy
-    // GIF animation. Callers reject other formats before decoding.
+    // GIF is refused: a re-encode would destroy its animation.
     const bool jpeg =
         bytes.size() >= 2 && bytes[0] == std::byte{0xFF} && bytes[1] == std::byte{0xD8};
     const bool png = bytes.size() >= 8 && std::memcmp(u8(bytes), "\x89PNG", 4) == 0;
-    if (!jpeg && !png) {
+    const bool webp = is_webp(bytes);
+    if (!jpeg && !png && !webp) {
         return std::nullopt;
     }
     int w = 0;
     int h = 0;
     int comp = 0;
-    // Header first, same decode ceiling as make_thumbnail: stbi_load allocates
-    // w*h*channels up front.
-    if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) == 0) {
+    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
+    if (webp) {
+        if (WebPGetInfo(u8(bytes), bytes.size(), &w, &h) == 0) {
+            return std::nullopt;
+        }
+    } else if (stbi_info_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp) ==
+               0) {
         return std::nullopt;
     }
-    constexpr std::int64_t kMaxPixels = 80'000'000; // ~80 MP decode ceiling
+    // Header first, same decode ceiling as make_thumbnail: the decoder
+    // allocates w*h*channels up front.
     if (w <= 0 || h <= 0 || static_cast<std::int64_t>(w) * h > kMaxPixels) {
         return std::nullopt;
     }
-    const int channels = png ? 4 : 3; // PNG keeps its alpha; JPEG has none
-    stbi_uc* pixels =
-        stbi_load_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp, channels);
+    const int channels = jpeg ? 3 : 4; // PNG and WebP keep their alpha
+    unsigned char* pixels = nullptr;
+    if (webp) {
+        pixels = WebPDecodeRGBA(u8(bytes), bytes.size(), &w, &h);
+    } else {
+        pixels = stbi_load_from_memory(u8(bytes), static_cast<int>(bytes.size()), &w, &h, &comp,
+                                       channels);
+    }
     if (pixels == nullptr) {
         return std::nullopt;
     }
     remapped current = rearrange(pixels, w, h, channels, orientation_geo(exif_orientation(bytes)));
-    stbi_image_free(pixels);
+    if (webp) {
+        WebPFree(pixels);
+    } else {
+        stbi_image_free(pixels);
+    }
     const int quarter = ((turns % 4) + 4) % 4;
     if (quarter == 1) {
         current = rearrange(current.pixels.data(), current.width, current.height, channels,
@@ -498,6 +564,23 @@ std::optional<edit_result> edit_image(std::span<const std::byte> bytes, int turn
     }
 
     std::vector<std::byte> out;
+    if (webp) {
+        // Encode back as webp, keeping the author's lossless/lossy class;
+        // lossy quality here mirrors the JPEG re-encode above.
+        uint8_t* encoded = nullptr;
+        const std::size_t out_size =
+            webp_lossless(bytes) ? WebPEncodeLosslessRGBA(cropped.data(), cw, ch, cw * 4, &encoded)
+                                 : WebPEncodeRGBA(cropped.data(), cw, ch, cw * 4, 85, &encoded);
+        if (encoded == nullptr || out_size == 0) {
+            return std::nullopt;
+        }
+        out.reserve(out_size);
+        for (std::size_t i = 0; i < out_size; ++i) {
+            out.push_back(static_cast<std::byte>(encoded[i]));
+        }
+        WebPFree(encoded);
+        return edit_result{std::move(out), cw, ch};
+    }
     const auto sink = [](void* context, void* data, int size) {
         auto* dest = static_cast<std::vector<std::byte>*>(context);
         const auto* chunk = static_cast<const std::byte*>(data);

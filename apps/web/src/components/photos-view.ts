@@ -20,11 +20,11 @@ import { toast } from './toast';
 const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|webp)$/i;
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv)$/i;
 const isPhoto = (n: NodeInfo) => !n.is_dir && IMAGE_EXT.test(n.name);
-const isVideo = (n:NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
+const isVideo = (n: NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
 const isMedia = (n: NodeInfo) => isPhoto(n) || isVideo(n);
-// The server-side edit path only decodes JPEG and PNG (stb cannot re-encode
-// WebP, and a re-encode would destroy GIF animation).
-const isEditablePhoto = (n: NodeInfo) => isPhoto(n) && /\.(jpe?g|png)$/i.test(n.name);
+// The server-side edit path decodes JPEG, PNG and WebP (libwebp); GIF is
+// refused, a re-encode would destroy its animation.
+const isEditablePhoto = (n: NodeInfo) => isPhoto(n) && /\.(jpe?g|png|webp)$/i.test(n.name);
 
 type SortMode = 'name' | 'date-desc' | 'date-asc' | 'device' | 'location';
 
@@ -364,6 +364,7 @@ export async function photosView(
       try {
         order[index] = await api.renameNode(current.id, to);
         show();
+        await refresh(); // the grid behind the lightbox still shows the old name
       } catch (err) {
         toast((err as Error).message, 'error');
       }
@@ -381,7 +382,7 @@ export async function photosView(
     edit?.addEventListener('click', () => {
       const current = order[index];
       if (!isEditablePhoto(current)) {
-        toast('Only JPEG and PNG photos can be edited', 'error');
+        toast('Only JPEG, PNG and WebP photos can be edited', 'error');
         return;
       }
       openImageEditor(current, async (updated) => {
@@ -480,15 +481,20 @@ export async function photosView(
       }) as HTMLInputElement;
       input.click();
       input.addEventListener('change', async () => {
+        // Best-effort like the bulk actions: one bad file must not hide the
+        // ones that landed — always refresh at the end.
+        let failed = 0;
         for (const file of input.files ?? []) {
           try {
             await api.uploadFile(spaceId, path.length > 0 ? path[path.length - 1].id : null, file);
           } catch (err) {
-            toast((err as Error).message, 'error');
-            return;
+            failed += 1;
+            toast(`“${file.name}”: ${(err as Error).message}`, 'error');
           }
         }
-        toast('Upload complete', 'success');
+        if (failed === 0) {
+          toast('Upload complete', 'success');
+        }
         await refresh();
       });
     });

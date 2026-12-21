@@ -405,9 +405,10 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 }
                 return out;
             }();
-            if (!lower.ends_with(".jpg") && !lower.ends_with(".jpeg") && !lower.ends_with(".png")) {
+            if (!lower.ends_with(".jpg") && !lower.ends_with(".jpeg") && !lower.ends_with(".png") &&
+                !lower.ends_with(".webp")) {
                 co_return http::make_problem(http::status::unsupported_media_type,
-                                             "Only JPEG and PNG photos can be edited");
+                                             "Only JPEG, PNG and WebP photos can be edited");
             }
             if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
                 co_return http::make_problem(http::status::forbidden, "Forbidden",
@@ -457,8 +458,9 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
             const auto content = co_await node_content(pool, storage, actor, node.id);
             const auto edited = image::edit_image(content, turns, crop);
             if (!edited.has_value()) {
-                co_return http::make_problem(http::status::bad_request, "Not an editable image",
-                                             "the file did not decode as a JPEG or PNG image");
+                co_return http::make_problem(
+                    http::status::bad_request, "Not an editable image",
+                    "the file did not decode as a JPEG, PNG or WebP image");
             }
             const auto hash = co_await storage.ingest_plain(edited->bytes);
             commit_request commit_req;
@@ -495,9 +497,7 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
     routes.add(
         http::verb::get, "/api/v1/nodes/{nid}/content",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            // Media elements cannot send headers; accept ?token= like the
-            // thumb route (gallery lightbox <video> playback).
-            // Media elements cannot send headers: the token rides in the query string.
+            // Media elements cannot send headers; the token rides in the query.
             std::optional<std::string> bearer = auth::bearer_token(req);
             if (!bearer.has_value()) {
                 bearer = query_param(req, "token");
@@ -508,8 +508,9 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
             }
             const node_info node = co_await get_node(pool, *actor, p.at("nid"));
             // Media elements refuse to play unknown types; map common ones.
+            const bool forced = query_param(req, "download").value_or("") == "1";
             co_return co_await streamed_content_ranged(pool, storage, node, content_mime(node.name),
-                                                       req);
+                                                       req, forced ? node.name : "");
         });
 
     routes.add(
@@ -667,8 +668,9 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 password = std::string{header};
             }
             const node_info node = co_await share_node(pool, p.at("token"), p.at("nid"), password);
+            const bool forced = query_param(req, "download").value_or("") == "1";
             co_return co_await streamed_content_ranged(pool, storage, node, content_mime(node.name),
-                                                       req);
+                                                       req, forced ? node.name : "");
         });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/search",

@@ -244,8 +244,7 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
     routes.add(
         http::verb::get, "/api/v1/spaces/{sid}/recipe-images/{iid}",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            // <img> tags cannot send headers; accept ?token= like node content.
-            // Media elements cannot send headers: the token rides in the query string.
+            // <img> tags cannot send headers; the token rides in the query.
             std::optional<std::string> bearer = auth::bearer_token(req);
             if (!bearer.has_value()) {
                 bearer = query_param(req, "token");

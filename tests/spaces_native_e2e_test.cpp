@@ -3031,6 +3031,16 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
         // The stored content really is the rotated image.
         const auto got = send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/content", token);
         REQUIRE(got.result_int() == 200);
+        // ?download=1 forces a save in every engine: attachment disposition
+        // carrying the node name, absent on the plain render request.
+        const auto forced =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + nid + "/content?download=1", token);
+        REQUIRE(forced.result_int() == 200);
+        CHECK(std::string{forced.at(http::field::content_disposition)} ==
+              "attachment; filename=\"grad.jpg\"");
+        CHECK(std::none_of(got.begin(), got.end(), [](const auto& field) {
+            return field.name() == http::field::content_disposition;
+        }));
         int w = 0;
         int h = 0;
         int comp = 0;
@@ -3110,6 +3120,47 @@ TEST_CASE("native spaces: board with markdown, gallery with photo metadata") {
                                       &comp) != 0);
         CHECK(w == 64);
         CHECK(h == 32);
+
+        // WebP rotates through the same route and keeps its format; stb
+        // cannot read the result, so dimensions come from libwebp.
+        const std::string webp_id =
+            upload_file(s.port, token, sid, "shot.webp", image_fixture::lossless_webp(32, 64));
+        const auto webp_turned =
+            send(s.port, http::verb::post, "/api/v1/nodes/" + webp_id + "/transform", token,
+                 json::serialize(json::object{{"rotate", 90}}));
+        REQUIRE(webp_turned.result_int() == 201);
+        const auto webp_got =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + webp_id + "/content", token);
+        REQUIRE(webp_got.result_int() == 200);
+        const std::string webp_bytes = webp_got.body();
+        CHECK(webp_bytes.substr(0, 4) == "RIFF");
+        CHECK(webp_bytes.substr(8, 4) == "WEBP");
+        CHECK(webp_bytes.substr(12, 4) == "VP8L");
+        int ww = 0;
+        int wh = 0;
+        REQUIRE(WebPGetInfo(reinterpret_cast<const uint8_t*>(webp_bytes.data()), webp_bytes.size(),
+                            &ww, &wh) != 0);
+        CHECK(ww == 64);
+        CHECK(wh == 32);
+
+        // Capture data from a webp EXIF chunk lands in photo-meta at commit
+        // and only the dimensions move on edit — same contract as JPEG.
+        const std::string webp_meta_id =
+            upload_file(s.port, token, sid, "meta.webp",
+                        image_fixture::exif_webp(image_fixture::lossless_webp(32, 64), "TestCam",
+                                                 "X-100", "2026:12:08 09:30:00", 6));
+        const auto webp_meta_turned =
+            send(s.port, http::verb::post, "/api/v1/nodes/" + webp_meta_id + "/transform", token,
+                 json::serialize(json::object{{"rotate", 0}}));
+        REQUIRE(webp_meta_turned.result_int() == 201);
+        const auto webp_meta =
+            send(s.port, http::verb::get, "/api/v1/nodes/" + webp_meta_id + "/photo-meta", token);
+        REQUIRE(webp_meta.result_int() == 200);
+        const auto webp_meta_obj = json::parse(webp_meta.body()).as_object();
+        CHECK(webp_meta_obj.at("taken_at").as_string() == "2026:12:08 09:30:00");
+        CHECK(webp_meta_obj.at("make").as_string() == "TestCam");
+        CHECK(webp_meta_obj.at("width").as_int64() == 64);
+        CHECK(webp_meta_obj.at("height").as_int64() == 32);
 
         // Rejects: bad rotate value, out-of-bounds crop, directories,
         // non-image files, trashed nodes and read-only grants.

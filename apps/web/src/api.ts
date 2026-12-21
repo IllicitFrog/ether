@@ -1682,6 +1682,12 @@ export const api = {
   async download(nodeId: string): Promise<Blob> {
     return (await req('GET', `/api/v1/nodes/${nodeId}/content`)) as Blob;
   },
+  // The download button's URL: ?download=1 makes the server send
+  // Content-Disposition: attachment, so the browser saves the stream
+  // natively — no blob round-trip, and no engine turns it into a preview.
+  nodeDownloadUrl(nodeId: string): string {
+    return mediaSrc(`/api/v1/nodes/${nodeId}/content?download=1`);
+  },
 
   // ---- account backup ---------------------------------------------------------
   async downloadBackup(): Promise<Blob> {

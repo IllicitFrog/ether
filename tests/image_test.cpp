@@ -261,6 +261,98 @@ TEST_CASE("exif orientation parsing") {
     }
 }
 
+TEST_CASE("webp rotate, crop and exif chunk") {
+    // stb cannot decode webp output, so pixel assertions decode via libwebp.
+    const auto decode_webp_rgba = [](const std::vector<Byte>& bytes) {
+        int w = 0;
+        int h = 0;
+        uint8_t* raw =
+            WebPDecodeRGBA(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &w, &h);
+        REQUIRE(raw != nullptr);
+        decoded d;
+        d.w = w;
+        d.h = h;
+        d.pixels.assign(raw, raw + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+        WebPFree(raw);
+        return d;
+    };
+
+    SECTION("lossless webp rotates with exact pixels and stays lossless") {
+        const auto edited =
+            image::edit_image(image_fixture::lossless_webp(32, 64), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 64);
+        CHECK(edited->height == 32);
+        const std::string_view out{reinterpret_cast<const char*>(edited->bytes.data()),
+                                   edited->bytes.size()};
+        CHECK(out.substr(0, 4) == "RIFF");
+        CHECK(out.substr(8, 4) == "WEBP");
+        CHECK(out.substr(12, 4) == "VP8L"); // lossless in, lossless out
+        const auto img = decode_webp_rgba(edited->bytes);
+        // dst(dx,dy) = src(dy, 63-dx); blue and alpha are constants, so the
+        // gradient corners pin the geometry exactly.
+        const auto px = [&img](int x, int y) {
+            return (static_cast<std::size_t>(y) * static_cast<std::size_t>(img.w) +
+                    static_cast<std::size_t>(x)) *
+                   4U;
+        };
+        CHECK(at(img, 0, 0) == std::array<int, 3>{0, 252, 227});
+        CHECK(img.pixels[px(63, 0) + 1] == 0);
+        CHECK(img.pixels[px(63, 31)] == 124);
+        CHECK(img.pixels[px(5, 5) + 3] == 255);
+    }
+
+    SECTION("lossy webp keeps its class through an edit") {
+        const auto edited = image::edit_image(image_fixture::rect_webp(48, 32), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        const std::string_view out{reinterpret_cast<const char*>(edited->bytes.data()),
+                                   edited->bytes.size()};
+        CHECK(out.substr(12, 4) == "VP8 ");
+        int w = 0;
+        int h = 0;
+        REQUIRE(WebPGetInfo(reinterpret_cast<const uint8_t*>(edited->bytes.data()),
+                            edited->bytes.size(), &w, &h) != 0);
+        CHECK(w == 32);
+        CHECK(h == 48);
+    }
+
+    SECTION("crop cuts the requested window") {
+        const auto edited = image::edit_image(image_fixture::lossless_webp(32, 64), 0,
+                                              image::crop_rect{.x = 8, .y = 16, .w = 16, .h = 16});
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 16);
+        CHECK(edited->height == 16);
+        const auto img = decode_webp_rgba(edited->bytes);
+        // dst(0,0) = src(8,16): red 32, green 64 — exact under lossless.
+        CHECK(at(img, 0, 0) == std::array<int, 3>{32, 64, 227});
+    }
+
+    SECTION("exif chunk orientation bakes upright in thumbnails") {
+        const auto sideways = image_fixture::exif_webp(
+            image_fixture::lossless_webp(32, 64), "TestCam", "X-100", "2026:12:07 10:30:00", 6);
+        CHECK(image::exif_orientation(sideways) == 6);
+        const auto thumb = image::make_thumbnail(sideways, 256);
+        REQUIRE(thumb.has_value());
+        int w = 0;
+        int h = 0;
+        int comp = 0;
+        REQUIRE(stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(thumb->data()),
+                                      static_cast<int>(thumb->size()), &w, &h, &comp) != 0);
+        CHECK(w > h); // stored portrait, displayed landscape
+    }
+
+    SECTION("extract_meta reads capture data from the exif chunk") {
+        const auto meta = image::extract_meta(image_fixture::exif_webp(
+            image_fixture::lossless_webp(32, 64), "TestCam", "X-100", "2026:12:07 10:30:00", 6));
+        REQUIRE(meta.has_value());
+        CHECK(meta->make == "TestCam");
+        CHECK(meta->model == "X-100");
+        CHECK(meta->taken_at == "2026:12:07 10:30:00");
+        CHECK(meta->width == 64); // orientation 6 swaps displayed dims
+        CHECK(meta->height == 32);
+    }
+}
+
 TEST_CASE("image editing (rotate and crop)") {
     SECTION("one quarter turn rotates the gradient clockwise") {
         const auto edited = image::edit_image(image_fixture::rect_jpeg(32, 64), 1, std::nullopt);

@@ -1,7 +1,7 @@
 // App chrome: logo, space list, search entry, trash, user chip. Renders the
 // sidebar and returns the <main> element views mount into.
 
-import { api, clearAuth, getToken, saveBlob, type SharedEntry } from '../api';
+import { api, clearAuth, getToken, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit, on, state, type UserInfo } from '../state';
@@ -18,13 +18,13 @@ export function go(hash: string): void {
   location.hash = hash;
 }
 
-export async function downloadNode(nodeId: string, name: string): Promise<void> {
-  try {
-    toast(`Downloading ${name}…`);
-    saveBlob(name, await api.download(nodeId));
-  } catch (err) {
-    toast(`Download failed: ${(err as Error).message}`, 'error');
-  }
+export function downloadNode(nodeId: string, name: string): void {
+  // The server's Content-Disposition does the forcing; the browser streams
+  // the file natively instead of fetching it into a blob first.
+  const anchor = document.createElement('a');
+  anchor.href = api.nodeDownloadUrl(nodeId);
+  anchor.download = name;
+  anchor.click();
 }
 
 // Inline tag beside a shared space's title or crumbs: who it came from — the

@@ -306,7 +306,7 @@ range_request parse_range_header(const request& req, std::uint64_t total) {
 
 net::awaitable<response> streamed_node_content(db::pool& pool, store::store& storage,
                                                const node_info& node, std::string_view mime,
-                                               const request* req) {
+                                               const request* req, std::string_view download_name) {
     const auto chunks = co_await content_layout(pool, node);
     const std::uint64_t total = static_cast<std::uint64_t>(std::max<std::int64_t>(node.size, 0));
     const range_request range = req != nullptr ? parse_range_header(*req, total) : range_request{};
@@ -315,6 +315,16 @@ net::awaitable<response> streamed_node_content(db::pool& pool, store::store& sto
                                       "the requested range lies beyond the file's size");
         res.set(http::field::content_range, std::format("bytes */{}", total));
         co_return res;
+    }
+    std::string disposition;
+    if (!download_name.empty()) {
+        // The browser downloads without rendering — the deterministic answer
+        // to engines that preview displayable types despite download intents.
+        disposition = "attachment; filename=\"";
+        for (const char c : download_name) {
+            disposition += c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20 ? '_' : c;
+        }
+        disposition += '"';
     }
     const std::uint64_t start = range.kind == range_request::slice ? range.start : 0;
     const std::uint64_t end =
@@ -355,6 +365,9 @@ net::awaitable<response> streamed_node_content(db::pool& pool, store::store& sto
         range.kind == range_request::slice ? http::status::partial_content : http::status::ok, 11};
     head.set(http::field::content_type, mime);
     head.set(http::field::accept_ranges, "bytes");
+    if (!disposition.empty()) {
+        head.set(http::field::content_disposition, disposition);
+    }
     if (range.kind == range_request::slice) {
         head.set(http::field::content_range, std::format("bytes {}-{}/{}", start, end, total));
     }
@@ -364,13 +377,14 @@ net::awaitable<response> streamed_node_content(db::pool& pool, store::store& sto
 
 net::awaitable<response> streamed_content(db::pool& pool, store::store& storage,
                                           const node_info& node, std::string_view mime) {
-    co_return co_await streamed_node_content(pool, storage, node, mime, nullptr);
+    co_return co_await streamed_node_content(pool, storage, node, mime, nullptr, {});
 }
 
 net::awaitable<response> streamed_content_ranged(db::pool& pool, store::store& storage,
                                                  const node_info& node, std::string_view mime,
-                                                 const request& req) {
-    co_return co_await streamed_node_content(pool, storage, node, mime, &req);
+                                                 const request& req,
+                                                 std::string_view download_name) {
+    co_return co_await streamed_node_content(pool, storage, node, mime, &req, download_name);
 }
 
 } // namespace ether::sync
