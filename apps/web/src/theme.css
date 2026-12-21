@@ -5229,11 +5229,6 @@ button {
   color: var(--c-primary-dark);
 }
 
-.feed-row.picked-all {
-  background: transparent;
-  border-style: dashed;
-}
-
 /* Diagrams: the draw.io editor frame fills the content area. */
 .diagrams-frame {
   display: block;

@@ -152,21 +152,19 @@ export async function feedsView(main: HTMLElement, spaceId: string): Promise<voi
         canEdit ? 'No feeds yet — add one above' : 'No feeds yet'));
       return;
     }
-    // An "all feeds" row resets the narrowing when one is active.
-    if (selectedFeedId != null) {
-      const allRow = h('div', {
-        class: 'feed-row picked-all',
-        role: 'button',
-        tabindex: '0',
-        onClick: () => {
-          selectedFeedId = null;
-          renderRail();
-          renderStream();
-        },
-      }, h('span', { class: 'feed-row-text' },
-        h('span', { class: 'feed-row-title' }, 'All feeds')));
-      rail.append(allRow);
-    }
+    // "All feeds" is the default selection: the un-narrowed stream always
+    // has its home at the top of the rail, not just after narrowing.
+    rail.append(h('div', {
+      class: `feed-row${selectedFeedId == null ? ' picked' : ''}`,
+      role: 'button',
+      tabindex: '0',
+      onClick: () => {
+        selectedFeedId = null;
+        renderRail();
+        renderStream();
+      },
+    }, h('span', { class: 'feed-row-text' },
+      h('span', { class: 'feed-row-title' }, 'All feeds'))));
     for (const feed of feeds) {
       const name = feed.title || feed.url;
       const row = h('div', {
