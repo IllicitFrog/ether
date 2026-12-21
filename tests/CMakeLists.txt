@@ -5,27 +5,38 @@ add_executable(ether_tests
   admin_e2e_test.cpp
   audio_e2e_test.cpp
   auth_e2e_test.cpp
+  backup_e2e_test.cpp
+  board_e2e_test.cpp
+  calendar_e2e_test.cpp
+  chat_keys_e2e_test.cpp
   chunker_test.cpp
   client_crypto_test.cpp
   compress_test.cpp
   config_test.cpp
+  contacts_e2e_test.cpp
   crypt_test.cpp
   db_test.cpp
   feeds_test.cpp
+  gallery_e2e_test.cpp
   hash_test.cpp
   image_test.cpp
   jwt_test.cpp
-  spaces_native_e2e_test.cpp
+  messages_e2e_test.cpp
   object_store_test.cpp
+  office_e2e_test.cpp
   password_test.cpp
   problem_test.cpp
+  recipe_bundles_e2e_test.cpp
+  recipes_e2e_test.cpp
   repo_test.cpp
   router_test.cpp
   scraper_test.cpp
   settings_e2e_test.cpp
+  spaces_core_e2e_test.cpp
   store_test.cpp
   sync_agent_test.cpp
   sync_e2e_test.cpp
+  vault_e2e_test.cpp
   web_e2e_test.cpp
   proxy_test.cpp
   zip_test.cpp)
