@@ -47,6 +47,9 @@ net::awaitable<bool> revoke_session(db::pool& pool, std::string_view token);
 // successful change clears must_change_password.
 net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
                                       std::string_view new_pass_hash, std::string_view keep_token);
+// Deletes expired session rows (logout and password changes do not remove
+// them all); returns how many went. For the hourly retention sweep.
+net::awaitable<int> prune_expired_sessions(db::pool& pool);
 
 // Fresh-install bootstrap: when the users table is empty, seed the `admin`
 // account (password "admin123", forced rotation on first login).

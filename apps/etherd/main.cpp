@@ -97,6 +97,12 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
             co_await pool.query(
                 "DELETE FROM login_throttles WHERE updated_at < now() - interval '30 days'");
         });
+        co_await phase("session prune", [&]() -> asio::awaitable<void> {
+            const auto removed = co_await ether::auth::prune_expired_sessions(pool);
+            if (removed > 0) {
+                spdlog::info("retention: pruned {} expired sessions", removed);
+            }
+        });
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);

@@ -102,8 +102,10 @@ struct web_stack {
                   pool) {
         ether::test::run(storage.open());
         tickets = std::make_shared<etherd::ws_tickets>();
+        // Generous login budget: the lockout section needs more attempts per
+        // minute than the default budget allows.
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
-                                {}, tickets);
+                                {.login_per_min = 50, .register_per_min = 50}, tickets);
         ether::sync::wire_sync_routes(api, pool, storage);
         ether::sync::wire_client_routes(api, client_version);
         ether::http::serve_directory(api, web_root);
@@ -1273,8 +1275,8 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
                                      : std::pair<std::string, std::string>{*rows.rows[0].cells[0],
                                                                            *rows.rows[0].cells[1]};
         };
-        // episode 1: 3 failures -> locked ~1 minute out
-        for (int i = 0; i < 3; ++i) {
+        // episode 1: 5 failures -> locked ~1 minute out
+        for (int i = 0; i < 5; ++i) {
             const auto bad =
                 request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
                                              json::serialize(json::object{{"username", "alice"},
@@ -1303,7 +1305,7 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
         ether::test::run(pool.query(
             "UPDATE login_throttles SET failed = 0, lock_level = 3, locked_until = now() "
             "- interval '1 second' WHERE subject = 'alice'"));
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
                                          json::serialize(json::object{{"username", "alice"},
                                                                       {"password", "wrong"}})));

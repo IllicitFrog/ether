@@ -135,6 +135,13 @@ net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
     co_return !left.rows.empty();
 }
 
+net::awaitable<int> prune_expired_sessions(db::pool& pool) {
+    // Plain DELETE (no RETURNING): the driver's affected count is only
+    // reliable without a returning clause.
+    const auto res = co_await pool.query("DELETE FROM sessions WHERE expires_at < now()");
+    co_return static_cast<int>(res.affected);
+}
+
 net::awaitable<std::optional<user>> ensure_default_admin(db::pool& pool,
                                                          std::string_view pass_hash) {
     const auto existing = co_await pool.query("SELECT 1 FROM users LIMIT 1");

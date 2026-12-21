@@ -12,6 +12,7 @@
 #include <string_view>
 #include <strings.h>
 
+#include <ether/auth/http.hpp>
 #include <ether/auth/sessions.hpp>
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
@@ -44,16 +45,23 @@ json::value user_json(const auth::user& user) {
 }
 
 std::optional<std::string> bearer_token(const request& req) {
-    const auto it = req.find(http::field::authorization);
-    if (it == req.end()) {
-        return std::nullopt;
-    }
-    const std::string_view value{it->value().data(), it->value().size()};
-    if (value.size() <= 7 || value[6] != ' ' || strncasecmp(value.data(), "bearer", 6) != 0) {
-        return std::nullopt;
-    }
-    return std::string{value.substr(7)};
+    return auth::bearer_token(req);
 }
+
+// Case-fold for throttle keys: usernames are citext, so Admin/admin/ADMIN
+// are one account and must be one budget, not three.
+std::string throttle_key(std::string_view username) {
+    std::string out{username};
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// Wrong-current-password budget for /api/v1/auth/password, per user.
+constexpr std::size_t kPasswordAttemptsPerMin = 5;
+// Live ws tickets at once; issue() prunes expired then drops oldest.
+constexpr std::size_t kMaxOpenTickets = 4096;
 
 // Small denylist of passwords every cracking rig tries first; checked
 // case-insensitively at set time (register, change). Deliberately tiny —
@@ -140,6 +148,17 @@ std::string ws_tickets::issue(const std::string& user_id) {
         hex += kHex[static_cast<unsigned char>(byte) & 0x0f];
     }
     const std::lock_guard lock{mu_};
+    // Bounded even under an authenticated flood: expired tickets go first,
+    // then the oldest entries.
+    const auto now = std::chrono::steady_clock::now();
+    if (open_.size() >= kMaxOpenTickets) {
+        for (auto it = open_.begin(); it != open_.end();) {
+            it = it->second.second < now ? open_.erase(it) : std::next(it);
+        }
+    }
+    while (open_.size() >= kMaxOpenTickets) {
+        open_.erase(open_.begin());
+    }
     open_[hex] = {user_id, std::chrono::steady_clock::now() + std::chrono::seconds{30}};
     return hex;
 }
@@ -165,6 +184,9 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
     auto throttled = [limiter, limits, kWindow](std::string_view what, const std::string& email) {
         const std::size_t budget = what == "login" ? limits.login_per_min : limits.register_per_min;
         return !limiter->allow(std::string{what} + ":" + email, budget, kWindow);
+    };
+    auto pw_throttled = [limiter, kWindow](const std::string& user_id) {
+        return !limiter->allow("pwchange:" + user_id, kPasswordAttemptsPerMin, kWindow);
     };
     // Per-IP layer: stops credential stuffing that rotates usernames to duck
     // the per-username budgets. Wide enough for a household behind a NAT.
@@ -221,7 +243,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "registration throttled; retry in a minute");
             }
-            if (throttled("register", username)) {
+            if (throttled("register", throttle_key(username))) {
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "registration throttled; retry in a minute");
             }
@@ -278,23 +300,27 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                 co_return http::make_problem(http::status::bad_request, "Invalid credentials",
                                              "username or password exceeds the length limit");
             }
+            // citext: every case variant resolves to one account, so the
+            // budgets and the lockout counter must be case-folded or an
+            // attacker rotates through them forever.
+            const std::string subject = throttle_key(username);
             const auto remote = std::string{req["X-Ether-Remote-Addr"]};
             if (!remote.empty() && ip_throttled(remote, limits.login_per_min * 3)) {
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "login throttled; retry in a minute");
             }
-            if (throttled("login", username)) {
+            if (throttled("login", subject)) {
                 co_return http::make_problem(http::status::too_many_requests, "Too many attempts",
                                              "login throttled; retry in a minute");
             }
-            // Lockout: 3 consecutive failures lock the account; each lockout
+            // Lockout: 5 consecutive failures lock the account; each lockout
             // episode lasts longer than the last (1m, 5m, 30m, 2h — capped),
             // so repeated attacks stay annoying without a permanent kill
             // switch. A successful login resets counter and level.
             auto lock =
                 co_await pool.query("SELECT (locked_until > now())::int::text FROM login_throttles "
                                     "WHERE subject = $1",
-                                    {username});
+                                    {subject});
             if (!lock.rows.empty() && lock.rows[0].cells[0].has_value() &&
                 *lock.rows[0].cells[0] == "1") {
                 co_return http::make_problem(http::status::too_many_requests, "Account locked",
@@ -312,16 +338,16 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                 co_await pool.query(
                     "INSERT INTO login_throttles (subject, failed, lock_level) VALUES ($1, 1, 0) "
                     "ON CONFLICT (subject) DO UPDATE SET "
-                    "failed = CASE WHEN login_throttles.failed + 1 >= 3 THEN 0 "
+                    "failed = CASE WHEN login_throttles.failed + 1 >= 5 THEN 0 "
                     "             ELSE login_throttles.failed + 1 END, "
-                    "lock_level = CASE WHEN login_throttles.failed + 1 >= 3 THEN "
+                    "lock_level = CASE WHEN login_throttles.failed + 1 >= 5 THEN "
                     "LEAST(login_throttles.lock_level + 1, 3) ELSE login_throttles.lock_level END, "
-                    "locked_until = CASE WHEN login_throttles.failed + 1 >= 3 THEN now() + "
+                    "locked_until = CASE WHEN login_throttles.failed + 1 >= 5 THEN now() + "
                     "(CASE login_throttles.lock_level WHEN 0 THEN interval '1 minute' "
                     " WHEN 1 THEN interval '5 minutes' WHEN 2 THEN interval '30 minutes' "
                     " ELSE interval '2 hours' END) ELSE login_throttles.locked_until END, "
                     "updated_at = now()",
-                    {username});
+                    {subject});
                 co_return http::make_problem(http::status::unauthorized, "Invalid credentials");
             }
             if (!record->approved) {
@@ -330,7 +356,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                     "Your account is waiting for an administrator to approve it.");
             }
             // Success: full reset, including the escalation level.
-            co_await pool.query("DELETE FROM login_throttles WHERE subject = $1", {username});
+            co_await pool.query("DELETE FROM login_throttles WHERE subject = $1", {subject});
             const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
             co_return http::make_json(
                 http::status::ok, json::object{{"token", token}, {"user", user_json(record->u)}});
@@ -386,7 +412,7 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                });
 
     routes.add(http::verb::post, "/api/v1/auth/password",
-               [&pool, pw_params, limits](
+               [&pool, pw_params, limits, pw_throttled](
                    const request& req,
                    const std::map<std::string, std::string>&) -> http::net::awaitable<response> {
                    const auto token = bearer_token(req);
@@ -394,6 +420,13 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                    if (!actor.has_value()) {
                        co_return http::make_problem(http::status::unauthorized,
                                                     "Invalid or expired session");
+                   }
+                   // Wrong-current attempts are budgeted: a stolen token must
+                   // not get unlimited argon2 guesses at the owner's password.
+                   if (pw_throttled(actor->id)) {
+                       co_return http::make_problem(http::status::too_many_requests,
+                                                    "Too many attempts",
+                                                    "password change throttled; retry in a minute");
                    }
                    const auto body = http::require_object(req);
                    const auto current = http::require_string(body, "current");

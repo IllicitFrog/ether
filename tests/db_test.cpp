@@ -87,6 +87,25 @@ TEST_CASE("tokens are stored hashed, never in the clear") {
     CHECK(stored == auth::sha256_hex(token));
 }
 
+TEST_CASE("expired sessions are pruned, live ones survive") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    const auto user = ether::test::run(auth::create_user(pool, "prune-me", "", "hash"));
+    ether::test::run(pool.query("INSERT INTO sessions (user_id, token_hash, expires_at) "
+                                "VALUES ($1::uuid, 'dead', now() - interval '1 hour'), "
+                                "($1::uuid, 'alive', now() + interval '1 hour')",
+                                {user.id}));
+    CHECK(ether::test::run(auth::prune_expired_sessions(pool)) >= 1);
+    const auto left = ether::test::run(pool.query("SELECT token_hash FROM sessions"));
+    bool alive_stays = false;
+    for (const auto& row : left.rows) {
+        REQUIRE(*row.cells.at(0) != "dead");
+        alive_stays = alive_stays || *row.cells.at(0) == "alive";
+    }
+    CHECK(alive_stays);
+}
+
 TEST_CASE("with_transaction commits and rolls back atomically") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
