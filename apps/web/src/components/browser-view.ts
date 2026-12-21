@@ -12,17 +12,9 @@ import { bulkRenameDialog } from './bulk-rename-dialog';
 import { confirmDialog, promptDialog } from './dialog';
 import { makeFolderTree } from './folder-tree';
 import { moveDialog } from './move-dialog';
+import { DIAG_EXT, DIAGRAM_SEED } from './office-view';
 import { dropdown } from './dropdown';
 import { shareDialog } from './share-dialog';
-
-// .drawio nodes open the draw.io editor in diagrams spaces.
-const DIAG_EXT = /\.drawio$/i;
-const DIAGRAM_SEED =
-  '<mxfile host="ether"><diagram id="d1" name="Page-1">' +
-  '<mxGraphModel dx="800" dy="600" grid="1" gridSize="10" guides="1" tooltips="1" ' +
-  'connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="850" ' +
-  'pageHeight="1100" math="0" shadow="0"><root><mxCell id="0" />' +
-  '<mxCell id="1" parent="0" /></root></mxGraphModel></diagram></mxfile>';
 
 // Write access: owned space, a space-level grant, or a grant on the dir or an
 // ancestor. The server enforces the same rule; this only grooms the UI.

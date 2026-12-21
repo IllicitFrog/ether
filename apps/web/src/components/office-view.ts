@@ -27,9 +27,9 @@ const OFFICE_ACCEPT = OFFICE_EXTS.map((ext) => `.${ext}`).join(',');
 const isDocument = (n: NodeInfo) => !n.is_dir && OFFICE_EXT.test(n.name);
 
 // Diagrams spaces (draw.io flavor of this grid): .drawio files, a seeded
-// mxfile for New, editor served from the server's [diagrams] static_root.
+// mxfile for New, editor served from the server's web.drawio_dir.
 export const DIAG_EXT = /\.drawio$/i;
-const DIAGRAM_SEED =
+export const DIAGRAM_SEED =
   '<mxfile host="ether"><diagram id="d1" name="Page-1">' +
   '<mxGraphModel dx="800" dy="600" grid="1" gridSize="10" guides="1" tooltips="1" ' +
   'connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="850" ' +
@@ -136,7 +136,7 @@ export async function officeView(
 ): Promise<void> {
   state.spaceId = spaceId;
   // diagrams: same grid, draw.io documents — .drawio files, seeded mxfile
-  // for New, editor enabled by [diagrams] static_root instead of [office].
+  // for New, editor enabled by web.drawio_dir instead of [office].
   const diagrams = kind === 'diagrams';
   const entryFilter = diagrams
     ? (n: NodeInfo) => !n.is_dir && DIAG_EXT.test(n.name)
@@ -496,7 +496,7 @@ export async function officeView(
             ? 'Diagram editing is not configured on this server — diagrams open as downloads. '
             : 'In-browser editing is not configured on this server — documents open as downloads. ',
           h('span', { class: 'p-muted' }, diagrams
-            ? 'Set the [diagrams] section in ether.toml to enable it.'
+            ? 'Set web.drawio_dir in ether.toml to a draw.io webapp to enable it.'
             : 'Set the [office] section in ether.toml to enable it.'))];
     // Folder delete lives in the header, only inside a folder (same as the
     // file browser and gallery — the tree itself carries no actions).

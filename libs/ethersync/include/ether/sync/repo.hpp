@@ -271,7 +271,7 @@ net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id
 // Native kinds shipped by etherd: "files" (plain browser), "gallery" (EXIF
 // indexing + media clients), "board" (markdown message board), "rss"
 // (server-fetched RSS/Atom news page), "diagrams" (files-shaped draw.io
-// editing, editor served from [diagrams] static_root).
+// editing, editor served from web.drawio_dir).
 bool known_space_kind(std::string_view kind);
 
 // Message board: threads are posts with no parent; replies reference one.

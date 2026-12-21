@@ -1,6 +1,6 @@
 // Diagrams space editor: a .drawio node opened in the self-hosted draw.io
 // editor (iframe, JSON postMessage protocol) served from the server's
-// [diagrams] static_root. Saves land as ordinary file versions; the space
+// web.drawio_dir. Saves land as ordinary file versions; the space
 // itself browses through office-view in its diagrams flavor.
 
 import { api } from '../api';
@@ -10,7 +10,7 @@ import { DIAG_EXT, officeView } from './office-view';
 import { go } from './app-shell';
 import { toast } from './toast';
 
-// Diagram editing needs [diagrams] static_root on the server; without it the
+// Diagram editing needs web.drawio_dir on the server; without it the
 // file still browses and downloads.
 async function editorEnabled(): Promise<boolean> {
   try {
@@ -36,12 +36,13 @@ export async function diagramsDocView(main: HTMLElement, spaceId: string,
 
   const body = h('div', { class: 'office' });
   const status = h('span', { class: 'notes-save-status' }, '');
-  // View re-opens the embed chromeless and read-only; Edit is the working
-  // editor with Save. The src swap re-boots the editor with its own flag.
+  // View re-opens the embed as draw.io's lightbox viewer (chrome=0 — with
+  // ui=min the grayed read-only shell looks exactly like edit). Edit keeps
+  // the working editor with Save; the src swap re-boots with its own flag.
   let viewing = startInView;
   const frameSrc = (viewing: boolean): string =>
-    '/diagrams/index.html?embed=1&proto=json&xml=1&ui=min&spin=1' +
-    (viewing ? '&noSaveBtn=1&noExitBtn=1&saveAndExit=0' : '&saveAndExit=0');
+    '/diagrams/index.html?embed=1&proto=json&xml=1&spin=1' +
+    (viewing ? '&lightbox=1&chrome=0&nav=1' : '&ui=min&noExitBtn=1&saveAndExit=0');
 
   if (!(await editorEnabled())) {
     const download = h('button', { class: 'btn primary' }, icon('download'), 'Download');
@@ -60,7 +61,8 @@ export async function diagramsDocView(main: HTMLElement, spaceId: string,
         download),
       h('div', { class: 'card office-note' },
         'Diagram editing is not configured on this server. ',
-        h('span', { class: 'p-muted' }, 'Set the [diagrams] section in ether.toml to enable it.')));
+        h('span', { class: 'p-muted' },
+          'Set web.drawio_dir in ether.toml to a draw.io webapp to enable it.')));
     clear(main);
     main.append(body);
     return;
@@ -104,8 +106,6 @@ export async function diagramsDocView(main: HTMLElement, spaceId: string,
       else void frame.requestFullscreen();
     },
   }, icon('maximize'), 'Fullscreen');
-  // View/Edit: View re-opens the embed chromeless and read-only (lightbox);
-  // Edit is the working editor with Save.
   const viewToggle = h('button', {
     class: `btn soft${viewing ? ' picked' : ''}`,
   }, icon(viewing ? 'pencil' : 'eye'), viewing ? 'Edit' : 'View');

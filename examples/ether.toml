@@ -43,9 +43,9 @@ root = "apps/web/dist"
 #                             # (firewalled side), "server" must be reachable.
 #     Requires server.domain. Removal cascades: shadows, mirrors, and grants
 #     for that domain are forgotten locally.
-#   web.drawio_dir — directory of the draw.io editor webapp served at
-#     /diagrams (default <web.root>/drawio, where the web build places it);
-#     point it elsewhere to keep the editor out of the regenerated dist tree.
+#   web.drawio_dir — directory of the draw.io editor webapp (an upstream
+#     drawio release, operator-provided) served at /diagrams; default
+#     <web.root>/drawio. Not part of the web build.
 #   web.tray_exe — path to the Windows tray installer; etherd serves that
 #     file at /ether-tray-setup-x64.exe (the web ui's download chip), so the
 #     artifact can live outside the web root.
