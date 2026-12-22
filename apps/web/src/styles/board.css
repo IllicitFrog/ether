@@ -6,6 +6,51 @@
   gap: 18px;
 }
 
+/* Back-to-top: once the board scrolls, a round up-arrow rides the pane's
+   bottom-left corner and clicks back to the top. Absolute inside the scroll
+   pane — board-view sets top on scroll; Firefox mis-pins position:sticky
+   bottoms, so no sticky here. */
+.board-top-btn {
+  position: absolute;
+  top: 0;
+  left: 14px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border: 1px solid #eadfd5;
+  border-radius: 999px;
+  background: #fffbf7;
+  color: #8a5a2b;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(43, 31, 26, 0.18);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(10px);
+  transition: opacity 0.18s ease, transform 0.18s ease, background 0.12s ease,
+    color 0.12s ease, border-color 0.12s ease;
+}
+
+.board-top-btn.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
+.board-top-btn:hover {
+  background: #fdeee6;
+  border-color: #f0b7a8;
+  color: #c74126;
+}
+
+.board-top-btn .icon {
+  width: 20px;
+  height: 20px;
+}
+
 .board-head {
   display: flex;
   align-items: center;
@@ -250,21 +295,6 @@
 .board-tab-add .icon {
   width: 13px;
   height: 13px;
-}
-
-/* Category pickers: in the composer and on an open thread's header. */
-.board-cat-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.board-cat-row select.input {
-  width: auto;
-  min-width: 180px;
-  padding: 6px 10px;
-  font-size: 13px;
 }
 
 /* A locked thread's composer is replaced by this quiet note. */

@@ -676,33 +676,9 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       open = null;
       void refresh();
     });
-    // Owner/admin move the thread between categories right from its header.
-    const tops = categories.filter((c) => c.parent_id == null);
-    const moveSelect = h('select', { class: 'input board-cat-move' },
-      h('option', { value: '' }, generalLabel),
-      ...tops.flatMap((c) => [
-        h('option', { value: c.id }, c.name),
-        ...categories.filter((s) => s.parent_id === c.id)
-          .map((s) => h('option', { value: s.id }, `${c.name} · ${s.name}`)),
-      ])) as HTMLSelectElement;
-    moveSelect.value = thread.category_id ?? '';
-    moveSelect.addEventListener('click', (ev) => ev.stopPropagation());
-    moveSelect.addEventListener('change', async () => {
-      try {
-        await api.setPostCategory(spaceId, thread.id, moveSelect.value === '' ? null : moveSelect.value);
-        toast('Thread moved', 'success');
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    });
     body.replaceChildren(
       h('div', { class: 'browser-head' },
-        h('div', { class: 'crumbs' }, back,
-          thread.can_move && categories.length > 0
-            ? h('label', { class: 'board-cat-row' },
-                h('span', { class: 'p-muted' }, 'Category'), moveSelect)
-            : null)),
+        h('div', { class: 'crumbs' }, back)),
       h('article', { class: 'card board-op' },
         editButton(thread),
         lockButton(thread),
@@ -751,6 +727,27 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       : composeCard(true));
   };
 
+  // Back-to-top: once the pane scrolls, a round up-arrow rides the pane's
+  // bottom-left corner back to the top. Absolute + scrollTop math rather
+  // than position:sticky — Firefox pins sticky bottoms at the wrong offset
+  // and strands the arrow mid-pane.
+  const topBtn = h('button', {
+    class: 'board-top-btn',
+    type: 'button',
+    title: 'Back to top',
+    'aria-label': 'Back to top',
+  }, icon('chevronUp'));
+  topBtn.addEventListener('click', () => {
+    main.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  const syncTopBtn = (): void => {
+    // Padding-box coordinate of the scrollport's bottom edge, less the
+    // button (42px) and its standoff (18px).
+    topBtn.style.top = `${main.scrollTop + main.clientHeight - 60}px`;
+    topBtn.classList.toggle('show', main.scrollTop > 80);
+  };
+  main.addEventListener('scroll', syncTopBtn, { passive: true });
+
   async function refresh(): Promise<void> {
     const [posts, cats] = await Promise.all([api.listPosts(spaceId), api.listCategories(spaceId)]);
     categories = cats.categories;
@@ -775,5 +772,6 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
 
   await refresh();
   clear(main);
-  main.append(body);
+  main.append(body, topBtn);
+  syncTopBtn();
 }
