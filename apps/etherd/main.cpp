@@ -363,7 +363,7 @@ int main(int argc, char* argv[]) {
 
     std::optional<ether::db::pool> pool;
     try {
-        pool.emplace(cfg.db_dsn, cfg.db_pool_size);
+        pool.emplace(cfg.db_dsn, cfg.db_pool_size, cfg.db_synchronous_commit);
     } catch (const std::exception& err) {
         std::print(stderr, "etherd: {}\n", err.what());
         return 1;

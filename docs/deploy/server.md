@@ -54,6 +54,9 @@ root = "/var/lib/ether"   # chunk store; back this up, owns the master key
 # local socket when etherd runs beside PostgreSQL (as below);
 # host=... for a remote database
 dsn = "host=/run/postgresql dbname=ether"
+synchronous_commit = true # false: commits stop waiting for the WAL fsync —
+                          # much faster on fsync-bound disks, costs the last
+                          # flush window of durability on an OS crash
 
 [web]
 root = "/opt/ether/dist"

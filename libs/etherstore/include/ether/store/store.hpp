@@ -52,6 +52,15 @@ class store {
     // Throws std::runtime_error on hash mismatch.
     net::awaitable<void> ingest_chunk(const std::string& hex_hash,
                                       std::span<const std::byte> compressed);
+    // Which of the hashes the store does not hold yet — one indexed query.
+    net::awaitable<std::vector<std::string>>
+    missing_hashes(std::span<const std::string> hex_hashes);
+    // Ingests a whole batch: every chunk is hash-verified up front (one bad
+    // item rejects the batch before anything is written), objects are stored,
+    // and all rows land in ONE transaction — the fsync-bound server pays one
+    // commit for the batch instead of one per chunk.
+    net::awaitable<void>
+    ingest_batch(std::vector<std::pair<std::string, std::vector<std::byte>>> chunks);
     // Browser path: hashes, compresses and stores plaintext, returning the
     // chunk hash for the client's manifest.
     net::awaitable<std::string> ingest_plain(std::span<const std::byte> plain);

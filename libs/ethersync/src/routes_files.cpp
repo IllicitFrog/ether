@@ -149,28 +149,40 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 value != nullptr && value->is_string()) {
                 parent = std::string{value->get_string()};
             }
-            if (kind == "dir") {
+            // A live-name collision is a conflict the client can adopt around,
+            // not a server fault — map the unique violation to 409 instead of
+            // letting it surface as a 500 "handler failed".
+            try {
+                if (kind == "dir") {
+                    co_return http::make_json(
+                        http::status::created,
+                        node_json(co_await mkdir(pool, actor, p.at("sid"), parent, name)));
+                }
+                if (kind != "file") {
+                    throw http::http_error{http::status::bad_request, "Invalid kind",
+                                           "kind must be 'dir' or 'file'"};
+                }
+                std::uint64_t size = 0;
+                commit_request commit_req;
+                commit_req.parent_id = parent;
+                commit_req.name = name;
+                commit_req.chunks = parse_manifest(body, size);
+                commit_req.size = size;
+                const auto result = co_await commit(pool, actor, p.at("sid"), commit_req);
+                co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
+                co_await index_audio_meta(pool, storage, actor, p.at("sid"), result.node);
                 co_return http::make_json(
                     http::status::created,
-                    node_json(co_await mkdir(pool, actor, p.at("sid"), parent, name)));
+                    json::object{{"node", node_json(result.node)},
+                                 {"version_id", result.version_id},
+                                 {"conflict_copied", result.conflict_copied}});
+            } catch (const db::error& err) {
+                if (err.sqlstate() == "23505") {
+                    throw http::http_error{http::status::conflict, "Name already exists",
+                                           "a live node with this name already exists here"};
+                }
+                throw;
             }
-            if (kind != "file") {
-                throw http::http_error{http::status::bad_request, "Invalid kind",
-                                       "kind must be 'dir' or 'file'"};
-            }
-            std::uint64_t size = 0;
-            commit_request commit_req;
-            commit_req.parent_id = parent;
-            commit_req.name = name;
-            commit_req.chunks = parse_manifest(body, size);
-            commit_req.size = size;
-            const auto result = co_await commit(pool, actor, p.at("sid"), commit_req);
-            co_await index_photo_meta(pool, storage, actor, p.at("sid"), result.node);
-            co_await index_audio_meta(pool, storage, actor, p.at("sid"), result.node);
-            co_return http::make_json(http::status::created,
-                                      json::object{{"node", node_json(result.node)},
-                                                   {"version_id", result.version_id},
-                                                   {"conflict_copied", result.conflict_copied}});
         });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/nodes",
@@ -531,6 +543,96 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 store::as_bytes(std::string_view{req.body().data(), req.body().size()});
             try {
                 co_await storage.ingest_chunk(std::string{hash}, body);
+            } catch (const std::runtime_error& err) {
+                throw http::http_error{http::status::unprocessable_entity,
+                                       "Chunk verification failed", err.what()};
+            }
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
+
+    routes.add(
+        http::verb::post, "/api/v1/chunks/exists",
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            (void)actor;
+            const auto body = http::require_object(req);
+            const auto* hashes = body.if_contains("hashes");
+            if (hashes == nullptr || !hashes->is_array()) {
+                throw http::http_error{http::status::bad_request, "hashes must be an array"};
+            }
+            if (hashes->as_array().size() > 512) {
+                throw http::http_error{http::status::bad_request, "at most 512 hashes per probe"};
+            }
+            std::vector<std::string> wanted;
+            wanted.reserve(hashes->as_array().size());
+            for (const auto& entry : hashes->as_array()) {
+                if (!entry.is_string()) {
+                    throw http::http_error{http::status::bad_request, "hash must be a string"};
+                }
+                const std::string hex{entry.as_string()};
+                // Lowercase hex only: the store's hash compares and probe
+                // responses are lowercase, and a case-blind accept would
+                // report an uppercase hash as permanently "missing".
+                if (hex.size() != 64 || !std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
+                        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                    })) {
+                    throw http::http_error{http::status::bad_request, "invalid chunk hash"};
+                }
+                wanted.push_back(hex);
+            }
+            const auto missing = co_await storage.missing_hashes(wanted);
+            json::array out;
+            for (const auto& hex : missing) {
+                out.emplace_back(hex);
+            }
+            co_return http::make_json(http::status::ok, json::object{{"missing", std::move(out)}});
+        });
+
+    // Bulk ingest: length-prefixed items of u32_le compressed_len | 32 raw
+    // hash bytes | compressed payload. One request carries up to 64 chunks;
+    // the server verifies every hash, stores objects, and commits all rows
+    // in one transaction — the fsync-bound disk pays once per batch.
+    routes.add(
+        http::verb::post, "/api/v1/chunks/batch",
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            (void)actor;
+            const std::string_view raw{req.body().data(), req.body().size()};
+            const auto read_u32_le = [&raw](std::size_t at) {
+                return static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at])) |
+                       (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 1])) << 8) |
+                       (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 2])) << 16) |
+                       (static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at + 3])) << 24);
+            };
+            std::vector<std::pair<std::string, std::vector<std::byte>>> items;
+            std::size_t pos = 0;
+            while (pos < raw.size()) {
+                if (raw.size() - pos < 36) {
+                    throw http::http_error{http::status::bad_request, "truncated chunk batch"};
+                }
+                const std::uint32_t clen = read_u32_le(pos);
+                pos += 4;
+                if (clen == 0 || raw.size() - pos < 32 + clen) {
+                    throw http::http_error{http::status::bad_request, "truncated chunk batch"};
+                }
+                const auto hash_bytes_ptr = reinterpret_cast<const std::byte*>(raw.data() + pos);
+                std::string hex = store::to_hex(
+                    std::span<const std::byte>{hash_bytes_ptr, static_cast<std::size_t>(32)});
+                pos += 32;
+                const auto payload_ptr = reinterpret_cast<const std::byte*>(raw.data() + pos);
+                items.emplace_back(std::move(hex),
+                                   std::vector<std::byte>{
+                                       payload_ptr, payload_ptr + static_cast<std::size_t>(clen)});
+                pos += clen;
+                if (items.size() > 64) {
+                    throw http::http_error{http::status::bad_request,
+                                           "at most 64 chunks per batch"};
+                }
+            }
+            try {
+                co_await storage.ingest_batch(std::move(items));
             } catch (const std::runtime_error& err) {
                 throw http::http_error{http::status::unprocessable_entity,
                                        "Chunk verification failed", err.what()};

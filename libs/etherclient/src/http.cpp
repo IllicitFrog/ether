@@ -308,9 +308,17 @@ http_transport::http_transport(std::string host, std::string port, bool tls, boo
 
 http_transport::~http_transport() = default;
 
+http_transport::http_transport(http_transport&&) noexcept = default;
+http_transport& http_transport::operator=(http_transport&&) noexcept = default;
+
 const std::string& http_transport::last_cert_fingerprint() const noexcept {
     std::lock_guard lock{impl_->m};
     return impl_->fingerprint;
+}
+
+const std::string& http_transport::pinned_cert() const noexcept {
+    std::lock_guard lock{impl_->m};
+    return impl_->pinned;
 }
 
 void http_transport::set_pinned_cert(std::string sha256_hex) {

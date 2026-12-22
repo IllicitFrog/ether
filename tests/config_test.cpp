@@ -129,6 +129,15 @@ TEST_CASE("parses storage keys") {
     CHECK(result->chunk_max_kib == 1024);
 }
 
+TEST_CASE("db synchronous_commit defaults on and parses off") {
+    const auto defaults = ether::core::parse_config("[db]\ndsn = \"host=/run/postgresql\"\n");
+    REQUIRE(defaults.has_value());
+    CHECK(defaults->db_synchronous_commit);
+    const auto relaxed = ether::core::parse_config("[db]\nsynchronous_commit = false\n");
+    REQUIRE(relaxed.has_value());
+    CHECK_FALSE(relaxed->db_synchronous_commit);
+}
+
 TEST_CASE("rejects bad storage settings") {
     CHECK_FALSE(ether::core::parse_config("[storage]\nzstd_level = 0\n").has_value());
     CHECK_FALSE(ether::core::parse_config("[storage]\nzstd_level = 20\n").has_value());

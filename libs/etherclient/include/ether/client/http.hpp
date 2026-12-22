@@ -45,12 +45,20 @@ class http_transport {
     http_transport(std::string host, std::string port, bool tls = false, bool verify = true);
     ~http_transport();
 
+    // Movable only so sibling transports can live in containers; a
+    // moved-from transport is an empty shell and must not be dialed.
+    http_transport(http_transport&&) noexcept;
+    http_transport& operator=(http_transport&&) noexcept;
+
     http_transport(const http_transport&) = delete;
     http_transport& operator=(const http_transport&) = delete;
 
     // SHA-256 hex of the peer certificate served by the last TLS handshake,
     // populated even when verification is off. Empty until one happened.
     [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept;
+
+    // The pin currently configured, if any (sibling transports copy it).
+    [[nodiscard]] const std::string& pinned_cert() const noexcept;
 
     void set_pinned_cert(std::string sha256_hex);
 

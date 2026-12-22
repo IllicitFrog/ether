@@ -72,7 +72,16 @@ remote_node parse_node(const json::object& obj) {
 } // namespace
 
 api_client::api_client(std::string host, std::string port, bool tls, bool verify)
-    : http_(std::move(host), std::move(port), tls, verify) {}
+    : host_(std::move(host)), port_(std::move(port)), tls_(tls), verify_(verify),
+      http_(host_, port_, tls_, verify_) {}
+
+api_client api_client::sibling() const {
+    api_client out{host_, port_, tls_, verify_};
+    out.token_ = token_;
+    out.username_ = username_;
+    out.http_.set_pinned_cert(http_.pinned_cert());
+    return out;
+}
 
 http_response api_client::send_json(std::string_view target, std::string_view body_text) {
     const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(body_text.data()),
@@ -233,18 +242,6 @@ std::string api_client::server_version() {
     return std::string{json::parse(res.body).as_object().at("version").as_string()};
 }
 
-bool api_client::chunk_exists(std::string_view hash_hex) {
-    const auto res = send("HEAD", "/api/v1/chunks/" + std::string{hash_hex}, {}, "");
-    if (res.status == 200) {
-        return true;
-    }
-    if (res.status == 404) {
-        return false;
-    }
-    check(res);
-    return false;
-}
-
 void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed) {
     std::map<std::string, std::string> headers;
     headers["X-Ether-Blake3"] = std::string{hash_hex};
@@ -252,6 +249,54 @@ void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte>
         headers["Authorization"] = "Bearer " + token_;
     }
     check(http_.post_bytes("/api/v1/chunks", compressed, "application/octet-stream", headers));
+}
+
+std::vector<std::string> api_client::missing_chunks(std::span<const std::string> hash_hex) {
+    if (hash_hex.empty()) {
+        return {};
+    }
+    json::array hashes;
+    for (const auto& hash : hash_hex) {
+        hashes.emplace_back(hash);
+    }
+    const auto res = send_json("/api/v1/chunks/exists",
+                               json::serialize(json::object{{"hashes", std::move(hashes)}}));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    std::vector<std::string> missing;
+    const auto& arr = obj.at("missing").as_array();
+    missing.reserve(arr.size());
+    for (const auto& hash : arr) {
+        missing.emplace_back(std::string{hash.as_string()});
+    }
+    return missing;
+}
+
+void api_client::put_chunks_batch(
+    std::span<const std::pair<std::string, std::vector<std::byte>>> chunks) {
+    std::vector<std::byte> body;
+    std::size_t total = 0;
+    for (const auto& chunk : chunks) {
+        total += 4 + 32 + chunk.second.size();
+    }
+    body.reserve(total);
+    const auto put_u32_le = [&body](std::uint32_t value) {
+        body.push_back(static_cast<std::byte>(value & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 8) & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 16) & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 24) & 0xffu));
+    };
+    for (const auto& [hash, compressed] : chunks) {
+        put_u32_le(static_cast<std::uint32_t>(compressed.size()));
+        const auto digest = store::from_hex(hash);
+        body.insert(body.end(), digest.begin(), digest.end());
+        body.insert(body.end(), compressed.begin(), compressed.end());
+    }
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    check(http_.post_bytes("/api/v1/chunks/batch", body, "application/octet-stream", headers));
 }
 
 commit_outcome api_client::create_file(std::string_view space_id,
@@ -341,10 +386,9 @@ commit_outcome api_client::upload_file(const std::filesystem::path& path, std::s
     std::uint64_t offset = 0;
     const auto upload_one = [&](std::vector<std::byte>& chunk) {
         const std::string hash_hex = store::hash_hex(chunk);
-        if (!chunk_exists(hash_hex)) {
-            api_client* self = this;
-            self->put_chunk(hash_hex, store::zstd_compress(chunk, 3));
-        }
+        // No HEAD probe: the POST is idempotent server-side (verified ingest,
+        // ON CONFLICT DO NOTHING), so one request per chunk beats two.
+        put_chunk(hash_hex, store::zstd_compress(chunk, 3));
         manifest.push_back(
             manifest_chunk{.hash_hex = hash_hex, .size = chunk.size(), .offset = offset});
         offset += chunk.size();

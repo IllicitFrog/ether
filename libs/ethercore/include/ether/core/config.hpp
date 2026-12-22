@@ -40,6 +40,10 @@ struct config {
     // [db]
     std::string db_dsn{"host=/run/postgresql dbname=ether"};
     unsigned db_pool_size{8};
+    // false = SET synchronous_commit TO OFF on every session: commits stop
+    // waiting for the WAL fsync. Trades the last flush window of durability
+    // on an OS crash for throughput on fsync-bound disks.
+    bool db_synchronous_commit{true};
 
     // [tls] both empty = plain HTTP; cert and key must be set together
     std::string tls_cert;

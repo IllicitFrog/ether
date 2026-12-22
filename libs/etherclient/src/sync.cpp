@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <boost/json.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
+#include <memory>
+#include <set>
 #include <system_error>
+#include <thread>
 
 #include <ether/content/chunker.hpp>
 #include <ether/content/compress.hpp>
@@ -71,6 +76,248 @@ bool really_missing(const fs::path& path, std::error_code& ec) {
 
 } // namespace
 
+// Cut → enqueue → (workers: probe batch → batch-upload) → commit pipeline.
+// Each worker owns a sibling connection, so the fsync-bound server overlaps
+// work across them. Every batch is probed before upload: a re-run after a
+// cancelled pass re-uploads only the chunks the server actually lacks.
+class chunk_uploader {
+  public:
+    chunk_uploader(api_client& main, int connections) {
+        const auto count = static_cast<std::size_t>(std::clamp(connections, 1, 16));
+        clients_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            clients_.push_back(main.sibling());
+        }
+        for (std::size_t i = 0; i < clients_.size(); ++i) {
+            workers_.emplace_back([this, i] { worker_loop(clients_[i]); });
+        }
+    }
+
+    ~chunk_uploader() {
+        {
+            std::lock_guard lock{m_};
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& worker : workers_) {
+            worker.join();
+        }
+    }
+
+    chunk_uploader(const chunk_uploader&) = delete;
+    chunk_uploader& operator=(const chunk_uploader&) = delete;
+
+    // Per-pass reset: counters and completion knowledge flow to the caller.
+    // File ids restart at zero every pass, so nothing from an aborted pass
+    // (exception mid-walk) may survive: queued chunks of a dead pass would
+    // collide with fresh ids, and their failure marks would fail new files.
+    // Chunks already inside a worker's batch still upload — they are valid
+    // content-addressed data, merely unreferenced.
+    void reset_pass() {
+        std::lock_guard lock{m_};
+        uploaded_total_ = 0;
+        deduped_total_ = 0;
+        uploaded_hashes_.clear();
+        failed_.clear();
+        pending_.clear();
+        queue_.clear();
+        queued_bytes_ = 0;
+        first_error_.clear();
+    }
+
+    // Queues one chunk. Blocks while the in-flight plaintext cap is reached.
+    void enqueue(std::uint64_t file_id, std::string hash_hex, std::vector<std::byte> chunk) {
+        std::unique_lock lock{m_};
+        cv_.wait(lock, [&] { return queued_bytes_ + chunk.size() <= kQueueMaxBytes; });
+        queued_bytes_ += chunk.size();
+        ++pending_[file_id];
+        queue_.push_back(item{file_id, std::move(hash_hex), std::move(chunk)});
+        lock.unlock();
+        cv_.notify_all();
+    }
+
+    // nullopt while the file's chunks are still in flight; true when all
+    // landed, false when any failed.
+    std::optional<bool> try_complete(std::uint64_t file_id) const {
+        std::lock_guard lock{m_};
+        if (failed_.count(file_id) != 0) {
+            return false;
+        }
+        return pending_.count(file_id) == 0 ? std::optional{true} : std::nullopt;
+    }
+
+    // Blocks until file_id reaches a terminal state; false on failure.
+    bool wait_complete(std::uint64_t file_id) const {
+        std::unique_lock lock{m_};
+        cv_.wait(lock, [&] { return failed_.count(file_id) != 0 || pending_.count(file_id) == 0; });
+        return failed_.count(file_id) == 0;
+    }
+
+    // Drains upload bookkeeping into the engine: hashes become known_chunks_
+    // entries (so a later identical chunk skips the wire), counters land in
+    // the pass stats.
+    void take_uploaded(std::set<std::string>& into, std::uint64_t& uploaded,
+                       std::uint64_t& deduped) {
+        std::lock_guard lock{m_};
+        into.merge(uploaded_hashes_);
+        uploaded_hashes_.clear();
+        uploaded += uploaded_total_;
+        deduped += deduped_total_;
+        uploaded_total_ = 0;
+        deduped_total_ = 0;
+    }
+
+    [[nodiscard]] std::string first_error() const {
+        std::lock_guard lock{m_};
+        return first_error_;
+    }
+
+    // Per-pass barrier: waits until every queued chunk is uploaded and
+    // settled. pending_ is the ground truth — an item popped into a worker's
+    // batch has left the queue but is not done until its batch settles.
+    // Workers keep running for the next pass.
+    void finish() {
+        std::unique_lock lock{m_};
+        done_cv_.wait(lock,
+                      [&] { return queue_.empty() && inflight_batches_ == 0 && pending_.empty(); });
+    }
+
+  private:
+    struct item {
+        std::uint64_t file;
+        std::string hash;
+        std::vector<std::byte> plain;
+    };
+    struct batch_item {
+        std::uint64_t file;
+        std::string hash;
+        std::vector<std::byte> payload;
+    };
+
+    void worker_loop(api_client& api) {
+        std::vector<batch_item> batch;
+        std::uint64_t batch_bytes = 0;
+        for (;;) {
+            item it;
+            {
+                std::unique_lock lock{m_};
+                cv_.wait(lock, [&] { return !queue_.empty() || stopping_; });
+                if (queue_.empty()) {
+                    break; // stopping_ and fully drained: flush the tail, exit
+                }
+                it = std::move(queue_.front());
+                queue_.pop_front();
+                queued_bytes_ -= it.plain.size();
+            }
+            cv_.notify_all(); // release enqueue cap waiters
+            batch.push_back(
+                batch_item{it.file, std::move(it.hash), store::zstd_compress(it.plain, 3)});
+            batch_bytes += batch.back().payload.size();
+            bool flush = false;
+            {
+                std::lock_guard lock{m_};
+                flush = queue_.empty() || batch.size() >= kBatchMaxItems ||
+                        batch_bytes >= kBatchMaxBytes;
+            }
+            if (flush) {
+                {
+                    std::lock_guard lock{m_};
+                    ++inflight_batches_;
+                }
+                flush_batch(api, batch);
+                batch.clear();
+                batch_bytes = 0;
+                {
+                    std::lock_guard lock{m_};
+                    --inflight_batches_;
+                    done_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    void flush_batch(api_client& api, std::vector<batch_item>& batch) {
+        if (batch.empty()) {
+            return;
+        }
+        std::vector<std::string> hashes;
+        hashes.reserve(batch.size());
+        for (const auto& entry : batch) {
+            hashes.push_back(entry.hash);
+        }
+        try {
+            const auto missing = api.missing_chunks(hashes);
+            const std::set<std::string> wanted{missing.begin(), missing.end()};
+            std::vector<std::pair<std::string, std::vector<std::byte>>> upload;
+            std::uint64_t uploaded = 0;
+            std::uint64_t deduped = 0;
+            for (auto& entry : batch) {
+                if (wanted.count(entry.hash) != 0) {
+                    upload.emplace_back(entry.hash, std::move(entry.payload));
+                    ++uploaded;
+                } else {
+                    ++deduped;
+                }
+            }
+            if (!upload.empty()) {
+                api.put_chunks_batch(upload);
+            }
+            std::lock_guard lock{m_};
+            uploaded_total_ += uploaded;
+            deduped_total_ += deduped;
+            for (const auto& hash : hashes) {
+                uploaded_hashes_.insert(std::move(hash));
+            }
+            for (const auto& entry : batch) {
+                settle_locked(entry.file);
+            }
+            cv_.notify_all();
+        } catch (const std::exception& err) {
+            std::lock_guard lock{m_};
+            if (first_error_.empty()) {
+                first_error_ = err.what();
+            }
+            for (const auto& entry : batch) {
+                failed_.insert(entry.file);
+                pending_.erase(entry.file);
+            }
+            cv_.notify_all();
+        }
+    }
+
+    // One fewer outstanding chunk for file_id; wakes the waiter at zero.
+    void settle_locked(std::uint64_t file_id) {
+        const auto it = pending_.find(file_id);
+        if (it == pending_.end()) {
+            return;
+        }
+        if (--it->second == 0) {
+            pending_.erase(it);
+            cv_.notify_all();
+            done_cv_.notify_all();
+        }
+    }
+
+    static constexpr std::size_t kBatchMaxItems = 64;
+    static constexpr std::uint64_t kBatchMaxBytes = 4 * 1024 * 1024;
+    static constexpr std::uint64_t kQueueMaxBytes = 64 * 1024 * 1024;
+
+    mutable std::mutex m_;
+    mutable std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::deque<item> queue_;
+    std::uint64_t queued_bytes_{0};
+    std::size_t inflight_batches_{0};
+    std::map<std::uint64_t, std::size_t> pending_;
+    std::set<std::uint64_t> failed_;
+    std::set<std::string> uploaded_hashes_;
+    std::uint64_t uploaded_total_{0};
+    std::uint64_t deduped_total_{0};
+    std::string first_error_;
+    bool stopping_{false};
+    std::vector<api_client> clients_;
+    std::vector<std::thread> workers_;
+};
 // Stable per-folder key: weakly canonical, UTF-8 — one folder must derive
 // one state dir across tray/ctl spellings, and UTF-8 keeps non-ASCII names
 // distinct where path::string() folds them to '?' on Windows. ASCII folds
@@ -192,8 +439,11 @@ sync_engine::sync_engine(api_client& api, options opts)
         !derived.empty() && meta_dir_ == derived) {
         update_state_index(opts_.root, meta_dir_);
     }
+    uploader_ = std::make_unique<chunk_uploader>(api_, opts_.upload_connections);
     load_state();
 }
+
+sync_engine::~sync_engine() = default;
 
 std::string sync_engine::rel_key(const fs::path& root, const fs::path& p) {
     std::error_code ec;
@@ -305,31 +555,32 @@ void sync_engine::save_state() const {
     write_text(meta_dir_ / "state.json", json::serialize(doc));
 }
 
-std::vector<manifest_chunk> sync_engine::upload_file_chunks(const fs::path& path,
-                                                            std::uint64_t& size_out) {
+void sync_engine::upload_file_chunks(const fs::path& path, std::vector<manifest_chunk>& manifest,
+                                     std::uint64_t upload_id) {
     std::ifstream in{path, std::ios::binary};
     if (!in) {
         throw std::runtime_error("cannot open " + path.string());
     }
     store::chunker cutter{{opts_.chunk_min, opts_.chunk_avg, opts_.chunk_max}};
-    std::vector<manifest_chunk> manifest;
     std::vector<std::byte> buffer(256 * 1024);
     std::uint64_t offset = 0;
-    const auto upload_one = [&](std::vector<std::byte>& chunk) {
+    const auto queue_one = [&](std::vector<std::byte>& chunk) {
         const std::string hash_hex = store::hash_hex(chunk);
+        // Capture the size before a possible move: the manifest entry must
+        // describe the chunk even when its bytes are handed to the uploader.
+        const std::uint64_t chunk_size = chunk.size();
+        // known_chunks_ hits skip the wire; everything else is queued and its
+        // hash recorded at completion (take_uploaded), so a failed upload
+        // cannot poison later passes — a stale entry surfaces as a 412 on
+        // commit, which re-uploads and retries.
         if (known_chunks_.count(hash_hex) != 0) {
             ++last_.deduped_chunks;
-        } else if (api_.chunk_exists(hash_hex)) {
-            known_chunks_.insert(hash_hex);
-            ++last_.deduped_chunks;
         } else {
-            api_.put_chunk(hash_hex, store::zstd_compress(chunk, 3));
-            known_chunks_.insert(hash_hex);
-            ++last_.uploaded_chunks;
+            uploader_->enqueue(upload_id, hash_hex, std::move(chunk));
         }
         manifest.push_back(
-            manifest_chunk{.hash_hex = hash_hex, .size = chunk.size(), .offset = offset});
-        offset += chunk.size();
+            manifest_chunk{.hash_hex = hash_hex, .size = chunk_size, .offset = offset});
+        offset += chunk_size;
     };
     while (in) {
         in.read(reinterpret_cast<char*>(buffer.data()),
@@ -339,14 +590,12 @@ std::vector<manifest_chunk> sync_engine::upload_file_chunks(const fs::path& path
             break;
         }
         for (auto& chunk : cutter.consume({buffer.data(), got})) {
-            upload_one(chunk);
+            queue_one(chunk);
         }
     }
     for (auto& chunk : cutter.flush()) {
-        upload_one(chunk);
+        queue_one(chunk);
     }
-    size_out = offset;
-    return manifest;
 }
 
 // A symlink anywhere in the path would divert the write outside the root;
@@ -426,6 +675,128 @@ void sync_engine::push_local(state_map& state) {
         throw std::runtime_error("scan failed: " + ec.message());
     }
 
+    // Chunk uploads run on sibling-connection workers; file commits wait in
+    // walk order until their chunks have landed. state.json is saved as the
+    // commits drain, so a cancelled pass loses at most the last few files —
+    // the server already holds every committed one.
+    struct pending_commit {
+        std::uint64_t upload_id{0};
+        std::string key;
+        fs::path path;
+        std::string name;
+        std::optional<std::string> parent;
+        bool had_prior{false};
+        std::string prior_node_id;
+        std::string prior_version_id;
+        std::uint64_t size{0};
+        std::int64_t mtime{0};
+        std::vector<manifest_chunk> manifest;
+    };
+    std::deque<pending_commit> pending;
+    std::uint64_t next_upload_id = 0;
+    std::uint64_t unsaved_commits = 0;
+
+    const auto commit_upload = [&](pending_commit& rec) {
+        commit_outcome outcome;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                if (rec.had_prior) {
+                    outcome = api_.new_version(rec.prior_node_id, rec.prior_version_id,
+                                               rec.manifest, rec.size);
+                } else {
+                    outcome = api_.create_file(opts_.space_id, rec.parent, rec.name, rec.manifest,
+                                               rec.size);
+                }
+                break;
+            } catch (const client_error& err) {
+                if (err.status() == 412 && attempt == 0) {
+                    // The cached chunk set lied — the server collected some
+                    // of those chunks meanwhile. Re-upload what is actually
+                    // missing and retry once.
+                    for (const auto& c : rec.manifest) {
+                        known_chunks_.erase(c.hash_hex);
+                    }
+                    rec.manifest.clear();
+                    upload_file_chunks(rec.path, rec.manifest, next_upload_id);
+                    if (!uploader_->wait_complete(next_upload_id)) {
+                        throw std::runtime_error("chunk re-upload failed: " +
+                                                 uploader_->first_error());
+                    }
+                    // The re-cut may total differently if the file changed
+                    // since the walk; the commit validates sum == declared.
+                    rec.size = rec.manifest.empty()
+                                   ? 0
+                                   : rec.manifest.back().offset + rec.manifest.back().size;
+                    ++next_upload_id;
+                    continue;
+                }
+                if ((err.status() == 409 || err.status() == 500) && !rec.had_prior) {
+                    // Name collision with a node this engine never saw
+                    // (server-side conflict copies, another device's
+                    // create): adopt the existing node instead of failing
+                    // this file forever.
+                    for (const auto& child : api_.list_children(opts_.space_id, rec.parent)) {
+                        if (!child.is_dir && child.name == rec.name) {
+                            outcome =
+                                api_.new_version(child.id, child.current_version_id.value_or(""),
+                                                 rec.manifest, rec.size);
+                            break;
+                        }
+                    }
+                    if (outcome.node.id.empty()) {
+                        throw;
+                    }
+                    break;
+                }
+                throw;
+            }
+        }
+        state[rec.key] = file_state{.node_id = outcome.node.id,
+                                    .version_id = outcome.version_id,
+                                    .size = rec.size,
+                                    .mtime = rec.mtime};
+        last_.pushed_files += 1;
+        last_.pushed_bytes += rec.size;
+        notify_progress();
+    };
+
+    // Commits files whose chunks have all landed, in walk order. block=true
+    // waits for the front file instead of returning while it is in flight.
+    const auto pump = [&](bool block) {
+        for (;;) {
+            if (pending.empty()) {
+                return;
+            }
+            uploader_->take_uploaded(known_chunks_, last_.uploaded_chunks, last_.deduped_chunks);
+            const auto done = uploader_->try_complete(pending.front().upload_id);
+            if (!done) {
+                if (!block) {
+                    return;
+                }
+                uploader_->wait_complete(pending.front().upload_id);
+                continue;
+            }
+            pending_commit rec = std::move(pending.front());
+            pending.pop_front();
+            try {
+                if (*done) {
+                    commit_upload(rec);
+                } else {
+                    last_.errors.push_back("push " + rec.key +
+                                           ": chunk upload failed: " + uploader_->first_error());
+                }
+            } catch (const std::exception& err) {
+                // One bad item must not wedge the whole binding: report it
+                // and keep the pass moving.
+                last_.errors.push_back("push " + rec.key + ": " + err.what());
+            }
+            if (++unsaved_commits >= 64) {
+                save_state();
+                unsaved_commits = 0;
+            }
+        }
+    };
+
     for (const auto& path : stack) {
         const std::string key = rel_key(opts_.root, path);
         try {
@@ -488,69 +859,32 @@ void sync_engine::push_local(state_map& state) {
                 prior->second.mtime == mtime) {
                 continue; // unchanged since last pass
             }
-            std::uint64_t uploaded_size = 0;
-            auto manifest = upload_file_chunks(path, uploaded_size);
+            pending_commit rec;
+            rec.upload_id = next_upload_id++;
+            rec.key = key;
+            rec.path = path;
+            rec.name = path.filename().string();
+            rec.had_prior = prior != state.end() && !prior->second.node_id.empty();
+            rec.prior_node_id = rec.had_prior ? prior->second.node_id : std::string{};
+            rec.prior_version_id = rec.had_prior ? prior->second.version_id : std::string{};
             const std::string parent_key = rel_key(opts_.root, path.parent_path());
-            const std::optional<std::string> parent =
+            rec.parent =
                 parent_key == "." ? std::nullopt : std::optional{state.at(parent_key).node_id};
-
-            commit_outcome outcome;
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                try {
-                    if (prior != state.end() && !prior->second.node_id.empty()) {
-                        outcome = api_.new_version(prior->second.node_id, prior->second.version_id,
-                                                   manifest, uploaded_size);
-                    } else {
-                        outcome = api_.create_file(opts_.space_id, parent, path.filename().string(),
-                                                   manifest, uploaded_size);
-                    }
-                    break;
-                } catch (const client_error& err) {
-                    if (err.status() == 412 && attempt == 0) {
-                        // The cached chunk set lied — the server collected
-                        // some of those chunks meanwhile. Re-upload what is
-                        // actually missing and retry once.
-                        for (const auto& c : manifest) {
-                            known_chunks_.erase(c.hash_hex);
-                        }
-                        manifest = upload_file_chunks(path, uploaded_size);
-                        continue;
-                    }
-                    if ((err.status() == 409 || err.status() == 500) &&
-                        (prior == state.end() || prior->second.node_id.empty())) {
-                        // Name collision with a node this engine never saw
-                        // (server-side conflict copies, another device's
-                        // create): adopt the existing node instead of
-                        // failing this file forever.
-                        for (const auto& child : api_.list_children(opts_.space_id, parent)) {
-                            if (!child.is_dir && child.name == path.filename().string()) {
-                                outcome = api_.new_version(child.id,
-                                                           child.current_version_id.value_or(""),
-                                                           manifest, uploaded_size);
-                                break;
-                            }
-                        }
-                        if (outcome.node.id.empty()) {
-                            throw;
-                        }
-                        break;
-                    }
-                    throw;
-                }
-            }
-            state[key] = file_state{.node_id = outcome.node.id,
-                                    .version_id = outcome.version_id,
-                                    .size = size,
-                                    .mtime = mtime};
-            last_.pushed_files += 1;
-            last_.pushed_bytes += uploaded_size;
-            notify_progress();
+            rec.size = static_cast<std::uint64_t>(size);
+            rec.mtime = mtime;
+            upload_file_chunks(path, rec.manifest, rec.upload_id);
+            pending.push_back(std::move(rec));
+            pump(false);
         } catch (const std::exception& err) {
             // One bad item must not wedge the whole binding: report it and
             // keep the pass moving.
             last_.errors.push_back("push " + key + ": " + err.what());
         }
     }
+
+    // Walk done: flush the workers, then commit everything still pending.
+    uploader_->finish();
+    pump(true);
 
     // Locally vanished entries are trashed server-side (soft delete). Only a
     // genuine ENOENT counts — every other stat failure aborts the pass,
@@ -847,6 +1181,7 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
 
 sync_engine::stats sync_engine::sync_once() {
     last_ = stats{};
+    uploader_->reset_pass();
     if (opts_.direction != sync_direction::pull) {
         push_local(state_);
         save_state();

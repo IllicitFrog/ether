@@ -142,6 +142,11 @@ class api_client {
     // certificates — the LAN deployment default.
     api_client(std::string host, std::string port, bool tls = false, bool verify = true);
 
+    // A sibling client: same server, credentials, and pin, but its own
+    // connection. Chunk uploads parallelize across siblings; credentials are
+    // captured at clone time.
+    [[nodiscard]] api_client sibling() const;
+
     [[nodiscard]] const std::string& token() const noexcept { return token_; }
     void set_token(std::string token) { token_ = std::move(token); }
 
@@ -173,8 +178,12 @@ class api_client {
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
-    bool chunk_exists(std::string_view hash_hex);
     void put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed);
+    // Which of the hashes the server does not store yet — one request.
+    std::vector<std::string> missing_chunks(std::span<const std::string> hash_hex);
+    // Bulk ingest: one request carrying up to 64 compressed chunks, framed as
+    // u32_le length | 32 raw hash bytes | payload. Idempotent like put_chunk.
+    void put_chunks_batch(std::span<const std::pair<std::string, std::vector<std::byte>>> chunks);
     commit_outcome create_file(std::string_view space_id, const std::optional<std::string>& parent,
                                std::string_view name, const std::vector<manifest_chunk>& chunks,
                                std::uint64_t size);
@@ -262,6 +271,10 @@ class api_client {
     http_response send(std::string_view method, std::string_view target,
                        std::span<const std::byte> body, std::string_view content_type);
 
+    std::string host_;
+    std::string port_;
+    bool tls_{false};
+    bool verify_{true};
     http_transport http_;
     std::string token_;
     std::string username_;

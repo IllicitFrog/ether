@@ -156,6 +156,88 @@ net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
          params_.encryption ? "t" : "f", "t"});
 }
 
+net::awaitable<std::vector<std::string>>
+store::missing_hashes(std::span<const std::string> hex_hashes) {
+    if (hex_hashes.empty()) {
+        co_return std::vector<std::string>{}; // braced co_return does not deduce
+    }
+    // bytea literals carry a \x prefix and hex never contains a comma, so one
+    // comma-joined text param maps cleanly onto a bytea[] comparison against
+    // the chunks.hash unique index.
+    std::string joined;
+    for (const auto& hash : hex_hashes) {
+        joined += "\\x";
+        joined += hash;
+        joined += ',';
+    }
+    joined.pop_back();
+    const auto res = co_await database_.query("SELECT encode(hash, 'hex') FROM chunks "
+                                              "WHERE hash = ANY(string_to_array($1, ',')::bytea[])",
+                                              {joined});
+    std::set<std::string> found;
+    for (const auto& r : res.rows) {
+        if (!r.cells.empty() && r.cells[0].has_value()) {
+            found.insert(*r.cells[0]);
+        }
+    }
+    std::vector<std::string> missing;
+    missing.reserve(hex_hashes.size());
+    for (const auto& hash : hex_hashes) {
+        if (found.count(hash) == 0) {
+            missing.push_back(hash);
+        }
+    }
+    co_return missing;
+}
+
+net::awaitable<void>
+store::ingest_batch(std::vector<std::pair<std::string, std::vector<std::byte>>> chunks) {
+    const std::size_t count = chunks.size();
+    std::vector<std::uint64_t> plain_sizes(count);
+    std::vector<std::uint64_t> stored_sizes(count, 0);
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &chunks, &plain_sizes, &stored_sizes]() -> net::awaitable<void> {
+            // Verify every chunk before anything is written: one bad item
+            // rejects the whole batch instead of half-committing it.
+            for (std::size_t i = 0; i < chunks.size(); ++i) {
+                auto& [hex, compressed] = chunks[i];
+                const std::uint64_t plain_size =
+                    checked_plain_size(zstd_plain_size(compressed), params_.chunking.max_size);
+                const std::vector<std::byte> plain = zstd_decompress(compressed, plain_size);
+                if (to_hex(hash_bytes(plain)) != hex) {
+                    throw std::runtime_error{"chunk hash mismatch for " + hex};
+                }
+                envelope env;
+                env.compressed = true;
+                env.encrypted = aead_.has_value();
+                if (aead_.has_value()) {
+                    env.payload = aead_->seal(std::move(compressed),
+                                              std::span<const std::byte>{from_hex(hex)});
+                } else {
+                    env.payload = std::move(compressed);
+                }
+                env.plain_size = plain_size;
+                const std::vector<std::byte> encoded = encode_envelope(env);
+                stored_sizes[i] = encoded.size();
+                plain_sizes[i] = plain_size;
+                objects_.put(hex, encoded);
+            }
+            co_return;
+        },
+        net::use_awaitable);
+
+    co_await database_.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        for (std::size_t i = 0; i < count; ++i) {
+            co_await tx.query(
+                "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+                "VALUES (decode($1, 'hex'), $2, $3, 0, $4, 't') ON CONFLICT (hash) DO NOTHING",
+                {chunks[i].first, std::to_string(plain_sizes[i]), std::to_string(stored_sizes[i]),
+                 params_.encryption ? "t" : "f"});
+        }
+    });
+}
+
 net::awaitable<std::string> store::ingest_plain(std::span<const std::byte> plain) {
     std::vector<std::byte> input{plain.begin(), plain.end()};
     const std::string hex = to_hex(hash_bytes(input));

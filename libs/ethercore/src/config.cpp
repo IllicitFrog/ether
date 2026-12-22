@@ -247,6 +247,12 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         cfg.db_pool_size = static_cast<unsigned>(**v);
     }
 
+    if (auto v = opt_bool(tbl, "db.synchronous_commit"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.db_synchronous_commit = **v;
+    }
+
     if (auto v = opt_string(tbl, "tls.cert"); !v) {
         return std::unexpected(v.error());
     } else if (v->has_value()) {
