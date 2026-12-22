@@ -1,0 +1,13 @@
+# Daily ether server mirror. See ether-backup.service.
+# Randomized within an hour so fleets of timers do not stampede one server.
+
+[Unit]
+Description=Ether server mirror — daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

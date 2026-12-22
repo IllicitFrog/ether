@@ -1,0 +1,28 @@
+# etherctl disaster-recovery mirror — the whole server (database dump, chunk
+# store objects, master key) mirrored into a plain directory on another
+# machine. Driven by ether-backup.timer; install with:
+#   sudo cp packaging/systemd/ether-backup.service /etc/systemd/system/
+#   sudo cp packaging/systemd/ether-backup.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ether-backup.timer
+# Run `sudo -u <user> etherctl login` against an ADMIN account as the user in
+# User= below first. The mirror directory carries the master key: it is as
+# sensitive as the server itself — guard it (and back it up) accordingly.
+
+[Unit]
+Description=Ether server mirror — db dump, chunk store, master key
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ether
+Group=ether
+# The mirror lives in a managed directory so the user can write it without
+# any home; point the destination at another disk or mount for real use:
+#   ExecStart=/opt/ether/etherctl backup sync /mnt/backup/ether-mirror
+Environment=XDG_STATE_HOME=/var/lib/ether-sync
+StateDirectory=ether-backup
+ExecStart=/opt/ether/etherctl backup sync /var/lib/ether-backup/mirror
+# Unattended: never prompt. An expired token fails the unit loudly.
+StandardOutput=journal
+StandardError=journal

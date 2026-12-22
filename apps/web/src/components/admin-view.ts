@@ -630,6 +630,65 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   };
 
+  // Restore mode is the fresh server itself (one admin, no spaces): the
+  // panel exists to arm the final step of `etherctl backup restore` — an
+  // apply swaps the database and store and restarts the server, so it stays
+  // behind an explicit button.
+  interface DrStatus {
+    restore_mode: boolean;
+    staged: { objects: number; dump_pieces: number; dump_piece_bytes: number; key_staged: boolean };
+    finalized: { dump_size: number; dump_blake3: string; objects: number } | null;
+  }
+
+  async function renderRestore(): Promise<HTMLElement | null> {
+    let st: DrStatus;
+    try {
+      st = await api.adminGet<DrStatus>('/api/v1/admin/restore/status');
+    } catch {
+      return null; // older server without the DR routes
+    }
+    if (!st.restore_mode) {
+      return null; // a live server: nothing to restore into
+    }
+    const wrap = h('div', { class: 'card' });
+    wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Restore mode')));
+    if (!st.finalized) {
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' },
+          'A client has staged ' + String(st.staged.objects) + ' objects and ' +
+          String(st.staged.dump_pieces) + ' dump pieces' +
+          (st.staged.key_staged ? ' and a master key' : '') + '.'),
+        h('span', { class: 'settings-row-hint' },
+          'Waiting for `etherctl backup restore` to finalize.')));
+      return wrap;
+    }
+    const apply = h('button', { class: 'btn primary' }, 'Apply restore');
+    apply.addEventListener('click', async () => {
+      const ok = await confirmDialog(
+        'Apply restore?',
+        'This replaces the empty database and store with the staged mirror (' +
+          String(st.finalized?.objects ?? 0) + ' objects, dump ' +
+          String(st.finalized?.dump_size ?? 0) + ' bytes) and restarts the server.',
+        'Apply');
+      if (!ok) return;
+      apply.disabled = true;
+      try {
+        await api.adminPost('/api/v1/admin/restore/apply', {});
+        toast('Restore applied — the server is restarting', 'success');
+      } catch (err) {
+        toast(String(err), 'error');
+        apply.disabled = false;
+      }
+    });
+    wrap.append(h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        'Staged mirror: ' + String(st.finalized.objects) + ' objects, dump ' +
+        bytes(st.finalized.dump_size) + ' (blake3 ' + st.finalized.dump_blake3.slice(0, 12) +
+        '…)' + (st.staged.key_staged ? ', master key' : '')),
+      apply));
+    return wrap;
+  }
+
   async function render(): Promise<void> {
     // Atomic swap: the old page stays visible and scroll-stable while the
     // sections refetch; blanking first collapsed the page and threw the
@@ -637,6 +696,10 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const fresh = h('div');
     fresh.append(h('h1', { class: 'page-title' }, 'Admin'));
     fresh.append(await refreshStats());
+    const restorePanel = await renderRestore();
+    if (restorePanel !== null) {
+      fresh.append(restorePanel);
+    }
     fresh.append(await renderInstance());
     fresh.append(await renderUsers());
     fresh.append(await renderAudit());

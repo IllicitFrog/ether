@@ -38,13 +38,22 @@
 #include <algorithm>
 #include <boost/json.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <ether/content/hash.hpp>
 
 #include <ether/client/api.hpp>
 #include <ether/client/config.hpp>
@@ -251,6 +260,7 @@ void usage() {
            "        vault get <ID|TITLE> [--username|--url|--notes|--secret] [-c] [--clear N]\n"
            "        sync [PATH | --list | --add P --space N | --remove P] [--progress]\n"
            "  admin: health | stats | users [list|create|patch] | gc | audit [--limit N]\n"
+           "         backup sync [DEST] | backup restore [DEST]   (admin, see docs/deploy)\n"
            "         settings [get | grace N | user-grace N | trash N | registration "
            "public|approval | session-ttl N | sliding on|off]\n";
 }
@@ -309,6 +319,295 @@ int collect_flags(const std::vector<std::string>& args, std::size_t begin, json:
         }
     }
     return 0;
+}
+
+// ---- backup (disaster recovery) ----------------------------------------------
+// backup sync mirrors the whole server into DEST; backup restore pushes a
+// mirror into a FRESH server (empty users + spaces) and the admin page arms
+// the import. Admin role throughout; the mirror directory is as sensitive as
+// the server itself — it carries the master key.
+
+std::string blake3_hex(std::span<const std::byte> bytes) {
+    ether::store::hasher h;
+    h.update(bytes);
+    return ether::store::to_hex(h.finish());
+}
+
+void write_mirror_file(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+    std::filesystem::create_directories(path.parent_path());
+    const auto tmp = path.parent_path() /
+                     ("." + path.filename().string() + ".tmp-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    {
+        std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out) {
+            throw std::runtime_error("cannot write " + tmp.string());
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error("cannot move " + path.string() + ": " + ec.message());
+    }
+}
+
+std::vector<std::byte> read_mirror_file(const std::filesystem::path& path) {
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        throw std::runtime_error("cannot read " + path.string());
+    }
+    std::string data{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    return {reinterpret_cast<const std::byte*>(data.data()),
+            reinterpret_cast<const std::byte*>(data.data()) + data.size()};
+}
+
+// Runs fn(item, client) over the items on `connections` sibling connections
+// and threads; the DR endpoints are many small round trips, exactly the shape
+// keep-alive parallelism exists for.
+template <typename Item, typename Fn>
+std::size_t run_parallel(api_client& api, std::vector<Item> items, int connections, Fn&& fn) {
+    const auto count = static_cast<std::size_t>(std::clamp(connections, 1, 8));
+    std::vector<api_client> clients;
+    clients.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        clients.push_back(api.sibling());
+    }
+    std::deque<Item> queue{std::make_move_iterator(items.begin()),
+                           std::make_move_iterator(items.end())};
+    std::mutex m;
+    std::condition_variable cv;
+    std::size_t remaining = queue.size();
+    std::size_t failures = 0;
+    std::vector<std::thread> workers;
+    for (std::size_t i = 0; i < count; ++i) {
+        workers.emplace_back([&queue, &m, &cv, &clients, &fn, &remaining, &failures, i] {
+            for (;;) {
+                Item item;
+                {
+                    std::unique_lock lock{m};
+                    cv.wait(lock, [&] { return !queue.empty() || remaining == 0; });
+                    if (queue.empty()) {
+                        return; // every item reached a terminal state
+                    }
+                    item = std::move(queue.front());
+                    queue.pop_front();
+                }
+                try {
+                    fn(item, clients[i]);
+                } catch (const std::exception& err) {
+                    std::lock_guard print_lock{m};
+                    ++failures;
+                    std::cerr << "etherctl: " << err.what() << "\n";
+                }
+                {
+                    std::lock_guard lock{m};
+                    // --remaining only after the attempt: a crashing worker
+                    // must not release the queue while its item is in flight.
+                    if (--remaining == 0) {
+                        cv.notify_all();
+                    } else {
+                        cv.notify_one();
+                    }
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    return failures;
+}
+
+std::set<std::string> walk_mirror_objects(const std::filesystem::path& dest) {
+    std::set<std::string> out;
+    std::error_code ec;
+    for (const auto& shard : std::filesystem::directory_iterator(dest / "objects", ec)) {
+        if (!shard.is_directory()) {
+            continue;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(shard.path(), ec)) {
+            if (entry.is_regular_file()) {
+                out.insert(shard.path().filename().string() + entry.path().filename().string());
+            }
+        }
+    }
+    return out;
+}
+
+int cmd_backup_sync(api_client& api, const std::filesystem::path& dest) {
+    const auto started = std::chrono::steady_clock::now();
+    std::error_code ec;
+    std::filesystem::create_directories(dest, ec);
+    if (ec) {
+        std::cerr << "etherctl: cannot create " << dest.string() << ": " << ec.message() << "\n";
+        return 1;
+    }
+
+    // The dump rides first, so the mirror's DB never references chunks the
+    // object fetch has not brought over yet.
+    std::cout << "fetching database dump...\n";
+    const auto dump = api.admin_db_dump();
+    write_mirror_file(dest / "db.dump", dump);
+    std::cout << "db.dump: " << dump.size() << " bytes (blake3 " << blake3_hex(dump) << ")\n";
+
+    try {
+        const auto key = api.admin_store_key();
+        write_mirror_file(dest / "master.key", key);
+        std::cout << "master.key fetched — this mirror directory is now as sensitive as the "
+                     "server itself; guard it accordingly\n";
+    } catch (const client_error& err) {
+        if (err.status() != 404) {
+            throw;
+        }
+        std::cout << "store is unencrypted — no master key to mirror\n";
+    }
+
+    std::set<std::string> hashes;
+    std::optional<std::string> after;
+    do {
+        const auto page = api.admin_store_manifest(after, 2000);
+        hashes.insert(page.hashes.begin(), page.hashes.end());
+        after = page.next;
+    } while (after.has_value());
+    std::cout << "store manifest: " << hashes.size() << " objects\n";
+
+    const auto local = walk_mirror_objects(dest);
+    std::vector<std::string> missing;
+    missing.reserve(hashes.size() > local.size() ? hashes.size() - local.size() : 0);
+    for (const auto& hash : hashes) {
+        if (local.count(hash) == 0) {
+            missing.push_back(hash);
+        }
+    }
+    std::cout << "fetching " << missing.size() << " objects...\n";
+    std::atomic<std::size_t> fetched{0};
+    const std::size_t wanted = missing.size();
+    const auto fetch_failures = run_parallel(
+        api, std::move(missing), 4, [&dest, &fetched](const std::string& hash, api_client& client) {
+            const auto bytes = client.admin_store_object(hash);
+            write_mirror_file(dest / "objects" / hash.substr(0, 2) / hash.substr(2), bytes);
+            ++fetched;
+        });
+    if (fetch_failures != 0) {
+        std::cerr << "etherctl: " << fetch_failures
+                  << " objects failed to fetch — mirror is "
+                     "incomplete, rerun to fill the gaps\n";
+        return 1;
+    }
+
+    // Prune what GC removed on the server since the last mirror run.
+    std::size_t pruned = 0;
+    for (const auto& hash : local) {
+        if (hashes.count(hash) == 0) {
+            std::error_code rm_ec;
+            std::filesystem::remove(dest / "objects" / hash.substr(0, 2) / hash.substr(2), rm_ec);
+            ++pruned;
+        }
+    }
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    std::cout << "mirror complete: " << hashes.size() << " objects (" << wanted << " fetched, "
+              << pruned << " pruned), " << elapsed / 1000 << " s\n";
+    return 0;
+}
+
+int cmd_backup_restore(api_client& api, const std::filesystem::path& dest) {
+    const auto status = json::parse(api.admin_restore_status()).as_object();
+    if (!status.at("restore_mode").as_bool()) {
+        std::cerr << "etherctl: the server is not in restore mode — restore targets a fresh "
+                     "install (one admin, no spaces)\n";
+        return 1;
+    }
+
+    const auto dump = read_mirror_file(dest / "db.dump");
+    const auto local = walk_mirror_objects(dest);
+    std::filesystem::path key_path = dest / "master.key";
+    std::error_code key_ec;
+    const bool has_key = std::filesystem::exists(key_path, key_ec);
+
+    std::cout << "restoring " << local.size() << " objects and a " << dump.size()
+              << "-byte database dump (" << (has_key ? "master key included" : "no master key")
+              << ")\n";
+    std::cout << "the target server must be a FRESH install; confirm: type RESTORE: ";
+    std::string answer;
+    std::getline(std::cin, answer);
+    if (answer != "RESTORE") {
+        std::cerr << "etherctl: aborted\n";
+        return 1;
+    }
+
+    std::cout << "uploading " << local.size() << " objects...\n";
+    std::vector<std::string> objects(local.begin(), local.end());
+    const auto push_failures = run_parallel(
+        api, std::move(objects), 4, [&dest](const std::string& hash, api_client& client) {
+            const auto bytes =
+                read_mirror_file(dest / "objects" / hash.substr(0, 2) / hash.substr(2));
+            client.admin_restore_put_object(hash, bytes);
+        });
+    if (push_failures != 0) {
+        std::cerr << "etherctl: " << push_failures
+                  << " objects failed to upload — rerun; the "
+                     "server keeps what arrived\n";
+        return 1;
+    }
+
+    if (has_key) {
+        api.admin_restore_put_key(read_mirror_file(key_path));
+    }
+    constexpr std::size_t kPieceBytes = 4 * 1024 * 1024;
+    const unsigned pieces = static_cast<unsigned>((dump.size() + kPieceBytes - 1) / kPieceBytes);
+    std::cout << "uploading database dump in " << pieces << " pieces...\n";
+    for (unsigned seq = 0; seq < pieces; ++seq) {
+        const auto begin = dump.begin() + static_cast<long>(seq * kPieceBytes);
+        const auto end =
+            dump.begin() + static_cast<long>(std::min<std::uint64_t>(
+                               (static_cast<std::uint64_t>(seq) + 1) * kPieceBytes, dump.size()));
+        api.admin_restore_put_db_piece(seq, std::span<const std::byte>{begin, end});
+    }
+
+    const auto staged =
+        json::parse(api.admin_restore_finalize(dump.size(), blake3_hex(dump), local.size()))
+            .as_object();
+    std::cout << "staged: " << staged.at("objects") << " objects, dump " << staged.at("dump_size")
+              << " bytes (blake3 " << staged.at("dump_blake3") << ")\n";
+    std::cout << "confirm and Apply on the server's admin page; this CLI waits for the "
+                 "restart...\n";
+    // The apply ends with etherd exiting (code 42) and systemd restarting it:
+    // connection failures are the restart in progress. After the restart the
+    // restored database answers — and rejects this CLI's session, which only
+    // the fresh server ever knew, with 401. A 401 where the token was valid a
+    // minute ago is therefore the SUCCESS signal; a still-valid token with
+    // restore mode still on means the apply has not run yet.
+    for (int i = 0; i < 300; ++i) {
+        std::this_thread::sleep_for(std::chrono::seconds{2});
+        try {
+            const auto now = json::parse(api.admin_restore_status()).as_object();
+            if (!now.at("restore_mode").as_bool()) {
+                std::cout << "restore applied — server restarted on the restored data\n";
+                return 0;
+            }
+            if (i % 15 == 0) { // a heartbeat, not a line every 2 s
+                std::cout << "waiting for the Apply on the admin page...\n";
+            }
+        } catch (const client_error& err) {
+            if (err.status() == 401) {
+                std::cout << "restore applied — server restarted on the restored data (log in "
+                             "again: the fresh server's session is gone)\n";
+                return 0;
+            }
+            // 5xx: the apply may be mid-import; keep waiting
+        } catch (const std::exception&) {
+            // mid-restart: keep waiting
+        }
+    }
+    std::cerr << "etherctl: the server did not leave restore mode — check the admin page\n";
+    return 1;
 }
 
 int cmd_stats(api_client& api) {
@@ -1153,6 +1452,18 @@ int run(int argc, char** argv) {
     if (cmd == "vault") {
         std::cerr << "etherctl: vault needs 'list' or 'get'\n";
         return 2;
+    }
+    if (cmd == "backup") {
+        if (args.size() < 2 || (args[1] != "sync" && args[1] != "restore")) {
+            std::cerr << "etherctl: backup takes `sync [DEST]` or `restore [DEST]`\n";
+            return 2;
+        }
+        const auto dest =
+            args.size() >= 3 ? std::filesystem::path{args[2]} : std::filesystem::current_path();
+        if (args[1] == "sync") {
+            return cmd_backup_sync(api, dest);
+        }
+        return cmd_backup_restore(api, dest);
     }
     if (cmd == "stats") {
         return cmd_stats(api);

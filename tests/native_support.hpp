@@ -56,6 +56,7 @@ struct native_stack {
         ether::test::run(storage.open());
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
         ether::sync::wire_sync_routes(api, pool, storage);
+        ether::sync::wire_dr_routes(api, pool, storage);
         ether::sync::wire_wopi_routes(api, pool, storage, "", "", "");
         ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
         server = std::make_unique<ether::http::server>(

@@ -180,3 +180,39 @@ The database alone is not the data. Tier 3+ backups per the design doc are a
 full image = database dump **plus** the storage root **plus** its `master.key`
 — without the key a restored chunk store is unreadable. Per-user backup zips
 (Settings → Backup) are self-contained and restore onto any instance.
+
+## Disaster recovery (backup mirror + restore)
+
+A second machine mirrors the whole server daily and can rebuild it from
+nothing. The mirror holds three things: the database dump (`pg_dump`,
+custom format), the chunk store objects, and the master key from the storage
+root — **without the key a restored chunk store is unreadable**, so the
+mirror directory is as sensitive as this server.
+
+Daily mirror (on the backup machine, as an admin-capable user):
+
+```
+sudo -u ether etherctl login            # against this server, admin account
+sudo systemctl enable --now ether-backup.timer
+```
+
+The timer runs `etherctl backup sync <DEST>`: database dump first (so it can
+never reference objects the mirror lacks), then a manifest diff that fetches
+only missing objects — object filenames are their BLAKE3 hashes, so unchanged
+data costs nothing.
+
+### Rebuilding a server
+
+1. Install etherd fresh and start it. A fresh install is in **restore mode**
+   (one seeded admin, zero spaces) — the admin page shows the Restore mode
+   panel and restore endpoints answer only there.
+2. Log in as that admin once (first login forces a password change).
+3. `etherctl backup restore /mnt/mirror` — prompts, uploads objects and the
+   dump, and finalizes with checksums.
+4. Confirm on the admin page (**Restore mode → Apply**). The server imports
+   the dump (`pg_restore --clean`), swaps the staged master key, and exits
+   with code 42 so systemd restarts it onto the restored data.
+5. Verify with `etherctl admin health` and `etherctl backup sync` again.
+
+A server that has any spaces refuses the restore write side outright — the
+flow can never clobber live data.

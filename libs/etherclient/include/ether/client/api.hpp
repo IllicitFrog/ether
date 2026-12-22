@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -199,6 +200,32 @@ class api_client {
                                const std::optional<std::string>& node_id,
                                const std::optional<std::string>& base_version);
 
+    // ---- disaster recovery (admin role) ------------------------------------
+    // One page of the chunk-store manifest; `next` continues the listing.
+    struct manifest_page {
+        std::vector<std::string> hashes;
+        std::optional<std::string> next;
+    };
+    manifest_page admin_store_manifest(const std::optional<std::string>& after,
+                                       std::uint64_t limit);
+    std::vector<std::byte> admin_store_object(std::string_view hash);
+    // The master key bytes; throws client_error 404 on an unencrypted store.
+    std::vector<std::byte> admin_store_key();
+    // The server's pg_dump (custom format) — long read budget on purpose:
+    // weak hardware dumps for minutes before bytes start flowing.
+    std::vector<std::byte> admin_db_dump();
+    // Restore-mode write side: objects go straight into the empty store,
+    // dump pieces and the staged key into the server's staging area.
+    void admin_restore_put_object(std::string_view hash, std::span<const std::byte> bytes);
+    void admin_restore_put_db_piece(unsigned seq, std::span<const std::byte> bytes);
+    void admin_restore_put_key(std::span<const std::byte> bytes);
+    // Assembles the staged pieces server-side and seals the declaration.
+    std::string admin_restore_finalize(std::uint64_t dump_size, std::string_view dump_blake3,
+                                       std::uint64_t objects);
+    // Drives the pg_restore import + restart (the admin page's Apply button
+    // calls the same endpoint; etherctl only polls for the restart).
+    std::string admin_restore_status();
+
     // Raw admin passthrough: the caller parses the JSON payload (etherctl
     // prints it; the web console shapes it itself).
     std::string admin_get(std::string_view path);
@@ -267,6 +294,10 @@ class api_client {
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 
   private:
+    static constexpr std::chrono::seconds kDefaultBudget{60};
+    http_response admin_raw(std::string_view method, std::string_view target,
+                            std::span<const std::byte> body, std::string_view content_type,
+                            std::chrono::seconds budget = kDefaultBudget);
     http_response send_json(std::string_view target, std::string_view body_text);
     http_response send(std::string_view method, std::string_view target,
                        std::span<const std::byte> body, std::string_view content_type);

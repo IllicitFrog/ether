@@ -1,10 +1,15 @@
 #include "ether/store/store.hpp"
 
+#include <algorithm>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <chrono>
+#include <fcntl.h>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 #include "ether/content/compress.hpp"
 #include "ether/content/hash.hpp"
@@ -387,6 +392,250 @@ net::awaitable<std::uint64_t> store::sweep_orphans() {
         ++removed;
     }
     co_return removed;
+}
+
+// ---- disaster-recovery support ---------------------------------------------
+
+namespace {
+
+void write_all(int fd, std::span<const std::byte> data) {
+    while (!data.empty()) {
+        const ssize_t n = ::write(fd, data.data(), data.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error{"staging write failed"};
+        }
+        data = data.subspan(static_cast<std::size_t>(n));
+    }
+}
+
+// Staging writes mirror the object-store discipline: temp file, fsync, rename
+// — a crash mid-restore never leaves a torn staging file behind.
+void write_stage_file(const std::filesystem::path& dst, std::span<const std::byte> bytes) {
+    std::filesystem::create_directories(dst.parent_path());
+    const auto tmp = dst.parent_path() /
+                     ("." + dst.filename().string() + ".tmp-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        throw std::runtime_error{"cannot create staging file: " + tmp.string()};
+    }
+    try {
+        write_all(fd, bytes);
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error{"fsync failed on staging file"};
+        }
+    } catch (...) {
+        ::close(fd);
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        throw;
+    }
+    ::close(fd);
+    std::error_code ec;
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error{"cannot move staging file into place: " + dst.string()};
+    }
+}
+
+std::uint64_t count_objects_blocking(const std::filesystem::path& root) {
+    std::uint64_t count = 0;
+    std::error_code ec;
+    for (const auto& shard : std::filesystem::directory_iterator(root / "objects", ec)) {
+        if (!shard.is_directory()) {
+            continue;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(shard.path(), ec)) {
+            if (entry.is_regular_file()) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+} // namespace
+
+net::awaitable<std::vector<std::byte>> store::raw_object(const std::string& hex_hash) {
+    std::vector<std::byte> out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, hex_hash, &out]() -> net::awaitable<void> {
+            out = objects_.get(hex_hash);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<std::optional<std::vector<std::byte>>> store::raw_master_key() {
+    std::optional<std::vector<std::byte>> out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &out]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto path = params_.root / "master.key";
+            if (!std::filesystem::exists(path, ec) || master_.has_value() == false) {
+                co_return; // unencrypted store: nothing to mirror
+            }
+            std::ifstream in{path, std::ios::binary};
+            if (!in) {
+                throw std::runtime_error{"cannot read master.key"};
+            }
+            std::vector<std::byte> bytes;
+            char buf[4096];
+            while (in) {
+                in.read(buf, sizeof(buf));
+                const auto got = static_cast<std::size_t>(in.gcount());
+                if (got == 0) {
+                    break;
+                }
+                bytes.insert(bytes.end(), reinterpret_cast<std::byte*>(buf),
+                             reinterpret_cast<std::byte*>(buf) + got);
+            }
+            out = std::move(bytes);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<void> store::restore_put_object(const std::string& hex_hash,
+                                               std::span<const std::byte> bytes) {
+    co_await net::co_spawn(
+        file_pool_,
+        [this, hex_hash, bytes]() -> net::awaitable<void> {
+            objects_.put(hex_hash, bytes);
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<void> store::stage_write(const std::string& relpath,
+                                        std::span<const std::byte> bytes) {
+    co_await net::co_spawn(
+        file_pool_,
+        [this, relpath, bytes]() -> net::awaitable<void> {
+            write_stage_file(params_.root / relpath, bytes);
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<void> store::apply_key_swap() {
+    co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto staged = params_.root / "master.key.restore";
+            if (!std::filesystem::exists(staged, ec)) {
+                co_return; // nothing staged: keep the fresh key
+            }
+            std::filesystem::rename(staged, params_.root / "master.key", ec);
+            if (ec) {
+                throw std::runtime_error{"cannot swap staged master key"};
+            }
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<struct store::staged_state> store::staged_state(bool count_objects) {
+    struct store::staged_state out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &out, count_objects]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto dir = params_.root / "restore";
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (!entry.is_regular_file() ||
+                    entry.path().filename().string().rfind("db.dump.", 0) != 0) {
+                    continue;
+                }
+                out.pieces.emplace_back(entry.path().filename().string(), entry.file_size(ec));
+            }
+            std::sort(out.pieces.begin(), out.pieces.end());
+            // Only callers that gate on completeness pay the shard walk; a
+            // polling status endpoint must not walk 100k objects per call.
+            out.object_count = count_objects ? count_objects_blocking(params_.root) : 0;
+            out.key_staged = std::filesystem::exists(params_.root / "master.key.restore", ec);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<std::string> store::restore_finalize() {
+    std::string hex;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &hex]() -> net::awaitable<void> {
+            const auto dir = params_.root / "restore";
+            const auto dst = dir / "db.dump";
+            std::vector<std::pair<std::string, std::uint64_t>> pieces;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                const auto name = entry.path().filename().string();
+                if (name.rfind("db.dump.", 0) == 0 && name != "db.dump") {
+                    pieces.emplace_back(name, entry.file_size(ec));
+                }
+            }
+            std::sort(pieces.begin(), pieces.end());
+            if (pieces.empty()) {
+                throw std::runtime_error{"no staged db dump pieces"};
+            }
+            hasher h;
+            std::ofstream out{dst, std::ios::binary | std::ios::trunc};
+            if (!out) {
+                throw std::runtime_error{"cannot assemble restore dump"};
+            }
+            for (const auto& [name, size] : pieces) {
+                std::ifstream in{dir / name, std::ios::binary};
+                if (!in) {
+                    throw std::runtime_error{"staged piece vanished: " + name};
+                }
+                std::vector<char> buf(1 << 20);
+                while (in) {
+                    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                    const auto got = static_cast<std::size_t>(in.gcount());
+                    if (got == 0) {
+                        break;
+                    }
+                    h.update(std::span<const std::byte>{
+                        reinterpret_cast<const std::byte*>(buf.data()), got});
+                    out.write(buf.data(), static_cast<std::streamsize>(got));
+                }
+            }
+            out.flush();
+            if (!out) {
+                throw std::runtime_error{"failed assembling restore dump"};
+            }
+            hex = to_hex(h.finish());
+            for (const auto& [name, size] : pieces) {
+                std::filesystem::remove(dir / name, ec);
+            }
+            // The staged master key swap deliberately happens in
+            // apply_key_swap, after pg_restore succeeds: finalize must leave
+            // the server able to boot on its fresh key if apply never runs.
+            co_return;
+        },
+        net::use_awaitable);
+    co_return hex;
+}
+
+net::awaitable<void> store::restore_stage_clear() {
+    co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<void> {
+            std::error_code ec;
+            std::filesystem::remove_all(params_.root / "restore", ec);
+            co_return;
+        },
+        net::use_awaitable);
 }
 
 } // namespace ether::store

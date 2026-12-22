@@ -368,6 +368,95 @@ remote_node api_client::mkdir(std::string_view space_id, const std::optional<std
     return parse_node(json::parse(res.body).as_object());
 }
 
+// ---- disaster recovery ------------------------------------------------------
+
+http_response api_client::admin_raw(std::string_view method, std::string_view target,
+                                    std::span<const std::byte> body, std::string_view content_type,
+                                    std::chrono::seconds budget) {
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    return http_.request_for(method, target, body, content_type, headers, budget);
+}
+
+std::vector<std::byte> body_bytes(const http_response& res) {
+    return {reinterpret_cast<const std::byte*>(res.body.data()),
+            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
+}
+
+api_client::manifest_page api_client::admin_store_manifest(const std::optional<std::string>& after,
+                                                           std::uint64_t limit) {
+    std::string target = "/api/v1/admin/store/manifest?limit=" + std::to_string(limit);
+    if (after.has_value()) {
+        target += "&after=" + *after;
+    }
+    const auto res = admin_raw("GET", target, {}, "");
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    manifest_page out;
+    for (const auto& hash : obj.at("hashes").as_array()) {
+        out.hashes.emplace_back(std::string{hash.as_string()});
+    }
+    if (obj.at("next").is_string()) {
+        out.next = std::string{obj.at("next").as_string()};
+    }
+    return out;
+}
+
+std::vector<std::byte> api_client::admin_store_object(std::string_view hash) {
+    const auto res = admin_raw("GET", "/api/v1/admin/store/objects/" + std::string{hash}, {}, "");
+    check(res);
+    return body_bytes(res);
+}
+
+std::vector<std::byte> api_client::admin_store_key() {
+    const auto res = admin_raw("GET", "/api/v1/admin/store/key", {}, "");
+    check(res);
+    return body_bytes(res);
+}
+
+std::vector<std::byte> api_client::admin_db_dump() {
+    const auto res =
+        admin_raw("POST", "/api/v1/admin/backup/db", {}, "", std::chrono::seconds{3600});
+    check(res);
+    return body_bytes(res);
+}
+
+void api_client::admin_restore_put_object(std::string_view hash, std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/store/objects/" + std::string{hash}, bytes,
+                    "application/octet-stream"));
+}
+
+void api_client::admin_restore_put_db_piece(unsigned seq, std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/restore/db/" + std::to_string(seq), bytes,
+                    "application/octet-stream"));
+}
+
+void api_client::admin_restore_put_key(std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/restore/key", bytes, "application/octet-stream"));
+}
+
+std::string api_client::admin_restore_finalize(std::uint64_t dump_size,
+                                               std::string_view dump_blake3,
+                                               std::uint64_t objects) {
+    const auto res = admin_raw("POST", "/api/v1/admin/restore/finalize",
+                               store::as_bytes(json::serialize(
+                                   json::object{{"dump_size", static_cast<std::int64_t>(dump_size)},
+                                                {"dump_blake3", std::string{dump_blake3}},
+                                                {"objects", static_cast<std::int64_t>(objects)}})),
+                               "application/json");
+    check(res);
+    return res.body;
+}
+
+std::string api_client::admin_restore_status() {
+    const auto res = admin_raw("GET", "/api/v1/admin/restore/status", {}, "");
+    check(res);
+    return res.body;
+}
+
+std::string admin_restore_status();
 void api_client::trash(std::string_view node_id) {
     check(send("DELETE", "/api/v1/nodes/" + std::string{node_id}, {}, ""));
 }

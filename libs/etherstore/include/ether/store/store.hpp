@@ -74,6 +74,39 @@ class store {
     // Removes object files with no chunk row. Returns count.
     net::awaitable<std::uint64_t> sweep_orphans();
 
+    // ---- disaster-recovery support (admin routes; restore mode) ------------
+    // Raw chunk-store envelopes and staged restore files: the DR flow moves
+    // bytes verbatim, never through ingest/decrypt.
+    [[nodiscard]] const std::filesystem::path& root() const noexcept { return params_.root; }
+    // The blocking-file-IO pool: DR routes run subprocess waits and staged
+    // reads on it instead of stalling the server's io threads.
+    [[nodiscard]] net::thread_pool& file_pool() noexcept { return file_pool_; }
+    // The master key bytes when the store is encrypted; nullopt otherwise.
+    net::awaitable<std::optional<std::vector<std::byte>>> raw_master_key();
+    // The raw stored envelope for a hash; throws when the object is missing.
+    net::awaitable<std::vector<std::byte>> raw_object(const std::string& hex_hash);
+    // Content-addressed object write for restore (tmp + fsync + rename;
+    // existing objects are kept).
+    net::awaitable<void> restore_put_object(const std::string& hex_hash,
+                                            std::span<const std::byte> bytes);
+    // Writes <root>/<relpath> (tmp + fsync + rename) on the file pool.
+    net::awaitable<void> stage_write(const std::string& relpath, std::span<const std::byte> bytes);
+    // Staged master key swap: rename master.key.restore over master.key.
+    net::awaitable<void> apply_key_swap();
+    struct staged_state {
+        std::vector<std::pair<std::string, std::uint64_t>> pieces; // name, size
+        std::uint64_t object_count{0};
+        bool key_staged{false};
+    };
+    // `count_objects=false` skips the full shard walk — the finalize gate
+    // needs the real count, but a polling status endpoint does not.
+    net::awaitable<staged_state> staged_state(bool count_objects = true);
+    // Concatenates staged db.dump.<seq> pieces into db.dump (BLAKE3 hex
+    // returned). Called before the dump is handed to pg_restore; the staged
+    // master key is swapped by apply_key_swap after the import succeeds.
+    net::awaitable<std::string> restore_finalize();
+    net::awaitable<void> restore_stage_clear();
+
     [[nodiscard]] bool encrypted() const { return master_.has_value(); }
 
   private:

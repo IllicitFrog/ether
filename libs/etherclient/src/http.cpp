@@ -75,7 +75,8 @@ http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                    const std::string& port, std::string_view method, std::string_view target,
                    std::span<const std::byte> body, std::string_view content_type,
                    const std::map<std::string, std::string>& headers, beast::flat_buffer& buf,
-                   Cancel&& cancel, bool& response_bytes_seen, bool& keep_alive) {
+                   Cancel&& cancel, bool& response_bytes_seen, bool& keep_alive,
+                   phase_budget io_budget = kIoBudget) {
     http::request<http::vector_body<std::byte>> req{http::string_to_verb(std::string{method}),
                                                     std::string{target}, 11};
     req.set(http::field::host, host + ":" + port);
@@ -112,7 +113,7 @@ http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                                  handler(ec);
                              });
         },
-        kIoBudget, "reading the response", std::forward<Cancel>(cancel));
+        io_budget, "reading the response", std::forward<Cancel>(cancel));
     http::response<http::vector_body<std::byte>> res = parser.release();
 
     keep_alive = res.keep_alive();
@@ -333,6 +334,14 @@ http_response http_transport::request(std::string_view method, std::string_view 
                                       std::span<const std::byte> body,
                                       std::string_view content_type,
                                       const std::map<std::string, std::string>& headers) {
+    return request_for(method, target, body, content_type, headers, kIoBudget);
+}
+
+http_response http_transport::request_for(std::string_view method, std::string_view target,
+                                          std::span<const std::byte> body,
+                                          std::string_view content_type,
+                                          const std::map<std::string, std::string>& headers,
+                                          std::chrono::seconds io_budget) {
     std::lock_guard lock{impl_->m};
     for (int attempt = 0;; ++attempt) {
         const bool reused = impl_->connected;
@@ -348,12 +357,14 @@ http_response http_transport::request(std::string_view method, std::string_view 
             bool keep = false;
             if (impl_->tls) {
                 const auto cancel = [&] { impl_->secure->next_layer().cancel(); };
-                out = talk(impl_->io, *impl_->secure, impl_->host, impl_->port, method, target,
-                           body, content_type, headers, impl_->buf, cancel, response_seen, keep);
+                out =
+                    talk(impl_->io, *impl_->secure, impl_->host, impl_->port, method, target, body,
+                         content_type, headers, impl_->buf, cancel, response_seen, keep, io_budget);
             } else {
                 const auto cancel = [&] { impl_->plain->cancel(); };
-                out = talk(impl_->io, *impl_->plain, impl_->host, impl_->port, method, target, body,
-                           content_type, headers, impl_->buf, cancel, response_seen, keep);
+                out =
+                    talk(impl_->io, *impl_->plain, impl_->host, impl_->port, method, target, body,
+                         content_type, headers, impl_->buf, cancel, response_seen, keep, io_budget);
             }
             impl_->connected = keep;
             if (!impl_->connected) {

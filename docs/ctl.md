@@ -94,6 +94,28 @@ folder itself stays untouched: read-only targets sync fine with
 `direction = "push"`. An `index.json` beside the state dirs maps folders to
 their state directories.
 
+## Server backup & restore (admin)
+
+Whole-server disaster recovery: a mirror of the database dump, the chunk
+store objects and the master key, in a plain directory on another machine.
+
+```
+etherctl backup sync [DEST]     # refresh the mirror (daily-timer shape)
+etherctl backup restore [DEST]  # stage a mirror into a FRESH server
+```
+
+`backup sync` dumps the database first (pg_dump, custom format), then diffs
+the store manifest and fetches only missing objects — the mirror is
+incremental because object filenames are their BLAKE3 hashes. The mirror
+carries the master key: it is as sensitive as the server itself.
+
+`backup restore` targets a fresh install only (one admin, no spaces — that
+is "restore mode"; a server with data refuses). It prompts before uploading,
+stages objects and dump pieces, and then waits: the apply is armed from the
+admin page (Restore mode panel → Apply). After applying, the server restarts
+onto the restored data and the CLI reports success. See
+docs/deploy/server.md for the timer setup.
+
 ## Password vault
 
 Read-only access to your vault's entries. The master password is prompted

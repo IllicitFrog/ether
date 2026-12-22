@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -65,6 +66,12 @@ class http_transport {
     http_response request(std::string_view method, std::string_view target,
                           std::span<const std::byte> body, std::string_view content_type,
                           const std::map<std::string, std::string>& headers);
+    // Same request with a custom read budget: long-running server work (a
+    // pg_dump stream) needs minutes; the default is for content moves.
+    http_response request_for(std::string_view method, std::string_view target,
+                              std::span<const std::byte> body, std::string_view content_type,
+                              const std::map<std::string, std::string>& headers,
+                              std::chrono::seconds io_budget);
 
     http_response get(std::string_view target,
                       const std::map<std::string, std::string>& headers = {});

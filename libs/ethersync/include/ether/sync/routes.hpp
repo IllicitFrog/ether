@@ -42,6 +42,16 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                       std::string office_url, std::string office_wopi_url,
                       std::string office_jwt_secret, bool same_origin_proxy = false);
 
+// Disaster-recovery routes (admin role): the store manifest / raw objects /
+// master key + pg_dump stream for backup sync, and the restore-mode write
+// side (objects straight into the empty store, staged dump pieces, finalize
+// and the page-armed apply that exits the process for a systemd restart).
+// `on_restart` runs ~500 ms after a successful apply (response flushed):
+// etherd's default exits the process with code 42 so systemd restarts onto
+// the restored data; tests pass a no-op to keep the process alive.
+void wire_dr_routes(http::router& routes, db::pool& pool, store::store& storage,
+                    std::function<void()> on_restart = {});
+
 // The server's version banner for native clients (GET /api/v1/version).
 void wire_client_routes(http::router& routes, std::string version);
 

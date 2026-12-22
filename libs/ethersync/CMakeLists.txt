@@ -22,6 +22,7 @@ add_library(ether_sync STATIC
   src/repo_shared.cpp
   src/routes.cpp
   src/routes_admin.cpp
+  src/routes_dr.cpp
   src/routes_backup.cpp
   src/routes_audio.cpp
   src/routes_board.cpp
