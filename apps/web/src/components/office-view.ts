@@ -201,7 +201,9 @@ export async function officeView(
       }
     },
   }, 'Create') : null;
-  const tree = makeFolderTree(spaceId, sectionLabel, diagrams ? 'diagrams' : 'office', dirId,
+  // The root row reads "Root" like every other space kind; the section name
+  // (Documents/Diagrams) stays on the page title above.
+  const tree = makeFolderTree(spaceId, 'Root', 'folder', dirId,
     (id) => go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), createBtn ?? undefined, {
     canDelete: () => writable,
     // Browsing a deleted folder leaves the view orphaned: fall back to its

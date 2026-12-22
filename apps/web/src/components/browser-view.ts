@@ -111,7 +111,7 @@ export async function browserView(
       class: `crumb${dirId ? '' : ' here'}`,
       onClick: () => go(`#/s/${spaceId}`),
     },
-    'Home',
+    'Root',
   ));
   chain.forEach((entry, index) => {
     const last = index === chain.length - 1;
@@ -268,7 +268,7 @@ export async function browserView(
       }
     },
   }, 'Create') : null;
-  const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
+  const tree = makeFolderTree(spaceId, 'Root', 'folder', dirId, (id) =>
     go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined, {
     canDelete: () => writable,
     // Browsing a deleted folder leaves the view orphaned: fall back to its

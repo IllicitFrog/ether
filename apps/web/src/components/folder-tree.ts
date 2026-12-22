@@ -17,6 +17,15 @@ export interface FolderTree {
   setSelected(id: string | null): void;
 }
 
+// An extra virtual entry rendered above the root row (e.g. the gallery's
+// "All media"): not a folder, so it carries its own sentinel id — callers
+// must never pass a real node id there.
+export interface FolderTreeVirtualRoot {
+  id: string;
+  label: string;
+  icon: IconName;
+}
+
 // Per-row trash: when canDelete holds, every folder row carries the delete
 // action; onDeleted runs after the trash round-trip so the view can navigate
 // off a folder it is currently browsing.
@@ -35,6 +44,7 @@ export function makeFolderTree(
   onSelect: (id: string | null) => void,
   headAction?: HTMLElement,
   rowDelete?: FolderTreeRowDelete,
+  virtualRoot?: FolderTreeVirtualRoot,
 ): FolderTree {
   const expanded = expandedBySpace.get(spaceId) ?? new Set<string>();
   expandedBySpace.set(spaceId, expanded);
@@ -136,6 +146,16 @@ export function makeFolderTree(
     el.replaceChildren(
       h('div', { class: 'tree-head' }, h('span', null, 'Folders'),
         ...(headAction != null ? [headAction] : [])),
+      ...(virtualRoot != null ? [h('button', {
+        class: `tree-row${selected === virtualRoot.id ? ' active' : ''}`,
+        style: { '--depth': '0' },
+        onClick: () => {
+          selected = virtualRoot.id;
+          onSelect(virtualRoot.id);
+          render();
+        },
+      }, h('span', { class: 'tree-caret leaf' }), icon(virtualRoot.icon),
+        h('span', { class: 'tree-name' }, virtualRoot.label))] : []),
       h('button', {
         class: `tree-row${selected === null ? ' active' : ''}`,
         style: { '--depth': '0' },
