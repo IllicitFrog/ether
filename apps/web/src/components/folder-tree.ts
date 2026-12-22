@@ -54,20 +54,44 @@ export function makeFolderTree(
 
   const el = h('aside', { class: 'folder-tree' });
 
-  const loadChildren = async (parent: string): Promise<void> => {
-    try {
-      const children = await api.listChildren(spaceId, parent === '' ? null : parent);
-      dirs.set(parent, children.filter((n) => n.is_dir)
-        .sort((a, b) => a.name.localeCompare(b.name)));
-      render(); // late arrivals from row-click lazy loads must replace the "…"
-    } catch (err) {
-      // A trashed folder 404s: forget the level so it disappears from the tree.
-      if (err instanceof ApiError && err.status === 404) {
-        dirs.delete(parent);
-        expanded.delete(parent);
-        render();
+  // Fetch one level's folders into the cache and paint. A trashed folder
+  // 404s: forget the level so it disappears from the tree; other failures
+  // keep today's silent swallow (the caret just stays expandable).
+  const inflight = new Map<string, Promise<void>>();
+  const fetchLevel = (parent: string): Promise<void> => {
+    const running = inflight.get(parent);
+    if (running) return running;
+    const job = (async () => {
+      try {
+        const children = await api.listChildren(spaceId, parent === '' ? null : parent);
+        dirs.set(parent, children.filter((n) => n.is_dir)
+          .sort((a, b) => a.name.localeCompare(b.name)));
+        render(); // late arrivals from row-click lazy loads must replace the "…"
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          dirs.delete(parent);
+          expanded.delete(parent);
+          render();
+        }
       }
+    })();
+    inflight.set(parent, job);
+    return job.finally(() => inflight.delete(parent));
+  };
+
+  // Preload the level below freshly loaded rows so carets tell the truth
+  // from the first paint — otherwise every folder wears the expand arrow
+  // until clicked, and empty ones retract it after the fact. One level
+  // only: the walk must never run ahead of what the user can see.
+  const preload = (folders: NodeInfo[]): void => {
+    for (const dir of folders) {
+      if (!dirs.has(dir.id)) void fetchLevel(dir.id).catch(() => undefined);
     }
+  };
+
+  const loadChildren = async (parent: string): Promise<void> => {
+    if (!dirs.has(parent)) await fetchLevel(parent);
+    preload(dirs.get(parent) ?? []);
   };
 
   // A folder counts as childless only once its level has actually loaded;
@@ -84,7 +108,9 @@ export function makeFolderTree(
         if (expanded.has(id)) expanded.delete(id);
         else {
           expanded.add(id);
-          if (!dirs.has(id)) await loadChildren(id);
+          // Cached or not: expanding keeps the walk one level ahead so the
+          // rows appearing below wear honest carets immediately.
+          await loadChildren(id);
         }
         render();
       },
@@ -120,7 +146,7 @@ export function makeFolderTree(
         selected = folder.id;
         if (!expanded.has(folder.id)) {
           expanded.add(folder.id);
-          if (!dirs.has(folder.id)) void loadChildren(folder.id);
+          void loadChildren(folder.id);
         }
         onSelect(folder.id);
         render();
