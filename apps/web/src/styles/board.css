@@ -669,7 +669,7 @@
 
 .settings-foot {
   justify-content: flex-end;
-  border-top: 1px solid #f0e2d6;
+  /* Single separator: the row above already carries the border-bottom. */
   padding-top: 12px;
 }
 

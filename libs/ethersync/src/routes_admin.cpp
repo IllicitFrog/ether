@@ -413,15 +413,21 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
          settings_json](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await require_admin(req);
             const auto body = http::require_object(req);
+            // Any recognized field keeps the request valid even when it
+            // carries today's value; only actual diffs write and hit the
+            // audit log — a resave must not flood the log with no-ops.
+            const auto current = co_await read_settings(pool);
             bool changed = false;
             if (const auto* days = body.if_contains("space_grace_days"); days != nullptr) {
                 if (!days->is_int64() || days->as_int64() < 0 || days->as_int64() > 3650) {
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "space_grace_days must be 0..3650");
                 }
-                co_await write_space_grace_days(pool, static_cast<int>(days->as_int64()));
-                co_await record_audit(actor, "admin.settings.update", "space_grace_days",
-                                      json::object{{"value", days->as_int64()}});
+                if (days->as_int64() != current.space_grace_days) {
+                    co_await write_space_grace_days(pool, static_cast<int>(days->as_int64()));
+                    co_await record_audit(actor, "admin.settings.update", "space_grace_days",
+                                          json::object{{"value", days->as_int64()}});
+                }
                 changed = true;
             }
             if (const auto* udays = body.if_contains("user_grace_days"); udays != nullptr) {
@@ -429,9 +435,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "user_grace_days must be 0..3650");
                 }
-                co_await write_user_grace_days(pool, static_cast<int>(udays->as_int64()));
-                co_await record_audit(actor, "admin.settings.update", "user_grace_days",
-                                      json::object{{"value", udays->as_int64()}});
+                if (udays->as_int64() != current.user_grace_days) {
+                    co_await write_user_grace_days(pool, static_cast<int>(udays->as_int64()));
+                    co_await record_audit(actor, "admin.settings.update", "user_grace_days",
+                                          json::object{{"value", udays->as_int64()}});
+                }
                 changed = true;
             }
             if (const auto* tdays = body.if_contains("trash_grace_days"); tdays != nullptr) {
@@ -439,9 +447,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "trash_grace_days must be 0..3650");
                 }
-                co_await write_trash_grace_days(pool, static_cast<int>(tdays->as_int64()));
-                co_await record_audit(actor, "admin.settings.update", "trash_grace_days",
-                                      json::object{{"value", tdays->as_int64()}});
+                if (tdays->as_int64() != current.trash_grace_days) {
+                    co_await write_trash_grace_days(pool, static_cast<int>(tdays->as_int64()));
+                    co_await record_audit(actor, "admin.settings.update", "trash_grace_days",
+                                          json::object{{"value", tdays->as_int64()}});
+                }
                 changed = true;
             }
             if (const auto* mode = body.if_contains("registration_mode"); mode != nullptr) {
@@ -451,9 +461,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                         http::status::bad_request, "Invalid setting",
                         "registration_mode must be 'public' or 'approval'");
                 }
-                co_await write_registration_mode(pool, mode->as_string());
-                co_await record_audit(actor, "admin.settings.update", "registration_mode",
-                                      json::object{{"value", mode->as_string()}});
+                if (mode->as_string() != current.registration_mode) {
+                    co_await write_registration_mode(pool, mode->as_string());
+                    co_await record_audit(actor, "admin.settings.update", "registration_mode",
+                                          json::object{{"value", mode->as_string()}});
+                }
                 changed = true;
             }
             if (const auto* contact = body.if_contains("mb_contact"); contact != nullptr) {
@@ -461,9 +473,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "mb_contact must be a short string");
                 }
-                co_await write_mb_contact(pool, contact->as_string());
-                co_await record_audit(actor, "admin.settings.update", "mb_contact",
-                                      json::object{{"value", contact->as_string()}});
+                if (contact->as_string() != current.mb_contact) {
+                    co_await write_mb_contact(pool, contact->as_string());
+                    co_await record_audit(actor, "admin.settings.update", "mb_contact",
+                                          json::object{{"value", contact->as_string()}});
+                }
                 changed = true;
             }
             if (const auto* minutes = body.if_contains("feed_poll_minutes"); minutes != nullptr) {
@@ -471,9 +485,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "feed_poll_minutes must be 5..1440");
                 }
-                co_await write_feed_poll_minutes(pool, static_cast<int>(minutes->as_int64()));
-                co_await record_audit(actor, "admin.settings.update", "feed_poll_minutes",
-                                      json::object{{"value", minutes->as_int64()}});
+                if (minutes->as_int64() != current.feed_poll_minutes) {
+                    co_await write_feed_poll_minutes(pool, static_cast<int>(minutes->as_int64()));
+                    co_await record_audit(actor, "admin.settings.update", "feed_poll_minutes",
+                                          json::object{{"value", minutes->as_int64()}});
+                }
                 changed = true;
             }
             if (const auto* days = body.if_contains("session_ttl_days"); days != nullptr) {
@@ -481,9 +497,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "session_ttl_days must be 1..365");
                 }
-                co_await write_session_ttl_days(pool, static_cast<int>(days->as_int64()));
-                co_await record_audit(actor, "admin.settings.update", "session_ttl_days",
-                                      json::object{{"value", days->as_int64()}});
+                if (days->as_int64() != current.session_ttl_days) {
+                    co_await write_session_ttl_days(pool, static_cast<int>(days->as_int64()));
+                    co_await record_audit(actor, "admin.settings.update", "session_ttl_days",
+                                          json::object{{"value", days->as_int64()}});
+                }
                 changed = true;
             }
             if (const auto* sliding = body.if_contains("session_sliding"); sliding != nullptr) {
@@ -491,9 +509,11 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                     co_return http::make_problem(http::status::bad_request, "Invalid setting",
                                                  "session_sliding must be a boolean");
                 }
-                co_await write_session_sliding(pool, sliding->as_bool());
-                co_await record_audit(actor, "admin.settings.update", "session_sliding",
-                                      json::object{{"value", sliding->as_bool()}});
+                if (sliding->as_bool() != current.session_sliding) {
+                    co_await write_session_sliding(pool, sliding->as_bool());
+                    co_await record_audit(actor, "admin.settings.update", "session_sliding",
+                                          json::object{{"value", sliding->as_bool()}});
+                }
                 changed = true;
             }
             if (!changed) {

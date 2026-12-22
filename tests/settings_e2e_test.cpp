@@ -229,6 +229,34 @@ TEST_CASE("user settings: password change and recoverable space deletion") {
             pool.exec("UPDATE settings SET value = '30'::jsonb WHERE key = 'space_grace_days'"));
     }
 
+    SECTION("admin settings save audits only real changes") {
+        ether::test::run(pool.exec("UPDATE users SET role = 'admin' WHERE username = 'sam'"));
+        const auto audit_rows = [&pool](const std::string& target) {
+            return ether::test::run(
+                pool.query("SELECT count(*) FROM audit_log WHERE action = 'admin.settings.update' "
+                           "AND target = $1",
+                           {target}));
+        };
+
+        // First save of a value: written and audited exactly once.
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                     json::serialize(json::object{{"feed_poll_minutes", 90}}))
+                    .result_int() == 200);
+        CHECK(std::stoll(*audit_rows("feed_poll_minutes").rows[0].cells[0]) == 1);
+
+        // Resaving today's value changes nothing: no new audit entry.
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                     json::serialize(json::object{{"feed_poll_minutes", 90}}))
+                    .result_int() == 200);
+        CHECK(std::stoll(*audit_rows("feed_poll_minutes").rows[0].cells[0]) == 1);
+
+        // A real diff audits again.
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", token,
+                     json::serialize(json::object{{"feed_poll_minutes", 60}}))
+                    .result_int() == 200);
+        CHECK(std::stoll(*audit_rows("feed_poll_minutes").rows[0].cells[0]) == 2);
+    }
+
     SECTION("trash retention purges expired nodes") {
         const auto created = send(s.port, http::verb::post, "/api/v1/spaces", token,
                                   json::serialize(json::object{{"name", "Bin"}}));
