@@ -43,17 +43,19 @@ jobs:
         # sips reads the ico; iconutil wants the fixed iconset layout, with
         # each @2x a genuinely larger render, not a scaled copy of its pair.
         run: |
-          mkdir -p packaging/macos build/iconset
+          # iconutil requires the directory to carry the .iconset suffix —
+          # anything else dies with "Invalid Iconset".
+          mkdir -p packaging/macos build/iconset.iconset
           sips -s format png -Z 1024 packaging/windows/ether.ico \
-            --out build/iconset/icon_512x512@2x.png
+            --out build/iconset.iconset/icon_512x512@2x.png
           for size in 16 32 128 256 512; do
-            sips -z $size $size build/iconset/icon_512x512@2x.png \
-              --out "build/iconset/icon_${size}x${size}.png"
+            sips -z $size $size build/iconset.iconset/icon_512x512@2x.png \
+              --out "build/iconset.iconset/icon_${size}x${size}.png"
             double=$((size * 2))
-            sips -z $double $double build/iconset/icon_512x512@2x.png \
-              --out "build/iconset/icon_${size}x${size}@2x.png"
+            sips -z $double $double build/iconset.iconset/icon_512x512@2x.png \
+              --out "build/iconset.iconset/icon_${size}x${size}@2x.png"
           done
-          iconutil -c icns build/iconset -o packaging/macos/ether.icns
+          iconutil -c icns build/iconset.iconset -o packaging/macos/ether.icns
       - name: Configure
         # brew's qt/openssl/libpq are keg-only: every prefix is explicit.
         # libpq is required by the root configure (etherdb) even though the
