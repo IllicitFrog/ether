@@ -114,6 +114,22 @@ ether::client::api_client make_client(const agent_stack& stack) {
 
 } // namespace
 
+TEST_CASE("sync state derives under the user state root, outside the folder") {
+#if !defined(_WIN32)
+    temp_dir xdg{"ether-xdg-"};
+    const char* prev = std::getenv("XDG_STATE_HOME");
+    setenv("XDG_STATE_HOME", xdg.path.c_str(), 1);
+    const auto dir = ether::client::state_dir_for("/mnt/git");
+    if (prev != nullptr) {
+        setenv("XDG_STATE_HOME", prev, 1);
+    } else {
+        unsetenv("XDG_STATE_HOME");
+    }
+    CHECK(dir.string().starts_with((xdg.path / "ether" / "sync").string()));
+    CHECK(dir.filename().string().size() == 16); // blake3 prefix over the path
+#endif
+}
+
 TEST_CASE("sync agent pushes a folder and another agent converges") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
@@ -146,6 +162,8 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
 
     temp_dir dir_a{"ether-agent-a-"};
     temp_dir dir_b{"ether-agent-b-"};
+    temp_dir state_a{"ether-agentstate-a-"};
+    temp_dir state_b{"ether-agentstate-b-"};
 
     SECTION("full round trip: push, converge, update, delete, conflict") {
         const auto big = make_random(300 * 1024, 7);
@@ -157,15 +175,24 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
 
         ether::client::api_client api_a = make_client(stack);
         api_a.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        // Dead state from the old in-folder design: dropped by the first
+        // successful external-state pass.
+        std::filesystem::create_directories(dir_a.path / ".ether");
+        write_file(dir_a.path / ".ether" / "state.json", to_bytes("{}"));
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a.path}};
         const auto pushed = engine_a.sync_once();
         CHECK(pushed.pushed_files == 4);
         CHECK(pushed.uploaded_chunks >= 3); // 300 KiB spans several chunks
+        CHECK_FALSE(std::filesystem::exists(dir_a.path / ".ether"));
+        CHECK(std::filesystem::exists(state_a.path / "state.json"));
+        CHECK(std::filesystem::exists(state_a.path.parent_path() / "index.json"));
 
         // agent B converges from scratch
         ether::client::api_client api_b = make_client(stack);
         api_b.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
+        ether::client::sync_engine engine_b{
+            api_b, {.root = dir_b.path, .space_id = space_id, .state_dir = state_b.path}};
         const auto pulled = engine_b.sync_once();
         CHECK(pulled.pulled_files == 4);
         CHECK(read_file(dir_b.path / "big.bin") == big);
@@ -211,13 +238,15 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         write_file(dir_a.path / "huge.bin", huge);
         ether::client::api_client api_a = make_client(stack);
         api_a.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a.path}};
         const auto pushed = engine_a.sync_once();
         CHECK(pushed.pushed_files >= 1);
 
         ether::client::api_client api_b = make_client(stack);
         api_b.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
+        ether::client::sync_engine engine_b{
+            api_b, {.root = dir_b.path, .space_id = space_id, .state_dir = state_b.path}};
         engine_b.sync_once();
         CHECK(read_file(dir_b.path / "huge.bin") == huge);
     }
@@ -227,7 +256,8 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         write_file(dir_a.path / "seed.txt", to_bytes("seed\n"));
         ether::client::api_client api_a = make_client(stack);
         api_a.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a.path}};
         engine_a.sync_once();
 
         ether::client::api_client api_b = make_client(stack);
@@ -235,7 +265,8 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         ether::client::sync_engine push_only{api_b,
                                              {.root = dir_b.path,
                                               .space_id = space_id,
-                                              .direction = ether::client::sync_direction::push}};
+                                              .direction = ether::client::sync_direction::push,
+                                              .state_dir = state_b.path}};
         const auto idle = push_only.sync_once();
         CHECK(idle.pulled_files == 0);
         CHECK_FALSE(std::filesystem::exists(dir_b.path / "seed.txt"));
@@ -251,7 +282,8 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         ether::client::sync_engine pull_only{api_b,
                                              {.root = dir_b.path,
                                               .space_id = space_id,
-                                              .direction = ether::client::sync_direction::pull}};
+                                              .direction = ether::client::sync_direction::pull,
+                                              .state_dir = state_b.path}};
         const auto pulled = pull_only.sync_once();
         CHECK(pulled.pulled_files >= 1);
         CHECK(std::filesystem::exists(dir_b.path / "seed.txt"));

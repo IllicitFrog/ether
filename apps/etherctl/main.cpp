@@ -663,12 +663,12 @@ std::string normalize_path(const std::string& path) {
 // machines sharing a mount) skip instead of racing state.json.
 class folder_lock {
   public:
-    explicit folder_lock(const std::filesystem::path& root) {
+    explicit folder_lock(const std::filesystem::path& state_dir) {
 #if defined(_WIN32)
-        (void)root;
+        (void)state_dir;
         held_ = true; // no lock on this build; runs assume no overlap
 #else
-        const std::filesystem::path lock_path = root / ".ether" / "lock";
+        const std::filesystem::path lock_path = state_dir / "lock";
         std::filesystem::create_directories(lock_path.parent_path());
         fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
         if (fd_ < 0) {
@@ -725,7 +725,29 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
         std::cerr << "etherctl: " << pair.path << ": not a directory (not mounted?)\n";
         return false;
     }
-    folder_lock lock{pair.path};
+    // Sync state lives in the user's state root, never inside the (possibly
+    // read-only) folder — keyed per folder so tray and ctl share one binding.
+    auto state_dir = ether::client::state_dir_for(pair.path);
+    if (state_dir.empty()) {
+        std::cerr << "etherctl: " << pair.path
+                  << ": cannot determine a sync state directory (set XDG_STATE_HOME or HOME)\n";
+        return false;
+    }
+    std::error_code state_ec;
+    std::filesystem::create_directories(state_dir, state_ec);
+    if (state_ec) {
+        std::cerr << "etherctl: " << pair.path << ": cannot create sync state dir " << state_dir
+                  << ": " << state_ec.message() << "\n";
+        return false;
+    }
+#if !defined(_WIN32)
+    // A read-only folder cannot take pushed content or trash — only pull.
+    if (pair.direction != "push" && access(pair.path.c_str(), W_OK) != 0) {
+        std::cerr << "etherctl: warning: " << pair.path
+                  << " is not writable by you — set direction = \"push\" for read-only sources\n";
+    }
+#endif
+    folder_lock lock{state_dir};
     if (!lock.held()) {
         std::cout << pair.space << " (" << pair.path << "): skipped — a sync is already running\n";
         return true;
@@ -736,10 +758,16 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
     } else if (pair.direction == "pull") {
         direction = ether::client::sync_direction::pull;
     }
-    ether::client::sync_engine engine{
-        api, {.root = pair.path, .space_id = id->second, .direction = direction}};
     const auto started = std::chrono::steady_clock::now();
     try {
+        // The ctor validates the root and creates the state directory: a
+        // failure here is a per-pair failure like any other, never a whole-
+        // run abort.
+        ether::client::sync_engine engine{api,
+                                          {.root = pair.path,
+                                           .space_id = id->second,
+                                           .direction = direction,
+                                           .state_dir = state_dir}};
         const auto stats = engine.sync_once();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - started)
@@ -958,37 +986,39 @@ int run(int argc, char** argv) {
             std::any_of(sync_args.begin(), sync_args.end(), [](const std::string& arg) {
                 return arg == "--list" || arg == "--add" || arg == "--remove";
             });
-        if (!management) {
-            // Running pairs talks to the server; pair management is local.
-            // Same credential order as everything else: saved token first,
-            // then a per-invocation login (logged out when the pass ends).
-            if (conn.token.empty()) {
-                if (conn.username.empty()) {
-                    std::cerr << "etherctl: no credentials — run `etherctl login`, or set "
-                                 "username/password in ctl.toml\n";
-                    return 1;
-                }
-                try {
-                    api.login(conn.username, !conn.password.empty()
-                                                 ? conn.password
-                                                 : prompt_password("Password: "));
-                } catch (const std::exception& err) {
-                    std::cerr << "etherctl: auth failed: " << err.what() << "\n";
-                    return 1;
-                }
-                struct session_cleanup {
-                    api_client& api;
-                    ~session_cleanup() {
-                        try {
-                            api.logout();
-                        } catch (const std::exception&) {
-                        }
-                    }
-                } cleanup{api};
-            } else {
-                api.set_token(conn.token);
-            }
+        // Pair management is local — no server talk, no credentials.
+        if (management) {
+            return cmd_sync(api, config_path, sync_args);
         }
+        // Running pairs talks to the server. Same credential order as
+        // everything else: saved token first, then a per-invocation login.
+        if (!conn.token.empty()) {
+            api.set_token(conn.token);
+            return cmd_sync(api, config_path, sync_args);
+        }
+        if (conn.username.empty()) {
+            std::cerr << "etherctl: no credentials — run `etherctl login`, or set "
+                         "username/password in ctl.toml\n";
+            return 1;
+        }
+        try {
+            api.login(conn.username,
+                      !conn.password.empty() ? conn.password : prompt_password("Password: "));
+        } catch (const std::exception& err) {
+            std::cerr << "etherctl: auth failed: " << err.what() << "\n";
+            return 1;
+        }
+        // The throwaway session must live for the whole pass: the logout
+        // guard's scope wraps the sync call itself, not just the login.
+        struct session_cleanup {
+            api_client& api;
+            ~session_cleanup() {
+                try {
+                    api.logout();
+                } catch (const std::exception&) {
+                }
+            }
+        } cleanup{api};
         return cmd_sync(api, config_path, sync_args);
     }
 

@@ -18,6 +18,10 @@ Wants=network-online.target
 Type=oneshot
 User=ether
 Group=ether
+# Sync state lives under the user's state root; the ether system user has no
+# home, so pin it into the managed state directory instead.
+Environment=XDG_STATE_HOME=/var/lib/ether-sync
+StateDirectory=ether-sync
 # Overlapping runs (slow pass vs next timer tick) flock each folder and skip
 # cleanly, so a re-trigger is harmless rather than a failure.
 ExecStart=/opt/ether/etherctl sync

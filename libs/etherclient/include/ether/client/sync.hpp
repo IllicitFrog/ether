@@ -25,13 +25,19 @@ enum class sync_direction { both, push, pull };
 //         entries unless they carry unpushed local edits).
 // Remote deletes win only when the local copy is untouched since the last
 // successful push; local edits re-push on the next pass (server keeps
-// conflict copies on true races). State lives in <root>/.ether/state.json.
+// conflict copies on true races). State lives under the user's state root
+// (state_dir_for) — never inside the synced folder, which may be read-only.
 class sync_engine {
   public:
     struct options {
         std::filesystem::path root;
         std::string space_id;
         sync_direction direction{sync_direction::both};
+        // Where state.json (+ the tmp dir) live. Empty = derived per-folder
+        // under the user's state root (state_dir_for) — state never lives
+        // inside the synced folder, so read-only targets work. A set value
+        // is used verbatim.
+        std::filesystem::path state_dir;
         // FastCDC targets; must match what the server re-chunks for best dedup.
         std::size_t chunk_min{64 * 1024};
         std::size_t chunk_avg{128 * 1024};
@@ -94,6 +100,14 @@ class sync_engine {
     std::int64_t cursor_{0}; // last applied journal seq (0 = full walk)
     state_map state_;
     std::set<std::string> known_chunks_; // hashes this folder already pushed
+    bool legacy_state_removed_{false};   // one-shot <root>/.ether cleanup
 };
+
+// The state directory the engine derives for a synced folder:
+//   $XDG_STATE_HOME/ether/sync/<hash>  (else $HOME/.local/state/...)
+//   %APPDATA%\ether\sync\<hash>       on Windows
+// Empty string when no home can be determined (callers then decide).
+// Pure path computation — creates nothing.
+std::filesystem::path state_dir_for(const std::filesystem::path& root);
 
 } // namespace ether::client

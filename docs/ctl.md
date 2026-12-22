@@ -86,6 +86,13 @@ Exit code is 0 only when every pair succeeded — the shape a systemd timer
 wants. See `packaging/systemd/ether-sync.{service,timer}` for a daily
 one-shot setup.
 
+Sync state (the folder's binding, versions and journal cursor) lives in the
+user state root — `~/.local/state/ether/sync/` (`%APPDATA%\ether\sync` on
+Windows) — keyed per folder and shared by the tray and this CLI, so the
+folder itself stays untouched: read-only targets sync fine with
+`direction = "push"`. An `index.json` beside the state dirs maps folders to
+their state directories.
+
 ## Password vault
 
 Read-only access to your vault's entries. The master password is prompted

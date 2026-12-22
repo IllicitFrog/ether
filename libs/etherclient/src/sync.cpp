@@ -3,12 +3,19 @@
 #include <algorithm>
 #include <boost/json.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <system_error>
 
 #include <ether/content/chunker.hpp>
 #include <ether/content/compress.hpp>
 #include <ether/content/hash.hpp>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace ether::client {
 
@@ -64,8 +71,81 @@ bool really_missing(const fs::path& path, std::error_code& ec) {
 
 } // namespace
 
+std::filesystem::path state_dir_for(const std::filesystem::path& root) {
+    std::filesystem::path base;
+#if defined(_WIN32)
+    if (const char* appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0') {
+        base = std::filesystem::path{appdata} / "ether" / "sync";
+    }
+#else
+    if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg != nullptr && *xdg != '\0') {
+        base = std::filesystem::path{xdg} / "ether" / "sync";
+    } else if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        base = std::filesystem::path{home} / ".local" / "state" / "ether" / "sync";
+    }
+#endif
+    if (base.empty()) {
+        return {};
+    }
+    std::filesystem::path norm = std::filesystem::weakly_canonical(root);
+    std::string flat = norm.lexically_normal().string();
+    while (!flat.empty() && flat.back() == '/') {
+        flat.pop_back();
+    }
+    // Collision-resistant key: 64 bits of BLAKE3 over the normalized path.
+    ether::store::hasher h;
+    h.update(ether::store::as_bytes(flat));
+    return base / ether::store::to_hex(h.finish()).substr(0, 16);
+}
+
+// Registers root -> state-dir in the index beside the state dirs so the
+// hashed directories stay findable by hand. Best effort: an unreadable or
+// unwritable index never breaks a sync.
+void update_state_index(const std::filesystem::path& root, const std::filesystem::path& meta_dir) {
+    // Two processes can construct engines for different folders at the same
+    // moment (tray + a sync timer); the read-modify-write is locked so a
+    // mapping never drops. POSIX only — Windows tolerates the race.
+    const std::filesystem::path index = meta_dir.parent_path() / "index.json";
+    const auto dir_name = meta_dir.filename().string();
+    const auto root_key = std::filesystem::weakly_canonical(root).lexically_normal().string();
+#if !defined(_WIN32)
+    const std::filesystem::path lock_path = meta_dir.parent_path() / "index.lock";
+    const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_EX); // held for the few lines of the rewrite
+    }
+    try {
+#endif
+        json::object map;
+        std::ifstream in{index};
+        if (in) {
+            auto parsed = json::parse(
+                std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}});
+            if (parsed.is_object()) {
+                map = parsed.as_object();
+            }
+        }
+        map.insert_or_assign(root_key, json::value{dir_name});
+        std::ofstream out{index, std::ios::trunc};
+        out << json::serialize(map);
+#if !defined(_WIN32)
+    } catch (...) {
+        if (lock_fd >= 0) {
+            flock(lock_fd, LOCK_UN);
+            ::close(lock_fd);
+        }
+        throw;
+    }
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_UN);
+        ::close(lock_fd);
+    }
+#endif
+}
+
 sync_engine::sync_engine(api_client& api, options opts)
-    : api_(api), opts_(std::move(opts)), meta_dir_(opts_.root / ".ether") {
+    : api_(api), opts_(std::move(opts)),
+      meta_dir_(opts_.state_dir.empty() ? state_dir_for(opts_.root) : opts_.state_dir) {
     // Auto-creating a missing root is fine on a fresh bind; auto-creating it
     // on an UNMOUNTED mount point silently mirrors the whole space onto the
     // system disk. Refuse when the parent is gone too.
@@ -80,7 +160,13 @@ sync_engine::sync_engine(api_client& api, options opts)
             throw std::runtime_error("cannot create sync root: " + ec.message());
         }
     }
+    if (meta_dir_.empty()) {
+        // No HOME/XDG on this box (a headless service user, say): the only
+        // workable spot left is the folder itself.
+        meta_dir_ = opts_.root / ".ether";
+    }
     fs::create_directories(meta_dir_, ec);
+    update_state_index(opts_.root, meta_dir_);
     load_state();
 }
 
@@ -751,6 +837,17 @@ sync_engine::stats sync_engine::sync_once() {
         }
     }
     save_state();
+    // State from the old in-folder design is never read: once the external
+    // state has survived a full pass, drop the directory (read-only roots
+    // keep theirs — best effort either way).
+    if (!legacy_state_removed_) {
+        legacy_state_removed_ = true;
+        const fs::path legacy = opts_.root / ".ether";
+        if (meta_dir_ != legacy) {
+            std::error_code rm_ec;
+            fs::remove_all(legacy, rm_ec);
+        }
+    }
     return last_;
 }
 

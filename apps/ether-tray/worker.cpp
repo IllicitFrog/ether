@@ -99,8 +99,9 @@ void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
     const std::filesystem::path root{folder.toStdString()};
 #endif
     engines_[space_id] = std::make_unique<ether::client::sync_engine>(
-        *api_,
-        ether::client::sync_engine::options{.root = root, .space_id = space_id.toStdString()});
+        // state_dir = {} keeps the engine-derived user state root.
+        *api_, ether::client::sync_engine::options{
+                   .root = root, .space_id = space_id.toStdString(), .state_dir = {}});
     emit bindings_changed(bindings_description());
     sync_all();
 }
