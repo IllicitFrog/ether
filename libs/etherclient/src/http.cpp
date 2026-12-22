@@ -5,12 +5,13 @@
 #include <boost/asio/ssl/verify_context.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/ssl.hpp>
+#include <cctype>
 #include <condition_variable>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -73,7 +74,8 @@ template <typename Stream, typename Cancel>
 http_response talk(net::io_context& io, Stream& stream, const std::string& host,
                    const std::string& port, std::string_view method, std::string_view target,
                    std::span<const std::byte> body, std::string_view content_type,
-                   const std::map<std::string, std::string>& headers, Cancel&& cancel) {
+                   const std::map<std::string, std::string>& headers, beast::flat_buffer& buf,
+                   Cancel&& cancel, bool& response_bytes_seen, bool& keep_alive) {
     http::request<http::vector_body<std::byte>> req{http::string_to_verb(std::string{method}),
                                                     std::string{target}, 11};
     req.set(http::field::host, host + ":" + port);
@@ -95,19 +97,26 @@ http_response talk(net::io_context& io, Stream& stream, const std::string& host,
         },
         kIoBudget, "sending the request", std::forward<Cancel>(cancel));
 
-    beast::flat_buffer buffer;
     http::response_parser<http::vector_body<std::byte>> parser;
     parser.body_limit(kMaxResponseBody);
     run_bounded(
         io,
         [&](auto&& handler) {
-            http::async_read(
-                stream, buffer, parser,
-                [&](const boost::system::error_code& ec, std::size_t) { handler(ec); });
+            http::async_read(stream, buf, parser,
+                             [&](const boost::system::error_code& ec, std::size_t n) {
+                                 // Response bytes before a failure mean the request ran:
+                                 // a blind retry could then repeat a non-idempotent POST.
+                                 if (ec && n > 0) {
+                                     response_bytes_seen = true;
+                                 }
+                                 handler(ec);
+                             });
         },
         kIoBudget, "reading the response", std::forward<Cancel>(cancel));
     http::response<http::vector_body<std::byte>> res = parser.release();
 
+    keep_alive = res.keep_alive();
+    response_bytes_seen = true;
     http_response out;
     out.status = static_cast<unsigned>(res.result_int());
     if (auto type = res.find(http::field::content_type); type != res.end()) {
@@ -137,33 +146,12 @@ std::string cert_fingerprint(X509* cert) {
     return out;
 }
 
-} // namespace
-
-void http_transport::set_pinned_cert(std::string sha256_hex) {
-    for (auto& c : sha256_hex) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    pinned_ = std::move(sha256_hex);
-}
-
-http_transport::http_transport(std::string host, std::string port, bool tls, bool verify)
-    : host_{std::move(host)}, port_{std::move(port)}, tls_{tls}, verify_{verify} {}
-
-http_transport::~http_transport() = default;
-
-http_response http_transport::request(std::string_view method, std::string_view target,
-                                      std::span<const std::byte> body,
-                                      std::string_view content_type,
-                                      const std::map<std::string, std::string>& headers) {
-    net::io_context io;
-    tcp::resolver::results_type endpoints;
-    // async_resolve's helper thread can outlive a timed-out frame (the windows
-    // post-login crash) — resolve instead on a self-owning thread. The state
-    // lives in the heap and is owned jointly with the thread, so an abandoned
-    // (detached) resolver destroys the last copy itself and never touches this
-    // frame: a by-reference flag would die with the throw below (the tray
-    // aborted on exactly that — system_error out of a lock_guard on a dead
-    // mutex once the frame was gone).
+// async_resolve's helper thread can outlive a timed-out frame (the windows
+// post-login crash — the tray aborted on a system_error out of a lock_guard
+// on a dead mutex): resolve on a self-owning thread with the state
+// heap-shared with it, so an abandoned (detached) resolver destroys the
+// last copy itself and never touches this frame.
+tcp::resolver::results_type resolve_endpoints(const std::string& host, const std::string& port) {
     struct resolve_state {
         std::mutex m;
         std::condition_variable cv;
@@ -172,7 +160,7 @@ http_response http_transport::request(std::string_view method, std::string_view 
         tcp::resolver::results_type endpoints;
     };
     auto state = std::make_shared<resolve_state>();
-    std::thread resolver_thread{[host = host_, port = port_, state] {
+    std::thread resolver_thread{[host, port, state] {
         net::io_context thread_io;
         tcp::resolver resolver{thread_io};
         boost::system::error_code ec;
@@ -193,61 +181,88 @@ http_response http_transport::request(std::string_view method, std::string_view 
         throw std::runtime_error{"resolving the server timed out — the server did not answer"};
     }
     resolver_thread.join();
-    endpoints = std::move(state->endpoints);
     if (state->ec) {
         throw boost::system::system_error{state->ec};
     }
+    return std::move(state->endpoints);
+}
 
-    if (!tls_) {
-        beast::tcp_stream stream{io};
-        const auto cancel = [&] { stream.cancel(); };
+} // namespace
+
+// Connection state behind the header's PIMPL shell. Per-request resolve +
+// connect + TLS handshake (+ the CA bundle load) turned an initial push into
+// hours; one keep-alive connection instead, rebuilt only on close or failure.
+struct http_transport::impl {
+    void connect();
+    void teardown();
+
+    std::string host;
+    std::string port;
+    bool tls{false};
+    bool verify{true};
+    std::string pinned;
+    std::string fingerprint;
+
+    std::mutex m;
+    // io is declared before the streams so reverse destruction order tears
+    // the I/O objects down before the io_context they registered with.
+    net::io_context io;
+    tcp::resolver::results_type endpoints;
+    std::optional<beast::tcp_stream> plain;
+    std::optional<beast::ssl_stream<beast::tcp_stream>> secure;
+    beast::flat_buffer buf;
+    bool connected{false};
+};
+
+void http_transport::impl::connect() {
+    if (!tls) {
+        plain.emplace(io);
+        const auto cancel = [&] { plain->cancel(); };
         run_bounded(
             io,
             [&](auto&& handler) {
-                stream.async_connect(
+                plain->async_connect(
                     endpoints,
                     [&](const boost::system::error_code& ec,
                         const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
             },
             kConnectBudget, "connecting", cancel);
-        http_response out =
-            talk(io, stream, host_, port_, method, target, body, content_type, headers, cancel);
-        boost::system::error_code ec;
-        stream.socket().shutdown(tcp::socket::shutdown_both, ec);
-        return out;
+        connected = true;
+        return;
     }
-
+    // The TLS context is rebuilt per connection: set_default_verify_paths
+    // loads the CA bundle from disk, and set_pinned_cert may have changed.
     ssl::context ctx{ssl::context::tls_client};
     ctx.set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
                     ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
     // Pinning replaces CA verification entirely: the handshake runs without
     // OpenSSL verification and the served certificate's fingerprint must
     // match the pin before any request bytes leave the process.
-    const bool pinned_mode = !pinned_.empty();
-    if (verify_ && !pinned_mode) {
+    const bool pinned_mode = !pinned.empty();
+    if (verify && !pinned_mode) {
         ctx.set_verify_mode(ssl::verify_peer);
         ctx.set_default_verify_paths();
     } else {
         ctx.set_verify_mode(ssl::verify_none);
     }
-    beast::ssl_stream<beast::tcp_stream> stream{io, ctx};
+    secure.emplace(io, ctx);
     // The OpenSSL macros carry C-style casts and 4.0 deprecates set1_host
     // (the portable hostname-check API across 3.x); silence both here.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    SSL_set_tlsext_host_name(stream.native_handle(), host_.c_str());
-    if (verify_ && !pinned_mode) {
+    SSL_set_tlsext_host_name(secure->native_handle(), host.c_str());
+    if (verify && !pinned_mode) {
         // Hostname checking is NOT implied by verify_peer: without this,
         // any valid certificate for any name passes.
-        SSL_set1_host(stream.native_handle(), host_.c_str());
+        SSL_set1_host(secure->native_handle(), host.c_str());
     }
 #pragma GCC diagnostic pop
-    const auto cancel = [&] { stream.next_layer().cancel(); };
+    const auto cancel = [&] { secure->next_layer().cancel(); };
     run_bounded(
         io,
         [&](auto&& handler) {
-            stream.next_layer().async_connect(
+            secure->next_layer().async_connect(
                 endpoints, [&](const boost::system::error_code& ec,
                                const tcp::resolver::results_type::endpoint_type&) { handler(ec); });
         },
@@ -255,20 +270,99 @@ http_response http_transport::request(std::string_view method, std::string_view 
     run_bounded(
         io,
         [&](auto&& handler) {
-            stream.async_handshake(ssl::stream_base::client,
-                                   [&](const boost::system::error_code& ec) { handler(ec); });
+            secure->async_handshake(ssl::stream_base::client,
+                                    [&](const boost::system::error_code& ec) { handler(ec); });
         },
         kHandshakeBudget, "securing the connection", cancel);
-    fingerprint_ = cert_fingerprint(SSL_get1_peer_certificate(stream.native_handle()));
-    if (pinned_mode && fingerprint_ != pinned_) {
+    fingerprint = cert_fingerprint(SSL_get1_peer_certificate(secure->native_handle()));
+    if (pinned_mode && fingerprint != pinned) {
+        teardown();
         throw std::runtime_error{"certificate pin mismatch — the server certificate changed; "
                                  "delete the stored pin and sign in again"};
     }
-    http_response out =
-        talk(io, stream, host_, port_, method, target, body, content_type, headers, cancel);
+    connected = true;
+}
+
+void http_transport::impl::teardown() {
+    connected = false;
+    endpoints = tcp::resolver::results_type{};
+    buf.clear();
     boost::system::error_code ec;
-    stream.shutdown(ec); // server may close without a clean TLS shutdown
-    return out;
+    if (plain) {
+        plain->socket().close(ec);
+        plain.reset();
+    }
+    if (secure) {
+        secure->next_layer().socket().close(ec);
+        secure.reset();
+    }
+}
+
+http_transport::http_transport(std::string host, std::string port, bool tls, bool verify)
+    : impl_(std::make_unique<impl>()) {
+    impl_->host = std::move(host);
+    impl_->port = std::move(port);
+    impl_->tls = tls;
+    impl_->verify = verify;
+}
+
+http_transport::~http_transport() = default;
+
+const std::string& http_transport::last_cert_fingerprint() const noexcept {
+    std::lock_guard lock{impl_->m};
+    return impl_->fingerprint;
+}
+
+void http_transport::set_pinned_cert(std::string sha256_hex) {
+    for (auto& c : sha256_hex) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    std::lock_guard lock{impl_->m};
+    impl_->pinned = std::move(sha256_hex);
+}
+
+http_response http_transport::request(std::string_view method, std::string_view target,
+                                      std::span<const std::byte> body,
+                                      std::string_view content_type,
+                                      const std::map<std::string, std::string>& headers) {
+    std::lock_guard lock{impl_->m};
+    for (int attempt = 0;; ++attempt) {
+        const bool reused = impl_->connected;
+        bool response_seen = false;
+        try {
+            if (!impl_->connected) {
+                if (impl_->endpoints.empty()) {
+                    impl_->endpoints = resolve_endpoints(impl_->host, impl_->port);
+                }
+                impl_->connect();
+            }
+            http_response out;
+            bool keep = false;
+            if (impl_->tls) {
+                const auto cancel = [&] { impl_->secure->next_layer().cancel(); };
+                out = talk(impl_->io, *impl_->secure, impl_->host, impl_->port, method, target,
+                           body, content_type, headers, impl_->buf, cancel, response_seen, keep);
+            } else {
+                const auto cancel = [&] { impl_->plain->cancel(); };
+                out = talk(impl_->io, *impl_->plain, impl_->host, impl_->port, method, target, body,
+                           content_type, headers, impl_->buf, cancel, response_seen, keep);
+            }
+            impl_->connected = keep;
+            if (!impl_->connected) {
+                impl_->teardown();
+            }
+            return out;
+        } catch (const std::exception&) {
+            impl_->teardown();
+            // A reused connection the server closed while idle never ran the
+            // request — reconnect and send once. Any other failure (timeout,
+            // fresh connect, response bytes lost) surfaces: a retried POST
+            // could run twice.
+            if (!reused || response_seen || attempt == 1) {
+                throw;
+            }
+        }
+    }
 }
 
 http_response http_transport::get(std::string_view target,

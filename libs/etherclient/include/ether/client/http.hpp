@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,11 +33,12 @@ struct http_response {
     std::string body;
 };
 
-// Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS. One connection
-// per request; blocking calls are meant to run on a worker thread. `verify`
-// enables CA + hostname verification; `set_pinned_cert` switches to the SSH
-// trust-on-first-use model instead — only the pinned certificate (SHA-256 of
-// the DER leaf, lowercase hex) is accepted, which is what self-signed LAN
+// Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS: one persistent
+// keep-alive connection, reconnected transparently when the server closes an
+// idle one; requests serialize on it. Blocking calls run on a worker thread.
+// `verify` enables CA + hostname verification; `set_pinned_cert` switches to
+// SSH-style trust-on-first-use — only the pinned certificate (SHA-256 of the
+// DER leaf, lowercase hex) is accepted, which is what self-signed LAN
 // deployments should store after the first connect.
 class http_transport {
   public:
@@ -48,7 +50,7 @@ class http_transport {
 
     // SHA-256 hex of the peer certificate served by the last TLS handshake,
     // populated even when verification is off. Empty until one happened.
-    [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept { return fingerprint_; }
+    [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept;
 
     void set_pinned_cert(std::string sha256_hex);
 
@@ -67,12 +69,8 @@ class http_transport {
                       const std::map<std::string, std::string>& headers = {});
 
   private:
-    std::string host_;
-    std::string port_;
-    bool tls_{false};
-    bool verify_{true};
-    std::string pinned_;
-    std::string fingerprint_;
+    struct impl;
+    std::unique_ptr<impl> impl_;
 };
 
 } // namespace ether::client

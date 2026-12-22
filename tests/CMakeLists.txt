@@ -20,6 +20,7 @@ add_executable(ether_tests
   feeds_test.cpp
   gallery_e2e_test.cpp
   hash_test.cpp
+  http_keepalive_test.cpp
   image_test.cpp
   jwt_test.cpp
   messages_e2e_test.cpp
