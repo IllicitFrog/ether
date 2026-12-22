@@ -72,6 +72,7 @@ from ctl.toml.
 etherctl sync --add /mnt/myfiles --space Files [--direction both|push|pull]
 etherctl sync                 # one pass over every pair
 etherctl sync /mnt/myfiles    # one pass for a single pair
+etherctl sync --progress      # live per-file status while the pass runs
 etherctl sync --remove /mnt/myfiles
 etherctl sync --list
 ```

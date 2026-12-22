@@ -71,6 +71,31 @@ bool really_missing(const fs::path& path, std::error_code& ec) {
 
 } // namespace
 
+// Stable per-folder key: weakly canonical, UTF-8 — one folder must derive
+// one state dir across tray/ctl spellings, and UTF-8 keeps non-ASCII names
+// distinct where path::string() folds them to '?' on Windows. ASCII folds
+// only on case-insensitive namespaces, never Linux (distinct folders there).
+std::string normalized_root_key(const std::filesystem::path& root) {
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(root, ec);
+    if (ec) {
+        norm = root;
+    }
+    const auto u8 = norm.lexically_normal().generic_u8string();
+    std::string flat{reinterpret_cast<const char*>(u8.data()), u8.size()};
+    while (!flat.empty() && flat.back() == '/') {
+        flat.pop_back();
+    }
+#if defined(_WIN32) || defined(__APPLE__)
+    for (auto& c : flat) {
+        if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+        }
+    }
+#endif
+    return flat;
+}
+
 std::filesystem::path state_dir_for(const std::filesystem::path& root) {
     std::filesystem::path base;
 #if defined(_WIN32)
@@ -87,27 +112,22 @@ std::filesystem::path state_dir_for(const std::filesystem::path& root) {
     if (base.empty()) {
         return {};
     }
-    std::filesystem::path norm = std::filesystem::weakly_canonical(root);
-    std::string flat = norm.lexically_normal().string();
-    while (!flat.empty() && flat.back() == '/') {
-        flat.pop_back();
-    }
     // Collision-resistant key: 64 bits of BLAKE3 over the normalized path.
     ether::store::hasher h;
-    h.update(ether::store::as_bytes(flat));
+    h.update(ether::store::as_bytes(normalized_root_key(root)));
     return base / ether::store::to_hex(h.finish()).substr(0, 16);
 }
 
 // Registers root -> state-dir in the index beside the state dirs so the
-// hashed directories stay findable by hand. Best effort: an unreadable or
-// unwritable index never breaks a sync.
+// hashed directories stay findable by hand. Best effort: a missing, corrupt
+// or unwritable index never breaks a sync.
 void update_state_index(const std::filesystem::path& root, const std::filesystem::path& meta_dir) {
-    // Two processes can construct engines for different folders at the same
-    // moment (tray + a sync timer); the read-modify-write is locked so a
-    // mapping never drops. POSIX only — Windows tolerates the race.
+    // The read-modify-write is locked (POSIX only; Windows tolerates the
+    // race) so engines constructed at once — tray plus a sync timer —
+    // cannot drop each other's mapping.
     const std::filesystem::path index = meta_dir.parent_path() / "index.json";
     const auto dir_name = meta_dir.filename().string();
-    const auto root_key = std::filesystem::weakly_canonical(root).lexically_normal().string();
+    const auto root_key = normalized_root_key(root);
 #if !defined(_WIN32)
     const std::filesystem::path lock_path = meta_dir.parent_path() / "index.lock";
     const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
@@ -119,10 +139,14 @@ void update_state_index(const std::filesystem::path& root, const std::filesystem
         json::object map;
         std::ifstream in{index};
         if (in) {
-            auto parsed = json::parse(
-                std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}});
-            if (parsed.is_object()) {
-                map = parsed.as_object();
+            try {
+                auto parsed = json::parse(std::string{std::istreambuf_iterator<char>{in},
+                                                      std::istreambuf_iterator<char>{}});
+                if (parsed.is_object()) {
+                    map = parsed.as_object();
+                }
+            } catch (const std::exception&) {
+                // A corrupt index is the index's problem: start it over.
             }
         }
         map.insert_or_assign(root_key, json::value{dir_name});
@@ -130,11 +154,7 @@ void update_state_index(const std::filesystem::path& root, const std::filesystem
         out << json::serialize(map);
 #if !defined(_WIN32)
     } catch (...) {
-        if (lock_fd >= 0) {
-            flock(lock_fd, LOCK_UN);
-            ::close(lock_fd);
-        }
-        throw;
+        // Swallowed by contract — the unlock below must still run.
     }
     if (lock_fd >= 0) {
         flock(lock_fd, LOCK_UN);
@@ -166,7 +186,12 @@ sync_engine::sync_engine(api_client& api, options opts)
         meta_dir_ = opts_.root / ".ether";
     }
     fs::create_directories(meta_dir_, ec);
-    update_state_index(opts_.root, meta_dir_);
+    // The index describes the shared hashed layout only: in the in-folder
+    // fallback, index.json would land inside the synced folder as content.
+    if (const fs::path derived = state_dir_for(opts_.root);
+        !derived.empty() && meta_dir_ == derived) {
+        update_state_index(opts_.root, meta_dir_);
+    }
     load_state();
 }
 
@@ -374,6 +399,7 @@ void sync_engine::download_file(const std::string& node_id, const fs::path& path
     }
     last_.pulled_files += 1;
     last_.pulled_bytes += size;
+    notify_progress();
 }
 
 void sync_engine::push_local(state_map& state) {
@@ -518,6 +544,7 @@ void sync_engine::push_local(state_map& state) {
                                     .mtime = mtime};
             last_.pushed_files += 1;
             last_.pushed_bytes += uploaded_size;
+            notify_progress();
         } catch (const std::exception& err) {
             // One bad item must not wedge the whole binding: report it and
             // keep the pass moving.
@@ -558,6 +585,7 @@ void sync_engine::push_local(state_map& state) {
             try {
                 api_.trash(entry.node_id);
                 last_.deleted += 1;
+                notify_progress();
             } catch (const std::exception&) {
                 // already trashed elsewhere: fine
             }
@@ -697,6 +725,7 @@ bool sync_engine::pull_delta(state_map& state) {
             state.erase(key);
             where.erase(change.node_id);
             last_.deleted += 1;
+            notify_progress();
         }
         if (change.seq > cursor_) {
             cursor_ = change.seq;
@@ -812,6 +841,7 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
     for (const auto& key : dropped) {
         state.erase(key);
         last_.deleted += 1;
+        notify_progress();
     }
 }
 
@@ -837,18 +867,14 @@ sync_engine::stats sync_engine::sync_once() {
         }
     }
     save_state();
-    // State from the old in-folder design is never read: once the external
-    // state has survived a full pass, drop the directory (read-only roots
-    // keep theirs — best effort either way).
-    if (!legacy_state_removed_) {
-        legacy_state_removed_ = true;
-        const fs::path legacy = opts_.root / ".ether";
-        if (meta_dir_ != legacy) {
-            std::error_code rm_ec;
-            fs::remove_all(legacy, rm_ec);
-        }
-    }
+    notify_progress();
     return last_;
+}
+
+void sync_engine::notify_progress() {
+    if (opts_.on_progress) {
+        opts_.on_progress(last_);
+    }
 }
 
 } // namespace ether::client

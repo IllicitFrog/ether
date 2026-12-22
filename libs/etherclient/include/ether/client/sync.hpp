@@ -29,21 +29,6 @@ enum class sync_direction { both, push, pull };
 // (state_dir_for) — never inside the synced folder, which may be read-only.
 class sync_engine {
   public:
-    struct options {
-        std::filesystem::path root;
-        std::string space_id;
-        sync_direction direction{sync_direction::both};
-        // Where state.json (+ the tmp dir) live. Empty = derived per-folder
-        // under the user's state root (state_dir_for) — state never lives
-        // inside the synced folder, so read-only targets work. A set value
-        // is used verbatim.
-        std::filesystem::path state_dir;
-        // FastCDC targets; must match what the server re-chunks for best dedup.
-        std::size_t chunk_min{64 * 1024};
-        std::size_t chunk_avg{128 * 1024};
-        std::size_t chunk_max{512 * 1024};
-    };
-
     struct stats {
         std::uint64_t pushed_files{0};
         std::uint64_t pushed_bytes{0};
@@ -55,6 +40,24 @@ class sync_engine {
         // Items skipped this pass (bad names, 409s, symlinks): reported to
         // the tray instead of wedging the binding forever.
         std::vector<std::string> errors;
+    };
+
+    struct options {
+        std::filesystem::path root;
+        std::string space_id;
+        sync_direction direction{sync_direction::both};
+        // Where state.json (+ the tmp dir) live. Empty = derived per-folder
+        // under the user's state root (state_dir_for) — state never lives
+        // inside the synced folder, so read-only targets work. A set value
+        // is used verbatim.
+        std::filesystem::path state_dir;
+        // Optional live progress: fired per pushed/pulled/deleted item and
+        // once at pass end with the running stats. UI-only; no-op when unset.
+        std::function<void(const stats&)> on_progress{};
+        // FastCDC targets; must match what the server re-chunks for best dedup.
+        std::size_t chunk_min{64 * 1024};
+        std::size_t chunk_avg{128 * 1024};
+        std::size_t chunk_max{512 * 1024};
     };
 
     sync_engine(api_client& api, options opts);
@@ -75,6 +78,7 @@ class sync_engine {
 
     void load_state();
     void save_state() const;
+    void notify_progress();
 
     std::string read_text(const std::filesystem::path& path) const;
     void write_text(const std::filesystem::path& path, const std::string& text) const;
@@ -100,14 +104,14 @@ class sync_engine {
     std::int64_t cursor_{0}; // last applied journal seq (0 = full walk)
     state_map state_;
     std::set<std::string> known_chunks_; // hashes this folder already pushed
-    bool legacy_state_removed_{false};   // one-shot <root>/.ether cleanup
 };
 
 // The state directory the engine derives for a synced folder:
 //   $XDG_STATE_HOME/ether/sync/<hash>  (else $HOME/.local/state/...)
 //   %APPDATA%\ether\sync\<hash>       on Windows
-// Empty string when no home can be determined (callers then decide).
-// Pure path computation — creates nothing.
+// <hash> keys a folder across all its spellings: BLAKE3 over the
+// weakly-canonical UTF-8 path (ASCII case-folded on Windows/macOS).
+// Empty string when no home can be determined. Pure — creates nothing.
 std::filesystem::path state_dir_for(const std::filesystem::path& root);
 
 } // namespace ether::client

@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -248,6 +249,7 @@ void usage() {
            "[--token T | --username U --password P] CMD ...\n"
            "  user: login [U] [--password P] | logout | vault list [--folder NAME]\n"
            "        vault get <ID|TITLE> [--username|--url|--notes|--secret] [-c] [--clear N]\n"
+           "        sync [PATH | --list | --add P --space N | --remove P] [--progress]\n"
            "  admin: health | stats | users [list|create|patch] | gc | audit [--limit N]\n"
            "         settings [get | grace N | user-grace N | trash N | registration "
            "public|approval | session-ttl N | sliding on|off]\n";
@@ -660,24 +662,31 @@ std::string normalize_path(const std::string& path) {
 }
 
 // Advisory lock per synced folder: overlapping runs (timer + manual, or two
-// machines sharing a mount) skip instead of racing state.json.
+// machines sharing a mount) skip instead of racing state.json. A lock that
+// cannot be opened is not contention — it is a failure the pair reports.
 class folder_lock {
   public:
+    enum class status { held, busy, failed };
     explicit folder_lock(const std::filesystem::path& state_dir) {
 #if defined(_WIN32)
         (void)state_dir;
-        held_ = true; // no lock on this build; runs assume no overlap
+        status_ = status::held; // no lock on this build; runs assume no overlap
 #else
         const std::filesystem::path lock_path = state_dir / "lock";
+        lock_path_ = lock_path;
         std::filesystem::create_directories(lock_path.parent_path());
         fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
         if (fd_ < 0) {
+            status_ = status::failed;
             return;
         }
         if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
             ::close(fd_);
             fd_ = -1;
+            status_ = status::busy;
+            return;
         }
+        status_ = status::held;
 #endif
     }
     ~folder_lock() {
@@ -690,10 +699,12 @@ class folder_lock {
     }
     folder_lock(const folder_lock&) = delete;
     folder_lock& operator=(const folder_lock&) = delete;
-    [[nodiscard]] bool held() const { return held_; }
+    [[nodiscard]] status state() const { return status_; }
+    [[nodiscard]] const std::filesystem::path& lock_path() const { return lock_path_; }
 
   private:
-    bool held_{false};
+    status status_{status::failed};
+    std::filesystem::path lock_path_;
 #if !defined(_WIN32)
     int fd_{-1};
 #endif
@@ -714,7 +725,7 @@ void print_sync_stats(const ether::client::sync_engine::stats& s, long long elap
 // Runs one configured pair: resolve the space name, lock the folder, one
 // engine pass. Returns false only on real failures; a busy lock is a skip.
 bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
-                   const std::map<std::string, std::string>& space_ids) {
+                   const std::map<std::string, std::string>& space_ids, bool progress) {
     const auto id = space_ids.find(pair.space);
     if (id == space_ids.end()) {
         std::cerr << "etherctl: " << pair.path << ": no space named '" << pair.space
@@ -748,8 +759,14 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
     }
 #endif
     folder_lock lock{state_dir};
-    if (!lock.held()) {
-        std::cout << pair.space << " (" << pair.path << "): skipped — a sync is already running\n";
+    if (lock.state() == folder_lock::status::failed) {
+        std::cerr << "etherctl: " << pair.path << ": cannot open sync lock " << lock.lock_path()
+                  << " — is the state directory writable?\n";
+        return false;
+    }
+    if (lock.state() == folder_lock::status::busy) {
+        std::cout << pair.space << " (" << pair.path << "): skipped — a sync is already running ("
+                  << lock.lock_path().string() << ")\n";
         return true;
     }
     ether::client::sync_direction direction = ether::client::sync_direction::both;
@@ -757,6 +774,41 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
         direction = ether::client::sync_direction::push;
     } else if (pair.direction == "pull") {
         direction = ether::client::sync_direction::pull;
+    }
+    // --progress: a live one-line status while the pass runs. In-place on a
+    // terminal (250 ms), newline lines for journals (2 s); quiet without it.
+    bool progress_drawn = false;
+    bool tty_for_progress = false;
+    const auto end_progress_line = [&] {
+        // In-place mode must release the line before the summary or error.
+        if (progress_drawn && tty_for_progress) {
+            std::cout << "\n";
+        }
+    };
+    std::function<void(const ether::client::sync_engine::stats&)> on_progress;
+    if (progress) {
+#if !defined(_WIN32)
+        tty_for_progress = isatty(STDOUT_FILENO) != 0;
+#endif
+        const auto interval = std::chrono::milliseconds{tty_for_progress ? 250 : 2000};
+        auto last_draw = std::chrono::steady_clock::now() - interval;
+        on_progress = [&, tty_for_progress,
+                       interval](const ether::client::sync_engine::stats& s) mutable {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_draw < interval) {
+                return;
+            }
+            last_draw = now;
+            progress_drawn = true;
+            if (tty_for_progress) {
+                std::cout << "\r" << s.pushed_files << " pushed, " << s.pulled_files << " pulled, "
+                          << s.deleted << " deleted" << std::flush;
+            } else {
+                std::cout << s.pushed_files << " pushed, " << s.pulled_files << " pulled, "
+                          << s.deleted << " deleted\n"
+                          << std::flush;
+            }
+        };
     }
     const auto started = std::chrono::steady_clock::now();
     try {
@@ -767,11 +819,13 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
                                           {.root = pair.path,
                                            .space_id = id->second,
                                            .direction = direction,
-                                           .state_dir = state_dir}};
+                                           .state_dir = state_dir,
+                                           .on_progress = std::move(on_progress)}};
         const auto stats = engine.sync_once();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - started)
                                  .count();
+        end_progress_line();
         std::string label = pair.space + " (" + pair.path + ")";
         if (pair.direction == "push") {
             label += " [push]";
@@ -782,6 +836,7 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
         print_sync_stats(stats, elapsed);
         return true;
     } catch (const client_error& err) {
+        end_progress_line();
         if (err.status() == 401) {
             std::cerr << "etherctl: " << pair.path << ": session expired — run `etherctl login`\n";
         } else {
@@ -789,6 +844,7 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
         }
         return false;
     } catch (const std::exception& err) {
+        end_progress_line();
         std::cerr << "etherctl: " << pair.path << ": " << err.what() << "\n";
         return false;
     }
@@ -800,6 +856,7 @@ bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
 int cmd_sync(api_client& api, const std::filesystem::path& config_path,
              const std::vector<std::string>& args) {
     bool list = false;
+    bool progress = false;
     std::string add_path;
     std::string space;
     std::string direction;
@@ -809,6 +866,8 @@ int cmd_sync(api_client& api, const std::filesystem::path& config_path,
         const std::string& arg = args[i];
         if (arg == "--list") {
             list = true;
+        } else if (arg == "--progress") {
+            progress = true;
         } else if (arg == "--add" && i + 1 < args.size()) {
             add_path = normalize_path(args[++i]);
         } else if (arg == "--space" && i + 1 < args.size()) {
@@ -918,7 +977,7 @@ int cmd_sync(api_client& api, const std::filesystem::path& config_path,
             continue;
         }
         any = true;
-        if (!run_sync_pair(api, pair, space_ids)) {
+        if (!run_sync_pair(api, pair, space_ids, progress)) {
             ++failed;
         }
     }

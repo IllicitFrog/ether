@@ -98,10 +98,18 @@ void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
 #else
     const std::filesystem::path root{folder.toStdString()};
 #endif
-    engines_[space_id] = std::make_unique<ether::client::sync_engine>(
-        // state_dir = {} keeps the engine-derived user state root.
-        *api_, ether::client::sync_engine::options{
-                   .root = root, .space_id = space_id.toStdString(), .state_dir = {}});
+    try {
+        engines_[space_id] = std::make_unique<ether::client::sync_engine>(
+            // state_dir = {} keeps the engine-derived user state root.
+            *api_, ether::client::sync_engine::options{
+                       .root = root, .space_id = space_id.toStdString(), .state_dir = {}});
+    } catch (const std::exception& err) {
+        // A failed ctor leaves no engine: forget the half-made binding and
+        // say why — the throw must not reach the worker thread.
+        bindings_.erase(space_id);
+        emit status(tr("Cannot bind %1: %2").arg(folder, QString::fromStdString(err.what())));
+        return;
+    }
     emit bindings_changed(bindings_description());
     sync_all();
 }
