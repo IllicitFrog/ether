@@ -1,3 +1,7 @@
+---
+sidebar_position: 8
+---
+
 # Recipe import & export
 
 Recipe spaces can move in and out of Ether as zip bundles. Both directions

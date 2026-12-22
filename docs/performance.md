@@ -1,3 +1,7 @@
+---
+sidebar_position: 7
+---
+
 # Performance
 
 `apps/etherbench` boots the full stack (encrypted store, PostgreSQL, HTTP

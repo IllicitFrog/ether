@@ -1,3 +1,7 @@
+---
+sidebar_position: 1
+---
+
 # Ether
 
 Ether is a self-hosted file sync and share service: a single C++23 server
@@ -6,13 +10,7 @@ web UI, a Qt 6 desktop client with folder sync, and native space kinds
 system that turns spaces into purpose-built apps (photo galleries, message
 boards, …) without writing C++.
 
-This book is the operator documentation. Build and render
-it locally with [mdBook]:
-
-```sh
-mdbook build docs/book   # or: mdbook serve docs/book
-```
-
-The rendered book lands in `docs/book/book/`.
-
-[mdbook]: https://rust-lang.github.io/mdBook/
+This site is the operator documentation: deployment, administration, the
+`etherctl` CLI, performance budgets and the security model. It renders with
+[docmd](https://github.com/mnesarho/docmd) from `docs/docmd.config.js`, or
+publishes with `docs/publish.sh`.

@@ -1,19 +1,23 @@
+---
+sidebar_position: 1
+---
+
 # Security
 
 Two documents govern Ether's security posture:
 
-- [STRIDE threat model](../security/threat-model.md) — per-component threats,
+- [STRIDE threat model](threat-model.md) — per-component threats,
   mitigations and accepted risks.
-- [OWASP ASVS L2 checklist](../security/asvs-checklist.md) — control-by-control
+- [OWASP ASVS L2 checklist](asvs-checklist.md) — control-by-control
   mapping to code and tests.
 
 Operational highlights:
 
 - Encryption at rest is on by default (AEAD; master key generated with mode
-  0600 — back it up, see the [Admin Guide](./admin.md)).
+  0600 — back it up, see the [Admin Guide](/admin/)).
 - Expose etherd to the internet through a TLS-terminating reverse proxy; the
   built-in TLS listener also works (set `tls.cert`/`tls.key`
-  together in `ether.scr`).
+  together in `ether.toml`).
 - Login is throttled per username and per source IP (429 after the per-minute budget); disabled
   accounts are locked out of both login and existing sessions.
 - Admin actions are audited (`/api/v1/admin/audit`, `etherctl audit`).

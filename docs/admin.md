@@ -1,3 +1,7 @@
+---
+sidebar_position: 5
+---
+
 # Admin Guide
 
 Ether's admin surface has three faces: the **admin console** (web UI at
@@ -26,19 +30,26 @@ etherctl users patch <uuid> --disable
 etherctl users patch <uuid> --quota 107374182400
 ```
 
-Credentials come from `--token T`, `--email E --password P`, or the
-`ETHER_TOKEN` environment variable.
+Credentials come from a saved `etherctl login` session, `--token T`,
+`--username U --password P`, the `ETHER_TOKEN` environment variable, or
+`username`/`password` in ctl.toml — see [etherctl](/ctl/).
 
 ## Instance settings
 
-- `GET /api/v1/admin/settings` — reads the instance settings (currently
-  `space_grace_days`, the recovery window for deleted spaces).
+- `GET /api/v1/admin/settings` — reads the instance settings: the grace
+  windows (`space_grace_days`, `user_grace_days`, `trash_grace_days`),
+  `registration_mode`, the feed poll interval, the MusicBrainz contact, and
+  the session dial (`session_ttl_days` 1..365,
+  [`session_sliding`](/ctl/#sessions) — off by default, so no token lives
+  longer than its window).
 - `PATCH /api/v1/admin/settings` — updates them; out-of-range values are
-  rejected.
+  rejected and every change lands in the audit log.
 
 ```sh
 etherctl settings get
 etherctl settings grace 60
+etherctl settings session-ttl 30
+etherctl settings sliding on
 ```
 
 ## Stats, GC and audit
