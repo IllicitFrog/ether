@@ -56,6 +56,9 @@ struct config {
     // [web] Windows tray installer; when set, etherd serves it at
     // /ether-tray-setup-x64.exe (the web ui's download link).
     std::string tray_exe;
+    // [web] macOS tray dmg; when set, etherd serves it at
+    // /ether-tray-mac.dmg (the web ui's mac download link).
+    std::string tray_dmg;
 
     // [office] external WOPI editor service (OnlyOffice/Collabora). Both
     // empty = in-browser editing disabled (office spaces still list and

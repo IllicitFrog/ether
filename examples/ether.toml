@@ -49,5 +49,7 @@ root = "apps/web/dist"
 #   web.tray_exe — path to the Windows tray installer; etherd serves that
 #     file at /ether-tray-setup-x64.exe (the web ui's download chip), so the
 #     artifact can live outside the web root.
+#   web.tray_dmg — path to the macOS tray dmg; served the same way at
+#     /ether-tray-mac.dmg (the mac download chip).
 # Omit web.root to serve the API without the web UI; the path resolves
 # relative to the etherd working directory.

@@ -231,6 +231,15 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                 spdlog::warn("web.tray_exe points at a missing file: {}", cfg.tray_exe);
             }
         }
+        // The macOS tray dmg — same arrangement, mac browsers only.
+        if (!cfg.tray_dmg.empty()) {
+            if (std::filesystem::is_regular_file(cfg.tray_dmg)) {
+                ether::http::serve_file(api_routes, "/ether-tray-mac.dmg", cfg.tray_dmg);
+                spdlog::info("macos tray dmg served from {}", cfg.tray_dmg);
+            } else {
+                spdlog::warn("web.tray_dmg points at a missing file: {}", cfg.tray_dmg);
+            }
+        }
         // The editor service is the one CSP exception: its origin is allowed
         // as a frame src / form action so the SPA can embed it.
         std::string editor_origin;

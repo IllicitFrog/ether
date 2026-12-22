@@ -276,6 +276,11 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
     } else if (v->has_value()) {
         cfg.tray_exe = **v;
     }
+    if (auto v = opt_string(tbl, "web.tray_dmg"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.tray_dmg = **v;
+    }
 
     if (auto v = opt_string(tbl, "office.url"); !v) {
         return std::unexpected(v.error());
