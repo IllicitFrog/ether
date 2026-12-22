@@ -73,7 +73,7 @@ void wire_notes_routes(http::router& routes, db::pool& pool) {
 
     routes.add(
         http::verb::delete_, "/api/v1/spaces/{sid}/notes/{nid}",
-        [&pool, &note_json](const request& req, const params& p) -> http::net::awaitable<response> {
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             co_await delete_note(pool, actor, p.at("sid"), p.at("nid"));
             response res{http::status::no_content, 11};
