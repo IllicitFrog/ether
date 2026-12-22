@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -19,30 +20,6 @@ namespace ether::client {
 
 namespace {
 
-std::string toml_string(const std::string& value) {
-    std::string out = "\"";
-    for (const char c : value) {
-        switch (c) {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            out += c;
-        }
-    }
-    out += '"';
-    return out;
-}
-
 std::string opt_string_field(const toml::table& table, const char* key) {
     const auto node = table.at_path(key);
     const auto* value = node.as_string();
@@ -53,6 +30,64 @@ std::optional<bool> opt_bool_field(const toml::table& table, const char* key) {
     const auto node = table.at_path(key);
     const auto* value = node.as_boolean();
     return value != nullptr ? std::optional<bool>{value->get()} : std::nullopt;
+}
+
+// Parses the file if present; a malformed file is a loud failure everywhere
+// (config errors must not be swallowed by whichever command tripped on it).
+bool parse_ctl_file(const std::filesystem::path& path, toml::table& table) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return false;
+    }
+    try {
+        table = toml::parse_file(path.string());
+    } catch (const toml::parse_error& err) {
+        throw std::runtime_error("ctl.toml: " + std::string{err.description()});
+    }
+    return true;
+}
+
+// Connection keys are set-or-cleared by every save; anything else in the
+// table ([[sync] pairs, comments, unknown keys) rides through untouched.
+void set_string(toml::table& table, const char* key, const std::string& value) {
+    if (value.empty()) {
+        table.erase(key);
+    } else {
+        table.insert_or_assign(key, value);
+    }
+}
+
+void set_bool(toml::table& table, const char* key, const std::optional<bool>& value) {
+    if (!value.has_value()) {
+        table.erase(key);
+    } else {
+        table.insert_or_assign(key, *value);
+    }
+}
+
+// tmp + rename so a crash mid-write cannot truncate the saved token; the
+// token is a bearer credential, so the file is never world-readable.
+void write_ctl_file(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream file{tmp, std::ios::binary | std::ios::trunc};
+        if (!file) {
+            throw std::runtime_error("cannot write " + tmp.string());
+        }
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!file) {
+            throw std::runtime_error("short write to " + tmp.string());
+        }
+    }
+#if !defined(_WIN32)
+    (void)::chmod(tmp.c_str(), 0600);
+#endif
+    std::filesystem::rename(tmp, path);
+}
+
+bool is_sync_direction(const std::string& direction) {
+    return direction.empty() || direction == "both" || direction == "push" || direction == "pull";
 }
 
 } // namespace
@@ -83,66 +118,101 @@ std::filesystem::path ctl_config_path() {
 
 ctl_config load_ctl_config(const std::filesystem::path& path) {
     ctl_config config;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) {
-        return config;
-    }
     toml::table table;
-    try {
-        table = toml::parse_file(path.string());
-    } catch (const toml::parse_error& err) {
-        throw std::runtime_error("ctl.toml: " + std::string{err.description()});
-    }
+    parse_ctl_file(path, table);
     config.host = opt_string_field(table, "host");
     config.port = opt_string_field(table, "port");
     config.plain = opt_bool_field(table, "plain");
     config.verify = opt_bool_field(table, "verify");
     config.pinned_cert = opt_string_field(table, "pinned_cert");
     config.token = opt_string_field(table, "token");
+    config.username = opt_string_field(table, "username");
+    config.password = opt_string_field(table, "password");
     return config;
 }
 
 void save_ctl_config(const std::filesystem::path& path, const ctl_config& config) {
-    std::filesystem::create_directories(path.parent_path());
-
-    std::string out = "# etherctl configuration — managed by `etherctl login`; host/port and\n"
-                      "# pinned_cert are safe to hand-edit, token is a live server session.\n";
-    if (!config.host.empty()) {
-        out += "host = " + toml_string(config.host) + "\n";
+    toml::table table;
+    const bool had_existing = parse_ctl_file(path, table);
+    set_string(table, "host", config.host);
+    set_string(table, "port", config.port);
+    set_bool(table, "plain", config.plain);
+    set_bool(table, "verify", config.verify);
+    set_string(table, "pinned_cert", config.pinned_cert);
+    set_string(table, "token", config.token);
+    if (!config.username.empty()) {
+        set_string(table, "username", config.username);
     }
-    if (!config.port.empty()) {
-        out += "port = " + toml_string(config.port) + "\n";
-    }
-    if (config.plain.has_value()) {
-        out += std::string{"plain = "} + (*config.plain ? "true" : "false") + "\n";
-    }
-    if (config.verify.has_value()) {
-        out += std::string{"verify = "} + (*config.verify ? "true" : "false") + "\n";
-    }
-    if (!config.pinned_cert.empty()) {
-        out += "pinned_cert = " + toml_string(config.pinned_cert) + "\n";
-    }
-    if (!config.token.empty()) {
-        out += "token = " + toml_string(config.token) + "\n";
+    if (!config.password.empty()) {
+        set_string(table, "password", config.password);
     }
 
-    // tmp + rename so a crash mid-write cannot truncate the saved token.
-    const std::filesystem::path tmp = path.string() + ".tmp";
-    {
-        std::ofstream file{tmp, std::ios::binary | std::ios::trunc};
-        if (!file) {
-            throw std::runtime_error("cannot write " + tmp.string());
-        }
-        file.write(out.data(), static_cast<std::streamsize>(out.size()));
-        if (!file) {
-            throw std::runtime_error("short write to " + tmp.string());
-        }
+    std::ostringstream out;
+    if (!had_existing) {
+        out << "# etherctl configuration — managed by `etherctl login`; host/port and\n"
+               "# pinned_cert are safe to hand-edit, token is a live server session.\n";
     }
-#if !defined(_WIN32)
-    // The token is a bearer credential: never world-readable, even briefly.
-    (void)::chmod(tmp.c_str(), 0600);
-#endif
-    std::filesystem::rename(tmp, path);
+    // The TOML writer normalizes formatting and does not carry comments —
+    // values (including hand-written [[sync]] pairs) survive.
+    out << toml::toml_formatter{table};
+    write_ctl_file(path, out.str());
+}
+
+std::vector<sync_pair> load_sync_pairs(const std::filesystem::path& path) {
+    std::vector<sync_pair> pairs;
+    toml::table table;
+    parse_ctl_file(path, table);
+    const toml::array* entries = table.get_as<toml::array>("sync");
+    if (entries == nullptr) {
+        return pairs;
+    }
+    for (std::size_t i = 0; i < entries->size(); ++i) {
+        const toml::table* entry = (*entries)[i].as_table();
+        if (entry == nullptr) {
+            throw std::runtime_error("ctl.toml: sync entry #" + std::to_string(i + 1) +
+                                     " is not a [[sync]] table");
+        }
+        sync_pair pair;
+        pair.space = opt_string_field(*entry, "space");
+        pair.path = opt_string_field(*entry, "path");
+        pair.direction = opt_string_field(*entry, "direction");
+        if (pair.space.empty() || pair.path.empty()) {
+            throw std::runtime_error("ctl.toml: sync entry #" + std::to_string(i + 1) +
+                                     " needs both space and path");
+        }
+        if (!is_sync_direction(pair.direction)) {
+            throw std::runtime_error("ctl.toml: sync entry #" + std::to_string(i + 1) +
+                                     " has an unknown direction '" + pair.direction +
+                                     "' (both, push or pull)");
+        }
+        pairs.push_back(std::move(pair));
+    }
+    return pairs;
+}
+
+void save_sync_pairs(const std::filesystem::path& path, const std::vector<sync_pair>& pairs) {
+    toml::table table;
+    parse_ctl_file(path, table);
+    table.erase("sync");
+    toml::array entries;
+    for (const auto& pair : pairs) {
+        if (!is_sync_direction(pair.direction)) {
+            throw std::runtime_error("unknown sync direction '" + pair.direction +
+                                     "' (both, push or pull)");
+        }
+        toml::table entry;
+        entry.insert("space", pair.space);
+        entry.insert("path", pair.path);
+        if (!pair.direction.empty()) {
+            entry.insert("direction", pair.direction);
+        }
+        entries.push_back(std::move(entry));
+    }
+    table.insert_or_assign("sync", std::move(entries));
+
+    std::ostringstream out;
+    out << toml::toml_formatter{table};
+    write_ctl_file(path, out.str());
 }
 
 ctl_connection resolve_ctl(const ctl_config& file, const ctl_overrides& overrides) {
@@ -161,6 +231,8 @@ ctl_connection resolve_ctl(const ctl_config& file, const ctl_overrides& override
     }
     conn.pinned_cert = file.pinned_cert;
     conn.token = file.token;
+    conn.username = file.username;
+    conn.password = file.password;
 
     if (!overrides.host.empty()) {
         conn.host = overrides.host;
@@ -174,11 +246,14 @@ ctl_connection resolve_ctl(const ctl_config& file, const ctl_overrides& override
     if (overrides.verify.has_value()) {
         conn.verify = *overrides.verify;
     }
-    if (!overrides.pinned_cert.empty()) {
-        conn.pinned_cert = overrides.pinned_cert;
-    }
     if (!overrides.token.empty()) {
         conn.token = overrides.token;
+    }
+    if (!overrides.username.empty()) {
+        conn.username = overrides.username;
+    }
+    if (!overrides.password.empty()) {
+        conn.password = overrides.password;
     }
     return conn;
 }

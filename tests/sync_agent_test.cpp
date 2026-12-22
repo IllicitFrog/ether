@@ -221,4 +221,39 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         engine_b.sync_once();
         CHECK(read_file(dir_b.path / "huge.bin") == huge);
     }
+
+    SECTION("push-only direction skips the pull pass") {
+        // Remote content must not land while the binding is push-only.
+        write_file(dir_a.path / "seed.txt", to_bytes("seed\n"));
+        ether::client::api_client api_a = make_client(stack);
+        api_a.login("agent", "correct horse battery");
+        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        engine_a.sync_once();
+
+        ether::client::api_client api_b = make_client(stack);
+        api_b.login("agent", "correct horse battery");
+        ether::client::sync_engine push_only{api_b,
+                                             {.root = dir_b.path,
+                                              .space_id = space_id,
+                                              .direction = ether::client::sync_direction::push}};
+        const auto idle = push_only.sync_once();
+        CHECK(idle.pulled_files == 0);
+        CHECK_FALSE(std::filesystem::exists(dir_b.path / "seed.txt"));
+
+        // Local work still uploads under push-only.
+        write_file(dir_b.path / "local.txt", to_bytes("from b\n"));
+        const auto pushed = push_only.sync_once();
+        CHECK(pushed.pushed_files == 1);
+
+        // A sees B's file; a pull-only pass brings the seed into B.
+        engine_a.sync_once();
+        CHECK(std::filesystem::exists(dir_a.path / "local.txt"));
+        ether::client::sync_engine pull_only{api_b,
+                                             {.root = dir_b.path,
+                                              .space_id = space_id,
+                                              .direction = ether::client::sync_direction::pull}};
+        const auto pulled = pull_only.sync_once();
+        CHECK(pulled.pulled_files >= 1);
+        CHECK(std::filesystem::exists(dir_b.path / "seed.txt"));
+    }
 }

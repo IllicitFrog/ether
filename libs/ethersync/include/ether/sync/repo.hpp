@@ -115,6 +115,8 @@ struct instance_settings {
     std::string registration_mode{"public"}; // "public" | "approval"
     int feed_poll_minutes{30};               // how often the feed loop offers feeds a fetch
     std::string mb_contact;                  // contact riding the MusicBrainz UA (their policy)
+    int session_ttl_days{7};                 // login window and sliding extension amount
+    bool session_sliding{false};             // extend expiry on use (near-eternal for active tools)
 };
 
 net::awaitable<instance_settings> read_settings(db::pool& pool);
@@ -124,6 +126,8 @@ net::awaitable<void> write_trash_grace_days(db::pool& pool, int days);
 net::awaitable<void> write_registration_mode(db::pool& pool, std::string_view mode);
 net::awaitable<void> write_mb_contact(db::pool& pool, std::string_view contact);
 net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes);
+net::awaitable<void> write_session_ttl_days(db::pool& pool, int days);
+net::awaitable<void> write_session_sliding(db::pool& pool, bool sliding);
 
 // Owner-only soft delete: hides the space until restored or purged.
 net::awaitable<void> soft_delete_space(db::pool& pool, const auth::user& actor,

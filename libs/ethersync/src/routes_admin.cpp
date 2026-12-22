@@ -395,7 +395,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
         return json::object{
             {"space_grace_days", s.space_grace_days},   {"user_grace_days", s.user_grace_days},
             {"trash_grace_days", s.trash_grace_days},   {"registration_mode", s.registration_mode},
-            {"feed_poll_minutes", s.feed_poll_minutes}, {"mb_contact", s.mb_contact}};
+            {"feed_poll_minutes", s.feed_poll_minutes}, {"mb_contact", s.mb_contact},
+            {"session_ttl_days", s.session_ttl_days},   {"session_sliding", s.session_sliding}};
     };
 
     routes.add(http::verb::get, "/api/v1/admin/settings",
@@ -473,6 +474,26 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 co_await write_feed_poll_minutes(pool, static_cast<int>(minutes->as_int64()));
                 co_await record_audit(actor, "admin.settings.update", "feed_poll_minutes",
                                       json::object{{"value", minutes->as_int64()}});
+                changed = true;
+            }
+            if (const auto* days = body.if_contains("session_ttl_days"); days != nullptr) {
+                if (!days->is_int64() || days->as_int64() < 1 || days->as_int64() > 365) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "session_ttl_days must be 1..365");
+                }
+                co_await write_session_ttl_days(pool, static_cast<int>(days->as_int64()));
+                co_await record_audit(actor, "admin.settings.update", "session_ttl_days",
+                                      json::object{{"value", days->as_int64()}});
+                changed = true;
+            }
+            if (const auto* sliding = body.if_contains("session_sliding"); sliding != nullptr) {
+                if (!sliding->is_bool()) {
+                    co_return http::make_problem(http::status::bad_request, "Invalid setting",
+                                                 "session_sliding must be a boolean");
+                }
+                co_await write_session_sliding(pool, sliding->as_bool());
+                co_await record_audit(actor, "admin.settings.update", "session_sliding",
+                                      json::object{{"value", sliding->as_bool()}});
                 changed = true;
             }
             if (!changed) {

@@ -11,6 +11,12 @@
 //   vault get <ID|TITLE> [--username|--url|--notes|--secret] [-c|--clip]
 //            [--clear N]             print one entry; -c puts the secret on
 //                                    the clipboard (auto-clears after N s, 20)
+//   sync                             one pass over every [[sync]] pair in
+//                                    ctl.toml (space = folder) — the shape a
+//                                    systemd timer calls once a day
+//   sync PATH                        one pass for a single configured pair
+//   sync --add PATH --space NAME [--direction both|push|pull]
+//   sync --remove PATH | --list
 //
 // Admin commands (admin role):
 //   health                           authed round trip (GET /api/v1/admin/ping;
@@ -24,12 +30,14 @@
 //   audit [--limit N]                tail the audit log (newest first)
 //
 // Connection settings resolve as flags > environment > ctl.toml > defaults
-// (127.0.0.1:443 over TLS, self-signed certificates accepted). Vault master
+// (127.0.0.1:443 over TLS, self-signed certificates accepted). A ctl.toml
+// username/password authenticates per invocation — no saved session. Vault master
 // passwords are prompted (echo off); scripts can pipe one via stdin or set
 // ETHER_VAULT_PASSWORD. The master password never reaches the server.
 
 #include <algorithm>
 #include <boost/json.hpp>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -39,11 +47,14 @@
 
 #include <ether/client/api.hpp>
 #include <ether/client/config.hpp>
+#include <ether/client/sync.hpp>
 #include <ether/client/vault_crypto.hpp>
 
 #if defined(_WIN32)
 #include <conio.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -239,7 +250,7 @@ void usage() {
            "        vault get <ID|TITLE> [--username|--url|--notes|--secret] [-c] [--clear N]\n"
            "  admin: health | stats | users [list|create|patch] | gc | audit [--limit N]\n"
            "         settings [get | grace N | user-grace N | trash N | registration "
-           "public|approval]\n";
+           "public|approval | session-ttl N | sliding on|off]\n";
 }
 
 std::string pretty(const std::string& raw) {
@@ -579,7 +590,7 @@ int cmd_login(api_client& api, const ctl_config& file, const ctl_connection& con
         }
     }
     if (username.empty()) {
-        username = prompt_line("Username: ");
+        username = !conn.username.empty() ? conn.username : prompt_line("Username: ");
     }
     if (password.empty()) {
         password = prompt_password("Password: ");
@@ -636,6 +647,260 @@ int cmd_logout(api_client& api, const ctl_connection& conn,
     return 0;
 }
 
+// ---- sync ---------------------------------------------------------------------
+
+std::string normalize_path(const std::string& path) {
+    const std::filesystem::path normalized =
+        std::filesystem::absolute(std::filesystem::path{path}).lexically_normal();
+    std::string out = normalized.string();
+    while (out.size() > 1 && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Advisory lock per synced folder: overlapping runs (timer + manual, or two
+// machines sharing a mount) skip instead of racing state.json.
+class folder_lock {
+  public:
+    explicit folder_lock(const std::filesystem::path& root) {
+#if defined(_WIN32)
+        (void)root;
+        held_ = true; // no lock on this build; runs assume no overlap
+#else
+        const std::filesystem::path lock_path = root / ".ether" / "lock";
+        std::filesystem::create_directories(lock_path.parent_path());
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ < 0) {
+            return;
+        }
+        if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+    ~folder_lock() {
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+#endif
+    }
+    folder_lock(const folder_lock&) = delete;
+    folder_lock& operator=(const folder_lock&) = delete;
+    [[nodiscard]] bool held() const { return held_; }
+
+  private:
+    bool held_{false};
+#if !defined(_WIN32)
+    int fd_{-1};
+#endif
+};
+
+void print_sync_stats(const ether::client::sync_engine::stats& s, long long elapsed_ms) {
+    const std::string hr = human_bytes(static_cast<std::int64_t>(s.pushed_bytes));
+    const std::string hl = human_bytes(static_cast<std::int64_t>(s.pulled_bytes));
+    std::cout << s.pushed_files << " pushed (" << hr << ", " << s.uploaded_chunks << " chunks up, "
+              << s.deduped_chunks << " deduped), " << s.pulled_files << " pulled (" << hl << "), "
+              << s.deleted << " deleted, " << s.errors.size() << " errors — " << elapsed_ms / 1000
+              << "." << elapsed_ms % 1000 << "s\n";
+    for (const auto& error : s.errors) {
+        std::cout << "  ! " << error << "\n";
+    }
+}
+
+// Runs one configured pair: resolve the space name, lock the folder, one
+// engine pass. Returns false only on real failures; a busy lock is a skip.
+bool run_sync_pair(api_client& api, const ether::client::sync_pair& pair,
+                   const std::map<std::string, std::string>& space_ids) {
+    const auto id = space_ids.find(pair.space);
+    if (id == space_ids.end()) {
+        std::cerr << "etherctl: " << pair.path << ": no space named '" << pair.space
+                  << "' on this account\n";
+        return false;
+    }
+    if (!std::filesystem::is_directory(pair.path)) {
+        std::cerr << "etherctl: " << pair.path << ": not a directory (not mounted?)\n";
+        return false;
+    }
+    folder_lock lock{pair.path};
+    if (!lock.held()) {
+        std::cout << pair.space << " (" << pair.path << "): skipped — a sync is already running\n";
+        return true;
+    }
+    ether::client::sync_direction direction = ether::client::sync_direction::both;
+    if (pair.direction == "push") {
+        direction = ether::client::sync_direction::push;
+    } else if (pair.direction == "pull") {
+        direction = ether::client::sync_direction::pull;
+    }
+    ether::client::sync_engine engine{
+        api, {.root = pair.path, .space_id = id->second, .direction = direction}};
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        const auto stats = engine.sync_once();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        std::string label = pair.space + " (" + pair.path + ")";
+        if (pair.direction == "push") {
+            label += " [push]";
+        } else if (pair.direction == "pull") {
+            label += " [pull]";
+        }
+        std::cout << label << ": ";
+        print_sync_stats(stats, elapsed);
+        return true;
+    } catch (const client_error& err) {
+        if (err.status() == 401) {
+            std::cerr << "etherctl: " << pair.path << ": session expired — run `etherctl login`\n";
+        } else {
+            std::cerr << "etherctl: " << pair.path << ": " << err.what() << "\n";
+        }
+        return false;
+    } catch (const std::exception& err) {
+        std::cerr << "etherctl: " << pair.path << ": " << err.what() << "\n";
+        return false;
+    }
+}
+
+// `etherctl sync` — one pass over every [[sync]] pair in ctl.toml; the shape
+// a systemd timer calls. Management: --add / --remove / --list, or run a
+// single configured pair by path.
+int cmd_sync(api_client& api, const std::filesystem::path& config_path,
+             const std::vector<std::string>& args) {
+    bool list = false;
+    std::string add_path;
+    std::string space;
+    std::string direction;
+    std::string remove_path;
+    std::string run_path;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (arg == "--list") {
+            list = true;
+        } else if (arg == "--add" && i + 1 < args.size()) {
+            add_path = normalize_path(args[++i]);
+        } else if (arg == "--space" && i + 1 < args.size()) {
+            space = args[++i];
+        } else if (arg == "--direction" && i + 1 < args.size()) {
+            direction = args[++i];
+        } else if (arg == "--remove" && i + 1 < args.size()) {
+            remove_path = normalize_path(args[++i]);
+        } else if (!arg.starts_with("--")) {
+            run_path = normalize_path(arg);
+        } else {
+            std::cerr << "etherctl: unknown or truncated flag '" << arg << "'\n";
+            return 2;
+        }
+    }
+    const int modes = (list ? 1 : 0) + (add_path.empty() ? 0 : 1) + (remove_path.empty() ? 0 : 1) +
+                      (run_path.empty() ? 0 : 1);
+    if (modes > 1) {
+        std::cerr << "etherctl: sync takes one of --list, --add, --remove or a path\n";
+        return 2;
+    }
+
+    if (list) {
+        for (const auto& pair : ether::client::load_sync_pairs(config_path)) {
+            std::cout << pair.path << "  " << pair.space;
+            if (!pair.direction.empty() && pair.direction != "both") {
+                std::cout << "  [" << pair.direction << "]";
+            }
+            std::cout << (std::filesystem::is_directory(pair.path) ? "" : "  (missing)") << "\n";
+        }
+        return 0;
+    }
+
+    if (!add_path.empty()) {
+        if (space.empty()) {
+            std::cerr << "etherctl: sync --add needs --space SPACE_NAME\n";
+            return 2;
+        }
+        if (!direction.empty() && direction != "both" && direction != "push" &&
+            direction != "pull") {
+            std::cerr << "etherctl: --direction must be both, push or pull\n";
+            return 2;
+        }
+        if (!std::filesystem::is_directory(add_path)) {
+            std::cerr << "etherctl: warning: " << add_path
+                      << " is not a directory (not mounted yet?)\n";
+        }
+        auto pairs = ether::client::load_sync_pairs(config_path);
+        ether::client::sync_pair pair{
+            .space = space, .path = add_path, .direction = direction == "both" ? "" : direction};
+        bool replaced = false;
+        for (auto& existing : pairs) {
+            if (existing.path == add_path) {
+                existing = pair;
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            pairs.push_back(pair);
+        }
+        ether::client::save_sync_pairs(config_path, pairs);
+        std::cout << (replaced ? "updated" : "added") << " pair: " << space << " = " << add_path;
+        if (!direction.empty() && direction != "both") {
+            std::cout << " [" << direction << "]";
+        }
+        std::cout << "\n";
+        if (std::filesystem::exists(std::filesystem::path{add_path} / ".ether" / "state.json")) {
+            std::cout << "note: existing sync state found in " << add_path
+                      << "/.ether — delete it to re-pair from scratch\n";
+        }
+        return 0;
+    }
+
+    if (!remove_path.empty()) {
+        auto pairs = ether::client::load_sync_pairs(config_path);
+        const auto before = pairs.size();
+        pairs.erase(std::remove_if(pairs.begin(), pairs.end(),
+                                   [&remove_path](const ether::client::sync_pair& pair) {
+                                       return pair.path == remove_path;
+                                   }),
+                    pairs.end());
+        if (pairs.size() == before) {
+            std::cerr << "etherctl: no sync pair for " << remove_path << "\n";
+            return 1;
+        }
+        ether::client::save_sync_pairs(config_path, pairs);
+        std::cout << "removed pair: " << remove_path << "\n";
+        return 0;
+    }
+
+    // Default: run every pair (or just the one matching run_path).
+    const auto pairs = ether::client::load_sync_pairs(config_path);
+    if (pairs.empty()) {
+        std::cerr << "etherctl: no sync pairs configured — add one with "
+                     "`etherctl sync --add /path --space SPACE_NAME`\n";
+        return 1;
+    }
+    const auto spaces = api.list_spaces();
+    std::map<std::string, std::string> space_ids;
+    for (const auto& s : spaces) {
+        space_ids.try_emplace(s.name, s.id);
+    }
+    bool any = false;
+    int failed = 0;
+    for (const auto& pair : pairs) {
+        if (!run_path.empty() && pair.path != run_path) {
+            continue;
+        }
+        any = true;
+        if (!run_sync_pair(api, pair, space_ids)) {
+            ++failed;
+        }
+    }
+    if (!any) {
+        std::cerr << "etherctl: no sync pair for " << run_path << " (see `etherctl sync --list`)\n";
+        return 1;
+    }
+    return failed > 0 ? 1 : 0;
+}
+
 // ---- dispatch -----------------------------------------------------------------
 
 int run(int argc, char** argv) {
@@ -654,8 +919,10 @@ int run(int argc, char** argv) {
             overrides.token = argv[++i];
         } else if (arg == "--username" && i + 1 < argc) {
             flag_username = argv[++i];
+            overrides.username = flag_username;
         } else if (arg == "--password" && i + 1 < argc) {
             flag_password = argv[++i];
+            overrides.password = flag_password;
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg == "--plain") {
@@ -685,6 +952,46 @@ int run(int argc, char** argv) {
 
     const std::string& cmd = args[0];
 
+    if (cmd == "sync") {
+        const auto sync_args = std::vector<std::string>(args.begin() + 1, args.end());
+        const bool management =
+            std::any_of(sync_args.begin(), sync_args.end(), [](const std::string& arg) {
+                return arg == "--list" || arg == "--add" || arg == "--remove";
+            });
+        if (!management) {
+            // Running pairs talks to the server; pair management is local.
+            // Same credential order as everything else: saved token first,
+            // then a per-invocation login (logged out when the pass ends).
+            if (conn.token.empty()) {
+                if (conn.username.empty()) {
+                    std::cerr << "etherctl: no credentials — run `etherctl login`, or set "
+                                 "username/password in ctl.toml\n";
+                    return 1;
+                }
+                try {
+                    api.login(conn.username, !conn.password.empty()
+                                                 ? conn.password
+                                                 : prompt_password("Password: "));
+                } catch (const std::exception& err) {
+                    std::cerr << "etherctl: auth failed: " << err.what() << "\n";
+                    return 1;
+                }
+                struct session_cleanup {
+                    api_client& api;
+                    ~session_cleanup() {
+                        try {
+                            api.logout();
+                        } catch (const std::exception&) {
+                        }
+                    }
+                } cleanup{api};
+            } else {
+                api.set_token(conn.token);
+            }
+        }
+        return cmd_sync(api, config_path, sync_args);
+    }
+
     // login/logout manage credentials themselves; everything else needs auth.
     if (cmd == "login") {
         return cmd_login(api, file, conn, config_path,
@@ -694,23 +1001,41 @@ int run(int argc, char** argv) {
         return cmd_logout(api, conn, config_path);
     }
 
-    // Account auth: explicit flags beat the resolved token; a --username
-    // without a password prompts (echo off) so history stays clean.
+    // Account auth: a saved token wins; otherwise username/password (flags or
+    // ctl.toml) log in per invocation — a nightly tool keeps no session. The
+    // cleanup guard logs that throwaway session out when the command ends.
+    bool owns_session = false;
     try {
         if (!conn.token.empty()) {
             api.set_token(conn.token);
-        } else if (!flag_username.empty()) {
-            const std::string password =
-                !flag_password.empty() ? flag_password : prompt_password("Password: ");
-            api.login(flag_username, password);
         } else {
-            std::cerr << "etherctl: no credentials — run `etherctl login` or pass --token\n";
-            return 1;
+            const std::string username = !flag_username.empty() ? flag_username : conn.username;
+            const std::string password = !flag_password.empty() ? flag_password : conn.password;
+            if (username.empty()) {
+                std::cerr << "etherctl: no credentials — run `etherctl login`, pass "
+                             "--token/--username, or set username/password in ctl.toml\n";
+                return 1;
+            }
+            api.login(username, !password.empty() ? password : prompt_password("Password: "));
+            owns_session = true;
         }
     } catch (const std::exception& err) {
         std::cerr << "etherctl: auth failed: " << err.what() << "\n";
         return 1;
     }
+    struct session_cleanup {
+        api_client& api;
+        bool owns;
+        ~session_cleanup() {
+            if (owns) {
+                try {
+                    api.logout();
+                } catch (const std::exception&) {
+                    // best effort — the session dies with its TTL anyway
+                }
+            }
+        }
+    } cleanup{api, owns_session};
 
     if (cmd == "health") {
         // A real round trip, not a local echo: the authed admin ping rides
@@ -740,7 +1065,6 @@ int run(int argc, char** argv) {
         std::cerr << "etherctl: vault needs 'list' or 'get'\n";
         return 2;
     }
-
     if (cmd == "stats") {
         return cmd_stats(api);
     }
@@ -782,7 +1106,10 @@ int run(int argc, char** argv) {
         std::cout << "space_grace_days: " << v.at("space_grace_days") << "\n"
                   << "user_grace_days: " << v.at("user_grace_days") << "\n"
                   << "trash_grace_days: " << v.at("trash_grace_days") << "\n"
-                  << "registration_mode: " << v.at("registration_mode").as_string() << "\n";
+                  << "registration_mode: " << v.at("registration_mode").as_string() << "\n"
+                  << "session_ttl_days: " << v.at("session_ttl_days") << "\n"
+                  << "session_sliding: " << (v.at("session_sliding").as_bool() ? "on" : "off")
+                  << "\n";
         return 0;
     }
     if (cmd == "settings" && args.size() == 3 &&
@@ -791,6 +1118,24 @@ int run(int argc, char** argv) {
             args[1] == "grace" ? "space_grace_days"
                                : (args[1] == "user-grace" ? "user_grace_days" : "trash_grace_days");
         const json::object body{{key, parse_int(args[2])}};
+        std::cout << pretty(
+                         api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
+                  << "\n";
+        return 0;
+    }
+    if (cmd == "settings" && args.size() == 3 && args[1] == "session-ttl") {
+        const json::object body{{"session_ttl_days", parse_int(args[2])}};
+        std::cout << pretty(
+                         api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
+                  << "\n";
+        return 0;
+    }
+    if (cmd == "settings" && args.size() == 3 && args[1] == "sliding") {
+        if (args[2] != "on" && args[2] != "off") {
+            std::cerr << "etherctl: sliding is on or off\n";
+            return 2;
+        }
+        const json::object body{{"session_sliding", args[2] == "on"}};
         std::cout << pretty(
                          api.admin_send("PATCH", "/api/v1/admin/settings", json::serialize(body)))
                   << "\n";

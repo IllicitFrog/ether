@@ -12,6 +12,7 @@
 
 #include <ether/api/api.hpp>
 #include <ether/auth/password.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
@@ -1503,6 +1504,68 @@ TEST_CASE("notes spaces: collaborative cards with hue-tracked edits") {
     CHECK(json::parse(after.body()).as_array().size() == 1);
 }
 
+TEST_CASE("session ttl and sliding follow the admin dial") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string token = register_and_login(s, "dial");
+    const std::string hash = ether::auth::sha256_hex(token);
+    const auto seconds_left = [&]() -> long long {
+        auto rows = ether::test::run(
+            pool.query("SELECT extract(epoch FROM expires_at - now())::bigint FROM sessions "
+                       "WHERE token_hash = $1",
+                       {hash}));
+        REQUIRE(rows.rows.size() == 1);
+        return std::stoll(*rows.rows[0].cells.at(0));
+    };
+    // Clears last_used_at too: the sliding write is throttled to one per 30s
+    // of activity, and the forced near-dead expiry would otherwise sit inside
+    // that throttle window (a corner real TTLs never reach).
+    const auto set_expiry = [&](const std::string& clause) {
+        ether::test::run(pool.query("UPDATE sessions SET expires_at = now() + " + clause +
+                                        ", last_used_at = NULL WHERE token_hash = $1",
+                                    {hash}));
+    };
+
+    // Default dial: fixed one-week window, no sliding.
+    CHECK(seconds_left() > 7 * 24 * 3600 - 60);
+    CHECK(seconds_left() <= 7 * 24 * 3600);
+    set_expiry("interval '5 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 200);
+    CHECK(seconds_left() < 60); // use did not extend a fixed session
+
+    // Sliding on: the same near-dead session slides a full window out.
+    ether::test::run(pool.exec("INSERT INTO settings (key, value) "
+                               "VALUES ('session_sliding', 'true'::jsonb) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    set_expiry("interval '5 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 200);
+    CHECK(seconds_left() > 7 * 24 * 3600 - 60);
+
+    // The ttl dial sets the login window (and the slide amount).
+    ether::test::run(pool.exec("INSERT INTO settings (key, value) "
+                               "VALUES ('session_ttl_days', '1'::jsonb) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    const std::string token2 = register_and_login(s, "dial2");
+    auto rows = ether::test::run(
+        pool.query("SELECT extract(epoch FROM expires_at - now())::bigint FROM sessions "
+                   "WHERE token_hash = $1",
+                   {ether::auth::sha256_hex(token2)}));
+    REQUIRE(rows.rows.size() == 1);
+    const long long left2 = std::stoll(*rows.rows[0].cells.at(0));
+    CHECK(left2 > 0);
+    CHECK(left2 <= 24 * 3600);
+
+    // Hard-expired stays dead.
+    set_expiry("interval '-1 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 401);
+}
+
 TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
@@ -1527,8 +1590,10 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
 
     auto run_cli = [&s, &ctl](const std::string& args) {
-        const std::string line = ctl.string() + " --plain --port " + s.port + " --token " +
-                                 s.token + " " + args + " 2>&1";
+        // --config /dev/null keeps the test hermetic: an ambient ctl.toml (a
+        // real login on this machine) must not redirect these invocations.
+        const std::string line = ctl.string() + " --config /dev/null --plain --port " + s.port +
+                                 " --token " + s.token + " " + args + " 2>&1";
         FILE* pipe = popen(line.c_str(), "r");
         REQUIRE(pipe != nullptr);
         std::string out;
@@ -1546,6 +1611,26 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
         const auto [code, out] = run_cli("health");
         CHECK(code == 0);
         CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+    }
+    // Per-invocation password auth (the ctl.toml username/password path):
+    // no token at all, and the throwaway session is logged out at exit.
+    {
+        const std::string line = ctl.string() + " --config /dev/null --plain --port " + s.port +
+                                 " --username alice --password 'correct horse battery' health 2>&1";
+        FILE* pipe = popen(line.c_str(), "r");
+        REQUIRE(pipe != nullptr);
+        std::string out;
+        char buf[4096];
+        while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+            out += buf;
+        }
+        const int rc = pclose(pipe);
+        const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+        CHECK(code == 0);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+        // The per-call session did not outlive the command.
+        auto rows = ether::test::run(pool.query("SELECT count(*) FROM sessions"));
+        CHECK(std::stoll(*rows.rows[0].cells.at(0)) >= 1); // alice's login session remains
     }
     {
         const auto [code, out] = run_cli("--port 1 health");

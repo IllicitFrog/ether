@@ -26,6 +26,19 @@ struct user_record {
     bool approved{true};
 };
 
+// The session dial, admin-set through /api/v1/admin/settings (keys
+// session_ttl_days, session_sliding). Default is a one-week fixed expiry:
+// sliding is off so a frequently-used token can never become eternal; an
+// admin who wants self-renewing sessions (a nightly sync tool, say) turns
+// it on and picks the window. Both reads land here because login and every
+// authenticated request resolve the same policy.
+struct session_policy {
+    std::chrono::seconds ttl{7 * 24 * 3600};
+    bool sliding{false};
+};
+
+net::awaitable<session_policy> read_session_policy(db::pool& pool);
+
 // 32 random bytes, hex-encoded. Bearer form for the client; only the
 // SHA-256 of this value is stored server-side.
 std::string new_session_token();

@@ -13,6 +13,10 @@
 
 namespace ether::client {
 
+// Which passes sync_once runs. Headless bindings (a systemd timer syncing a
+// mirror, say) often want one-way traffic.
+enum class sync_direction { both, push, pull };
+
 // One pass of the folder agent:
 //   push: new/changed local files -> FastCDC + BLAKE3 -> dedup chunk upload ->
 //         manifest commit; vanished locals -> server trash; new dirs -> mkdir.
@@ -27,6 +31,7 @@ class sync_engine {
     struct options {
         std::filesystem::path root;
         std::string space_id;
+        sync_direction direction{sync_direction::both};
         // FastCDC targets; must match what the server re-chunks for best dedup.
         std::size_t chunk_min{64 * 1024};
         std::size_t chunk_avg{128 * 1024};

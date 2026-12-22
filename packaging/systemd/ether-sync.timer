@@ -1,0 +1,14 @@
+# etherctl folder sync schedule — run one sync pass once a day.
+# Persistent=true catches up after downtime (a laptop asleep all day syncs at
+# wake); the delay spreads load across a fleet of machines.
+
+[Unit]
+Description=Daily ether folder sync
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

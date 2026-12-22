@@ -71,15 +71,14 @@ void wire_notes_routes(http::router& routes, db::pool& pool) {
                    co_return http::make_json(http::status::ok, note_json(note));
                });
 
-    routes.add(
-        http::verb::delete_, "/api/v1/spaces/{sid}/notes/{nid}",
-        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            co_await delete_note(pool, actor, p.at("sid"), p.at("nid"));
-            response res{http::status::no_content, 11};
-            res.prepare_payload();
-            co_return res;
-        });
+    routes.add(http::verb::delete_, "/api/v1/spaces/{sid}/notes/{nid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   co_await delete_note(pool, actor, p.at("sid"), p.at("nid"));
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
+               });
 
     routes.add(
         http::verb::post, "/api/v1/spaces/{sid}/notes/{nid}/pin",

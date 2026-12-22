@@ -111,7 +111,8 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
     auto rows = co_await pool.query(
         "SELECT key, value #>> '{}' FROM settings "
         "WHERE key IN ('space_grace_days', 'user_grace_days', 'trash_grace_days', "
-        "'registration_mode', 'feed_poll_minutes', 'mb_contact')");
+        "'registration_mode', 'feed_poll_minutes', 'mb_contact', "
+        "'session_ttl_days', 'session_sliding')");
     for (const auto& row : rows.rows) {
         if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
             continue;
@@ -142,12 +143,20 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
             }
         } else if (key == "mb_contact") {
             out.mb_contact = val;
+        } else if (key == "session_ttl_days") {
+            try {
+                out.session_ttl_days = std::stoi(val);
+            } catch (const std::exception&) {
+            }
+        } else if (key == "session_sliding" && (val == "true" || val == "false")) {
+            out.session_sliding = val == "true";
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
     out.user_grace_days = std::clamp(out.user_grace_days, 0, 3650);
     out.trash_grace_days = std::clamp(out.trash_grace_days, 0, 3650);
     out.feed_poll_minutes = std::clamp(out.feed_poll_minutes, 5, 1440);
+    out.session_ttl_days = std::clamp(out.session_ttl_days, 1, 365);
     co_return out;
 }
 
@@ -180,6 +189,21 @@ net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('feed_poll_minutes', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(minutes)});
+    co_return;
+}
+
+net::awaitable<void> write_session_ttl_days(db::pool& pool, int days) {
+    days = std::clamp(days, 1, 365);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_ttl_days', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_session_sliding(db::pool& pool, bool sliding) {
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_sliding', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {sliding ? std::string{"true"} : std::string{"false"}});
     co_return;
 }
 

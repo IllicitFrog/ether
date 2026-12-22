@@ -731,18 +731,22 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
 
 sync_engine::stats sync_engine::sync_once() {
     last_ = stats{};
-    push_local(state_);
-    save_state();
-    if (!pull_delta(state_)) {
-        // No usable cursor (first run, gap, shape we do not understand):
-        // the full walk also learns the journal high-water mark.
-        std::set<std::string> seen_keys;
-        pull_remote(state_, "", opts_.root, seen_keys);
-        reconcile_deletions(state_, seen_keys);
-        const auto space = api_.list_spaces();
-        for (const auto& s : space) {
-            if (s.id == opts_.space_id && s.seq > cursor_) {
-                cursor_ = s.seq;
+    if (opts_.direction != sync_direction::pull) {
+        push_local(state_);
+        save_state();
+    }
+    if (opts_.direction != sync_direction::push) {
+        if (!pull_delta(state_)) {
+            // No usable cursor (first run, gap, shape we do not understand):
+            // the full walk also learns the journal high-water mark.
+            std::set<std::string> seen_keys;
+            pull_remote(state_, "", opts_.root, seen_keys);
+            reconcile_deletions(state_, seen_keys);
+            const auto space = api_.list_spaces();
+            for (const auto& s : space) {
+                if (s.id == opts_.space_id && s.seq > cursor_) {
+                    cursor_ = s.seq;
+                }
             }
         }
     }

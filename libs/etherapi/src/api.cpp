@@ -34,8 +34,6 @@ namespace json = boost::json;
 using request = http::request;
 using response = http::response;
 
-constexpr auto kSessionTtl = std::chrono::hours{7 * 24};
-
 json::value user_json(const auth::user& user) {
     return json::object{{"id", user.id},
                         {"username", user.username},
@@ -357,7 +355,10 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
             }
             // Success: full reset, including the escalation level.
             co_await pool.query("DELETE FROM login_throttles WHERE subject = $1", {subject});
-            const auto token = co_await auth::issue_session(pool, record->u.id, kSessionTtl);
+            // The login window is the admin dial (session_ttl_days); sliding,
+            // when on, extends it from resolve_session on every authed request.
+            const auto policy = co_await auth::read_session_policy(pool);
+            const auto token = co_await auth::issue_session(pool, record->u.id, policy.ttl);
             co_return http::make_json(
                 http::status::ok, json::object{{"token", token}, {"user", user_json(record->u)}});
         });
