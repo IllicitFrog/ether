@@ -72,15 +72,19 @@ jobs:
       - name: Build the tray target
         run: cmake --build build/debug --target ether_tray
       - name: Deploy the bundle
+        # The bundle directory follows the target name (ether_tray.app);
+        # "Ether Tray" is only the Info.plist display name. The friendly
+        # name is applied when the dmg is staged, after fix-bundle — which
+        # expects the inner binary at Contents/MacOS/ether_tray.
         run: |
-          app="build/debug/apps/ether-tray/Ether Tray.app"
+          app="build/debug/apps/ether-tray/ether_tray.app"
           macdeployqt "$app"
           packaging/macos/fix-bundle.sh "$app"
       - name: Build the dmg
         run: |
-          app="build/debug/apps/ether-tray/Ether Tray.app"
+          app="build/debug/apps/ether-tray/ether_tray.app"
           mkdir -p build/dmg
-          cp -R "$app" build/dmg/
+          cp -R "$app" "build/dmg/Ether Tray.app"
           ln -s /Applications build/dmg/Applications
           hdiutil create -volname "Ether Tray" -srcfolder build/dmg -ov -format UDZO \
             "Ether-Tray-Setup-$ETHER_VERSION-arm64.dmg"
