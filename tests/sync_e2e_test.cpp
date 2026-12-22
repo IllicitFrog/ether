@@ -517,8 +517,7 @@ TEST_CASE("chunk batch ingest: probe, bulk store, verification") {
         body_request batch = make_request(http::verb::post, "/api/v1/chunks/batch");
         batch.set(http::field::authorization, "Bearer " + token);
         batch.set(http::field::content_type, "application/octet-stream");
-        batch.body().assign(reinterpret_cast<const char*>(body.data()),
-                            static_cast<std::streamsize>(body.size()));
+        batch.body().assign(reinterpret_cast<const char*>(body.data()), body.size());
         batch.prepare_payload();
         return request(s.port, batch);
     };

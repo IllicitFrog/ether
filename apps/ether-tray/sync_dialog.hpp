@@ -21,7 +21,8 @@ class SyncDialog : public QDialog {
     void refresh_bindings(const QJsonObject& state);
 
   signals:
-    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder);
+    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder,
+                        const QString& direction);
     void unbind_requested(const QString& space_id);
     void sync_now_requested();
     void pause_toggled(bool paused);

@@ -431,15 +431,18 @@ int main(int argc, char** argv) {
                 continue;
             }
             QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
-                                      Q_ARG(QString, name), Q_ARG(QString, folder));
+                                      Q_ARG(QString, name), Q_ARG(QString, folder),
+                                      Q_ARG(QString, settings.value("direction").toString()));
         }
         settings.endGroup();
     };
-    auto save_binding = [&](const QString& space_id, const QString& name, const QString& folder) {
+    auto save_binding = [&](const QString& space_id, const QString& name, const QString& folder,
+                            const QString& direction) {
         settings.beginGroup("bindings");
         settings.beginGroup(space_id);
         settings.setValue("name", name);
         settings.setValue("folder", folder);
+        settings.setValue("direction", direction);
         settings.endGroup();
         settings.endGroup();
     };
@@ -502,10 +505,12 @@ int main(int argc, char** argv) {
 
     // window <-> worker <-> tray wiring
     QObject::connect(&window, &MainWindow::bind_requested,
-                     [&](const QString& id, const QString& name, const QString& folder) {
-                         save_binding(id, name, folder);
+                     [&](const QString& id, const QString& name, const QString& folder,
+                         const QString& direction) {
+                         save_binding(id, name, folder, direction);
                          QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
-                                                   Q_ARG(QString, name), Q_ARG(QString, folder));
+                                                   Q_ARG(QString, name), Q_ARG(QString, folder),
+                                                   Q_ARG(QString, direction));
                      });
     QObject::connect(&window, &MainWindow::unbind_requested, [&](const QString& id) {
         drop_binding(id);

@@ -194,14 +194,14 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                    // The chunks table is the source of truth; objects on disk mirror
                    // it (sweep_orphans removes strays). Keyset pagination on the
                    // unique hash index tolerates concurrent GC between pages.
-                   std::vector<std::optional<std::string>> params;
+                   std::vector<std::optional<std::string>> sql_params;
                    std::string sql = "SELECT encode(hash, 'hex') FROM chunks";
                    if (after.has_value()) {
                        sql += " WHERE hash > decode($1, 'hex')";
-                       params.push_back(*after);
+                       sql_params.push_back(*after);
                    }
                    sql += " ORDER BY hash LIMIT " + std::to_string(limit + 1);
-                   const auto res = co_await pool.query(sql, params);
+                   const auto res = co_await pool.query(sql, sql_params);
                    json::array hashes;
                    std::optional<std::string> next;
                    for (const auto& r : res.rows) {
@@ -219,8 +219,8 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                });
 
     routes.add(http::verb::get, "/api/v1/admin/store/objects/{hash}",
-               [&pool, &storage, require_admin](const request& req,
-                                                const params& p) -> http::net::awaitable<response> {
+               [&storage, require_admin](const request& req,
+                                         const params& p) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    if (!valid_hash(p.at("hash"))) {
                        throw http::http_error{http::status::bad_request, "invalid object hash"};
@@ -228,8 +228,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                    const auto bytes = co_await storage.raw_object(p.at("hash"));
                    response res{http::status::ok, 11};
                    res.set(http::field::content_type, "application/octet-stream");
-                   res.body().assign(reinterpret_cast<const char*>(bytes.data()),
-                                     static_cast<std::streamsize>(bytes.size()));
+                   res.body().assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                    res.prepare_payload();
                    co_return res;
                });
@@ -245,8 +244,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                    }
                    response res{http::status::ok, 11};
                    res.set(http::field::content_type, "application/octet-stream");
-                   res.body().assign(reinterpret_cast<const char*>(key->data()),
-                                     static_cast<std::streamsize>(key->size()));
+                   res.body().assign(reinterpret_cast<const char*>(key->data()), key->size());
                    res.prepare_payload();
                    co_return res;
                });
@@ -288,7 +286,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
     // ---- restore: the fresh-server side ------------------------------------
 
     routes.add(http::verb::put, "/api/v1/admin/store/objects/{hash}",
-               [&pool, &storage, require_admin, require_restore_mode](
+               [&storage, require_admin, require_restore_mode](
                    const request& req, const params& p) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    co_await require_restore_mode();
@@ -304,7 +302,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                });
 
     routes.add(http::verb::put, "/api/v1/admin/restore/db/{seq}",
-               [&pool, &storage, require_admin, require_restore_mode](
+               [&storage, require_admin, require_restore_mode](
                    const request& req, const params& p) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    co_await require_restore_mode();
@@ -314,7 +312,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                                     [](unsigned char c) { return c >= '0' && c <= '9'; })) {
                        throw http::http_error{http::status::bad_request, "invalid piece sequence"};
                    }
-                   const unsigned seq = std::stoul(seq_text);
+                   const auto seq = static_cast<unsigned>(std::stoul(seq_text));
                    char name[32];
                    std::snprintf(name, sizeof(name), "db.dump.%05u", seq);
                    const auto bytes =
@@ -326,7 +324,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                });
 
     routes.add(http::verb::put, "/api/v1/admin/restore/key",
-               [&pool, &storage, require_admin, require_restore_mode](
+               [&storage, require_admin, require_restore_mode](
                    const request& req, const params&) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    co_await require_restore_mode();
@@ -392,7 +390,7 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
     // admin page's Apply button is the only thing that arms the import.
     routes.add(
         http::verb::post, "/api/v1/admin/restore/finalize",
-        [&pool, &storage, require_admin, require_restore_mode](
+        [&storage, require_admin, require_restore_mode](
             const request& req, const params&) -> http::net::awaitable<response> {
             (void)co_await require_admin(req);
             co_await require_restore_mode();

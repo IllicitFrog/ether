@@ -23,6 +23,9 @@ class SyncWorker : public QObject {
         QString space_id;
         QString space_name;
         QString folder;
+        // "both" | "push" | "pull" — read-only sources sync with push, the
+        // same shape ctl.toml pairs carry.
+        QString direction{"both"};
         bool busy{false};
         QString last_error;
         QString last_pass;
@@ -36,7 +39,8 @@ class SyncWorker : public QObject {
     // Timer wiring; must run on the worker thread (QThread::started).
     void init();
     void set_paused(bool paused);
-    void bind_folder(const QString& space_id, const QString& space_name, const QString& folder);
+    void bind_folder(const QString& space_id, const QString& space_name, const QString& folder,
+                     const QString& direction);
     void unbind_folder(const QString& space_id);
     void sync_all();
     void watch_event();

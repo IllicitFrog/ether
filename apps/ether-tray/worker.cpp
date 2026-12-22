@@ -85,11 +85,14 @@ void SyncWorker::set_paused(bool paused) {
 }
 
 void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
-                             const QString& folder) {
+                             const QString& folder, const QString& direction) {
     FolderBinding binding;
     binding.space_id = space_id;
     binding.space_name = space_name;
     binding.folder = folder;
+    // Bindings saved before the direction existed read back empty: they are
+    // plain both-ways pairs, which is what they always were.
+    binding.direction = direction.isEmpty() ? QStringLiteral("both") : direction;
     bindings_[space_id] = binding;
     // Narrow UTF-8 paths everywhere but Windows, where native wide is the
     // only lossless spelling (std::filesystem reads narrow as the ANSI codepage).
@@ -99,10 +102,15 @@ void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
     const std::filesystem::path root{folder.toStdString()};
 #endif
     try {
+        const auto engine_direction = direction == "push"   ? ether::client::sync_direction::push
+                                      : direction == "pull" ? ether::client::sync_direction::pull
+                                                            : ether::client::sync_direction::both;
         engines_[space_id] = std::make_unique<ether::client::sync_engine>(
             // state_dir = {} keeps the engine-derived user state root.
-            *api_, ether::client::sync_engine::options{
-                       .root = root, .space_id = space_id.toStdString(), .state_dir = {}});
+            *api_, ether::client::sync_engine::options{.root = root,
+                                                       .space_id = space_id.toStdString(),
+                                                       .direction = engine_direction,
+                                                       .state_dir = {}});
     } catch (const std::exception& err) {
         // A failed ctor leaves no engine: forget the half-made binding and
         // say why — the throw must not reach the worker thread.
@@ -127,6 +135,7 @@ QJsonObject SyncWorker::bindings_description() const {
             QJsonObject{{"space_id", binding.space_id},
                         {"space_name", binding.space_name},
                         {"folder", binding.folder},
+                        {"direction", binding.direction},
                         {"busy", binding.busy},
                         {"error", binding.last_error},
                         {"last_pass", binding.last_pass},
