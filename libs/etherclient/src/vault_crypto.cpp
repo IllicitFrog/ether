@@ -5,12 +5,19 @@
 #include <array>
 #include <cstring>
 
+#include <boost/json.hpp>
+
 namespace ether::client {
 
 namespace {
 
+namespace json = boost::json;
+
 constexpr int kTagBytes = 16;
 constexpr int kKeyBytes = 32;
+
+// The known constant the check blob seals (vault-crypto.ts CHECK_PLAINTEXT).
+constexpr std::string_view kCheckPlaintext = "ether-vault-check-v1";
 
 int hex_value(char c) {
     if (c >= '0' && c <= '9')
@@ -218,6 +225,43 @@ std::string open_sealed_text(const std::vector<std::byte>& key, std::string_view
                              std::string_view iv_b64) {
     const auto plain = open_sealed(key, blob_b64, iv_b64);
     return std::string{reinterpret_cast<const char*>(plain.data()), plain.size()};
+}
+
+vault_entry open_vault_entry(const std::vector<std::byte>& key, std::string_view blob_b64,
+                             std::string_view iv_b64) {
+    const json::value parsed = json::parse(open_sealed_text(key, blob_b64, iv_b64));
+    if (!parsed.is_object()) {
+        throw std::runtime_error{"vault entry is not a JSON object"};
+    }
+    const json::object& obj = parsed.as_object();
+    const auto text = [&obj](const char* field) {
+        const auto* value = obj.if_contains(field);
+        return value != nullptr && value->is_string() ? std::string{value->get_string()}
+                                                      : std::string{};
+    };
+    return vault_entry{.title = text("title"),
+                       .url = text("url"),
+                       .username = text("username"),
+                       .secret = text("secret"),
+                       .notes = text("notes")};
+}
+
+bool verify_vault_key(const std::vector<std::byte>& key, std::string_view check_blob_json) {
+    try {
+        const json::value parsed = json::parse(check_blob_json);
+        if (!parsed.is_object()) {
+            return false;
+        }
+        const json::object& obj = parsed.as_object();
+        const auto* blob = obj.if_contains("blob");
+        const auto* iv = obj.if_contains("iv");
+        if (blob == nullptr || !blob->is_string() || iv == nullptr || !iv->is_string()) {
+            return false;
+        }
+        return open_sealed_text(key, blob->get_string(), iv->get_string()) == kCheckPlaintext;
+    } catch (const std::exception&) {
+        return false; // wrong password, corrupted blob, bad JSON — all just "no"
+    }
 }
 
 } // namespace ether::client

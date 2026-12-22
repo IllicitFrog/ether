@@ -103,6 +103,35 @@ TEST_CASE("vault crypto matches the web implementation") {
         const auto other = ether::client::derive_vault_key("wrong password", "73616c74", 1);
         CHECK_THROWS(ether::client::open_sealed_text(other, kEntryBlob, kEntryIv));
     }
+
+    SECTION("entry helper parses the web's item payload shape") {
+        const auto key =
+            from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        const auto entry = ether::client::open_vault_entry(key, kEntryBlob, kEntryIv);
+        CHECK(entry.title == "t");
+        CHECK(entry.url == "u");
+        CHECK(entry.username == "user");
+        CHECK(entry.secret == "s3cret");
+        CHECK(entry.notes.empty());
+        // A wrong key throws exactly like the raw open.
+        const auto wrong = ether::client::derive_vault_key("nope", "73616c74", 1);
+        CHECK_THROWS(ether::client::open_vault_entry(wrong, kEntryBlob, kEntryIv));
+    }
+
+    SECTION("check blob verification matches the web's unlock") {
+        const auto key = ether::client::derive_vault_key("password", "73616c74", 600000);
+        // The vaults row's check_blob: JSON {"blob","iv"} sealing the known
+        // constant — produced here with the same primitives the web uses.
+        const std::string check = "{\"blob\":\"" +
+                                  ether::client::seal_text(key, "ether-vault-check-v1", kEntryIv) +
+                                  "\",\"iv\":\"" + kEntryIv + "\"}";
+        CHECK(ether::client::verify_vault_key(key, check));
+        CHECK_FALSE(ether::client::verify_vault_key(
+            ether::client::derive_vault_key("wrong", "73616c74", 600000), check));
+        // Malformed JSON and missing fields are "no", never a throw.
+        CHECK_FALSE(ether::client::verify_vault_key(key, "not json"));
+        CHECK_FALSE(ether::client::verify_vault_key(key, "{\"blob\":\"x\"}"));
+    }
 }
 
 TEST_CASE("chat crypto matches the web implementation") {

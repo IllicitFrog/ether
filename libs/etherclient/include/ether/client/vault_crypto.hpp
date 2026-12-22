@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -26,5 +27,24 @@ std::string open_sealed_text(const std::vector<std::byte>& key, std::string_view
 // round-trip tests and, later, by tray-side entry editing.
 std::string seal_text(const std::vector<std::byte>& key, std::string_view plaintext,
                       std::string_view iv_b64);
+
+// One decrypted vault entry — the JSON payload the web seals per item.
+struct vault_entry {
+    std::string title;
+    std::string url;
+    std::string username;
+    std::string secret;
+    std::string notes;
+};
+
+// Decrypts an item row's blob/iv into an entry. Throws on authentication
+// failure; missing fields come back empty.
+vault_entry open_vault_entry(const std::vector<std::byte>& key, std::string_view blob_b64,
+                             std::string_view iv_b64);
+
+// True when the key opens the vault's check blob (the vaults row's
+// check_blob: a JSON {"blob","iv"} seal of a known constant). The unlock
+// test — run before touching any item; a wrong password just returns false.
+bool verify_vault_key(const std::vector<std::byte>& key, std::string_view check_blob_json);
 
 } // namespace ether::client
