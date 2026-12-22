@@ -23,11 +23,11 @@ jobs:
           submodules: recursive
       # Homebrew covers the tray's own link closure (openssl, boost_json,
       # zstd — bundled by packaging/macos/fix-bundle.sh) plus every lib the
-      # root configure wants: libpq, spdlog, pugixml, taglib, yaml-cpp, webp.
-      # Without a brew formula for each, configure falls back to FetchContent,
-      # whose upstream clones are flaky from runners ("invalid reference").
+      # root configure wants: libpq, spdlog, pugixml, taglib, yaml-cpp, webp,
+      # argon2. Without a brew formula for each, configure either FetchContents
+      # (flaky upstream clones from runners) or hard-fails (libargon2).
       - name: Install build dependencies
-        run: brew install ninja openssl@3 boost zstd tomlplusplus libpq spdlog pugixml taglib yaml-cpp webp
+        run: brew install ninja openssl@3 boost zstd tomlplusplus libpq spdlog pugixml taglib yaml-cpp webp argon2
       - name: Install Qt 6 (arm64, WebEngine)
         uses: jurplel/install-qt-action@v4
         with:
