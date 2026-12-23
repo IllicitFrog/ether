@@ -1512,6 +1512,10 @@ TEST_CASE("session ttl and sliding follow the admin dial") {
     temp_dir web{"ether-web-"};
     temp_dir store{"ether-webstore-"};
     web_stack s{pool, web.path, store.path};
+    // The dials this test writes persist in the shared ether_test database;
+    // clear them first or a rerun inherits the previous run's dial values.
+    ether::test::run(
+        pool.exec("DELETE FROM settings WHERE key IN ('session_sliding', 'session_ttl_days')"));
 
     const std::string token = register_and_login(s, "dial");
     const std::string hash = ether::auth::sha256_hex(token);
