@@ -234,8 +234,8 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
                });
 
     routes.add(http::verb::get, "/api/v1/admin/store/key",
-               [&pool, &storage, require_admin](const request& req,
-                                                const params&) -> http::net::awaitable<response> {
+               [&storage, require_admin](const request& req,
+                                         const params&) -> http::net::awaitable<response> {
                    (void)co_await require_admin(req);
                    const auto key = co_await storage.raw_master_key();
                    if (!key.has_value()) {

@@ -853,9 +853,9 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
 
     SECTION("album match: release detail normalizes, cover fetched once per release") {
         const std::vector<std::byte> bytes = read_fixture("audio_tagged.mp3");
-        const std::string node_a =
+        const std::string album_a =
             create_file(s, alice, sid, "01 alpha.mp3", upload_plain(s, alice, bytes), bytes.size());
-        const std::string node_b =
+        const std::string album_b =
             create_file(s, alice, sid, "02 beta.mp3", upload_plain(s, alice, bytes), bytes.size());
         const auto user_rows = ether::test::run(
             pool.query("SELECT id::text, username FROM users WHERE username = 'alice'", {}));
@@ -913,7 +913,7 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                                                     .album_artist = "Real Album Artist",
                                                     .track_no = 1,
                                                     .year = 1999};
-        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node_a, alpha,
+        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, album_a, alpha,
                                                         "11111111-2222-3333-4444-555555555555",
                                                         42'000, true, fetch));
         const ether::sync::musicbrainz_fields beta{.title = "Beta",
@@ -922,16 +922,16 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                                                    .album_artist = "Real Album Artist",
                                                    .track_no = 2,
                                                    .year = 1999};
-        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node_b, beta,
+        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, album_b, beta,
                                                         "11111111-2222-3333-4444-555555555555",
                                                         42'000, true, fetch));
         CHECK(caa_calls == 1);
         const auto listing = body_json(request(
             s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/audio/tracks", bob)));
-        CHECK(find_track(listing, node_a).at("title").as_string() == "Alpha");
-        CHECK(find_track(listing, node_b).at("title").as_string() == "Beta");
-        CHECK(find_track(listing, node_a).at("has_cover").as_bool() == true);
-        CHECK(find_track(listing, node_b).at("has_cover").as_bool() == true);
+        CHECK(find_track(listing, album_a).at("title").as_string() == "Alpha");
+        CHECK(find_track(listing, album_b).at("title").as_string() == "Beta");
+        CHECK(find_track(listing, album_a).at("has_cover").as_bool() == true);
+        CHECK(find_track(listing, album_b).at("has_cover").as_bool() == true);
     }
 
     SECTION("content streams in ranges for seeking") {

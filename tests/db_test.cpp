@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
@@ -19,10 +20,16 @@ TEST_CASE("migrations are idempotent") {
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.migrate(db::embedded_migrations()));
 
-    const auto res = ether::test::run(pool.query("SELECT count(*) FROM schema_migrations"));
-    REQUIRE(res.rows.size() == 1);
-    REQUIRE(res.rows[0].cells.at(0).has_value());
-    CHECK(*res.rows[0].cells.at(0) == "59");
+    // Both runs must land every embedded migration, recorded once (the name PK
+    // rules out dupes). Rows for migrations since dropped from the tree are
+    // database history, not failures — so compare by membership, not count.
+    const auto res = ether::test::run(pool.query("SELECT name FROM schema_migrations"));
+    for (const auto& migration : db::embedded_migrations()) {
+        CAPTURE(migration.name);
+        REQUIRE(std::any_of(res.rows.begin(), res.rows.end(), [&](const auto& row) {
+            return row.cells.at(0).value_or("") == migration.name;
+        }));
+    }
 }
 
 TEST_CASE("duplicate usernames are rejected with a unique violation") {
