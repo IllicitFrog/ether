@@ -90,7 +90,9 @@ export function makeFolderTree(
   };
 
   const loadChildren = async (parent: string): Promise<void> => {
-    if (!dirs.has(parent)) await fetchLevel(parent);
+    // Always refetch: callers are expansion (fresh data) and refresh (which
+    // must see creates/deletes); inflight dedupes overlapping calls.
+    await fetchLevel(parent);
     preload(dirs.get(parent) ?? []);
   };
 
