@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -83,5 +84,27 @@ net::awaitable<std::optional<fetched_doc>> fetch_doc(const std::string& url, std
 // instance's identity + contact; non-200 returns nullopt with `why` set.
 net::awaitable<std::optional<fetched_doc>> fetch_mb(const std::string& url,
                                                     std::string_view user_agent, std::string& why);
+
+// ---- fediverse transport (ActivityPub) ------------------------------------------
+// AP-Accept GET for actor/object documents (redirects followed, public hosts
+// only per the shared guard). Non-2xx returns nullopt with `why` set.
+net::awaitable<std::optional<fetched_doc>> fetch_activity_doc(const std::string& url,
+                                                              std::string& why);
+// Signed POST: NO redirect following — the HTTP Signature binds the target.
+// signed_headers must carry Date, Digest and Signature (pre-built by the
+// caller over the exact body); Content-Type is set here.
+net::awaitable<std::optional<fetched_doc>>
+post_signed_activity(const std::string& url,
+                     const std::map<std::string, std::string>& signed_headers,
+                     const std::string& body, std::string& why);
+// Streaming media GET: mime is set before the first slice; sink returns false
+// to abort. Slices are bounded by the transport cap; the per-user cache cap
+// is the sink's job.
+net::awaitable<bool>
+fetch_media_stream(const std::string& url, std::string& mime,
+                   const std::function<net::awaitable<bool>(std::span<const std::byte>)>& sink,
+                   std::string& why);
+// Tests only: let the SSRF guard accept loopback targets.
+void set_guard_allow_loopback(bool allowed);
 
 } // namespace ether::sync

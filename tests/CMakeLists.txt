@@ -19,6 +19,7 @@ add_executable(ether_tests
   db_test.cpp
   dr_restore_test.cpp
   feeds_test.cpp
+  fediverse_test.cpp
   gallery_e2e_test.cpp
   hash_test.cpp
   http_keepalive_test.cpp

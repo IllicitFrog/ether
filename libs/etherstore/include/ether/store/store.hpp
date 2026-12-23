@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <cstdint>
+#include <functional>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -47,6 +48,13 @@ class store {
     };
 
     net::awaitable<put_result> put(std::span<const std::byte> data);
+    // Streaming variant: `next` returns successive input slices (nullopt ends
+    // the stream). RAM stays bounded by the caller's slice size plus one cut
+    // chunk — a federated video cache must not spend the whole file in RAM.
+    // Slices must arrive in order and are consumed before `next` is called
+    // again; the chunker state carries across slices.
+    using slice_source = std::function<net::awaitable<std::optional<std::span<const std::byte>>>()>;
+    net::awaitable<put_result> put_stream(slice_source next);
     // Ingest a pre-chunked, pre-compressed payload: verifies the plaintext
     // BLAKE3 while decompressing, then stores the compressed bytes as-is.
     // Throws std::runtime_error on hash mismatch.

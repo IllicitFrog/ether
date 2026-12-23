@@ -168,6 +168,31 @@ TEST_CASE("office keys default to empty and reject half-set pairs") {
     CHECK_FALSE(ether::core::parse_config("[office]\nwopi_url = []\n").has_value());
 }
 
+TEST_CASE("fediverse capability defaults off and requires a domain when enabled") {
+    const auto defaults = ether::core::parse_config("[storage]\nroot = \"/tmp/ether\"\n");
+    REQUIRE(defaults.has_value());
+    CHECK_FALSE(defaults->fediverse_enabled);
+    CHECK(defaults->fediverse_domain.empty());
+    CHECK(defaults->fediverse_media_cache_gib == 5);
+
+    const auto on = ether::core::parse_config(
+        "[fediverse]\nenabled = true\ndomain = \"you.example\"\nmedia_cache_gib = 2\n");
+    REQUIRE(on.has_value());
+    CHECK(on->fediverse_enabled);
+    CHECK(on->fediverse_domain == "you.example");
+    CHECK(on->fediverse_media_cache_gib == 2);
+
+    // Enabled without a domain is the half-set pair of this feature.
+    CHECK_FALSE(ether::core::parse_config("[fediverse]\nenabled = true\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[fediverse]\nenabled = true\ndomain = 7\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[fediverse]\nmedia_cache_gib = 0\n").has_value());
+    CHECK_FALSE(ether::core::parse_config("[fediverse]\nmedia_cache_gib = 99999\n").has_value());
+    // A domain alone (capability off) is fine — the section is declarative.
+    const auto off = ether::core::parse_config("[fediverse]\ndomain = \"you.example\"\n");
+    REQUIRE(off.has_value());
+    CHECK_FALSE(off->fediverse_enabled);
+}
+
 TEST_CASE("server.tls requires cert material") {
     const auto ok = ether::core::parse_config(
         "[server]\ntls = true\n[tls]\ncert = \"/x.pem\"\nkey = \"/y.pem\"\n");

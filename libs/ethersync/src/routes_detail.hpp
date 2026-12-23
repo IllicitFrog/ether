@@ -41,6 +41,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool);
 void wire_vault_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_backup_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_admin_routes(http::router& routes, db::pool& pool, store::store& storage);
+void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& storage,
+                           const fediverse_config& cfg);
 
 // ---- shared helpers (routes_detail.cpp) --------------------------------------
 std::optional<std::string> query_param(const request& req, std::string_view key);

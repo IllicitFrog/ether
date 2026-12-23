@@ -12,6 +12,7 @@ add_library(ether_sync STATIC
   src/repo_calendar.cpp
   src/repo_chat.cpp
   src/repo_collab.cpp
+  src/repo_fediverse.cpp
   src/repo_feeds.cpp
   src/repo_files.cpp
   src/repo_notes.cpp
@@ -32,12 +33,14 @@ add_library(ether_sync STATIC
   src/routes_collab.cpp
   src/routes_detail.cpp
   src/routes_feeds.cpp
+  src/routes_fediverse.cpp
   src/routes_notes.cpp
   src/routes_files.cpp
   src/routes_recipes.cpp
   src/routes_contacts.cpp
   src/routes_vault.cpp
   src/feeds_parse.cpp
+  src/httpsig.cpp
   src/scraper.cpp
   src/backup.cpp
   src/wopi.cpp

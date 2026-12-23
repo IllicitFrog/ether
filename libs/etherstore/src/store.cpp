@@ -123,6 +123,64 @@ net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
     co_return result;
 }
 
+net::awaitable<store::put_result> store::put_stream(slice_source next) {
+    // Chunking runs on the caller's context (cheap byte scanning); each cut
+    // chunk is stored on the file pool exactly like put() does. RAM stays at
+    // one slice plus one chunk window.
+    put_result result;
+    chunker cutter{params_.chunking};
+    auto emit = [&](const std::vector<std::byte>& piece) -> net::awaitable<void> {
+        stored_chunk sc;
+        std::uint64_t plain = 0;
+        std::uint64_t stored = 0;
+        co_await net::co_spawn(
+            file_pool_,
+            [this, input = piece, &sc, &plain, &stored]() -> net::awaitable<void> {
+                store_chunk(input, sc.hash_hex, plain, stored);
+            },
+            net::use_awaitable);
+        sc.plain_size = plain;
+        sc.stored_size = stored;
+        result.chunks.push_back(std::move(sc));
+    };
+    for (;;) {
+        const auto slice = co_await next();
+        if (!slice.has_value()) {
+            break;
+        }
+        for (const auto& piece : cutter.consume(*slice)) {
+            co_await emit(piece);
+        }
+    }
+    for (const auto& piece : cutter.flush()) {
+        co_await emit(piece);
+    }
+    if (result.chunks.empty()) {
+        co_return result;
+    }
+    std::string hashes;
+    std::string sizes;
+    std::string stored_sizes;
+    for (const auto& chunk : result.chunks) {
+        if (!hashes.empty()) {
+            hashes += ',';
+            sizes += ',';
+            stored_sizes += ',';
+        }
+        hashes += chunk.hash_hex;
+        sizes += std::to_string(chunk.plain_size);
+        stored_sizes += std::to_string(chunk.stored_size);
+    }
+    co_await database_.query(
+        "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+        "SELECT decode(h, 'hex'), s, st, 0, $1::boolean, true "
+        "FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS t(h, s, st) "
+        "ON CONFLICT (hash) DO NOTHING",
+        {params_.encryption ? "t" : "f", "{" + hashes + "}", "{" + sizes + "}",
+         "{" + stored_sizes + "}"});
+    co_return result;
+}
+
 net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
                                          std::span<const std::byte> compressed) {
     std::vector<std::byte> body{compressed.begin(), compressed.end()};

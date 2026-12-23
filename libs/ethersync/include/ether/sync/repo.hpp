@@ -977,6 +977,39 @@ net::awaitable<void> mark_all_feed_items_read(db::pool& pool, const auth::user& 
 // etherd calls this; per-feed failures land in last_error, not an exception.
 net::awaitable<int> fetch_due_feeds(db::pool& pool);
 
+// ---- fediverse citizen ----------------------------------------------------------
+// One ActivityPub actor per user, admin-approved (pending users, not grants):
+// the actor speaks for its user under the configured domain. Actor keys are
+// server-held signing material — the server is the speaker — and are unrelated
+// to the vault/E2EE model (public posts hold no secrets for it to be blind to).
+
+struct fediverse_actor {
+    std::string id;
+    std::string user_id;
+    std::string username; // owning account (admin-list convenience)
+    std::string handle;   // user@fediverse.domain, set at request time
+    std::string state;    // pending | approved | rejected
+    std::string note;     // admin note on a rejection
+    std::string requested_at;
+};
+
+// Requests an identity for the caller: handle = username@domain (the domain
+// comes from the deployment's [fediverse] config). 409 when one exists in any
+// state, 403 when the domain is empty (capability off).
+net::awaitable<fediverse_actor> request_fediverse_actor(db::pool& pool, const auth::user& actor,
+                                                        std::string_view domain);
+// The caller's actor in any state; nullopt = never requested.
+net::awaitable<std::optional<fediverse_actor>> fediverse_identity(db::pool& pool,
+                                                                  const auth::user& actor);
+// Admin queue: every actor in `state` (pending | approved | rejected), oldest
+// request first.
+net::awaitable<std::vector<fediverse_actor>> list_fediverse_actors(db::pool& pool,
+                                                                   std::string_view state);
+// Approves or rejects a pending actor; a decided actor 409s. Approval is what
+// makes the handle resolvable (WebFinger answers only approved actors).
+net::awaitable<fediverse_actor> decide_fediverse_actor(db::pool& pool, std::string_view actor_id,
+                                                       bool approve, std::string_view note);
+
 // ---- audio spaces ---------------------------------------------------------------
 
 // The audio kind is files-shaped: tracks are ordinary nodes (tray sync and

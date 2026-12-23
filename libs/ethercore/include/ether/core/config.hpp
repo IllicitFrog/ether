@@ -77,6 +77,17 @@ struct config {
     // /office/ by reverse-proxying office.url (a plain-HTTP upstream) —
     // TLS-fronts it with zero external moving parts
     bool office_proxy{false};
+
+    // [fediverse] per-user ActivityPub identity (one actor per account,
+    // admin-approved). Empty domain = the whole capability is off: no
+    // fediverse routes exist, no actor can be requested.
+    bool fediverse_enabled{false};
+    // [fediverse] the public domain handles resolve against
+    // (@user@domain) — this server's TLS listener must be reachable there.
+    std::string fediverse_domain;
+    // [fediverse] per-user cache cap for federated media bytes (encrypted
+    // chunk store, oldest evicted first)
+    unsigned fediverse_media_cache_gib{5};
 };
 
 struct config_error {

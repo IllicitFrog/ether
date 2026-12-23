@@ -114,9 +114,16 @@ struct get_query {
 
 // SSRF guard: scraping faces outward only. Loopback (the ops listener,
 // PostgreSQL's socket proxy), RFC1918 and IPv6 ULA/link-local ranges are
-// refused — checked per hop, because redirects re-resolve.
+// refused — checked per hop, because redirects re-resolve. The allow-loopback
+// switch exists for tests ONLY (an in-test ActivityPub peer binds loopback);
+// it is never set by server code.
+bool g_test_allow_loopback = false;
+
 bool address_public(const asio::ip::address& address) {
-    if (address.is_loopback() || address.is_multicast() || address.is_unspecified()) {
+    if (address.is_loopback()) {
+        return g_test_allow_loopback;
+    }
+    if (address.is_multicast() || address.is_unspecified()) {
         return false;
     }
     if (address.is_v4()) {
@@ -881,6 +888,257 @@ net::awaitable<std::optional<fetched_image>> fetch_recipe_image(std::string_view
         co_return std::nullopt;
     }
     co_return fetched_image{.mime = std::move(fetched->mime), .bytes = std::move(fetched->body)};
+}
+
+// ---- fediverse transport -------------------------------------------------------
+// ActivityPub needs three shapes the RSS scrapers do not have: an AP-Accept
+// GET for actor/object documents, a POST that carries HTTP Signatures (and
+// must NOT follow redirects — the signature binds the target), and a
+// streaming GET that hands media slices to a sink instead of buffering them.
+
+constexpr auto kFediverseTimeout = std::chrono::seconds{20};
+constexpr auto kMediaTimeout = std::chrono::minutes{10};
+// Remote media can be huge; the per-user cache cap is enforced by the caller,
+// the transport only refuses absurd bodies.
+constexpr std::uint64_t kMaxMediaBytes = 2ull * 1024 * 1024 * 1024;
+
+constexpr std::string_view kActivityAccept =
+    "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\", "
+    "application/activity+json, application/json";
+
+// One resolved+guarded request. POSTs never follow redirects (the signature
+// binds the target); GETs do. Returns the final status, mime and body.
+net::awaitable<std::optional<fetched_doc>>
+ap_request(const std::string& url, int hops, bool follow_redirects, http::verb method,
+           const std::map<std::string, std::string>& headers, const std::string& body,
+           std::string& why) {
+    const auto parts = parse_url(url);
+    if (!parts.has_value()) {
+        why = "URL must start with http:// or https://";
+        co_return std::nullopt;
+    }
+    static ssl::context tls{ssl::context::tls_client};
+    tls.set_verify_mode(ssl::verify_none);
+
+    auto ex = co_await asio::this_coro::executor;
+    asio::ip::tcp::resolver resolver{ex};
+    const auto resolved =
+        co_await resolver.async_resolve(parts->host, parts->port, asio::use_awaitable);
+    std::vector<asio::ip::tcp::endpoint> addresses;
+    for (const auto& entry : resolved) {
+        addresses.push_back(entry.endpoint());
+    }
+    const auto endpoints = connect_order(addresses);
+    if (!endpoints.has_value()) {
+        why = "URL must point at a public host";
+        co_return std::nullopt;
+    }
+
+    http::request<http::string_body> req{method, parts->target, 11};
+    req.set(http::field::host, parts->host);
+    req.set(http::field::user_agent, "EtherFediverseBot/1.0");
+    for (const auto& [name, value] : headers) {
+        req.set(name, value);
+    }
+    req.body() = body;
+    req.prepare_payload();
+
+    beast::flat_buffer buffer;
+    http::response_parser<http::string_body> parser;
+    parser.body_limit(kMaxBody);
+    auto exchange = [&](auto& stream) -> net::awaitable<void> {
+        beast::get_lowest_layer(stream).expires_after(kFediverseTimeout);
+        co_await http::async_write(stream, req);
+        co_await http::async_read(stream, buffer, parser);
+    };
+    if (parts->https) {
+        beast::ssl_stream<beast::tcp_stream> stream{ex, tls};
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+        if (!SSL_set_tlsext_host_name(static_cast<SSL*>(stream.native_handle()),
+                                      parts->host.c_str())) {
+            why = "could not set SNI for " + parts->host;
+            co_return std::nullopt;
+        }
+#pragma GCC diagnostic pop
+        co_await exchange(stream);
+        boost::system::error_code ec;
+        co_await stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
+    } else {
+        beast::tcp_stream stream{ex};
+        co_await exchange(stream);
+    }
+
+    const auto status = parser.get().result_int();
+    if (status >= 301 && status <= 308) {
+        const auto loc = parser.get().find(http::field::location);
+        const std::string location =
+            loc == parser.get().end() ? std::string{} : std::string{loc->value()};
+        if (!follow_redirects || hops >= kMaxRedirects || location.empty()) {
+            why = location.empty() ? "redirect without a location" : "too many redirects";
+            co_return std::nullopt;
+        }
+        std::string next = location;
+        if (next.substr(0, 4) != "http") {
+            next = (parts->https ? "https://" : "http://") + parts->host +
+                   (next.front() == '/' ? "" : "/") + next;
+        }
+        co_return co_await ap_request(next, hops + 1, follow_redirects, method, headers, body, why);
+    }
+
+    fetched_doc out;
+    out.status = static_cast<int>(status);
+    const auto header = [&parser](http::field name) {
+        const auto it = parser.get().find(name);
+        return it == parser.get().end() ? std::string{} : std::string{it->value()};
+    };
+    out.mime = header(http::field::content_type);
+    if (const auto semicolon = out.mime.find(';'); semicolon != std::string::npos) {
+        out.mime.resize(semicolon);
+    }
+    out.body = parser.release().body();
+    co_return out;
+}
+
+net::awaitable<std::optional<fetched_doc>> fetch_activity_doc(const std::string& url,
+                                                              std::string& why) {
+    return ap_request(url, 0, true, http::verb::get, {{"Accept", std::string{kActivityAccept}}}, {},
+                      why);
+}
+
+net::awaitable<std::optional<fetched_doc>>
+post_signed_activity(const std::string& url,
+                     const std::map<std::string, std::string>& signed_headers,
+                     const std::string& body, std::string& why) {
+    // Content-Type is not signed, so it is set here; Date/Digest/Signature
+    // arrive pre-built (they were signed over the exact wire values).
+    auto headers = signed_headers;
+    headers["Content-Type"] =
+        "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
+    return ap_request(url, 0, false, http::verb::post, headers, body, why);
+}
+
+net::awaitable<bool>
+fetch_media_stream(const std::string& url, std::string& mime,
+                   const std::function<net::awaitable<bool>(std::span<const std::byte>)>& sink,
+                   std::string& why) {
+    const auto parts = parse_url(url);
+    if (!parts.has_value()) {
+        why = "URL must start with http:// or https://";
+        co_return false;
+    }
+    static ssl::context tls{ssl::context::tls_client};
+    tls.set_verify_mode(ssl::verify_none);
+
+    auto ex = co_await asio::this_coro::executor;
+    asio::ip::tcp::resolver resolver{ex};
+    const auto resolved =
+        co_await resolver.async_resolve(parts->host, parts->port, asio::use_awaitable);
+    std::vector<asio::ip::tcp::endpoint> addresses;
+    for (const auto& entry : resolved) {
+        addresses.push_back(entry.endpoint());
+    }
+    const auto endpoints = connect_order(addresses);
+    if (!endpoints.has_value()) {
+        why = "URL must point at a public host";
+        co_return false;
+    }
+
+    // Media can be huge: buffer_body parser, slices handed to the sink. The
+    // need_buffer error is buffer_body's normal "slice full" signal.
+    http::response_parser<http::buffer_body> parser;
+    parser.body_limit(kMaxMediaBytes);
+    std::uint64_t received = 0;
+    bool ok = false;
+
+    auto read_stream = [&](auto& stream) -> net::awaitable<void> {
+        beast::flat_buffer buffer;
+        constexpr std::size_t kSlice = 256 * 1024;
+        std::vector<char> chunk(kSlice);
+        for (;;) {
+            parser.get().body().data = chunk.data();
+            parser.get().body().size = chunk.size();
+            try {
+                co_await http::async_read(stream, buffer, parser, net::use_awaitable);
+            } catch (const beast::system_error& err) {
+                if (err.code() != http::error::need_buffer) {
+                    throw;
+                }
+            }
+            if (parser.get().find(http::field::content_type) != parser.get().end() &&
+                mime.empty()) {
+                const auto ct = parser.get()[http::field::content_type];
+                mime = std::string{ct.data(), ct.size()};
+                if (const auto semicolon = mime.find(';'); semicolon != std::string::npos) {
+                    mime.resize(semicolon);
+                }
+            }
+            if (parser.is_done()) {
+                break;
+            }
+            const std::size_t got = chunk.size() - parser.get().body().size;
+            if (got == 0) {
+                break;
+            }
+            received += got;
+            if (received > kMaxMediaBytes) {
+                throw std::runtime_error{"media exceeds the cache transport cap"};
+            }
+            if (parser.get().result_int() != 200) {
+                throw std::runtime_error{"the site answered HTTP " +
+                                         std::to_string(parser.get().result_int())};
+            }
+            if (!co_await sink(std::span{reinterpret_cast<const std::byte*>(chunk.data()), got})) {
+                throw std::runtime_error{"cache sink refused the slice"};
+            }
+        }
+        if (parser.get().result_int() != 200) {
+            throw std::runtime_error{"the site answered HTTP " +
+                                     std::to_string(parser.get().result_int())};
+        }
+        ok = true;
+    };
+
+    try {
+        if (parts->https) {
+            beast::ssl_stream<beast::tcp_stream> stream{ex, tls};
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+            if (!SSL_set_tlsext_host_name(static_cast<SSL*>(stream.native_handle()),
+                                          parts->host.c_str())) {
+                why = "could not set SNI for " + parts->host;
+                co_return false;
+            }
+#pragma GCC diagnostic pop
+            beast::get_lowest_layer(stream).expires_after(kMediaTimeout);
+            co_await beast::get_lowest_layer(stream).async_connect(*endpoints, asio::use_awaitable);
+            co_await stream.async_handshake(ssl::stream_base::client, asio::use_awaitable);
+            http::request<http::empty_body> req{http::verb::get, parts->target, 11};
+            req.set(http::field::host, parts->host);
+            req.set(http::field::user_agent, "EtherFediverseBot/1.0");
+            co_await http::async_write(stream, req);
+            co_await read_stream(stream);
+        } else {
+            beast::tcp_stream stream{ex};
+            stream.expires_after(kMediaTimeout);
+            co_await stream.async_connect(*endpoints, asio::use_awaitable);
+            http::request<http::empty_body> req{http::verb::get, parts->target, 11};
+            req.set(http::field::host, parts->host);
+            req.set(http::field::user_agent, "EtherFediverseBot/1.0");
+            co_await http::async_write(stream, req);
+            co_await read_stream(stream);
+        }
+        co_return ok;
+    } catch (const std::exception& err) {
+        why = err.what();
+        co_return false;
+    }
+}
+
+// Tests only: let the SSRF guard accept loopback so an in-test ActivityPub
+// peer can bind 127.0.0.1. Server code never calls this.
+void set_guard_allow_loopback(bool allowed) {
+    g_test_allow_loopback = allowed;
 }
 
 } // namespace ether::sync

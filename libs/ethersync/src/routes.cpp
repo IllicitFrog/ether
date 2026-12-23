@@ -7,7 +7,8 @@
 namespace ether::sync {
 
 // Composes the domain route sets; each routes_*.cpp wires one area.
-void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage) {
+void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
+                      const fediverse_config& fediverse) {
     wire_files_routes(routes, pool, storage);
     wire_collab_routes(routes, pool);
     wire_board_routes(routes, pool);
@@ -21,6 +22,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_vault_routes(routes, pool, storage);
     wire_admin_routes(routes, pool, storage);
     wire_backup_routes(routes, pool, storage);
+    wire_fediverse_routes(routes, pool, storage, fediverse);
 }
 
 http::ws_config make_ws_config(

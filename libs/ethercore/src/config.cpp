@@ -92,6 +92,10 @@ std::expected<config, config_error> validate(config cfg) {
         return std::unexpected(
             config_error{"office.wopi_url requires office.url (set both or neither)"});
     }
+    if (cfg.fediverse_enabled && cfg.fediverse_domain.empty()) {
+        return std::unexpected(
+            config_error{"fediverse.enabled requires fediverse.domain (the public handle domain)"});
+    }
     if (cfg.office_proxy) {
         if (cfg.office_url.empty()) {
             return std::unexpected(config_error{"office.proxy requires office.url"});
@@ -314,6 +318,27 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
                 "office.jwt_secret must be at least 16 characters (or absent = editor JWT off)"});
         }
         cfg.office_jwt_secret = **v;
+    }
+
+    if (auto v = opt_bool(tbl, "fediverse.enabled"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.fediverse_enabled = **v;
+    }
+
+    if (auto v = opt_string(tbl, "fediverse.domain"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.fediverse_domain = **v;
+    }
+
+    if (auto v = opt_int(tbl, "fediverse.media_cache_gib"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        if (**v < 1 || **v > 1024) {
+            return std::unexpected(config_error{"fediverse.media_cache_gib must be 1..1024"});
+        }
+        cfg.fediverse_media_cache_gib = static_cast<unsigned>(**v);
     }
 
     return validate(std::move(cfg));

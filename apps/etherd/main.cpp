@@ -187,7 +187,11 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                             etherd::auth_limits{.min_password_len = cfg.min_password_len,
                                                 .open_registration = cfg.open_registration},
                             ws_tickets);
-    ether::sync::wire_sync_routes(api_routes, pool, storage);
+    ether::sync::wire_sync_routes(
+        api_routes, pool, storage,
+        ether::sync::fediverse_config{.enabled = cfg.fediverse_enabled,
+                                      .domain = cfg.fediverse_domain,
+                                      .media_cache_gib = cfg.fediverse_media_cache_gib});
     ether::sync::wire_dr_routes(api_routes, pool, storage);
     ether::sync::wire_client_routes(api_routes, ETHER_VERSION);
     ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
