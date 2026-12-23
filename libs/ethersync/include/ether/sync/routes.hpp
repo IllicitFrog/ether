@@ -12,15 +12,6 @@
 
 namespace ether::sync {
 
-// The [fediverse] slice of ether.toml, resolved. An empty domain means the
-// capability is off: identity routes answer 403 and no public endpoints
-// (WebFinger, actor documents, inbox, media) exist at all.
-struct fediverse_config {
-    bool enabled{false};
-    std::string domain;
-    unsigned media_cache_gib{5};
-};
-
 // Registers the sync API routes (spaces, nodes, versions, chunks, changes).
 // `fediverse` gates the citizen endpoints; tests pass the default (off).
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,

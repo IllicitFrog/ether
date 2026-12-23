@@ -983,6 +983,15 @@ net::awaitable<int> fetch_due_feeds(db::pool& pool);
 // server-held signing material — the server is the speaker — and are unrelated
 // to the vault/E2EE model (public posts hold no secrets for it to be blind to).
 
+// The [fediverse] slice of ether.toml, resolved. An empty domain means the
+// capability is off: identity routes answer 403 and no public endpoints
+// (WebFinger, actor documents, inbox, media) exist at all.
+struct fediverse_config {
+    bool enabled{false};
+    std::string domain;
+    unsigned media_cache_gib{5};
+};
+
 struct fediverse_actor {
     std::string id;
     std::string user_id;
@@ -1009,6 +1018,97 @@ net::awaitable<std::vector<fediverse_actor>> list_fediverse_actors(db::pool& poo
 // makes the handle resolvable (WebFinger answers only approved actors).
 net::awaitable<fediverse_actor> decide_fediverse_actor(db::pool& pool, std::string_view actor_id,
                                                        bool approve, std::string_view note);
+
+struct fediverse_follow_row {
+    std::string id;
+    std::string remote_actor;
+    std::string remote_handle;
+    std::string state; // pending | accepted | failed
+    std::string last_error;
+};
+
+// The actor document-derived contact for delivery.
+struct fediverse_remote_profile {
+    std::string url;
+    std::string inbox;
+    std::string handle;
+};
+
+// Resolves @user@domain through WebFinger + the actor document. Throws 400 on
+// unresolvable handles, 403 when the remote domain is blocklisted.
+net::awaitable<fediverse_remote_profile> resolve_remote_actor(std::string_view handle);
+
+// Follows a remote actor: resolve, blocklist check, persist, deliver the
+// signed Follow. Remote silence keeps `pending` (their Accept is async);
+// delivery failure marks `failed` with last_error.
+net::awaitable<fediverse_follow_row> follow_remote(db::pool& pool, store::store& storage,
+                                                   const fediverse_actor& who,
+                                                   const fediverse_config& cfg,
+                                                   std::string_view handle);
+net::awaitable<void> unfollow_remote(db::pool& pool, const fediverse_actor& who,
+                                     const fediverse_config& cfg, std::string_view handle);
+net::awaitable<std::vector<fediverse_follow_row>> list_follows(db::pool& pool,
+                                                               const fediverse_actor& who);
+
+struct fediverse_media_ref {
+    std::string media_id;
+    std::string mime;
+    std::uint64_t size{0};
+    // Playback URL with a fresh expiring token, built server-side per listing.
+    std::string playback_url;
+};
+
+struct fediverse_timeline_item {
+    std::string id;
+    std::string actor_url;
+    std::string actor_handle;
+    std::string kind; // note | announce | like
+    std::string content_html;
+    std::string published_at;
+    std::vector<fediverse_media_ref> media;
+    bool read{false};
+};
+
+// Timeline newest first with the caller's read marks; `before` is a
+// created_at cursor ('' = first page).
+net::awaitable<std::vector<fediverse_timeline_item>>
+list_fediverse_timeline(db::pool& pool, const auth::user& viewer, std::string_view before);
+net::awaitable<void> mark_fediverse_read(db::pool& pool, const auth::user& viewer,
+                                         std::string_view item_id);
+// Publishes a note from the caller's actor: persists the object, then queues
+// one delivery per accepted follower inbox (the loop delivers). Attachments
+// are media ids already cached under this actor.
+net::awaitable<std::string> compose_fediverse_post(db::pool& pool, store::store& storage,
+                                                   const fediverse_actor& who,
+                                                   const fediverse_config& cfg,
+                                                   const auth::user& author,
+                                                   std::string_view content_html,
+                                                   const std::vector<std::string>& media_ids);
+// The outbound pass: signs and delivers every due queue row, backoff on
+// failure, dead after 20 attempts. Returns delivered count.
+net::awaitable<int> deliver_pending_fediverse(db::pool& pool, const fediverse_config& cfg);
+// Inbound: verify (signature, digest, date, blocklist) then process one
+// activity. Throws http_error 401/400 on rejection; the route answers 202 on
+// success and 401/400 on throw. `headers` carries date/digest/signature
+// verbatim; `source_addr` keys the inbound rate limit.
+net::awaitable<void> process_inbox_activity(
+    db::pool& pool, store::store& storage, const fediverse_actor& target,
+    const fediverse_config& cfg, std::string_view body,
+    const std::map<std::string, std::string>& headers, std::string_view path_with_query,
+    std::string_view host, std::string_view source_addr);
+// Per-user media cache cap: evicts oldest cached media past cap_bytes,
+// removing chunks that lose their last referrer.
+net::awaitable<void> evict_fediverse_cache(db::pool& pool, store::store& storage,
+                                           std::string_view actor_id, std::uint64_t cap_bytes);
+// The instance-wide HMAC secret behind media playback tokens, created on
+// first use. Rotating it invalidates outstanding /media links (by design).
+net::awaitable<std::string> ensure_media_secret(db::pool& pool);
+// Media playback token (HMAC, expiring) for /media/{token} URLs.
+std::string make_media_token(std::string_view secret, std::string_view media_id,
+                             std::int64_t expires_epoch);
+// nullopt when the token is invalid, forged, or expired.
+std::optional<std::string>
+verify_media_token(std::string_view secret, std::string_view token);
 
 // ---- audio spaces ---------------------------------------------------------------
 

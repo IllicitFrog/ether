@@ -391,20 +391,25 @@ net::awaitable<int> store::dec_ref(const std::string& hash_hex) {
 
 net::awaitable<std::uint64_t> store::gc() {
     // Reconcile counters with the reference tables first: cascade deletes
-    // (spaces, nodes, users) drop chunk_refs and recipe_images rows without
-    // telling the store, so refcounts drift upward and stale chunks would
-    // never look collectable.
+    // (spaces, nodes, users) drop chunk_refs / recipe_images / fediverse_media
+    // rows without telling the store, so refcounts drift upward and stale
+    // chunks would never look collectable.
     // One aggregate scan per reference table, not a count per chunk row —
     // the correlated form seq-scanned both unindexed tables once per chunk.
     co_await database_.query(
         "WITH refs AS (SELECT chunk_id AS hash, count(*) AS n FROM chunk_refs GROUP BY chunk_id),"
         "     imgs AS (SELECT chunk_hash AS hash, count(*) AS n"
-        "              FROM recipe_images GROUP BY chunk_hash)"
+        "              FROM recipe_images GROUP BY chunk_hash),"
+        "     fedi AS (SELECT decode(h, 'hex') AS hash, count(*) AS n"
+        "              FROM fediverse_media m, jsonb_array_elements_text(m.hashes) h"
+        "              GROUP BY 1)"
         " UPDATE chunks c SET refcount = sub.refs FROM ("
-        "  SELECT ch.hash AS hash, COALESCE(r.n, 0) + COALESCE(i.n, 0) AS refs"
+        "  SELECT ch.hash AS hash,"
+        "         COALESCE(r.n, 0) + COALESCE(i.n, 0) + COALESCE(f.n, 0) AS refs"
         "  FROM chunks ch"
         "  LEFT JOIN refs r ON r.hash = ch.hash"
-        "  LEFT JOIN imgs i ON i.hash = ch.hash) sub"
+        "  LEFT JOIN imgs i ON i.hash = ch.hash"
+        "  LEFT JOIN fedi f ON f.hash = ch.hash) sub"
         " WHERE c.hash = sub.hash AND c.refcount <> sub.refs");
     const auto stale = co_await database_.query(
         // Only collect chunks that have been unreferenced for a full day:

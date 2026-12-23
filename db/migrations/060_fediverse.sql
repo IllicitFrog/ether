@@ -40,11 +40,29 @@ CREATE TABLE fediverse_follows (
   -- pending = Follow sent, no Accept yet; failed = delivery gave up.
   state text NOT NULL DEFAULT 'pending'
     CHECK (state IN ('pending', 'accepted', 'failed')),
+  -- The follower's verbatim Follow activity: the Accept we send back
+  -- embeds it (the sender dedupes on its own activity id).
+  follow_activity jsonb NOT NULL DEFAULT '{}'::jsonb,
   last_error text NOT NULL DEFAULT '' CHECK (length(last_error) <= 500),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX fediverse_follows_actor_idx ON fediverse_follows (actor_id, state);
+
+-- The other direction: remote accounts that follow THIS actor. Our posts
+-- fan out to their inboxes; the verbatim Follow activity is kept for the
+-- Accept we owe them.
+CREATE TABLE fediverse_followers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id uuid NOT NULL REFERENCES fediverse_actors (id) ON DELETE CASCADE,
+  remote_actor text NOT NULL UNIQUE CHECK (length(remote_actor) <= 2000),
+  remote_handle text NOT NULL DEFAULT '' CHECK (length(remote_handle) <= 200),
+  inbox text NOT NULL CHECK (length(inbox) <= 2000),
+  follow_activity jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX fediverse_followers_actor_idx ON fediverse_followers (actor_id);
 
 CREATE TABLE fediverse_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -108,8 +126,9 @@ CREATE TABLE fediverse_media (
   mime text NOT NULL DEFAULT 'application/octet-stream'
     CHECK (length(mime) <= 100),
   size bigint NOT NULL CHECK (size >= 0),
-  -- The cached bytes' chunk-store hash: gc counts this table as a referrer.
-  blake3 text NOT NULL,
+  -- The cached bytes' chunk hashes in stream order: gc counts every element
+  -- of this array as a referrer of that chunk.
+  hashes jsonb NOT NULL DEFAULT '[]'::jsonb,
   cached_at timestamptz NOT NULL DEFAULT now()
 );
 
