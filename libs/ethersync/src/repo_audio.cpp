@@ -13,7 +13,10 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <spdlog/spdlog.h>
@@ -75,9 +78,8 @@ std::string audio_ext_regex() {
     return std::string{"\\.("} + alts + ")$";
 }
 
-// The player routes live in audio spaces only: a wrong kind is a 400 (the
-// space exists, the feature doesn't), a missing one a 404. Returns the role
-// so callers don't re-resolve it to learn can_edit.
+// Wrong kind = 400 (the space exists, the feature doesn't), missing = 404.
+// Returns the role so callers don't re-resolve it to learn can_edit.
 net::awaitable<access_role> require_audio_space(db::pool& pool, const auth::user& actor,
                                                 std::string_view sid, access_role minimum) {
     require_uuid(sid);
@@ -168,9 +170,8 @@ net::awaitable<audio_player_state> read_player(Queryable& q, const std::string& 
     co_return out;
 }
 
-// Writes the NOTIFY inside the same transaction as the change, so listeners
-// never see a state the database doesn't have. Payload: player:<sid>:<json>
-// (the notifier routes the prefix; the JSON rides the space's WS channel).
+// The NOTIFY rides the change's transaction, so listeners never see a state
+// the database doesn't have. Payload: player:<sid>:<json>.
 net::awaitable<void> notify_player(db::session& tx, const std::string& sid,
                                    const audio_player_state& state) {
     json::object payload{{"player", player_json(state)}};
@@ -450,17 +451,15 @@ net::awaitable<void> set_audio_duration(db::pool& pool, const auth::user& actor,
 }
 
 net::awaitable<int> advance_audio_players(db::pool& pool) {
-    // Playing rows whose extrapolated position passed their track's duration
-    // (plus a grace second so slow readers never skip the tail). One cheap
-    // scan per tick; with no durations stored there is nothing to advance.
+    // Playing rows whose extrapolated position passed their duration + grace
+    // (so slow readers never skip the tail). One cheap scan per tick.
     const auto due = co_await pool.query(
         "SELECT p.space_id::text, p.node_id::text, p.version::text, p.position_ms::text, "
         "(EXTRACT(EPOCH FROM p.updated_at) * 1000)::bigint::text, am.duration_ms::text, "
         "p.repeat_mode, COALESCE(p.playlist_id::text, ''), COALESCE(p.playlist_pos, 0)::text "
         "FROM audio_player p JOIN audio_meta am ON am.node_id = p.node_id "
-        // duration_ms = 0 means nobody has measured the file yet; ending
-        // such a track 1.5 s in would be wrong, so it waits for a real
-        // measurement (the web client fills one in on first playback).
+        // duration_ms = 0 = not measured yet: skip it (the web client fills
+        // the real value in on first playback).
         "WHERE p.playing AND p.node_id IS NOT NULL AND am.duration_ms > 0");
     int advanced = 0;
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -482,14 +481,12 @@ net::awaitable<int> advance_audio_players(db::pool& pool) {
         try {
             audio_player_state state;
             co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-                // The next track: repeat_one restarts in place; a queue walks
-                // its items (wrapping on repeat_all, stopping when off);
-                // without a queue the space's (name, id) order applies. None
-                // anywhere means the player stops. Version-guarded: an
-                // editor's control in the same instant wins, this advance
-                // becomes a no-op. Every parameter carries its cast — the
-                // branches have different shapes, and an untyped or absent
-                // marker leaves libpq unable to infer a type.
+                // repeat_one restarts; a queue walks (repeat_all wraps, off
+                // stops); no queue walks (name, id) order; none anywhere stops.
+                // Version-guarded: a racing editor wins, this becomes a no-op.
+                // Every parameter carries its cast — the branches have
+                // different shapes, and an untyped marker leaves libpq
+                // unable to infer a type.
                 if (repeat == "one") {
                     const auto res = co_await tx.query(
                         "UPDATE audio_player SET position_ms = 0, playing = TRUE, "
@@ -500,9 +497,8 @@ net::awaitable<int> advance_audio_players(db::pool& pool) {
                         co_return; // raced an editor; their state stands
                     }
                 } else if (!playlist.empty()) {
-                    // Live items only: a trashed track never gets queued. The
-                    // stored playlist_pos survives its item's deletion, so a
-                    // gap skips cleanly to whatever comes after.
+                    // Live items only: stored playlist_pos survives a trash,
+                    // so gaps skip cleanly to whatever comes after.
                     std::string next;
                     std::int64_t next_pos = 0;
                     const auto after = co_await tx.query(
@@ -977,6 +973,90 @@ std::string trim_mb_search(std::string_view body, std::string_view entity) {
     return json::serialize(json::object{{key, std::move(out)}});
 }
 
+// A release's track list, normalized for the album-match flow: one lookup
+// feeds every file in a folder instead of one search per track.
+std::string trim_mb_release_impl(std::string_view body);
+
+// Catch-all: a shape we didn't anticipate must surface as a message in the
+// modal, never as a 500 on a route the user just clicked.
+std::string trim_mb_release(std::string_view body) {
+    try {
+        return trim_mb_release_impl(body);
+    } catch (const std::exception& err) {
+        spdlog::warn("release trim failed: {}", err.what());
+        return R"({"error":"MusicBrainz sent a release we could not read"})";
+    }
+}
+
+std::string trim_mb_release_impl(std::string_view body) {
+    json::value parsed;
+    try {
+        parsed = json::parse(body);
+    } catch (const std::exception&) {
+        return R"({"error":"MusicBrainz sent something we could not read"})";
+    }
+    if (!parsed.is_object()) {
+        return R"({"error":"MusicBrainz sent something we could not read"})";
+    }
+    const auto& obj = parsed.as_object();
+    const auto artist = mb_artist_credit(obj);
+    const auto str = [&obj](const char* field) -> std::string {
+        const auto* value = obj.if_contains(field);
+        return value != nullptr && value->is_string() ? std::string{value->as_string()}
+                                                      : std::string{};
+    };
+    const std::string date = str("date");
+    json::array tracks;
+    if (const auto* media = obj.if_contains("media"); media != nullptr && media->is_array()) {
+        for (const auto& medium : media->as_array()) {
+            if (!medium.is_object()) {
+                continue;
+            }
+            const auto* list = medium.as_object().if_contains("tracks");
+            if (list == nullptr || !list->is_array()) {
+                continue;
+            }
+            for (const auto& entry : list->as_array()) {
+                if (!entry.is_object() || tracks.size() >= 200) {
+                    continue;
+                }
+                const auto& t = entry.as_object();
+                const auto tstr = [&t](const char* field) -> std::string {
+                    const auto* value = t.if_contains(field);
+                    return value != nullptr && value->is_string() ? std::string{value->as_string()}
+                                                                  : std::string{};
+                };
+                const auto* length = t.if_contains("length");
+                // A track without its own credit belongs to the release artist.
+                const auto* credit = t.if_contains("artist-credit");
+                const auto track_artist =
+                    credit != nullptr && credit->is_array() && !credit->as_array().empty()
+                        ? mb_artist_credit(t)
+                        : artist;
+                tracks.push_back(json::object{
+                    {"position", t.if_contains("position") != nullptr && t.at("position").is_int64()
+                                     ? json::value{t.at("position").as_int64()}
+                                     : json::value{0}},
+                    {"title", mb_clip(tstr("title"), kMbTextLimit)},
+                    {"artist", mb_clip(track_artist, kMbTextLimit)},
+                    {"length_ms", length != nullptr && length->is_int64()
+                                      ? json::value{length->as_int64()}
+                                      : json::value{0}},
+                });
+            }
+        }
+    }
+    const bool year_ok =
+        date.size() >= 4 &&
+        std::all_of(date.begin(), date.begin() + 4, [](char ch) { return ch >= '0' && ch <= '9'; });
+    return json::serialize(
+        json::object{{"title", mb_clip(str("title"), kMbTextLimit)},
+                     {"artist", mb_clip(artist, kMbTextLimit)},
+                     {"date", date},
+                     {"year", year_ok ? json::value{std::stoi(date.substr(0, 4))} : json::value{0}},
+                     {"tracks", std::move(tracks)}});
+}
+
 } // namespace
 
 net::awaitable<std::string> musicbrainz_search(db::pool& pool, const auth::user& actor,
@@ -995,6 +1075,18 @@ net::awaitable<std::string> musicbrainz_search(db::pool& pool, const auth::user&
                             "/?query=" + mb_url_encode(query) + "&fmt=json&limit=25";
     const auto doc = co_await mb_call(pool, url, fetch);
     co_return trim_mb_search(doc.body, entity);
+}
+
+net::awaitable<std::string> musicbrainz_release(db::pool& pool, const auth::user& actor,
+                                                std::string_view sid, std::string_view release_id,
+                                                const musicbrainz_fetcher& fetch) {
+    co_await require_audio_space(pool, actor, sid, access_role::viewer);
+    // The id rides in the request URL: only a uuid shape gets through.
+    require_uuid(release_id);
+    const std::string url = "https://musicbrainz.org/ws/2/release/" + std::string{release_id} +
+                            "?inc=recordings+artist-credits&fmt=json";
+    const auto doc = co_await mb_call(pool, url, fetch);
+    co_return trim_mb_release(doc.body);
 }
 
 net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
@@ -1028,15 +1120,36 @@ net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
                                    "cover art needs the release id"};
         }
         require_uuid(release_id);
-        const std::string url =
-            "https://coverartarchive.org/release/" + std::string{release_id} + "/front-500";
-        const auto doc = co_await mb_call(pool, url, fetch);
-        if (!doc.mime.starts_with("image/")) {
-            throw http::http_error{http::status::bad_gateway, "Cover art fetch failed",
-                                   "the archive did not send an image"};
+        // A batch apply covers every track of one release: fetch CAA once,
+        // then reuse the cached bytes for the rest of the run.
+        static std::mutex cover_gate;
+        static std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>>
+            cover_cache; // (space, release) -> (bytes, mime); entries capped below
+        const std::pair<std::string, std::string> cache_key{std::string{node.space_id},
+                                                            std::string{release_id}};
+        {
+            const std::lock_guard lock{cover_gate};
+            if (const auto hit = cover_cache.find(cache_key); hit != cover_cache.end()) {
+                cover_bytes = hit->second.first;
+                cover_mime = hit->second.second;
+            }
         }
-        cover_bytes = std::move(doc.body);
-        cover_mime = doc.mime;
+        if (!cover_bytes.has_value()) {
+            const std::string url =
+                "https://coverartarchive.org/release/" + std::string{release_id} + "/front-500";
+            const auto doc = co_await mb_call(pool, url, fetch);
+            if (!doc.mime.starts_with("image/")) {
+                throw http::http_error{http::status::bad_gateway, "Cover art fetch failed",
+                                       "the archive did not send an image"};
+            }
+            cover_bytes = std::move(doc.body);
+            cover_mime = doc.mime;
+            const std::lock_guard lock{cover_gate};
+            if (cover_cache.size() >= 32) {
+                cover_cache.clear();
+            }
+            cover_cache.emplace(cache_key, std::pair{*cover_bytes, cover_mime});
+        }
     }
     // Empty fields mean "keep what the track has" on conflict; the INSERT arm
     // seeds the row for untagged files with the client's measured duration
@@ -1053,7 +1166,7 @@ net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
     };
     std::optional<std::string> cover_hash;
     if (cover_bytes.has_value()) {
-        cover_hash = store::to_hex(bytes_of(*cover_bytes));
+        cover_hash = store::to_hex(store::hash_bytes(bytes_of(*cover_bytes)));
     }
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         if (cover_hash.has_value()) {

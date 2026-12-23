@@ -73,6 +73,22 @@ export interface MbRelease {
   has_cover: boolean;
 }
 
+export interface MbReleaseTrack {
+  position: number;
+  title: string;
+  artist: string;
+  length_ms: number;
+}
+
+export interface MbReleaseDetail {
+  title: string;
+  artist: string;
+  date: string;
+  year: number;
+  tracks: MbReleaseTrack[];
+  error?: string;
+}
+
 export interface MusicBrainzResults {
   recordings?: MbRecording[];
   releases?: MbRelease[];
@@ -242,6 +258,26 @@ export const audioApi = {
       });
     }
     return results;
+  },
+  async musicbrainzRelease(spaceId: string, releaseId: string): Promise<MbReleaseDetail> {
+    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/musicbrainz/release/${releaseId}`));
+    const tracks = asArr(o.tracks ?? []).map((raw) => {
+      const t = asObj(raw);
+      return {
+        position: Number(t.position ?? 0),
+        title: String(t.title ?? ''),
+        artist: String(t.artist ?? ''),
+        length_ms: Number(t.length_ms ?? 0),
+      };
+    });
+    return {
+      title: String(o.title ?? ''),
+      artist: String(o.artist ?? ''),
+      date: String(o.date ?? ''),
+      year: Number(o.year ?? 0),
+      tracks,
+      error: typeof o.error === 'string' ? o.error : undefined,
+    };
   },
   async musicbrainzApply(
     spaceId: string,

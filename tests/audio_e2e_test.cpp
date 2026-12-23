@@ -757,7 +757,7 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
             // Cover Art Archive: a tiny PNG (magic bytes) for rel-1.
             std::string png;
             png += std::string{"\x89PNG\r\n\x1a\n", 8};
-            png.resize(64, 'x');
+            png.resize(9000, 'x'); // bigger than the btree index limit
             co_return ether::sync::mb_fetch_result{.status = 200, .mime = "image/png", .body = png};
         };
 
@@ -849,6 +849,89 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         REQUIRE(still.rows.size() == 1);
         CHECK(*still.rows[0].cells[0] == raw);
         CHECK(still.rows[0].cells[1].value_or("false") == "true");
+    }
+
+    SECTION("album match: release detail normalizes, cover fetched once per release") {
+        const std::vector<std::byte> bytes = read_fixture("audio_tagged.mp3");
+        const std::string node_a =
+            create_file(s, alice, sid, "01 alpha.mp3", upload_plain(s, alice, bytes), bytes.size());
+        const std::string node_b =
+            create_file(s, alice, sid, "02 beta.mp3", upload_plain(s, alice, bytes), bytes.size());
+        const auto user_rows = ether::test::run(
+            pool.query("SELECT id::text, username FROM users WHERE username = 'alice'", {}));
+        const ether::auth::user alice_user{.id = *user_rows.rows[0].cells[0],
+                                           .username = *user_rows.rows[0].cells[1]};
+
+        int caa_calls = 0;
+        const ether::sync::musicbrainz_fetcher fetch = [&](const std::string& url)
+            -> net::awaitable<std::optional<ether::sync::mb_fetch_result>> {
+            if (url.find("ws/2/release/11111111-2222-3333-4444-555555555555?") !=
+                std::string::npos) {
+                const std::string body =
+                    R"({"title":"Real Album","date":"1999-12-31",)"
+                    R"("artist-credit":[{"name":"Real Artist","joinphrase":""}],)"
+                    R"("media":[{"position":1,"format":"CD","tracks":[)"
+                    R"({"id":"rec-1","position":1,"title":"Alpha","length":180000,)"
+                    R"("artist-credit":[{"name":"Real Artist","joinphrase":""}]},)"
+                    R"({"id":"rec-2","position":2,"title":"Beta","length":200000}]}]})";
+                co_return ether::sync::mb_fetch_result{
+                    .status = 200, .mime = "application/json", .body = body};
+            }
+            if (url.find("coverartarchive.org") != std::string::npos) {
+                caa_calls += 1;
+                std::string png;
+                png += std::string{"\x89PNG\r\n\x1a\n", 8};
+                png.resize(9000, 'x'); // bigger than the btree index limit
+                co_return ether::sync::mb_fetch_result{
+                    .status = 200, .mime = "image/png", .body = png};
+            }
+            co_return std::nullopt;
+        };
+
+        // The detail endpoint normalizes one release into a track list.
+        const auto detail =
+            json::parse(ether::test::run(ether::sync::musicbrainz_release(
+                                             pool, alice_user, sid,
+                                             "11111111-2222-3333-4444-555555555555", fetch))
+                            .c_str());
+        CHECK(detail.as_object().at("title").as_string() == "Real Album");
+        CHECK(detail.as_object().at("artist").as_string() == "Real Artist");
+        CHECK(detail.as_object().at("year").as_int64() == 1999);
+        const auto& tracks = detail.as_object().at("tracks").as_array();
+        REQUIRE(tracks.size() == 2);
+        CHECK(tracks[0].as_object().at("position").as_int64() == 1);
+        CHECK(tracks[0].as_object().at("title").as_string() == "Alpha");
+        CHECK(tracks[0].as_object().at("length_ms").as_int64() == 180000);
+        // A track without its own credit belongs to the release artist.
+        CHECK(tracks[1].as_object().at("artist").as_string() == "Real Artist");
+
+        // A batch apply with cover=true on every node fetches CAA once; the
+        // rest ride the release-cover cache.
+        const ether::sync::musicbrainz_fields alpha{.title = "Alpha",
+                                                    .artist = "Real Artist",
+                                                    .album = "Real Album",
+                                                    .album_artist = "Real Album Artist",
+                                                    .track_no = 1,
+                                                    .year = 1999};
+        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node_a, alpha,
+                                                        "11111111-2222-3333-4444-555555555555",
+                                                        42'000, true, fetch));
+        const ether::sync::musicbrainz_fields beta{.title = "Beta",
+                                                   .artist = "Real Artist",
+                                                   .album = "Real Album",
+                                                   .album_artist = "Real Album Artist",
+                                                   .track_no = 2,
+                                                   .year = 1999};
+        ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node_b, beta,
+                                                        "11111111-2222-3333-4444-555555555555",
+                                                        42'000, true, fetch));
+        CHECK(caa_calls == 1);
+        const auto listing = body_json(request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/audio/tracks", bob)));
+        CHECK(find_track(listing, node_a).at("title").as_string() == "Alpha");
+        CHECK(find_track(listing, node_b).at("title").as_string() == "Beta");
+        CHECK(find_track(listing, node_a).at("has_cover").as_bool() == true);
+        CHECK(find_track(listing, node_b).at("has_cover").as_bool() == true);
     }
 
     SECTION("content streams in ranges for seeking") {

@@ -1,7 +1,14 @@
 // Library view for audio spaces: albums, tracks, playlists, folders as tabs; the
 // metadata views read commit-time tags — tracks stay ordinary nodes underneath.
 
-import { api, type AudioPlaylist, type AudioTrack, type MbReleaseRef } from '../api';
+import {
+  api,
+  type AudioPlaylist,
+  type AudioTrack,
+  type MbReleaseDetail,
+  type MbReleaseRef,
+  type MbReleaseTrack,
+} from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
@@ -252,6 +259,12 @@ export async function audioLibraryView(
                 render();
               },
             }, icon('prev'), 'All albums'),
+            writable
+              ? h('button', {
+                  class: 'btn soft',
+                  onClick: () => mbAlbumModal(group),
+                }, icon('search'), 'Match on MusicBrainz')
+              : null,
             h('div', { class: 'album-detail-title' },
               h('strong', null, group.album),
               h('span', null,
@@ -350,9 +363,6 @@ export async function audioLibraryView(
           ? h('div', { class: 'empty-state' }, 'Every track is already in the playlist.')
           : list,
         h('div', { class: 'row-between' }, cancel, add)));
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) overlay.remove();
-    });
     document.body.append(overlay);
   }
 
@@ -512,9 +522,211 @@ export async function audioLibraryView(
         h('div', { class: 'mb-mapping-head' }, 'Apply these fields'),
         mapping,
         h('div', { class: 'row-between' }, close, apply)));
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) overlay.remove();
+    document.body.append(overlay);
+  }
+
+  // Album match: one release feeds the whole group; files are matched by
+  // cleaned filename, duration and leading track number, ambiguous by hand.
+  function mbAlbumModal(group: AlbumGroup): void {
+    const cleanName = (name: string): string =>
+      name.replace(/\.[^.]+$/, '').replace(/^\d{1,3}[\s.\-_]+/, '').replace(/_+/g, ' ').trim();
+    const norm = (s: string): string =>
+      s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const tokensOf = (s: string): Set<string> =>
+      new Set(norm(s).split(' ').filter((word) => word.length > 1));
+    const score = (file: string, duration: number, rt: MbReleaseTrack): number => {
+      const a = norm(cleanName(file));
+      const b = norm(rt.title);
+      let value = 0;
+      if (a === b) {
+        value += 200;
+      } else if (a.length > 2 && (a.includes(b) || b.includes(a))) {
+        value += 120;
+      } else {
+        const ta = tokensOf(file);
+        const tb = tokensOf(rt.title);
+        let hits = 0;
+        ta.forEach((word) => {
+          if (tb.has(word)) hits += 1;
+        });
+        value += Math.round((hits / Math.max(1, Math.max(ta.size, tb.size))) * 120);
+      }
+      if (rt.length_ms > 0 && duration > 0) {
+        const delta = Math.abs(duration - rt.length_ms);
+        if (delta <= 4000) value += 150;
+        else if (delta <= 10000) value += 60;
+      }
+      const lead = file.match(/^(\d{1,3})[\s.\-_]/);
+      if (lead != null && Number(lead[1]) === rt.position) value += 80;
+      return value;
+    };
+
+    const status = h('span', { class: 'p-muted' }, '');
+    const resultsBox = h('div', { class: 'mb-results' });
+    const matchBox = h('div', { class: 'mb-results' });
+    const albumIn = h('input', {
+      class: 'input',
+      placeholder: 'Album title',
+      value: group.album === UNKNOWN_ALBUM ? cleanName(group.tracks[0]?.name ?? '') : group.album,
+    }) as HTMLInputElement;
+    const artistIn = h('input', {
+      class: 'input',
+      placeholder: 'Album artist',
+      value: group.artist === UNKNOWN_ARTIST ? '' : group.artist,
+    }) as HTMLInputElement;
+
+    let detail: MbReleaseDetail | null = null;
+    let rid = '';
+    let picks: Array<{ track: AudioTrack; select: HTMLSelectElement }> = [];
+
+    const loadRelease = (releaseId: string, fallbackTitle: string): void => {
+      void (async () => {
+        // Reset before the fetch: a failed load must not leave the previous
+        // release's picks behind for Apply to reuse.
+        detail = null;
+        rid = '';
+        picks = [];
+        status.textContent = 'Loading the release’s track list…';
+        clear(matchBox);
+        try {
+          const rel = await api.musicbrainzRelease(spaceId, releaseId);
+          if (rel.error != null) {
+            status.textContent = rel.error;
+            return;
+          }
+          rid = releaseId;
+          detail = { ...rel, title: rel.title || fallbackTitle };
+          status.textContent = `Matched against: ${detail.title} — ${detail.artist}`;
+          clear(resultsBox);
+          picks = [];
+          for (const t of group.tracks) {
+            const select = h('select', { class: 'input' }) as HTMLSelectElement;
+            select.append(h('option', { value: '-1' }, '— skip —'));
+            detail.tracks.forEach((rt, i) => {
+              select.append(h('option', { value: String(i) },
+                `${rt.position > 0 ? `${rt.position}. ` : ''}${rt.title}`
+                + (rt.length_ms > 0 ? ` (${fmtTime(rt.length_ms)})` : '')));
+            });
+            let bestIndex = -1;
+            let bestScore = 0;
+            detail.tracks.forEach((rt, i) => {
+              const value = score(t.name, t.duration_ms, rt);
+              if (bestIndex < 0 || value > bestScore) {
+                bestIndex = i;
+                bestScore = value;
+              }
+            });
+            if (bestIndex >= 0 && bestScore >= 120) select.value = String(bestIndex);
+            picks.push({ track: t, select });
+            matchBox.append(h('div', { class: 'row-between mb-row' },
+              h('span', { class: 'track-title', title: t.name }, t.name),
+              select));
+          }
+        } catch (err) {
+          status.textContent = (err as Error).message;
+        }
+      })();
+    };
+
+    const doSearch = (): void => {
+      void (async () => {
+        const q = [albumIn.value.trim(), artistIn.value.trim()].filter((part) => part !== '')
+          .join(' ');
+        if (q === '') return;
+        status.textContent = 'Searching releases…';
+        clear(resultsBox);
+        clear(matchBox);
+        try {
+          const found = await api.musicbrainzSearch(spaceId, q, 'release');
+          status.textContent = '';
+          if (found.error != null) {
+            status.textContent = found.error;
+            return;
+          }
+          for (const rel of found.releases ?? []) {
+            const row = h('button', { class: 'playlist-pick-row mb-row' },
+              h('span', { class: 'track-title' }, rel.title),
+              h('span', { class: 'playlist-pick-artist' },
+                `${rel.artist}${rel.date ? ' · ' + rel.date : ''}`
+                + (rel.has_cover ? ' · cover art' : '')));
+            row.addEventListener('click', () => loadRelease(rel.id, rel.title));
+            resultsBox.append(row);
+          }
+          if (resultsBox.children.length === 0) {
+            status.textContent = 'Nothing found — try another spelling.';
+          }
+        } catch (err) {
+          status.textContent = (err as Error).message;
+        }
+      })();
+    };
+
+    const searchBtn = h('button', { class: 'btn soft' }, icon('search'), 'Search releases');
+    searchBtn.addEventListener('click', doSearch);
+    for (const input of [albumIn, artistIn]) {
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') doSearch();
+      });
+    }
+
+    const applyBtn = h('button', { class: 'btn primary' }, icon('check'), 'Apply matches');
+    applyBtn.addEventListener('click', () => {
+      void (async () => {
+        if (detail == null) return;
+        const chosen = picks.filter((pick) => pick.select.value !== '-1');
+        if (chosen.length === 0) {
+          toast('Nothing matched — pick release tracks first', 'error');
+          return;
+        }
+        applyBtn.disabled = true;
+        let done = 0;
+        const failed: string[] = [];
+        for (const pick of chosen) {
+          const rt = detail.tracks[Number(pick.select.value)];
+          status.textContent = `Applying ${done + 1}/${chosen.length}…`;
+          try {
+            await api.musicbrainzApply(spaceId, pick.track.id, {
+              fields: {
+                title: rt.title,
+                artist: rt.artist || detail.artist,
+                album: detail.title,
+                album_artist: detail.artist,
+                track_no: rt.position,
+                year: detail.year,
+              },
+              release_id: rid,
+              cover: true,
+              duration_ms: pick.track.duration_ms,
+            });
+            done += 1;
+          } catch (err) {
+            failed.push(`${pick.track.name}: ${(err as Error).message}`);
+          }
+        }
+        applyBtn.disabled = false;
+        if (failed.length > 0) toast(failed[0], 'error');
+        toast(`Applied ${done} track${done === 1 ? '' : 's'} — files untouched`, 'success');
+        overlay.remove();
+        await reload();
+        render();
+      })();
     });
+
+    const close = h('button', { class: 'btn ghost' }, 'Cancel');
+    close.addEventListener('click', () => overlay.remove());
+
+    const overlay = h('div', { class: 'lightbox playlist-pick' },
+      h('div', { class: 'playlist-pick-box mb-box' },
+        h('strong', null, 'Match album on MusicBrainz'),
+        h('div', { class: 'mb-mapping' },
+          h('label', null, 'Album', albumIn),
+          h('label', null, 'Album artist', artistIn),
+          h('label', { class: 'mb-cover' }, '\u00a0', searchBtn)),
+        status,
+        resultsBox,
+        h('div', { class: 'mb-mapping-head' }, 'Your files \u2192 release tracks'),
+        matchBox,
+        h('div', { class: 'row-between' }, close, applyBtn)));
     document.body.append(overlay);
   }
 

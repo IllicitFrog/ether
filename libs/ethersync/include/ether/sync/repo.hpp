@@ -1106,6 +1106,11 @@ net::awaitable<std::string> musicbrainz_search(db::pool& pool, const auth::user&
                                                std::string_view sid, std::string_view query,
                                                std::string_view entity,
                                                const musicbrainz_fetcher& fetch = {});
+// A release's normalized track list (position, title, artist, length) for
+// the album-match flow: one lookup covers a whole folder of files.
+net::awaitable<std::string> musicbrainz_release(db::pool& pool, const auth::user& actor,
+                                                std::string_view sid, std::string_view release_id,
+                                                const musicbrainz_fetcher& fetch = {});
 // Fields are optional (empty string / 0 = keep what the track has);
 // duration_ms seeds the row for untagged files (0 = placeholder).
 net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,

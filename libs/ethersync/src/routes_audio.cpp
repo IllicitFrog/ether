@@ -294,6 +294,15 @@ void wire_audio_routes(http::router& routes, db::pool& pool) {
                    co_return http::make_json(http::status::ok, json::parse(body));
                });
 
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/musicbrainz/release/{rid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   // One release detail feeds the whole album-match flow.
+                   const auto body =
+                       co_await musicbrainz_release(pool, actor, p.at("sid"), p.at("rid"));
+                   co_return http::make_json(http::status::ok, json::parse(body));
+               });
+
     routes.add(http::verb::post, "/api/v1/spaces/{sid}/audio/{nid}/musicbrainz-apply",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
