@@ -156,9 +156,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('pencil'), h('h2', null, 'Edit message')), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     editor.focus();
   };
@@ -285,9 +283,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('board'), h('h2', null, title)), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     name.focus();
   };
@@ -325,9 +321,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('board'), h('h2', null, 'New category')), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     name.focus();
   };
