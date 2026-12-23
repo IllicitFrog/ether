@@ -336,12 +336,17 @@ net::awaitable<std::uint64_t> store::gc() {
     // (spaces, nodes, users) drop chunk_refs and recipe_images rows without
     // telling the store, so refcounts drift upward and stale chunks would
     // never look collectable.
+    // One aggregate scan per reference table, not a count per chunk row —
+    // the correlated form seq-scanned both unindexed tables once per chunk.
     co_await database_.query(
-        "UPDATE chunks c SET refcount = sub.refs FROM ("
-        "  SELECT ch.hash AS hash,"
-        "         (SELECT count(*) FROM chunk_refs r WHERE r.chunk_id = ch.hash)"
-        "       + (SELECT count(*) FROM recipe_images i WHERE i.chunk_hash = ch.hash) AS refs"
-        "  FROM chunks ch) sub"
+        "WITH refs AS (SELECT chunk_id AS hash, count(*) AS n FROM chunk_refs GROUP BY chunk_id),"
+        "     imgs AS (SELECT chunk_hash AS hash, count(*) AS n"
+        "              FROM recipe_images GROUP BY chunk_hash)"
+        " UPDATE chunks c SET refcount = sub.refs FROM ("
+        "  SELECT ch.hash AS hash, COALESCE(r.n, 0) + COALESCE(i.n, 0) AS refs"
+        "  FROM chunks ch"
+        "  LEFT JOIN refs r ON r.hash = ch.hash"
+        "  LEFT JOIN imgs i ON i.hash = ch.hash) sub"
         " WHERE c.hash = sub.hash AND c.refcount <> sub.refs");
     const auto stale = co_await database_.query(
         // Only collect chunks that have been unreferenced for a full day:
