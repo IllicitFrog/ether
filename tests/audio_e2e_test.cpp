@@ -823,6 +823,32 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         CHECK(kept.at("title").as_string() == "Better Title");
         CHECK(kept.at("artist").as_string() == "Real Artist");
         CHECK(kept.at("has_cover").as_bool() == true);
+
+        // Apply onto a file TagLib cannot parse (no row at commit): the
+        // duration is unknown and stored as 0 — the advance pass must leave
+        // such a track alone instead of ending it right after its start.
+        const std::vector<std::byte> junk(64, std::byte{0x41});
+        const std::string raw =
+            create_file(s, alice, sid, "raw.mp3", upload_plain(s, alice, junk), junk.size());
+        ether::test::run(
+            ether::sync::musicbrainz_apply(pool, alice_user, raw, fields, "", 0, false, fetch));
+        const auto raw_listed = body_json(request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + sid + "/audio/tracks", bob)));
+        const json::object raw_row = find_track(raw_listed, raw);
+        CHECK(raw_row.at("title").as_string() == "Real Title");
+        CHECK(raw_row.at("duration_ms").as_int64() == 0);
+        REQUIRE(request(s.port, player_put(alice, sid, raw.c_str(), 0, true, 0)).result_int() ==
+                200);
+        ether::test::run(pool.query("UPDATE audio_player SET updated_at = now() - interval "
+                                    "'5 seconds' WHERE space_id = $1::uuid",
+                                    {sid}));
+        CHECK(ether::test::run(ether::sync::advance_audio_players(pool)) == 0);
+        const auto still = ether::test::run(pool.query(
+            "SELECT node_id::text, playing::text FROM audio_player WHERE space_id = $1::uuid",
+            {sid}));
+        REQUIRE(still.rows.size() == 1);
+        CHECK(*still.rows[0].cells[0] == raw);
+        CHECK(still.rows[0].cells[1].value_or("false") == "true");
     }
 
     SECTION("content streams in ranges for seeking") {

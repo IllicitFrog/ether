@@ -62,10 +62,17 @@ std::string clip_name(std::string_view name) {
     return std::string{trimmed.substr(0, 200)};
 }
 
-// The SQL side of the same list, for the advance query's candidate filter.
+// The SQL side of the same list, for the advance query's candidate filter —
+// derived from kAudioExts so the two cannot drift.
 std::string audio_ext_regex() {
-    std::string out = "\\.(mp3|m4a|m4b|aac|ogg|oga|opus|wav|flac|webm|weba)$";
-    return out;
+    std::string alts;
+    for (const auto ext : kAudioExts) {
+        if (!alts.empty()) {
+            alts += '|';
+        }
+        alts += std::string{ext.substr(1)};
+    }
+    return std::string{"\\.("} + alts + ")$";
 }
 
 // The player routes live in audio spaces only: a wrong kind is a 400 (the
@@ -451,7 +458,10 @@ net::awaitable<int> advance_audio_players(db::pool& pool) {
         "(EXTRACT(EPOCH FROM p.updated_at) * 1000)::bigint::text, am.duration_ms::text, "
         "p.repeat_mode, COALESCE(p.playlist_id::text, ''), COALESCE(p.playlist_pos, 0)::text "
         "FROM audio_player p JOIN audio_meta am ON am.node_id = p.node_id "
-        "WHERE p.playing AND p.node_id IS NOT NULL");
+        // duration_ms = 0 means nobody has measured the file yet; ending
+        // such a track 1.5 s in would be wrong, so it waits for a real
+        // measurement (the web client fills one in on first playback).
+        "WHERE p.playing AND p.node_id IS NOT NULL AND am.duration_ms > 0");
     int advanced = 0;
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -1068,7 +1078,10 @@ net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
             "year = COALESCE($9::int, audio_meta.year), "
             "cover_hash = COALESCE(decode($10::text, 'hex'), audio_meta.cover_hash), "
             "cover_mime = COALESCE($11::text, audio_meta.cover_mime), updated_at = now()",
-            {node.id, node.space_id, std::to_string(duration_ms > 0 ? duration_ms : 1),
+            // Unknown duration stores 0 (= "not measured yet"): the advance
+            // pass skips such rows, and the first web playback measures the
+            // real value — never a fake 1 ms length that ends tracks early.
+            {node.id, node.space_id, std::to_string(duration_ms > 0 ? duration_ms : 0),
              opt_text(fields.title), opt_text(fields.artist), opt_text(fields.album),
              opt_text(fields.album_artist), opt_int(fields.track_no), opt_int(fields.year),
              cover_hash, cover_bytes.has_value() ? std::optional{cover_mime} : std::nullopt});
