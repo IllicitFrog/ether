@@ -539,7 +539,9 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
             const std::int64_t total = std::stoll(*total_rows.rows[0].cells[0]);
             auto rows = co_await pool.query(
                 "SELECT id::text, actor, action, target, detail::text, created_at::text "
-                "FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2",
+                // Table-qualified: a bare id would bind to the id::text
+                // output alias and sort lexicographically (9 before 28).
+                "FROM audit_log ORDER BY audit_log.id DESC LIMIT $1 OFFSET $2",
                 {std::to_string(per_page), std::to_string((page - 1) * per_page)});
             json::array out;
             for (const auto& r : rows.rows) {

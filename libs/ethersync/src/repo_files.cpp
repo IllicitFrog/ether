@@ -789,7 +789,9 @@ net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const au
     auto rows = co_await pool.query(
         "SELECT seq::text, node_id::text, kind, name, parent_id::text, version_id::text, "
         "is_dir::int, size::text, ts::text FROM journal WHERE space_id = $1::uuid AND seq > $2 "
-        "ORDER BY seq LIMIT $3::bigint",
+        // Table-qualified: a bare seq would bind to the seq::text output
+        // alias and sort lexicographically, skipping pages of the journal.
+        "ORDER BY journal.seq LIMIT $3::bigint",
         {std::string{sid}, std::to_string(cursor), std::to_string(limit)});
     std::vector<journal_entry> out;
     for (const auto& row : rows.rows) {
