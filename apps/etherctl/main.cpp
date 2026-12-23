@@ -33,7 +33,8 @@
 // (127.0.0.1:443 over TLS, self-signed certificates accepted). A ctl.toml
 // username/password authenticates per invocation — no saved session. Vault master
 // passwords are prompted (echo off); scripts can pipe one via stdin or set
-// ETHER_VAULT_PASSWORD. The master password never reaches the server.
+// ETHER_VAULT_PASSWORD; the account password accepts ETHER_PASSWORD the same
+// way. Neither master password ever reaches the server.
 
 #include <algorithm>
 #include <boost/json.hpp>
@@ -65,8 +66,11 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
+
+#include <csignal>
 #endif
 
 namespace {
@@ -139,6 +143,20 @@ std::string prompt_password(const std::string& label) {
 
 #else
 
+// The ^C guard needs file-scope state: signal handlers carry no closure.
+termios g_prompt_saved;
+bool g_prompt_saved_valid = false;
+
+// ^C (or kill) mid-prompt restores echo before dying — a terminal left with
+// echo off is the classic footgun of hand-rolled password prompts.
+extern "C" void restore_echo_on_signal(int sig) {
+    if (g_prompt_saved_valid) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_prompt_saved);
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
 // sudo-style echo-off prompt; piped stdin reads plain lines so scripts can
 // feed a password without touching a terminal.
 std::string prompt_password(const std::string& label) {
@@ -160,12 +178,19 @@ std::string prompt_password(const std::string& label) {
         std::cerr << "etherctl: cannot read terminal settings\n";
         std::exit(2);
     }
+    g_prompt_saved = saved;
+    g_prompt_saved_valid = true;
+    auto* old_int = std::signal(SIGINT, restore_echo_on_signal);
+    auto* old_term = std::signal(SIGTERM, restore_echo_on_signal);
     termios hidden = saved;
     hidden.c_lflag &= static_cast<tcflag_t>(~ECHO);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
     std::string line;
     const bool ok = static_cast<bool>(std::getline(std::cin, line));
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
+    g_prompt_saved_valid = false;
+    std::signal(SIGINT, old_int);
+    std::signal(SIGTERM, old_term);
     std::fputc('\n', stderr);
     if (!ok) {
         std::cerr << "etherctl: no input on stdin\n";
@@ -188,17 +213,29 @@ std::string vault_password() {
     return prompt_password("Vault master password: ");
 }
 
+// The account password for per-invocation auth: the script-safe sibling of
+// ETHER_TOKEN — same rule as vault_password, no command-line flag.
+std::string env_password_or_prompt() {
+    if (const char* env = std::getenv("ETHER_PASSWORD"); env != nullptr && *env != '\0') {
+        return env;
+    }
+    return prompt_password("Password: ");
+}
+
 // ---- clipboard -----------------------------------------------------------------
 
 #if defined(_WIN32)
 
 void copy_to_clipboard(const std::string& text, int clear_seconds) {
-    std::string cmd = "powershell -NoProfile -command Set-Clipboard -Value '";
-    for (const char c : text) {
-        cmd += c == '\'' ? "''" : std::string{c};
+    // The secret rides stdin, not the command line: process listings must
+    // not carry vault secrets.
+    FILE* proc = ::_popen("powershell -NoProfile -command \"$Input | Set-Clipboard\"", "w");
+    if (proc == nullptr) {
+        std::cerr << "etherctl: clipboard copy failed\n";
+        std::exit(1);
     }
-    cmd += "'";
-    if (std::system(cmd.c_str()) != 0) {
+    std::fwrite(text.data(), 1, text.size(), proc);
+    if (::_pclose(proc) != 0) {
         std::cerr << "etherctl: clipboard copy failed\n";
         std::exit(1);
     }
@@ -347,6 +384,11 @@ void write_mirror_file(const std::filesystem::path& path, std::span<const std::b
             throw std::runtime_error("cannot write " + tmp.string());
         }
     }
+#if !defined(_WIN32)
+    // The mirror is as sensitive as the server itself: db.dump carries the
+    // users table and master.key carries the store key — never world-readable.
+    (void)::chmod(tmp.c_str(), 0600);
+#endif
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -647,7 +689,11 @@ int cmd_users_list(api_client& api) {
 
 int cmd_audit(api_client& api, std::int64_t limit) {
     std::string body = api.admin_get("/api/v1/admin/audit?limit=" + std::to_string(limit));
-    const json::array rows = json::parse(body).as_array();
+    // The paged route answers {entries, total}; older servers sent a bare
+    // array. Accept both.
+    const auto parsed = json::parse(body);
+    const json::array rows =
+        parsed.is_array() ? parsed.as_array() : parsed.as_object().at("entries").as_array();
     for (const auto& value : rows) {
         const auto& r = value.as_object();
         std::cout << r.at("id") << "  " << r.at("created_at").as_string() << "  "
@@ -674,12 +720,47 @@ struct vault_item {
     ether::client::vault_entry entry;
 };
 
+// Overwrites a string's bytes in place: freed heap pages should not carry
+// plaintext secrets after the CLI exits.
+void scrub_string(std::string& s) {
+    volatile char* p = reinterpret_cast<volatile char*>(s.data());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        p[i] = 0;
+    }
+    s.clear();
+}
+
 // Unlocked vault: derived key, decrypted folder names and entries. The key
-// lives only in this struct and dies with it.
+// lives only in this struct and dies with it, scrubbed.
 struct unlocked_vault {
     std::vector<std::byte> key;
     std::map<std::string, std::string> folder_names; // folder id -> decrypted name
     std::vector<vault_item> items;
+
+    ~unlocked_vault() {
+        volatile std::byte* p = reinterpret_cast<volatile std::byte*>(key.data());
+        for (std::size_t i = 0; i < key.size(); ++i) {
+            p[i] = std::byte{0};
+        }
+        for (auto& [id, name] : folder_names) {
+            scrub_string(name);
+        }
+        for (auto& item : items) {
+            scrub_string(item.id);
+            scrub_string(item.folder_id);
+            scrub_string(item.entry.title);
+            scrub_string(item.entry.url);
+            scrub_string(item.entry.username);
+            scrub_string(item.entry.secret);
+            scrub_string(item.entry.notes);
+        }
+    }
+
+    unlocked_vault() = default;
+    unlocked_vault(unlocked_vault&&) = default;
+    unlocked_vault& operator=(unlocked_vault&&) = default;
+    unlocked_vault(const unlocked_vault&) = delete;
+    unlocked_vault& operator=(const unlocked_vault&) = delete;
 };
 
 unlocked_vault unlock_vault(api_client& api) {
@@ -894,7 +975,10 @@ int cmd_login(api_client& api, const ctl_config& file, const ctl_connection& con
         username = !conn.username.empty() ? conn.username : prompt_line("Username: ");
     }
     if (password.empty()) {
-        password = prompt_password("Password: ");
+        password = !conn.password.empty() ? conn.password : env_password_or_prompt();
+    } else {
+        std::cerr << "etherctl: warning: --password is visible in shell history and process "
+                     "lists — prefer the prompt or ETHER_PASSWORD\n";
     }
     try {
         api.login(username, password);
@@ -1295,20 +1379,32 @@ int run(int argc, char** argv) {
     std::vector<std::string> args;
     std::string flag_username;
     std::string flag_password;
+    // Connection flags belong BEFORE the command word (as the usage line
+    // reads); everything after it is the command's own argv — a greedy
+    // global parse used to steal `login U --password P` and prompt instead.
+    bool command_seen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (command_seen) {
+            args.push_back(arg);
+            continue;
+        }
         if (arg == "--host" && i + 1 < argc) {
             overrides.host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             overrides.port = argv[++i];
         } else if (arg == "--token" && i + 1 < argc) {
             overrides.token = argv[++i];
+            std::cerr << "etherctl: warning: --token is visible in shell history and process "
+                         "lists — prefer ETHER_TOKEN or `etherctl login`\n";
         } else if (arg == "--username" && i + 1 < argc) {
             flag_username = argv[++i];
             overrides.username = flag_username;
         } else if (arg == "--password" && i + 1 < argc) {
             flag_password = argv[++i];
             overrides.password = flag_password;
+            std::cerr << "etherctl: warning: --password is visible in shell history and process "
+                         "lists — prefer the prompt or ETHER_PASSWORD\n";
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg == "--plain") {
@@ -1330,7 +1426,22 @@ int run(int argc, char** argv) {
             with_env.token = env;
         }
     }
-    const ctl_connection conn = ether::client::resolve_ctl(file, with_env);
+    ctl_connection conn = ether::client::resolve_ctl(file, with_env);
+    // Fail closed, like the tray: without a pin (and without --verify) TLS is
+    // unverified, so a saved token would ride a MitM-readable channel. Drop
+    // it here and from ctl.toml; the next login recaptures the pin.
+    if (conn.tls && !conn.verify && !conn.token.empty() && conn.pinned_cert.empty()) {
+        conn.token.clear();
+        try {
+            ctl_config updated = ether::client::load_ctl_config(config_path);
+            if (!updated.token.empty()) {
+                updated.token.clear();
+                ether::client::save_ctl_config(config_path, updated);
+            }
+        } catch (const std::exception&) {
+            // best effort: this run is already tokenless
+        }
+    }
     api_client api{conn.host, conn.port, conn.tls, conn.verify};
     if (!conn.pinned_cert.empty()) {
         api.set_pinned_cert(conn.pinned_cert);
@@ -1361,7 +1472,7 @@ int run(int argc, char** argv) {
         }
         try {
             api.login(conn.username,
-                      !conn.password.empty() ? conn.password : prompt_password("Password: "));
+                      !conn.password.empty() ? conn.password : env_password_or_prompt());
         } catch (const std::exception& err) {
             std::cerr << "etherctl: auth failed: " << err.what() << "\n";
             return 1;
@@ -1404,7 +1515,7 @@ int run(int argc, char** argv) {
                              "--token/--username, or set username/password in ctl.toml\n";
                 return 1;
             }
-            api.login(username, !password.empty() ? password : prompt_password("Password: "));
+            api.login(username, !password.empty() ? password : env_password_or_prompt());
             owns_session = true;
         }
     } catch (const std::exception& err) {
@@ -1503,13 +1614,26 @@ int run(int argc, char** argv) {
     }
     if (cmd == "settings" && (args.size() == 1 || args[1] == "get")) {
         const json::object v = json::parse(api.admin_get("/api/v1/admin/settings")).as_object();
-        std::cout << "space_grace_days: " << v.at("space_grace_days") << "\n"
-                  << "user_grace_days: " << v.at("user_grace_days") << "\n"
-                  << "trash_grace_days: " << v.at("trash_grace_days") << "\n"
-                  << "registration_mode: " << v.at("registration_mode").as_string() << "\n"
-                  << "session_ttl_days: " << v.at("session_ttl_days") << "\n"
-                  << "session_sliding: " << (v.at("session_sliding").as_bool() ? "on" : "off")
-                  << "\n";
+        // Defaults mirror the server's read_settings fallbacks: an older
+        // server missing a dial prints its default instead of failing here.
+        const auto num = [&v](const char* key, long long dflt) {
+            const auto* n = v.if_contains(key);
+            return n != nullptr && n->is_int64() ? n->as_int64() : dflt;
+        };
+        const auto text = [&v](const char* key, const char* dflt) {
+            const auto* n = v.if_contains(key);
+            return n != nullptr && n->is_string() ? std::string{n->as_string()} : std::string{dflt};
+        };
+        const auto yes = [&v](const char* key) {
+            const auto* n = v.if_contains(key);
+            return n != nullptr && n->is_bool() && n->as_bool();
+        };
+        std::cout << "space_grace_days: " << num("space_grace_days", 30) << "\n"
+                  << "user_grace_days: " << num("user_grace_days", 30) << "\n"
+                  << "trash_grace_days: " << num("trash_grace_days", 30) << "\n"
+                  << "registration_mode: " << text("registration_mode", "public") << "\n"
+                  << "session_ttl_days: " << num("session_ttl_days", 7) << "\n"
+                  << "session_sliding: " << (yes("session_sliding") ? "on" : "off") << "\n";
         return 0;
     }
     if (cmd == "settings" && args.size() == 3 &&
@@ -1550,9 +1674,12 @@ int run(int argc, char** argv) {
     }
     if (cmd == "audit") {
         std::int64_t limit = 50;
-        for (std::size_t i = 1; i + 1 < args.size(); i += 2) {
-            if (args[i] == "--limit") {
-                limit = std::stoll(args[i + 1]);
+        for (std::size_t i = 1; i < args.size(); i += 2) {
+            if (args[i] == "--limit" && i + 1 < args.size()) {
+                limit = parse_int(args[i + 1]);
+            } else {
+                std::cerr << "etherctl: unknown or truncated flag '" << args[i] << "'\n";
+                return 2;
             }
         }
         return cmd_audit(api, limit);

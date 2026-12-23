@@ -1610,11 +1610,13 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     };
 
     // health is a real round trip (it used to print ok without any network
-    // I/O), riding the authed admin ping on the API listener.
+    // I/O), riding the authed admin ping on the API listener. The --token
+    // flag warns on stderr (history/ps leak) — 2>&1 puts it before the ok.
     {
         const auto [code, out] = run_cli("health");
         CHECK(code == 0);
-        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+        CHECK(out.find("visible in shell history") != std::string::npos);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) != std::string::npos);
     }
     // Per-invocation password auth (the ctl.toml username/password path):
     // no token at all, and the throwaway session is logged out at exit.
@@ -1631,7 +1633,8 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
         const int rc = pclose(pipe);
         const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
         CHECK(code == 0);
-        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+        CHECK(out.find("visible in shell history") != std::string::npos);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) != std::string::npos);
         // The per-call session did not outlive the command.
         auto rows = ether::test::run(pool.query("SELECT count(*) FROM sessions"));
         CHECK(std::stoll(*rows.rows[0].cells.at(0)) >= 1); // alice's login session remains
