@@ -72,6 +72,40 @@ export function appShell(
     spaceList.append(spaceRow(space));
   }
 
+  // Sidebar sections collapse behind a −/+ toggle on the header; the
+  // per-section selection persists in localStorage across reloads.
+  const sideSection = (key: string, label: string, body: HTMLElement): HTMLElement => {
+    const sidePrefKey = `ether.sidebar.collapsed.${key}`;
+    const isCollapsed = (): boolean => {
+      try {
+        return localStorage.getItem(sidePrefKey) === '1';
+      } catch {
+        return false;
+      }
+    };
+    const collapsed = isCollapsed();
+    const caret = h('span', { class: 'side-caret' }, collapsed ? '+' : '−');
+    const bodyEl = h('div', { class: 'side-section-body' }, body);
+    const head = h('button', {
+      class: 'side-label side-section-head',
+      type: 'button',
+      'aria-expanded': String(!collapsed),
+      onClick: () => {
+        const nowCollapsed = !isCollapsed();
+        try {
+          localStorage.setItem(sidePrefKey, nowCollapsed ? '1' : '0');
+        } catch {
+          /* private mode — the selection just lives for this session */
+        }
+        bodyEl.classList.toggle('side-collapsed', nowCollapsed);
+        caret.textContent = nowCollapsed ? '+' : '−';
+        head.setAttribute('aria-expanded', String(!nowCollapsed));
+      },
+    }, h('span', null, label), caret);
+    if (collapsed) bodyEl.classList.add('side-collapsed');
+    return h('div', { class: 'side-section' }, head, bodyEl);
+  };
+
   // Sidebar rows are pure navigation — removal lives in Settings' Shared
   // spaces card.
   const sharedRow = (entry: SharedEntry) => {
@@ -128,7 +162,7 @@ export function appShell(
       } else {
         directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
       }
-      sections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
+      sections.push(sideSection('shared', 'Shared with me', directList));
     }
     const names = [...groupRows.keys()].sort((a, b) => a.localeCompare(b));
     for (const groupName of names) {
@@ -136,7 +170,7 @@ export function appShell(
       for (const row of groupRows.get(groupName) ?? []) {
         box.append(row);
       }
-      sections.push(h('div', { class: 'side-label' }, groupName), box);
+      sections.push(sideSection(`group:${groupName}`, groupName, box));
     }
     sharedBox.replaceChildren(...sections);
   };
@@ -191,8 +225,7 @@ export function appShell(
         h(
           'div',
           { class: 'side-scroll' },
-          h('div', { class: 'side-label' }, 'Spaces'),
-          spaceList,
+          sideSection('spaces', 'Spaces', spaceList),
           newSpace,
           sharedBox,
         ),
