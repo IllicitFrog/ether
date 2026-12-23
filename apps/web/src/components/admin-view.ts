@@ -541,6 +541,55 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
 
     refreshRows();
     wrap.append(pendingCard, activeCard, deletedCard);
+    // Fediverse identity approvals: the per-user ActivityPub actors waiting
+    // for an admin decision. Empty whenever the capability is disabled.
+    try {
+      const pendingActors = await api.pendingActors();
+      if (pendingActors.length > 0) {
+        const fedCard = h('div', { class: 'card' });
+        fedCard.append(h('div', { class: 'admin-table-head' },
+          h('h2', null, 'Fediverse identities'),
+          h('span', { class: 'drop-hint' }, 'ActivityPub handles waiting for approval')));
+        const fedBody = h('div', { class: 'settings-card-body' });
+        for (const actor of pendingActors) {
+          const row = h('div', { class: 'settings-row' },
+            h('span', { class: 'settings-row-name' },
+              h('code', null, actor.handle ?? ''),
+              h('span', { class: 'p-muted' },
+                `requested ${actor.requested_at ?? ''}`)));
+          const approve = h('button', { class: 'btn primary' }, icon('check'), 'Approve');
+          approve.addEventListener('click', async () => {
+            try {
+              await api.decideActor(actor.id ?? '', true);
+              toast(`Approved ${actor.handle ?? ''}`, 'success');
+              render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          });
+          const reject = h('button', { class: 'btn danger' }, icon('close'), 'Reject');
+          reject.addEventListener('click', async () => {
+            const ok = await confirmDialog('Reject fediverse identity',
+              `Reject “${actor.handle ?? ''}”? The handle cannot be requested again.`,
+              'Reject');
+            if (!ok) return;
+            try {
+              await api.decideActor(actor.id ?? '', false, 'declined by admin');
+              toast(`Rejected ${actor.handle ?? ''}`, 'success');
+              render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          });
+          row.append(h('span', { class: 'settings-row-actions' }, approve, reject));
+          fedBody.append(row);
+        }
+        fedCard.append(fedBody);
+        wrap.append(fedCard);
+      }
+    } catch {
+      // The identity list only fails when the capability is off — no card.
+    }
     return wrap;
   };
 
