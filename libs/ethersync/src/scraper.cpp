@@ -948,11 +948,15 @@ ap_request(const std::string& url, int hops, bool follow_redirects, http::verb m
     parser.body_limit(kMaxBody);
     auto exchange = [&](auto& stream) -> net::awaitable<void> {
         beast::get_lowest_layer(stream).expires_after(kFediverseTimeout);
+        // http_get connects explicitly too — without this, the write goes
+        // through an unconnected socket and OpenSSL reports "uninitialized".
+        co_await beast::get_lowest_layer(stream).async_connect(*endpoints, net::use_awaitable);
         co_await http::async_write(stream, req);
         co_await http::async_read(stream, buffer, parser);
     };
     if (parts->https) {
         beast::ssl_stream<beast::tcp_stream> stream{ex, tls};
+        std::fprintf(stderr, "ap: ssl stream constructed\n");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
         if (!SSL_set_tlsext_host_name(static_cast<SSL*>(stream.native_handle()),
@@ -961,7 +965,21 @@ ap_request(const std::string& url, int hops, bool follow_redirects, http::verb m
             co_return std::nullopt;
         }
 #pragma GCC diagnostic pop
-        co_await exchange(stream);
+        std::fprintf(stderr, "ap: sni set, connecting\n");
+        try {
+            beast::get_lowest_layer(stream).expires_after(kFediverseTimeout);
+            // http_get connects explicitly too — without this, the write goes
+            // through an unconnected socket and OpenSSL reports "uninitialized".
+            co_await beast::get_lowest_layer(stream).async_connect(*endpoints, net::use_awaitable);
+            // The client handshake MUST precede any write — writing through
+            // an unhandshaken SSL is what OpenSSL calls "uninitialized".
+            co_await stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
+            co_await http::async_write(stream, req);
+            co_await http::async_read(stream, buffer, parser);
+        } catch (const std::exception& err) {
+            why = err.what();
+            co_return std::nullopt;
+        }
         boost::system::error_code ec;
         co_await stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ec));
     } else {
@@ -1002,8 +1020,11 @@ ap_request(const std::string& url, int hops, bool follow_redirects, http::verb m
 
 net::awaitable<std::optional<fetched_doc>> fetch_activity_doc(const std::string& url,
                                                               std::string& why) {
-    return ap_request(url, 0, true, http::verb::get, {{"Accept", std::string{kActivityAccept}}}, {},
-                      why);
+    // co_await, not delegation: delegating destroys this frame — and the
+    // locals ap_request holds by reference — at the initial suspend.
+    auto result = co_await ap_request(url, 0, true, http::verb::get,
+                                      {{"Accept", std::string{kActivityAccept}}}, {}, why);
+    co_return result;
 }
 
 net::awaitable<std::optional<fetched_doc>>
@@ -1015,7 +1036,8 @@ post_signed_activity(const std::string& url,
     auto headers = signed_headers;
     headers["Content-Type"] =
         "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"";
-    return ap_request(url, 0, false, http::verb::post, headers, body, why);
+    auto result = co_await ap_request(url, 0, false, http::verb::post, headers, body, why);
+    co_return result;
 }
 
 net::awaitable<bool>

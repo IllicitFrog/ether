@@ -12,3 +12,5 @@ run/
 
 # draw.io editor webapp pulled by scripts/sync-drawio.sh
 external/drawio/
+fediverse-peer-cert.pem
+fediverse-peer-key.pem

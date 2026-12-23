@@ -79,6 +79,9 @@ std::string now_http_date() {
 }
 
 // Minimal RFC 7231 reader ("Sun, 06 Nov 1994 08:49:37 GMT"); 0 on garbage.
+// The parsed time is UTC: mktime would read it as local and skew the
+// freshness window by the whole timezone offset (replay protection would
+// reject every honest request from a server west of UTC).
 std::int64_t parse_http_date(std::string_view text) {
     std::tm tm{};
     std::istringstream in{std::string{text}};
@@ -87,7 +90,11 @@ std::int64_t parse_http_date(std::string_view text) {
     if (in.fail()) {
         return 0;
     }
-    const auto tt = std::mktime(&tm);
+#if defined(_WIN32)
+    const auto tt = _mkgmtime(&tm);
+#else
+    const auto tt = timegm(&tm);
+#endif
     return tt < 0 ? 0 : static_cast<std::int64_t>(tt);
 }
 
@@ -769,14 +776,15 @@ compose_fediverse_post(db::pool& pool, store::store&, const fediverse_actor& who
                                       : json::value{0}}});
     }
     const std::string object_uri = actor_url_for(cfg, who.username) + "/statuses/" + random_hex(16);
-    co_await pool.query(
+    const auto post_rows = co_await pool.query(
         "INSERT INTO fediverse_posts (actor_id, object_uri, content_html, attachments, "
-        "created_by) VALUES ($1::uuid, $2, $3, $4::jsonb, $5::uuid)",
+        "created_by) VALUES ($1::uuid, $2, $3, $4::jsonb, $5::uuid) RETURNING id::text",
         {who.id, object_uri, std::string{content_html}, json::serialize(attachments), author.id});
+    const std::string post_id = *post_rows.rows[0].cells[0];
     // One delivery row per follower inbox: the loop signs and delivers.
     co_await pool.query(
         "INSERT INTO fediverse_deliveries (post_id, inbox, activity, next_attempt_at) "
-        "SELECT $1::uuid, f.inbox, "
+        "SELECT $6::uuid, f.inbox, "
         "jsonb_build_object("
         "  '@context', 'https://www.w3.org/ns/activitystreams',"
         "  'id', $4::text || '#activity',"
@@ -791,17 +799,18 @@ compose_fediverse_post(db::pool& pool, store::store&, const fediverse_actor& who
         "), to_timestamp(0) "
         "FROM fediverse_followers f WHERE f.actor_id = $1::uuid",
         {who.id, actor_url_for(cfg, who.username), followers_url_for(cfg, who.username), object_uri,
-         std::string{content_html}});
+         std::string{content_html}, post_id});
     co_return object_uri;
 }
 
 net::awaitable<int> deliver_pending_fediverse(db::pool& pool, const fediverse_config& cfg) {
     auto due =
         co_await pool.query("SELECT d.id::text, d.inbox, d.activity::text, d.attempts::text, "
-                            "a.id::text, a.username, a.private_key_pem "
+                            "a.id::text, u.username, a.private_key_pem "
                             "FROM fediverse_deliveries d "
                             "JOIN fediverse_posts p ON p.id = d.post_id "
                             "JOIN fediverse_actors a ON a.id = p.actor_id AND a.state = 'approved' "
+                            "JOIN users u ON u.id = a.user_id "
                             "WHERE d.delivered_at IS NULL AND d.next_attempt_at <= now() "
                             "AND d.attempts < $1 ORDER BY d.next_attempt_at LIMIT 20",
                             {std::to_string(kMaxDeliveryAttempts)});
@@ -969,11 +978,14 @@ net::awaitable<void> process_inbox_activity(db::pool& pool, store::store& storag
     }
 
     if (type == "Accept") {
+        // The Follow being accepted has actor = the FOLLOWER (us) and object
+        // = the FOLLOWED (them) — our follows row is keyed by the object.
         const auto& inner = jfind(activity, "object");
         if (inner.is_object() && jstring(jfind(inner.as_object(), "type")) == "Follow") {
+            const auto followed = jstring(jfind(inner.as_object(), "object"));
             co_await pool.query("UPDATE fediverse_follows SET state = 'accepted' "
                                 "WHERE actor_id = $1::uuid AND remote_actor = $2",
-                                {target.id, activity_actor(inner.as_object())});
+                                {target.id, followed});
         }
         co_return;
     }

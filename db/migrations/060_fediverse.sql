@@ -32,8 +32,10 @@ CREATE INDEX fediverse_actors_state_idx ON fediverse_actors (state, requested_at
 CREATE TABLE fediverse_follows (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   actor_id uuid NOT NULL REFERENCES fediverse_actors (id) ON DELETE CASCADE,
-  -- The remote actor's canonical id URI; dedupe by it, not by handle.
-  remote_actor text NOT NULL UNIQUE CHECK (length(remote_actor) <= 2000),
+  -- The remote actor's canonical id URI; unique PER FOLLOWING ACTOR (two
+  -- users may follow the same peer independently).
+  remote_actor text NOT NULL CHECK (length(remote_actor) <= 2000),
+  UNIQUE (actor_id, remote_actor),
   remote_handle text NOT NULL DEFAULT '' CHECK (length(remote_handle) <= 200),
   -- best inbox for delivery: sharedInbox when the remote advertises one.
   inbox text NOT NULL CHECK (length(inbox) <= 2000),
@@ -55,10 +57,11 @@ CREATE INDEX fediverse_follows_actor_idx ON fediverse_follows (actor_id, state);
 CREATE TABLE fediverse_followers (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   actor_id uuid NOT NULL REFERENCES fediverse_actors (id) ON DELETE CASCADE,
-  remote_actor text NOT NULL UNIQUE CHECK (length(remote_actor) <= 2000),
+  remote_actor text NOT NULL CHECK (length(remote_actor) <= 2000),
   remote_handle text NOT NULL DEFAULT '' CHECK (length(remote_handle) <= 200),
   inbox text NOT NULL CHECK (length(inbox) <= 2000),
   follow_activity jsonb NOT NULL DEFAULT '{}'::jsonb,
+  UNIQUE (actor_id, remote_actor),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 

@@ -1078,12 +1078,10 @@ net::awaitable<void> mark_fediverse_read(db::pool& pool, const auth::user& viewe
 // Publishes a note from the caller's actor: persists the object, then queues
 // one delivery per accepted follower inbox (the loop delivers). Attachments
 // are media ids already cached under this actor.
-net::awaitable<std::string> compose_fediverse_post(db::pool& pool, store::store& storage,
-                                                   const fediverse_actor& who,
-                                                   const fediverse_config& cfg,
-                                                   const auth::user& author,
-                                                   std::string_view content_html,
-                                                   const std::vector<std::string>& media_ids);
+net::awaitable<std::string>
+compose_fediverse_post(db::pool& pool, store::store& storage, const fediverse_actor& who,
+                       const fediverse_config& cfg, const auth::user& author,
+                       std::string_view content_html, const std::vector<std::string>& media_ids);
 // The outbound pass: signs and delivers every due queue row, backoff on
 // failure, dead after 20 attempts. Returns delivered count.
 net::awaitable<int> deliver_pending_fediverse(db::pool& pool, const fediverse_config& cfg);
@@ -1091,11 +1089,12 @@ net::awaitable<int> deliver_pending_fediverse(db::pool& pool, const fediverse_co
 // activity. Throws http_error 401/400 on rejection; the route answers 202 on
 // success and 401/400 on throw. `headers` carries date/digest/signature
 // verbatim; `source_addr` keys the inbound rate limit.
-net::awaitable<void> process_inbox_activity(
-    db::pool& pool, store::store& storage, const fediverse_actor& target,
-    const fediverse_config& cfg, std::string_view body,
-    const std::map<std::string, std::string>& headers, std::string_view path_with_query,
-    std::string_view host, std::string_view source_addr);
+net::awaitable<void> process_inbox_activity(db::pool& pool, store::store& storage,
+                                            const fediverse_actor& target,
+                                            const fediverse_config& cfg, std::string_view body,
+                                            const std::map<std::string, std::string>& headers,
+                                            std::string_view path_with_query, std::string_view host,
+                                            std::string_view source_addr);
 // Per-user media cache cap: evicts oldest cached media past cap_bytes,
 // removing chunks that lose their last referrer.
 net::awaitable<void> evict_fediverse_cache(db::pool& pool, store::store& storage,
@@ -1107,8 +1106,7 @@ net::awaitable<std::string> ensure_media_secret(db::pool& pool);
 std::string make_media_token(std::string_view secret, std::string_view media_id,
                              std::int64_t expires_epoch);
 // nullopt when the token is invalid, forged, or expired.
-std::optional<std::string>
-verify_media_token(std::string_view secret, std::string_view token);
+std::optional<std::string> verify_media_token(std::string_view secret, std::string_view token);
 
 // ---- audio spaces ---------------------------------------------------------------
 
