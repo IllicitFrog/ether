@@ -7,6 +7,57 @@
   margin-bottom: 14px;
 }
 
+/* The space-level Sync toggle (follow the shared player or go detached):
+   a pill chip with a hidden checkbox — filled orange while following. */
+.audio-sync-check {
+  position: relative;
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.audio-sync-check input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.audio-sync-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--c-ink-soft);
+  background: transparent;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.audio-sync-chip .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.audio-sync-check:hover .audio-sync-chip {
+  color: var(--c-ink);
+  border-color: var(--c-primary);
+}
+
+.audio-sync-check input:checked + .audio-sync-chip {
+  background: var(--c-primary);
+  border-color: var(--c-primary);
+  color: #fff;
+}
+
+.audio-sync-check input:focus-visible + .audio-sync-chip {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 2px;
+}
+
 .audio-tabs {
   display: flex;
   gap: 6px;
@@ -295,29 +346,11 @@
 }
 
 @media (max-width: 760px) {
-  .audio-bar {
-    left: 0;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .audio-name {
-    flex: 1 1 100%;
-  }
-
-  .audio-seek {
-    flex: 1 1 100%;
-  }
-
   .audio-head {
     flex-wrap: wrap;
   }
 
   .audio-search {
     flex: 1 1 100%;
-  }
-
-  body.has-audio-bar .main {
-    padding-bottom: 120px;
   }
 }

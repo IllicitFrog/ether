@@ -1,23 +1,18 @@
-// The audio space's player bar: one singleton that survives SPA re-renders
-// while the user browses the space's folders (folder navigation rebuilds the
-// view; playback must not restart). It plays in two modes — following the
-// space's shared transport (editors drive it, listeners extrapolate position
-// from the server timestamp) or detached/local, per the Sync toggle. The
-// <audio> element lives here; everything else is state application.
+// The audio space's mini player: a sidebar singleton that survives SPA re-renders
+// and, once playing, routes themselves until closed. Synced vs detached per space.
 
 import { api, ApiError, type AudioPlayerState, type AudioTrack } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
+import { watchedSpace } from '../ws';
 import { toast } from './toast';
 
 // What counts as a track — mirrors the server's list.
 export const AUDIO_EXT = /\.(mp3|m4a|m4b|aac|ogg|oga|opus|wav|flac|webm|weba)$/i;
 
 // Drift beyond this many milliseconds snaps to the shared clock instead of
-// nudging playback rate — rate hacks are audible, snaps are not. New
-// arrivals and play transitions pin their position to the shared clock the
-// same way (on loadedmetadata), which lands everyone within the tolerance.
+// nudging playback rate — rate hacks are audible, snaps are not.
 const DRIFT_MS = 400;
 
 export const fmtTime = (ms: number): string => {
@@ -34,6 +29,12 @@ interface QueueEntry {
 
 let mountedFor: string | null = null;
 let canEditCurrent = false;
+// Latched on the first real playback: the bar then rides along across
+// routes (other spaces, non-audio views) until the close button removes it.
+let keepOnExit = false;
+// Set by the close button: no auto-mounting afterwards — a space only gets
+// the player back when something actually plays there.
+let dismissed = false;
 let following = true;
 let tracks: AudioTrack[] = [];
 let state_: AudioPlayerState | null = null;
@@ -44,12 +45,16 @@ let detachedRepeat: AudioPlayerState['repeat_mode'] = 'off';
 let serverOffsetMs = 0; // server_now - local_now at the last application
 let scrubbing = false;
 let joined = true; // false while a blocked autoplay waits for a gesture
+let awayTicks = 0; // poll scheduler while following a space the socket isn't on
 let offPlayer: (() => void) | null = null;
 let offRefresh: (() => void) | null = null;
 let offAuth: (() => void) | null = null;
 let ticker: ReturnType<typeof setInterval> | null = null;
 let bar: HTMLElement | null = null;
 let audio: HTMLAudioElement | null = null;
+// Resolves when the freshly mounted space's tracks + transport state have
+// landed; takeover plays wait on it before touching the transport.
+let ready: Promise<void> = Promise.resolve();
 
 // ---- ui handles -----------------------------------------------------------------
 
@@ -61,10 +66,7 @@ let seek: HTMLInputElement | null = null;
 let playBtn: HTMLButtonElement | null = null;
 let prevBtn: HTMLButtonElement | null = null;
 let nextBtn: HTMLButtonElement | null = null;
-let repeatBtn: HTMLButtonElement | null = null;
-let syncBtn: HTMLButtonElement | null = null;
-let volSlider: HTMLInputElement | null = null;
-let joinOverlay: HTMLElement | null = null;
+let syncDot: HTMLElement | null = null;
 
 const currentIndex = (): number =>
   state_?.node_id == null ? -1 : tracks.findIndex((t) => t.id === state_!.node_id);
@@ -75,9 +77,8 @@ const expectedPositionMs = (): number => {
   return state_.position_ms + (Date.now() + serverOffsetMs - state_.updated_at_ms);
 };
 
-// Fetches the queue the transport just joined; items map to the player's
-// step logic by their stored positions. A stale reply (the room moved to
-// another playlist meanwhile) is dropped.
+// Fetches the queue the transport just joined; a stale reply (the room moved
+// to another playlist meanwhile) is dropped.
 async function fetchQueue(): Promise<void> {
   if (queue == null || mountedFor == null) return;
   const wanted = queue.id;
@@ -142,16 +143,16 @@ function applyState(next: AudioPlayerState, autoPlay: boolean): void {
     }
     if (autoPlay) {
       void audio.play().catch(() => {
-        // Browsers refuse sound without a gesture: keep the shared state,
-        // show the one-click way in.
+        // Browsers refuse sound without a gesture: the shared state stays,
+        // the next click anywhere joins (a gesture unlocks audio).
         joined = false;
-        joinOverlay?.classList.add('show');
+        armAutoJoin();
+        renderBar();
       });
     }
   } else {
     audio.pause();
     joined = true;
-    joinOverlay?.classList.remove('show');
   }
   renderBar();
 }
@@ -198,9 +199,8 @@ async function pushControl(
     applyState(written, true);
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      // Another control (often the advance loop's track change) landed
-      // first: snap once, then replay the editor's intent on the fresh
-      // state — a click must not die for having been typed on stale data.
+      // Another control landed first (often the advance loop): snap to the
+      // fresh state, then replay the editor's intent once.
       if (retried) {
         await refetchAndFollow();
         return;
@@ -217,8 +217,7 @@ async function pushControl(
 const canControl = (): boolean => following && canEditCurrent;
 
 // The queue's neighbor of `nodeId` under the given repeat mode; null when
-// there is none (or the node left the queue). The repeat toggle and both
-// transport modes (synced editor writes, detached local walk) share this.
+// there is none (or the node left the queue). Both transport modes share it.
 function queueStep(nodeId: string, delta: number, repeat: string): QueueEntry | null {
   if (queue == null || queue.items.length === 0) return null;
   const index = queue.items.findIndex((entry) => entry.track.id === nodeId);
@@ -283,7 +282,8 @@ function playLocal(track: AudioTrack, positionMs = 0): void {
   audio.currentTime = positionMs / 1000;
   void audio.play().catch(() => {
     joined = false;
-    joinOverlay?.classList.add('show');
+    armAutoJoin();
+    renderBar();
   });
   renderBar();
 }
@@ -352,6 +352,7 @@ function renderBar(): void {
       ? (following ? 'Nothing queued' : 'Pick a track from the files')
       : (track.title || track.name);
     nameLabel.textContent = heading;
+    nameLabel.title = heading;
   }
   if (subLabel) {
     subLabel.textContent =
@@ -363,20 +364,15 @@ function renderBar(): void {
     const playingNow = following ? (state_?.playing ?? false) : !audio.paused;
     playBtn.innerHTML = '';
     playBtn.append(icon(playingNow ? 'pause' : 'play'));
-    // Editors may start the room from the first track; a viewer following a
-    // stopped transport genuinely has nothing to press.
-    playBtn.disabled = controlled || tracks.length === 0;
+    // Blocked autoplay turns the button into the join action; a viewer
+    // following a stopped room they cannot start keeps it disabled.
+    playBtn.classList.toggle('join', !joined && following);
+    playBtn.title = !joined && following ? 'Join playback' : 'Play / pause';
+    playBtn.disabled = tracks.length === 0 && joined;
   }
   if (prevBtn) prevBtn.disabled = controlled;
   if (nextBtn) nextBtn.disabled = controlled;
-  if (repeatBtn) {
-    repeatBtn.disabled = controlled;
-    const mode = following ? (state_?.repeat_mode ?? 'off') : detachedRepeat;
-    repeatBtn.classList.toggle('on', mode !== 'off');
-    repeatBtn.title = mode === 'one' ? 'Repeat one (click for off)'
-      : mode === 'all' ? 'Repeat all (click for one)' : 'Repeat off (click for all)';
-  }
-  if (syncBtn) syncBtn.classList.toggle('on', following);
+  if (syncDot) syncDot.classList.toggle('on', following);
   if (seek) {
     seek.disabled = controlled || track == null;
     const duration = following
@@ -394,6 +390,17 @@ function renderBar(): void {
 }
 
 function tick(): void {
+  // Away from the bar's space the socket carries no player frames; a light
+  // poll keeps a followed transport honest until the view comes back.
+  if (following && mountedFor != null && state.spaceId !== mountedFor) {
+    awayTicks += 1;
+    if (awayTicks >= 4) {
+      awayTicks = 0;
+      void refetchAndFollow();
+    }
+  } else {
+    awayTicks = 0;
+  }
   if (!following || !audio) {
     if (!following && audio && !scrubbing) renderBar();
     return;
@@ -413,49 +420,85 @@ function tick(): void {
   renderBar();
 }
 
-// Cycles off -> all -> one. In sync mode the room repeats together (the mode
-// rides the shared transport); detached it is local.
-function cycleRepeat(): void {
-  if (canControl() && state_ != null) {
-    const next: AudioPlayerState['repeat_mode'] =
-      state_.repeat_mode === 'off' ? 'all' : state_.repeat_mode === 'all' ? 'one' : 'off';
-    void pushControl(state_.node_id, expectedPositionMs(), state_.playing, {
-      repeat_mode: next,
-    });
-  } else if (!following) {
-    detachedRepeat = detachedRepeat === 'off' ? 'all' : detachedRepeat === 'all' ? 'one' : 'off';
-    if (state_ != null) state_.repeat_mode = detachedRepeat;
-    renderBar();
-  }
-}
-
-function toggleSync(): void {
+// Detaching inherits the room's repeat mode; re-joining adopts its state.
+export function toggleSync(): void {
   if (!mountedFor || !audio) return;
   following = !following;
-  joinOverlay?.classList.remove('show');
   joined = true;
+  awayTicks = 0;
+  writeSyncPref(mountedFor, following);
   if (following) {
     // Re-join the room: adopt its current state as-is.
     void refetchAndFollow();
-    toast('Following the space’s player', 'success');
   } else {
     // Detach keeps whatever is playing, now under local control.
     detachedRepeat = state_?.repeat_mode ?? 'off';
     state_ = null;
-    renderBar();
-    toast('Player detached — local control', 'success');
   }
   renderBar();
 }
 
+// The per-space Sync selection survives reloads and remounts.
+const syncPrefKey = (spaceId: string): string => `ether.audio.sync.${spaceId}`;
+
+function readSyncPref(spaceId: string): boolean {
+  try {
+    return localStorage.getItem(syncPrefKey(spaceId)) !== 'off'; // default: on
+  } catch {
+    return true;
+  }
+}
+
+function writeSyncPref(spaceId: string, following: boolean): void {
+  try {
+    localStorage.setItem(syncPrefKey(spaceId), following ? 'on' : 'off');
+  } catch {
+    /* private mode — the selection just lives for this session */
+  }
+}
+
+// Blocked autoplay: the room keeps playing without us until the next click
+// anywhere — that click is the gesture the browser wants.
+let autoJoinArmed = false;
+function armAutoJoin(): void {
+  if (autoJoinArmed) return;
+  autoJoinArmed = true;
+  document.addEventListener('pointerdown', () => {
+    autoJoinArmed = false;
+    if (!joined && following && audio) joinPlayback();
+  }, { once: true, capture: true });
+}
+
+// Snap to the shared clock and start; the gesture came from a click.
+function joinPlayback(): void {
+  if (!audio) return;
+  joined = true;
+  const at = state_ ? expectedPositionMs() / 1000 : 0;
+  try {
+    audio.currentTime = Math.min(at, audio.duration || Infinity);
+  } catch {
+    /* metadata not ready — play from the top */
+  }
+  void audio.play().catch(() => {
+    joined = false;
+    armAutoJoin();
+    renderBar();
+  });
+  renderBar();
+}
+
 function buildBar(): void {
-  bar = h('div', { class: 'audio-bar' });
+  bar = h('div', { class: 'side-player' });
   playBtn = h('button', {
-    class: 'icon-btn audio-play',
+    class: 'icon-btn side-player-play',
     title: 'Play / pause',
     'aria-label': 'Play or pause',
     onClick: () => {
       if (!audio) return;
+      if (following && !joined) {
+        joinPlayback();
+        return;
+      }
       if (following) {
         if (state_?.node_id == null && tracks.length > 0) {
           void pushControl(tracks[0].id, 0, true);
@@ -467,7 +510,8 @@ function buildBar(): void {
       } else if (audio.paused) {
         void audio.play().catch(() => {
           joined = false;
-          joinOverlay?.classList.add('show');
+          armAutoJoin();
+          renderBar();
         });
       } else {
         audio.pause();
@@ -479,14 +523,12 @@ function buildBar(): void {
     onClick: () => step(-1) }, icon('prev'));
   nextBtn = h('button', { class: 'icon-btn', title: 'Next track', 'aria-label': 'Next track',
     onClick: () => step(1) }, icon('next'));
-  repeatBtn = h('button', { class: 'icon-btn audio-repeat', title: 'Repeat off / all / one',
-    'aria-label': 'Cycle repeat mode', onClick: cycleRepeat }, icon('repeat'));
-  cover = h('div', { class: 'audio-cover' }, icon('audio'));
-  nameLabel = h('span', { class: 'audio-name' }, 'Nothing queued');
-  subLabel = h('span', { class: 'audio-sub' }, '');
+  cover = h('div', { class: 'side-player-cover' }, icon('audio'));
+  nameLabel = h('span', { class: 'side-player-title' }, 'Nothing queued');
+  subLabel = h('span', { class: 'side-player-sub' }, '');
   subLabel.hidden = true;
-  timeLabel = h('span', { class: 'audio-time' }, '0:00 / 0:00');
-  seek = h('input', { type: 'range', class: 'audio-seek', min: '0', max: '1', value: '0',
+  timeLabel = h('span', { class: 'side-player-time' }, '0:00 / 0:00');
+  seek = h('input', { type: 'range', class: 'side-player-seek', min: '0', max: '1', value: '0',
     title: 'Seek' }) as HTMLInputElement;
   seek.addEventListener('input', () => {
     scrubbing = true;
@@ -503,28 +545,38 @@ function buildBar(): void {
       audio.currentTime = at / 1000;
     }
   });
-  syncBtn = h('button', { class: 'btn soft audio-sync', title: 'Follow the space’s player',
-    onClick: toggleSync }, icon('sync'), 'Sync');
-  volSlider = h('input', { type: 'range', class: 'audio-vol', min: '0', max: '1', step: '0.01',
-    value: '1', title: 'Volume' }) as HTMLInputElement;
-  volSlider.addEventListener('input', () => {
-    if (audio) audio.volume = Number(volSlider?.value ?? 1);
-  });
-  joinOverlay = h('button', { class: 'audio-join' }, '▶ Join playback');
-  joinOverlay.addEventListener('click', () => {
-    joined = true;
-    joinOverlay?.classList.remove('show');
-    if (following) void refetchAndFollow();
-    else void audio?.play().catch(() => { /* still blocked */ });
-  });
+  // Indicator only — the Sync toggle itself lives in the audio space header.
+  syncDot = h('span', { class: 'side-player-sync', title: 'Synced with the space’s player' },
+    icon('sync'));
+  const closeBtn = h('button', {
+    class: 'icon-btn side-player-close',
+    title: 'Close player',
+    'aria-label': 'Close player',
+    onClick: () => {
+      dismissed = true; // no auto-reopen until something plays again
+      unmountAudioBar();
+    },
+  }, icon('close'));
   bar.append(
-    prevBtn, playBtn, nextBtn, repeatBtn, cover,
-    h('div', { class: 'audio-meta' }, nameLabel, subLabel),
-    timeLabel, seek, syncBtn, icon('volume'), volSlider, joinOverlay,
+    h('div', { class: 'side-player-top' },
+      h('div', { class: 'side-player-meta' }, cover,
+        h('div', { class: 'side-player-names' }, nameLabel, subLabel)),
+      syncDot, closeBtn),
+    h('div', { class: 'side-player-controls' },
+      prevBtn, playBtn, nextBtn, seek, timeLabel),
   );
-  document.body.append(bar);
+  // Parked under the shell's sidebar slot; the shell re-adopts the element
+  // after every route re-render (see takeSidePlayerEl).
+  document.querySelector('.side-player-slot')?.append(bar);
   audio = new Audio();
   audio.volume = 1;
+  // Playback started — from here the player persists across routes until
+  // the close button removes it.
+  audio.addEventListener('play', () => {
+    keepOnExit = true;
+    renderBar();
+  });
+  audio.addEventListener('pause', () => renderBar());
   audio.addEventListener('ended', () => {
     // Synced rooms advance server-side; a local player walks its list (queue
     // first, name order when the transport had no queue).
@@ -538,43 +590,59 @@ function buildBar(): void {
     }
     renderBar();
   });
-  audio.addEventListener('play', () => renderBar());
-  audio.addEventListener('pause', () => renderBar());
+}
+
+// Hand the live player element to the shell's sidebar slot after a route
+// re-render; null when no player is mounted.
+export function takeSidePlayerEl(): HTMLElement | null {
+  return bar;
+}
+
+// Whether the player is synced with THIS space's shared transport — the
+// Sync chip in a space's header reads this.
+export function audioFollowingIn(spaceId: string): boolean {
+  return mountedFor === spaceId && following;
+}
+
+// The Sync chip's check: follow this space's transport (taking the player
+// over from another space), or detach when already synced here.
+export function audioSyncTo(spaceId: string, canEdit: boolean): void {
+  if (mountedFor === spaceId) {
+    if (!following) toggleSync(); // re-follow the room
+    return;
+  }
+  dismissed = false;
+  mountAudioBar(spaceId, canEdit); // adopts that space's room as-is
 }
 
 // ---- lifecycle ------------------------------------------------------------------------
 
-export function syncAudioBar(spaceId: string | null, canEdit: boolean): void {
-  if (spaceId == null) {
-    unmountAudioBar();
-    return;
-  }
-  if (mountedFor === spaceId) {
-    canEditCurrent = canEdit;
-    renderBar();
-    return;
-  }
+// Bind the player to a space; the per-space Sync selection (localStorage)
+// decides whether a fresh mount follows the room or stays detached.
+function mountAudioBar(spaceId: string, canEdit: boolean): void {
   unmountAudioBar();
   mountedFor = spaceId;
   canEditCurrent = canEdit;
-  following = true;
+  following = readSyncPref(spaceId);
   joined = true;
   tracks = [];
   state_ = null;
   buildBar();
-  document.body.classList.add('has-audio-bar');
-  void (async () => {
+  ready = (async () => {
     try {
       tracks = await api.audioTracks(spaceId);
     } catch {
       tracks = [];
     }
-    // First paint adopts the room as-is (a play() attempt may bounce into
-    // the Join overlay — that is the expected first-visit flow).
-    await refetchAndFollow();
+    // First paint adopts the room as-is when following (play() may land in
+    // the join state); a detached remount stays hands-off.
+    if (following) await refetchAndFollow();
     renderBar();
   })();
   offPlayer = on('player', (data) => {
+    // Frames only exist for the socket's own space: while the player owns
+    // another space, the away-poll keeps its transport current instead.
+    if (watchedSpace() !== mountedFor) return;
     followState((data ?? {}) as AudioPlayerState);
   });
   // Uploads and trashes journal-bump the space: keep the playlist current.
@@ -585,7 +653,24 @@ export function syncAudioBar(spaceId: string | null, canEdit: boolean): void {
   ticker = setInterval(tick, 500);
 }
 
-export function unmountAudioBar(): void {
+export function syncAudioBar(spaceId: string | null, canEdit: boolean): void {
+  if (spaceId == null) {
+    // A session that has played stays mounted across routes until closed.
+    if (!keepOnExit) unmountAudioBar();
+    return;
+  }
+  if (mountedFor === spaceId) {
+    canEditCurrent = canEdit;
+    renderBar();
+    return;
+  }
+  // After a close the player stays closed until a play (or a Sync check)
+  // asks for it; a live session from another space is left alone.
+  if (keepOnExit || dismissed) return;
+  mountAudioBar(spaceId, canEdit);
+}
+
+function unmountAudioBar(): void {
   if (mountedFor == null) return;
   offPlayer?.();
   offRefresh?.();
@@ -599,18 +684,27 @@ export function unmountAudioBar(): void {
   audio = null;
   bar?.remove();
   bar = null;
-  joinOverlay = null;
-  document.body.classList.remove('has-audio-bar');
   mountedFor = null;
   state_ = null;
   queue = null;
   detachedRepeat = 'off';
+  keepOnExit = false;
+  awayTicks = 0;
 }
 
 // Grid row click: editors move the shared clock, detached players load
-// locally, followers without edit rights get told why nothing happens. A
-// manual pick always leaves the queue — playing a playlist goes through it.
-export function audioBarPlay(nodeId: string): void {
+// locally, and a play in another space takes the player over first.
+export function audioBarPlay(nodeId: string, spaceId?: string, canEdit = false): void {
+  if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
+    dismissed = false; // an explicit play re-opens the player
+    mountAudioBar(spaceId, canEdit);
+    void ready.then(() => startManual(nodeId));
+    return;
+  }
+  startManual(nodeId);
+}
+
+function startManual(nodeId: string): void {
   if (mountedFor == null) return;
   if (canControl()) {
     void pushControl(nodeId, 0, true, { playlist_id: null });
@@ -628,7 +722,19 @@ export function audioBarPlay(nodeId: string): void {
 export function audioBarPlayQueue(
   playlistId: string,
   entry: QueueEntry,
+  spaceId?: string,
+  canEdit = false,
 ): void {
+  if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
+    dismissed = false;
+    mountAudioBar(spaceId, canEdit);
+    void ready.then(() => startQueued(playlistId, entry));
+    return;
+  }
+  startQueued(playlistId, entry);
+}
+
+function startQueued(playlistId: string, entry: QueueEntry): void {
   if (mountedFor == null) return;
   queue = { id: playlistId, items: [entry] };
   void fetchQueue();
@@ -671,9 +777,9 @@ export function measureUploadedAudio(nodeId: string, file: File): void {
   probe.load();
 }
 
-// Re-apply the track list after uploads/trashes: the grid's journal-driven
-// refresh bumps this so the bar's next/prev stay current.
-export function refreshAudioTracks(): void {
+// Re-apply the track list after uploads/trashes in the owning space: the
+// grid's journal-driven refresh bumps this so next/prev stay current.
+function refreshAudioTracks(): void {
   if (mountedFor == null) return;
   void (async () => {
     try {

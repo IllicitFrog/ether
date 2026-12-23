@@ -1,14 +1,11 @@
-// Library view for audio spaces: an albums grid, a full track table,
-// playlists and the folder tree as tabs. The metadata views read commit-time
-// tags, not folder structure — tracks stay ordinary nodes underneath (tray
-// sync and backups unchanged); the Folders tab embeds the file browser for
-// that side of life.
+// Library view for audio spaces: albums, tracks, playlists, folders as tabs; the
+// metadata views read commit-time tags — tracks stay ordinary nodes underneath.
 
 import { api, type AudioPlaylist, type AudioTrack, type MbReleaseRef } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
-import { audioBarCurrent, audioBarPlay, audioBarPlayQueue, fmtTime } from './audio-player';
+import { audioBarCurrent, audioBarPlay, audioBarPlayQueue, audioFollowingIn, audioSyncTo, fmtTime, toggleSync } from './audio-player';
 import { browserView, canWriteIn } from './browser-view';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
@@ -148,7 +145,7 @@ export async function audioLibraryView(
         class: `row${current === t.id ? ' playing' : ''}`,
         title: tooltip,
         ...(drag ? { draggable: 'true' } : {}),
-        onClick: () => audioBarPlay(t.id),
+        onClick: () => audioBarPlay(t.id, spaceId, writable),
       },
         h('td', { class: 'track-no' },
           drag ? icon('listUl') : (t.track_no > 0 ? String(t.track_no) : '')),
@@ -359,9 +356,8 @@ export async function audioLibraryView(
     document.body.append(overlay);
   }
 
-  // Find on MusicBrainz: search (seeded from tags), pick a result, review
-  // the field mapping, apply. Only the side table changes — the file's bytes
-  // (and its measured duration) stay exactly as committed.
+  // Find on MusicBrainz: search seeded from tags, pick, apply — only the
+  // side table changes; the file's bytes stay exactly as committed.
   function mbLookupModal(track: AudioTrack): void {
     const yearOf = (date: string): number => Number(date.slice(0, 4)) || 0;
     const queryInput = h('input', {
@@ -535,7 +531,7 @@ export async function audioLibraryView(
             onClick: () => audioBarPlayQueue(head.id, {
               track: playlistEntries[0],
               position: playlistEntries[0].position,
-            }),
+            }, spaceId, writable),
           }, icon('play'), 'Play'));
         }
         detailBtns.append(
@@ -652,8 +648,19 @@ export async function audioLibraryView(
   }
 
   function headerEl(): HTMLElement {
-    const tabs = h('nav', { class: 'audio-tabs' });
-    for (const [value, label] of [['albums', 'Albums'], ['tracks', 'All tracks'],
+    // The Sync toggle lives in the space header (the mini player only shows
+    // a synced dot); checking it takes the player over from another space.
+    const syncCheck = h('input', { type: 'checkbox' }) as HTMLInputElement;
+    syncCheck.checked = audioFollowingIn(spaceId);
+    syncCheck.addEventListener('change', () => {
+      if (syncCheck.checked) {
+        audioSyncTo(spaceId, writable);
+      } else if (audioFollowingIn(spaceId)) {
+        toggleSync(); // detach to local control
+      }
+      syncCheck.checked = audioFollowingIn(spaceId);
+    });
+    const tabs = h('nav', { class: 'audio-tabs' });    for (const [value, label] of [['albums', 'Albums'], ['tracks', 'All tracks'],
       ['playlists', 'Playlists'], ['folders', 'Folders']] as const) {
       tabs.append(h('button', {
         class: `audio-tab${tab === value ? ' on' : ''}`,
@@ -681,7 +688,11 @@ export async function audioLibraryView(
     const stat = h('span', { class: 'audio-stat' },
       `${tracks.length} track${tracks.length === 1 ? '' : 's'}`
       + (seconds > 0 ? ` · ${fmtTime(seconds)}` : ''));
-    return h('div', { class: 'audio-head' }, tabs, h('span', { class: 'spacer' }), stat, search);
+    return h('div', { class: 'audio-head' },
+      h('label', { class: 'audio-sync-check', title: 'Follow the space’s shared player' },
+        syncCheck,
+        h('span', { class: 'audio-sync-chip' }, icon('sync'), h('span', null, 'Sync'))),
+      tabs, h('span', { class: 'spacer' }), stat, search);
   }
 
   function render(): void {

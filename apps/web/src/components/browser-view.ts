@@ -353,7 +353,7 @@ export async function browserView(
             title: 'Play',
             onClick: (event: Event) => {
               event.stopPropagation();
-              audioBarPlay(node.id);
+              audioBarPlay(node.id, spaceId, canWriteIn(spaceId, []));
             },
           }, icon('play'))
         : null,
@@ -421,7 +421,7 @@ export async function browserView(
     const row = h('tr', {
       class: 'row',
       // A track row plays itself; other rows keep the actions-only flow.
-      ...(isTrack ? { onClick: () => audioBarPlay(node.id) } : {}),
+      ...(isTrack ? { onClick: () => audioBarPlay(node.id, spaceId, canWriteIn(spaceId, [])) } : {}),
     },
       ...(check != null ? [h('td', { class: 'cell-check' }, check)] : []),
       nameCell,

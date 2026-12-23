@@ -6,6 +6,7 @@ import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit, on, state, type UserInfo } from '../state';
 import { watchUser } from '../ws';
+import { takeSidePlayerEl } from './audio-player';
 import { newSpaceDialog} from './dialog';
 import { toast } from './toast';
 
@@ -171,6 +172,9 @@ export function appShell(
 
   state.ownedSpaceIds = new Set(spaces.map((space) => space.id));
   const main = h('main', { class: 'main' });
+  // The persistent audio mini player parks here, right above the user chip;
+  // the player element itself survives route re-renders and is re-adopted.
+  const playerSlot = h('div', { class: 'side-player-slot' });
 
   clear(root);
   root.append(
@@ -204,6 +208,7 @@ export function appShell(
             onClick: () => go('#/sharing'),
           }, icon('share'), 'Sharing'),
         ),
+        playerSlot,
         h(
           'div',
           { class: 'side-foot' },
@@ -212,12 +217,8 @@ export function appShell(
             { class: 'user-chip' },
             h('span', { class: 'avatar' }, user ? (user.username || user.email).slice(0, 2) : '?'),
             h('span', null, user?.username || user?.email || ''),
-            // The tray installer rides beside the name on desktop platforms:
-            // Windows browsers get ether-tray-setup-x64.exe, Mac browsers get
-            // ether-tray-mac.dmg. Both are served from the web root next to
-            // dist (operators drop the CI artifacts there when they publish a
-            // build); Safari UAs don't reveal the chip, so the mac link is
-            // arm64 and Intel users fetch the x64 dmg from the release.
+            // The tray installer rides beside the name: Windows gets the exe,
+            // macOS the dmg (Safari UAs hide the chip, so that link is arm64).
             ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Windows')
               ? [h('a', {
                   class: 'icon-btn',
@@ -286,6 +287,9 @@ export function appShell(
       main,
     ),
   );
+  // A mounted audio player re-homes into the fresh slot after the rebuild.
+  const player = takeSidePlayerEl();
+  if (player != null) playerSlot.append(player);
   return main;
 }
 

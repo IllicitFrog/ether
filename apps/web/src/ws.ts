@@ -45,6 +45,12 @@ export function disconnect(): void {
   }
 }
 
+// The space the current socket is subscribed to ('' when none). Data-carrying
+// frames (player updates) are scoped to it, so consumers filter by this.
+export function watchedSpace(): string {
+  return spaceId;
+}
+
 // Connect via a one-time ticket so the session token never rides in the
 // URL (access logs, browser history). Falls back to the token param only
 // if the ticket endpoint is unavailable (older server).
