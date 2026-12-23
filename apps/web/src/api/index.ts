@@ -8,6 +8,7 @@ import { boardApi } from './board';
 import { calendarApi } from './calendar';
 import { chatApi } from './chat';
 import { contactsApi } from './contacts';
+import { fediverseApi } from './fediverse';
 import { feedsApi } from './feeds';
 import { grantsApi } from './grants';
 import { nodesApi } from './nodes';
@@ -28,6 +29,7 @@ export const api = {
   ...boardApi,
   ...notesApi,
   ...audioApi,
+  ...fediverseApi,
   ...feedsApi,
   ...calendarApi,
   ...recipesApi,
@@ -47,6 +49,7 @@ export * from './calendar';
 export * from './chat';
 export * from './contacts';
 export * from './core';
+export * from './fediverse';
 export * from './feeds';
 export * from './grants';
 export * from './nodes';

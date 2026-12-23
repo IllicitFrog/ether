@@ -26,6 +26,7 @@ import { adminView } from './components/admin-view';
 import { authView } from './components/auth-view';
 import { boardView } from './components/board-view';
 import { notesView } from './components/notes-view';
+import { fediverseView } from './components/fediverse-view';
 import { feedsView } from './components/feeds-view';
 import { diagramsDocView } from './components/diagrams-view';
 import { contactsView } from './components/contacts-view';
@@ -55,7 +56,7 @@ interface Route {
   recipeNew?: boolean;
   recipeEdit?: boolean;
   view: 'auth' | 'files' | 'trash' | 'search' | 'share' | 'sharing' | 'admin'
-  | 'settings' | 'messages' | 'vault';
+  | 'settings' | 'messages' | 'vault' | 'fediverse';
   token?: string;
   query?: string;
   // Deep link carries ?view=1: open the node's editor in read-only mode.
@@ -91,6 +92,9 @@ function parseHash(): Route {
   }
   if (segments[0] === 'vault') {
     return { view: 'vault' };
+  }
+  if (segments[0] === 'fediverse') {
+    return { view: 'fediverse' };
   }
   if (segments[0] === 'search') {
     return { view: 'search', query: query.get('q') ?? '' };
@@ -300,6 +304,14 @@ async function renderInner(): Promise<void> {
     state.spaceId = '';
     const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
     await messagesView(main);
+    return;
+  }
+  if (route.view === 'fediverse') {
+    disconnect();
+    dropAudioBar();
+    state.spaceId = '';
+    const main = appShell(appRoot, { spaceId: lastSpaceId, view: 'page' }, spaces, state.user, shared);
+    await fediverseView(main);
     return;
   }
   if (route.view === 'vault') {

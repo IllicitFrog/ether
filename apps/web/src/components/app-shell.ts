@@ -281,6 +281,12 @@ export function appShell(
             }, icon('chat')),
             h('button', {
               class: 'icon-btn',
+              title: 'Fediverse',
+              'aria-label': 'Fediverse',
+              onClick: () => go('#/fediverse'),
+            }, icon('rss')),
+            h('button', {
+              class: 'icon-btn',
               title: 'Password vault',
               'aria-label': 'Password vault',
               onClick: () => go('#/vault'),

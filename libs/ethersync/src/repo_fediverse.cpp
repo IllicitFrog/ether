@@ -324,11 +324,11 @@ net::awaitable<fediverse_actor> request_fediverse_actor(db::pool& pool, const au
     auto keys = httpsig::generate_actor_keypair();
     try {
         auto rows = co_await pool.query(
-            std::string{
-                "INSERT INTO fediverse_actors (user_id, handle, public_key_pem, private_key_pem) "
-                "VALUES ($1::uuid, $2, $3, $4) RETURNING "} +
-                kActorColumns,
-            {actor.id, handle, keys.public_pem, keys.private_pem});
+            "INSERT INTO fediverse_actors (user_id, handle, public_key_pem, private_key_pem) "
+            "VALUES ($1::uuid, $2, $3, $4) "
+            "RETURNING id::text, user_id::text, $5::text AS username, handle, state, "
+            "''::text AS note, requested_at::text",
+            {actor.id, handle, keys.public_pem, keys.private_pem, actor.username});
         co_return parse_actor_row(rows.rows[0]);
     } catch (const db::error& err) {
         if (err.sqlstate() == "23505") {
@@ -376,9 +376,11 @@ net::awaitable<fediverse_actor> decide_fediverse_actor(db::pool& pool, std::stri
         throw http::http_error{http::status::bad_request, "note must be at most 500 characters"};
     }
     auto rows = co_await pool.query(
-        std::string{"UPDATE fediverse_actors SET state = $2, note = $3, decided_at = now() "
-                    "WHERE id = $1::uuid AND state = 'pending' RETURNING "} +
-            kActorColumns,
+        "UPDATE fediverse_actors SET state = $2, note = $3, decided_at = now() "
+        "WHERE id = $1::uuid AND state = 'pending' "
+        "RETURNING id::text, user_id::text, "
+        "(SELECT username::text FROM users WHERE id = fediverse_actors.user_id) AS username, "
+        "handle, state, note, requested_at::text",
         {std::string{actor_id}, approve ? "approved" : "rejected", std::string{note}});
     if (rows.rows.empty()) {
         auto exists = co_await pool.query("SELECT 1 FROM fediverse_actors WHERE id = $1::uuid",
@@ -684,12 +686,12 @@ list_fediverse_timeline(db::pool& pool, const auth::user& viewer, std::string_vi
         "SELECT i.id::text, i.actor_url, i.actor_handle, i.kind, i.content_html, "
         "COALESCE(i.published_at::text, ''), COALESCE(i.attachments::text, '[]'), "
         "EXISTS (SELECT 1 FROM fediverse_item_reads r WHERE r.item_id = i.id "
-        "        AND r.user_id = $2::uuid)::int::text "
+        "        AND r.user_id = $1::uuid)::int::text "
         "FROM fediverse_items i "
-        "JOIN fediverse_actors a ON a.id = i.actor_id AND a.user_id = $2::uuid "
-        "WHERE ($3::text = '' OR i.created_at < $3::timestamptz) "
+        "JOIN fediverse_actors a ON a.id = i.actor_id AND a.user_id = $1::uuid "
+        "WHERE ($2::text = '' OR i.created_at < NULLIF($2, '')::timestamptz) "
         "ORDER BY i.created_at DESC LIMIT 50",
-        {std::string{}, viewer.id, std::string{before}});
+        {viewer.id, std::string{before}});
     std::vector<fediverse_timeline_item> out;
     out.reserve(rows.rows.size());
     for (const auto& r : rows.rows) {
@@ -777,14 +779,14 @@ compose_fediverse_post(db::pool& pool, store::store&, const fediverse_actor& who
         "SELECT $1::uuid, f.inbox, "
         "jsonb_build_object("
         "  '@context', 'https://www.w3.org/ns/activitystreams',"
-        "  'id', $2 || '#'->>'x' ,"
+        "  'id', $4::text || '#activity',"
         "  'type', 'Create',"
-        "  'actor', $2,"
+        "  'actor', $2::text,"
         "  'published', to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),"
-        "  'to', json_build_array('https://www.w3.org/ns/activitystreams#Public'),"
-        "  'cc', jsonb_build_array($3),"
+        "  'to', jsonb_build_array('https://www.w3.org/ns/activitystreams#Public'),"
+        "  'cc', jsonb_build_array($3::text),"
         "  'object', jsonb_build_object("
-        "    'id', $4, 'type', 'Note', 'attributedTo', $2, 'content', $5,"
+        "    'id', $4::text, 'type', 'Note', 'attributedTo', $2::text, 'content', $5::text,"
         "    'published', to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))"
         "), to_timestamp(0) "
         "FROM fediverse_followers f WHERE f.actor_id = $1::uuid",

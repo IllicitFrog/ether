@@ -153,8 +153,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
     // Status is a 200-with-state shape, not 404: "never requested" is the
     // normal first visit of the view, not an error to handle around.
     routes.add(http::verb::get, "/api/v1/fediverse/identity",
-               [&pool, cfg, &approved_actor](const http::request& req, const params&)
-                   -> http::net::awaitable<http::response> {
+               [&pool, cfg, approved_actor](const http::request& req,
+                                            const params&) -> http::net::awaitable<http::response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto identity = co_await fediverse_identity(pool, actor);
                    json::object out{{"enabled", cfg.enabled},
@@ -177,30 +177,30 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
                    co_return http::make_json(http::status::created, actor_json(created));
                });
 
-    routes.add(
-        http::verb::get, "/api/v1/fediverse/follows",
-        [&pool, cfg, &approved_actor](const http::request& req,
-                                      const params&) -> http::net::awaitable<http::response> {
-            const auto user = co_await auth::require_user(pool, req);
-            const auto who = co_await approved_actor(user);
-            if (!who.has_value()) {
-                co_return http::make_problem(http::status::forbidden, "Identity is not approved");
-            }
-            const auto follows = co_await list_follows(pool, *who);
-            json::array out;
-            for (const auto& follow : follows) {
-                out.push_back(json::object{{"id", follow.id},
-                                           {"remote_actor", follow.remote_actor},
-                                           {"remote_handle", follow.remote_handle},
-                                           {"state", follow.state},
-                                           {"last_error", follow.last_error}});
-            }
-            co_return http::make_json(http::status::ok, out);
-        });
+    routes.add(http::verb::get, "/api/v1/fediverse/follows",
+               [&pool, cfg, approved_actor](const http::request& req,
+                                            const params&) -> http::net::awaitable<http::response> {
+                   const auto user = co_await auth::require_user(pool, req);
+                   const auto who = co_await approved_actor(user);
+                   if (!who.has_value()) {
+                       co_return http::make_problem(http::status::forbidden,
+                                                    "Identity is not approved");
+                   }
+                   const auto follows = co_await list_follows(pool, *who);
+                   json::array out;
+                   for (const auto& follow : follows) {
+                       out.push_back(json::object{{"id", follow.id},
+                                                  {"remote_actor", follow.remote_actor},
+                                                  {"remote_handle", follow.remote_handle},
+                                                  {"state", follow.state},
+                                                  {"last_error", follow.last_error}});
+                   }
+                   co_return http::make_json(http::status::ok, out);
+               });
 
     routes.add(
         http::verb::post, "/api/v1/fediverse/follows",
-        [&pool, &storage, cfg, &approved_actor, &record_audit](
+        [&pool, &storage, cfg, approved_actor, record_audit](
             const http::request& req, const params&) -> http::net::awaitable<http::response> {
             const auto user = co_await auth::require_user(pool, req);
             const auto who = co_await approved_actor(user);
@@ -222,7 +222,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
     routes.add(
         http::verb::delete_, "/api/v1/fediverse/follows/{handle}",
-        [&pool, cfg, &approved_actor, &record_audit](
+        [&pool, cfg, approved_actor, record_audit](
             const http::request& req, const params& p) -> http::net::awaitable<http::response> {
             const auto user = co_await auth::require_user(pool, req);
             const auto who = co_await approved_actor(user);
@@ -237,8 +237,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
         });
 
     routes.add(http::verb::get, "/api/v1/fediverse/timeline",
-               [&pool, &approved_actor](const http::request& req,
-                                        const params&) -> http::net::awaitable<http::response> {
+               [&pool, approved_actor](const http::request& req,
+                                       const params&) -> http::net::awaitable<http::response> {
                    const auto user = co_await auth::require_user(pool, req);
                    const auto who = co_await approved_actor(user);
                    if (!who.has_value()) {
@@ -255,8 +255,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
                });
 
     routes.add(http::verb::post, "/api/v1/fediverse/timeline/{iid}/read",
-               [&pool, &approved_actor](const http::request& req,
-                                        const params& p) -> http::net::awaitable<http::response> {
+               [&pool, approved_actor](const http::request& req,
+                                       const params& p) -> http::net::awaitable<http::response> {
                    const auto user = co_await auth::require_user(pool, req);
                    const auto who = co_await approved_actor(user);
                    if (!who.has_value()) {
@@ -271,7 +271,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
     routes.add(
         http::verb::post, "/api/v1/fediverse/compose",
-        [&pool, &storage, cfg, &approved_actor, &record_audit](
+        [&pool, &storage, cfg, approved_actor, record_audit](
             const http::request& req, const params&) -> http::net::awaitable<http::response> {
             const auto user = co_await auth::require_user(pool, req);
             const auto who = co_await approved_actor(user);
@@ -303,8 +303,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
     // ---- admin approvals ---------------------------------------------------------
 
     routes.add(http::verb::get, "/api/v1/admin/fediverse/actors",
-               [&pool, &require_admin](const http::request& req,
-                                       const params&) -> http::net::awaitable<http::response> {
+               [&pool, require_admin](const http::request& req,
+                                      const params&) -> http::net::awaitable<http::response> {
                    (void)co_await require_admin(req);
                    const std::string state{query_param(req, "state").value_or("pending")};
                    const auto actors = co_await list_fediverse_actors(pool, state);
@@ -316,7 +316,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
                });
 
     routes.add(http::verb::patch, "/api/v1/admin/fediverse/actors/{aid}",
-               [&pool, &require_admin, &record_audit](const http::request& req, const params& p)
+               [&pool, require_admin, record_audit](const http::request& req, const params& p)
                    -> http::net::awaitable<http::response> {
                    const auto admin = co_await require_admin(req);
                    const auto body = http::require_object(req);
@@ -355,7 +355,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
         routes.add(
             http::verb::get, "/.well-known/webfinger",
-            [&pool, cfg, &content_json, &local_actor_by_username](
+            [&pool, cfg, content_json, local_actor_by_username](
                 const http::request& req, const params&) -> http::net::awaitable<http::response> {
                 const std::string source{req.find("X-Ether-Remote-Addr") == req.end()
                                              ? ""
@@ -394,7 +394,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
         routes.add(
             http::verb::get, "/users/{username}",
-            [&pool, cfg, &content_json, &local_actor_by_username](
+            [&pool, cfg, content_json, local_actor_by_username](
                 const http::request& req, const params& p) -> http::net::awaitable<http::response> {
                 if (!valid_handle(p.at("username"))) {
                     co_return http::make_problem(http::status::not_found, "Not Found");
@@ -426,7 +426,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
         routes.add(
             http::verb::get, "/users/{username}/followers",
-            [&pool, cfg, &content_json, &local_actor_by_username](
+            [&pool, cfg, content_json, local_actor_by_username](
                 const http::request& req, const params& p) -> http::net::awaitable<http::response> {
                 if (!valid_handle(p.at("username"))) {
                     co_return http::make_problem(http::status::not_found, "Not Found");
@@ -454,7 +454,7 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
 
         routes.add(
             http::verb::get, "/users/{username}/outbox",
-            [&pool, cfg, &content_json, &local_actor_by_username](
+            [&pool, cfg, content_json, local_actor_by_username](
                 const http::request& req, const params& p) -> http::net::awaitable<http::response> {
                 if (!valid_handle(p.at("username"))) {
                     co_return http::make_problem(http::status::not_found, "Not Found");
@@ -465,8 +465,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
                 }
                 auto rows = co_await pool.query(
                     "SELECT object_uri, content_html, "
-                    "COALESCE(published_at::text, to_char(created_at AT TIME ZONE 'utc', "
-                    "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) FROM fediverse_posts "
+                    "to_char(created_at AT TIME ZONE 'utc', "
+                    "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS published FROM fediverse_posts "
                     "WHERE actor_id = $1::uuid AND deleted_at IS NULL "
                     "ORDER BY created_at DESC LIMIT 50",
                     {actor->id});
@@ -497,8 +497,8 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
         // the activity for every approved local actor it addresses.
         routes.add(
             http::verb::post, "/fediverse/inbox",
-            [&pool, &storage, cfg, &local_actor_by_username](const http::request& req,
-                                   const params&) -> http::net::awaitable<http::response> {
+            [&pool, &storage, cfg, local_actor_by_username](
+                const http::request& req, const params&) -> http::net::awaitable<http::response> {
                 const std::string source{req.find("X-Ether-Remote-Addr") == req.end()
                                              ? ""
                                              : std::string{req["X-Ether-Remote-Addr"].data(),
@@ -569,55 +569,54 @@ void wire_fediverse_routes(http::router& routes, db::pool& pool, store::store& s
         // Cached media playback: the token is an expiring HMAC capability
         // minted per timeline listing — never a session, never the remote
         // origin (the fingerprint rule: the client never learns it).
-        routes.add(
-            http::verb::get, "/media/{token}",
-            [&pool, &storage, &content_json](
-                const http::request& req, const params& p) -> http::net::awaitable<http::response> {
-                (void)content_json;
-                const auto secret = co_await ensure_media_secret(pool);
-                const auto media_id = verify_media_token(secret, p.at("token"));
-                if (!media_id.has_value()) {
-                    co_return http::make_problem(http::status::forbidden,
-                                                 "Invalid or expired media link");
-                }
-                auto rows = co_await pool.query(
-                    "SELECT hashes::text, mime, size::text FROM fediverse_media "
-                    "WHERE id = $1::uuid",
-                    {*media_id});
-                if (rows.rows.empty()) {
-                    co_return http::make_problem(http::status::not_found, "cached media evicted");
-                }
-                const auto hashes = json::parse(rows.rows[0].cells[0].value_or("[]"));
-                if (!hashes.is_array() || hashes.as_array().empty()) {
-                    co_return http::make_problem(http::status::not_found, "no cached bytes");
-                }
-                std::vector<std::string> chain;
-                for (const auto& h : hashes.as_array()) {
-                    chain.push_back(json_string_of(h));
-                }
-                class media_source final : public http::body_source {
-                  public:
-                    media_source(store::store& storage, std::vector<std::string> chain)
-                        : storage_{storage}, chain_{std::move(chain)} {}
-                    net::awaitable<std::optional<std::vector<std::byte>>> next() override {
-                        if (at_ >= chain_.size()) {
-                            co_return std::nullopt;
-                        }
-                        co_return co_await storage_.get(chain_.at(at_++));
-                    }
+        routes.add(http::verb::get, "/media/{token}",
+                   [&pool, &storage](const http::request& req,
+                                     const params& p) -> http::net::awaitable<http::response> {
+                       const auto secret = co_await ensure_media_secret(pool);
+                       const auto media_id = verify_media_token(secret, p.at("token"));
+                       if (!media_id.has_value()) {
+                           co_return http::make_problem(http::status::forbidden,
+                                                        "Invalid or expired media link");
+                       }
+                       auto rows = co_await pool.query(
+                           "SELECT hashes::text, mime, size::text FROM fediverse_media "
+                           "WHERE id = $1::uuid",
+                           {*media_id});
+                       if (rows.rows.empty()) {
+                           co_return http::make_problem(http::status::not_found,
+                                                        "cached media evicted");
+                       }
+                       const auto hashes = json::parse(rows.rows[0].cells[0].value_or("[]"));
+                       if (!hashes.is_array() || hashes.as_array().empty()) {
+                           co_return http::make_problem(http::status::not_found, "no cached bytes");
+                       }
+                       std::vector<std::string> chain;
+                       for (const auto& h : hashes.as_array()) {
+                           chain.push_back(json_string_of(h));
+                       }
+                       class media_source final : public http::body_source {
+                         public:
+                           media_source(store::store& storage, std::vector<std::string> chain)
+                               : storage_{storage}, chain_{std::move(chain)} {}
+                           net::awaitable<std::optional<std::vector<std::byte>>> next() override {
+                               if (at_ >= chain_.size()) {
+                                   co_return std::nullopt;
+                               }
+                               co_return co_await storage_.get(chain_.at(at_++));
+                           }
 
-                  private:
-                    store::store& storage_;
-                    std::vector<std::string> chain_;
-                    std::size_t at_{0};
-                };
-                http::response head{http::status::ok, 11};
-                head.set(http::field::content_type,
-                         rows.rows[0].cells[1].value_or("application/octet-stream"));
-                head.set(http::field::content_length, rows.rows[0].cells[2].value_or("0"));
-                co_return http::response::streamed(
-                    head.plain(), std::make_unique<media_source>(storage, std::move(chain)));
-            });
+                         private:
+                           store::store& storage_;
+                           std::vector<std::string> chain_;
+                           std::size_t at_{0};
+                       };
+                       http::response head{http::status::ok, 11};
+                       head.set(http::field::content_type,
+                                rows.rows[0].cells[1].value_or("application/octet-stream"));
+                       head.set(http::field::content_length, rows.rows[0].cells[2].value_or("0"));
+                       co_return http::response::streamed(
+                           head.plain(), std::make_unique<media_source>(storage, std::move(chain)));
+                   });
     }
 }
 
