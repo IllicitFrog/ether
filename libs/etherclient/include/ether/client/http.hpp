@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -33,6 +34,9 @@ struct http_response {
     std::string content_type;
     std::string body;
 };
+
+// Streaming body consumer: return false to abort the transfer.
+using body_sink = std::function<bool(std::span<const std::byte>)>;
 
 // Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS: one persistent
 // keep-alive connection, reconnected transparently when the server closes an
@@ -72,6 +76,16 @@ class http_transport {
                               std::span<const std::byte> body, std::string_view content_type,
                               const std::map<std::string, std::string>& headers,
                               std::chrono::seconds io_budget);
+
+    // Streams the response body through sink (return false to abort) instead
+    // of buffering it. on_headers fires before the first body byte — throw
+    // from it to reject. Returns status and headers with an empty body.
+    http_response request_stream(std::string_view method, std::string_view target,
+                                 std::span<const std::byte> body, std::string_view content_type,
+                                 const std::map<std::string, std::string>& headers,
+                                 const std::function<void(const http_response&)>& on_headers,
+                                 const std::function<bool(std::span<const std::byte>)>& sink,
+                                 std::chrono::seconds io_budget = std::chrono::seconds{60});
 
     http_response get(std::string_view target,
                       const std::map<std::string, std::string>& headers = {});

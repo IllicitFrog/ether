@@ -197,6 +197,24 @@ struct http_transport::impl {
     void connect();
     void teardown();
 
+    // Resolves once per endpoint-loss, with a cooldown after a failed
+    // attempt: a timed-out resolve detaches its helper thread, so a hung
+    // DNS must not leak one thread per try.
+    void ensure_resolved() {
+        if (!endpoints.empty()) {
+            return;
+        }
+        if (std::chrono::steady_clock::now() < resolve_cooldown) {
+            throw std::runtime_error{"name resolution is failing — will retry shortly"};
+        }
+        try {
+            endpoints = resolve_endpoints(host, port);
+        } catch (...) {
+            resolve_cooldown = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+            throw;
+        }
+    }
+
     std::string host;
     std::string port;
     bool tls{false};
@@ -209,6 +227,7 @@ struct http_transport::impl {
     // the I/O objects down before the io_context they registered with.
     net::io_context io;
     tcp::resolver::results_type endpoints;
+    std::chrono::steady_clock::time_point resolve_cooldown;
     std::optional<beast::tcp_stream> plain;
     std::optional<beast::ssl_stream<beast::tcp_stream>> secure;
     beast::flat_buffer buf;
@@ -275,7 +294,11 @@ void http_transport::impl::connect() {
                                     [&](const boost::system::error_code& ec) { handler(ec); });
         },
         kHandshakeBudget, "securing the connection", cancel);
-    fingerprint = cert_fingerprint(SSL_get1_peer_certificate(secure->native_handle()));
+    // SSL_get1_peer_certificate hands over a new reference: digest it and
+    // release it — without this, one certificate leaks per reconnect.
+    X509* served = SSL_get1_peer_certificate(secure->native_handle());
+    fingerprint = cert_fingerprint(served);
+    X509_free(served);
     if (pinned_mode && fingerprint != pinned) {
         teardown();
         throw std::runtime_error{"certificate pin mismatch — the server certificate changed; "
@@ -348,9 +371,7 @@ http_response http_transport::request_for(std::string_view method, std::string_v
         bool response_seen = false;
         try {
             if (!impl_->connected) {
-                if (impl_->endpoints.empty()) {
-                    impl_->endpoints = resolve_endpoints(impl_->host, impl_->port);
-                }
+                impl_->ensure_resolved();
                 impl_->connect();
             }
             http_response out;
@@ -377,6 +398,112 @@ http_response http_transport::request_for(std::string_view method, std::string_v
             // request — reconnect and send once. Any other failure (timeout,
             // fresh connect, response bytes lost) surfaces: a retried POST
             // could run twice.
+            if (!reused || response_seen || attempt == 1) {
+                throw;
+            }
+        }
+    }
+}
+
+http_response http_transport::request_stream(
+    std::string_view method, std::string_view target, std::span<const std::byte> body,
+    std::string_view content_type, const std::map<std::string, std::string>& headers,
+    const std::function<void(const http_response&)>& on_headers,
+    const std::function<bool(std::span<const std::byte>)>& sink, std::chrono::seconds io_budget) {
+    std::lock_guard lock{impl_->m};
+    for (int attempt = 0;; ++attempt) {
+        const bool reused = impl_->connected;
+        bool response_seen = false;
+        try {
+            if (!impl_->connected) {
+                impl_->ensure_resolved();
+                impl_->connect();
+            }
+            http::request<http::vector_body<std::byte>> req{
+                http::string_to_verb(std::string{method}), std::string{target}, 11};
+            req.set(http::field::host, impl_->host + ":" + impl_->port);
+            req.set(http::field::user_agent, "ether-client/0.1");
+            if (!content_type.empty()) {
+                req.set(http::field::content_type, content_type);
+            }
+            for (const auto& [name, value] : headers) {
+                req.set(name, value);
+            }
+            req.body().assign(body.begin(), body.end());
+            req.prepare_payload();
+            run_bounded(
+                impl_->io,
+                [&](auto&& handler) {
+                    http::async_write(impl_->tls ? beast::get_lowest_layer(*impl_->secure)
+                                                 : beast::get_lowest_layer(*impl_->plain),
+                                      req, [&](const boost::system::error_code& ec, std::size_t) {
+                                          handler(ec);
+                                      });
+                },
+                kIoBudget, "sending the request", [&] { impl_->teardown(); });
+
+            // The body buffer must be set before EVERY read — a zero-size
+            // buffer reads as "body complete" and strands response bytes
+            // on the connection.
+            http::response_parser<http::buffer_body> parser;
+            parser.body_limit(kMaxResponseBody);
+            static constexpr std::size_t kStreamChunk = 256 * 1024;
+            std::vector<char> chunk(kStreamChunk);
+            auto read_slice = [&]() -> std::size_t {
+                if (parser.is_done()) {
+                    return 0;
+                }
+                parser.get().body().data = chunk.data();
+                parser.get().body().size = chunk.size();
+                run_bounded(
+                    impl_->io,
+                    [&](auto&& handler) {
+                        http::async_read(impl_->tls ? beast::get_lowest_layer(*impl_->secure)
+                                                    : beast::get_lowest_layer(*impl_->plain),
+                                         impl_->buf, parser,
+                                         [&](const boost::system::error_code& ec, std::size_t n) {
+                                             // need_buffer is the parser's "buffer
+                                             // full / header done" signal, not a failure.
+                                             if (n > 0) {
+                                                 response_seen = true;
+                                             }
+                                             handler(ec == http::error::need_buffer
+                                                         ? boost::system::error_code{}
+                                                         : ec);
+                                         });
+                    },
+                    io_budget, "reading the response", [&] { impl_->teardown(); });
+                return chunk.size() - parser.get().body().size;
+            };
+            const std::size_t first = read_slice();
+            http_response head;
+            head.status = static_cast<unsigned>(parser.get().result_int());
+            if (auto type = parser.get().find(http::field::content_type);
+                type != parser.get().end()) {
+                head.content_type = std::string{type->value()};
+            }
+            on_headers(head);
+            if (first > 0 &&
+                !sink(std::span{reinterpret_cast<const std::byte*>(chunk.data()), first})) {
+                throw std::runtime_error{"download cancelled"};
+            }
+            while (!parser.is_done()) {
+                const std::size_t got = read_slice();
+                if (got == 0) {
+                    break;
+                }
+                if (!sink(std::span{reinterpret_cast<const std::byte*>(chunk.data()), got})) {
+                    throw std::runtime_error{"download cancelled"};
+                }
+            }
+            const bool keep = parser.keep_alive();
+            impl_->connected = keep;
+            if (!impl_->connected) {
+                impl_->teardown();
+            }
+            return head;
+        } catch (const std::exception&) {
+            impl_->teardown();
             if (!reused || response_seen || attempt == 1) {
                 throw;
             }

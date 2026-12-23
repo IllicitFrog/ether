@@ -229,11 +229,16 @@ std::vector<remote_change> api_client::pull_changes(std::string_view space_id, s
     return out;
 }
 
-std::vector<std::byte> api_client::download(std::string_view node_id) {
-    const auto res = send("GET", "/api/v1/nodes/" + std::string{node_id} + "/content", {}, "");
-    check(res);
-    return {reinterpret_cast<const std::byte*>(res.body.data()),
-            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
+void api_client::download_to(std::string_view node_id, const body_sink& sink) {
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    // check() runs on the header phase, so a non-2xx (missing node, auth,
+    // quota) rejects before any body byte reaches the sink.
+    http_.request_stream(
+        "GET", "/api/v1/nodes/" + std::string{node_id} + "/content", {}, "", headers,
+        [](const http_response& res) { check(res); }, sink);
 }
 
 std::string api_client::server_version() {

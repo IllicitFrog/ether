@@ -259,13 +259,18 @@ void SyncWorker::run_binding(FolderBinding& binding) {
     if (it == engines_.end() || binding.busy) {
         return;
     }
+    // Per-binding back-off: skip until this binding's next attempt is due.
+    if (std::chrono::steady_clock::now() < binding.next_attempt) {
+        return;
+    }
     binding.busy = true;
     emit state_changed(bindings_description());
     emit status(tr("Syncing %1…").arg(binding.space_name));
     try {
         binding.last_stats = it->second->sync_once();
         binding.last_error.clear();
-        consecutive_errors_ = 0;
+        binding.consecutive_errors = 0;
+        binding.next_attempt = {};
         binding.last_pass = QLocale{}.toString(QDateTime::currentDateTime(), QLocale::ShortFormat);
         emit status(tr("%1 up to date (%2 pushed, %3 pulled)")
                         .arg(binding.space_name)
@@ -279,19 +284,19 @@ void SyncWorker::run_binding(FolderBinding& binding) {
             binding.last_error = QString::fromStdString(err.title());
             emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
         }
-        ++consecutive_errors_;
+        ++binding.consecutive_errors;
     } catch (const std::exception& err) {
         binding.last_error = QString::fromLocal8Bit(err.what());
         emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
-        ++consecutive_errors_;
+        ++binding.consecutive_errors;
     }
     binding.busy = false;
-    // An unreachable server should not be retried at full cadence forever:
-    // back off exponentially (5s base, x2, capped at 60s) until a pass
-    // succeeds again.
-    ticker_.setInterval(
-        consecutive_errors_ > 0
-            ? std::chrono::seconds{std::min(60, 5 * (1 << std::min(4, consecutive_errors_ - 1)))}
-            : std::chrono::seconds{5});
+    if (binding.consecutive_errors > 0) {
+        // Exponential back-off (5s base, x2, capped at 60s); other bindings
+        // keep their own cadence.
+        binding.next_attempt = std::chrono::steady_clock::now() +
+                               std::chrono::seconds{std::min(
+                                   60, 5 * (1 << std::min(4, binding.consecutive_errors - 1)))};
+    }
     emit state_changed(bindings_description());
 }

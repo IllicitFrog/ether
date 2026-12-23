@@ -30,6 +30,10 @@ class SyncWorker : public QObject {
         QString last_error;
         QString last_pass;
         ether::client::sync_engine::stats last_stats{};
+        // Per-binding error back-off: a flaky server for one space must not
+        // hammer (or stall) the others' cadence.
+        int consecutive_errors{0};
+        std::chrono::steady_clock::time_point next_attempt{};
     };
 
     explicit SyncWorker(QString host, QString port, QString token, bool tls,
@@ -78,7 +82,6 @@ class SyncWorker : public QObject {
     QString port_;
     QString token_;
     bool paused_{false};
-    int consecutive_errors_{0};
     std::unique_ptr<ether::client::api_client> api_;
     std::map<QString, std::unique_ptr<ether::client::sync_engine>> engines_;
     std::map<QString, FolderBinding> bindings_;

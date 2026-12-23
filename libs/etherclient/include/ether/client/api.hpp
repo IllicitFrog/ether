@@ -170,7 +170,10 @@ class api_client {
                                            const std::optional<std::string>& parent_id);
     std::vector<remote_change> pull_changes(std::string_view space_id, std::int64_t cursor,
                                             std::int64_t limit = 500);
-    std::vector<std::byte> download(std::string_view node_id);
+    // Streams the node's content through sink (return false to cancel): a
+    // multi-gigabyte pull never holds the whole file in RAM. Any non-2xx
+    // throws before the first chunk.
+    void download_to(std::string_view node_id, const body_sink& sink);
 
     // Server-reported version (unauthenticated): the tray compares its own
     // build against it to warn the user when they differ. Throws on servers

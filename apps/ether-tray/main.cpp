@@ -192,6 +192,12 @@ std::unique_ptr<QLocalServer> claim_single_instance() {
 
 bool sign_in(QWidget* parent, Connection& conn) {
     QSettings settings;
+    // Fail closed: without a pin TLS is unverified, so a stored token would
+    // ride a MitM-readable channel. Fresh sign-in recaptures the pin.
+    if (conn.tls && !conn.token.isEmpty() && settings.value(pin_key(conn)).toString().isEmpty()) {
+        conn.token.clear();
+        settings.remove("token");
+    }
     // Stored session first: no dialog when the token still works.
     if (!conn.token.isEmpty()) {
         try {

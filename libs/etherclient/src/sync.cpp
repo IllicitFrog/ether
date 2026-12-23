@@ -16,7 +16,10 @@
 #include <ether/content/compress.hpp>
 #include <ether/content/hash.hpp>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -31,6 +34,17 @@ namespace {
 
 std::int64_t mtime_of(const fs::path& path) {
     const auto stamp = fs::last_write_time(path);
+    return std::chrono::duration_cast<std::chrono::seconds>(stamp.time_since_epoch()).count();
+}
+
+// Race-safe form for decision points where the file may vanish between an
+// existence check and this call: nullopt instead of a thrown pass abort.
+std::optional<std::int64_t> try_mtime(const fs::path& path) {
+    std::error_code ec;
+    const auto stamp = fs::last_write_time(path, ec);
+    if (ec) {
+        return std::nullopt;
+    }
     return std::chrono::duration_cast<std::chrono::seconds>(stamp.time_since_epoch()).count();
 }
 
@@ -456,8 +470,9 @@ std::string sync_engine::read_text(const fs::path& path) const {
 }
 
 void sync_engine::write_text(const fs::path& path, const std::string& text) const {
-    // Temp + rename so a crash mid-write leaves the previous state intact
-    // instead of a torn file that silently "starts over".
+    // Temp + rename so a crash mid-write leaves the previous state intact,
+    // fsync'd first: a crash after the rename would otherwise leave an
+    // unflushed file that silently resets the journal cursor.
     const fs::path tmp =
         path.parent_path() /
         ("." + path.filename().string() + ".tmp-" +
@@ -472,6 +487,17 @@ void sync_engine::write_text(const fs::path& path, const std::string& text) cons
             throw std::runtime_error("cannot write " + path.string());
         }
     }
+#if defined(_WIN32)
+    if (const int fd = ::_wopen(tmp.c_str(), _O_RDWR); fd >= 0) {
+        ::_commit(fd);
+        ::_close(fd);
+    }
+#else
+    if (const int fd = ::open(tmp.c_str(), O_RDONLY); fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
+#endif
     std::error_code ec;
     fs::rename(tmp, path, ec);
     if (ec) {
@@ -616,7 +642,6 @@ bool sync_engine::remote_writable(const fs::path& path, stats& out) const {
 
 void sync_engine::download_file(const std::string& node_id, const fs::path& path,
                                 std::uint64_t size) {
-    const auto bytes = api_.download(node_id);
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     // A stale symlink at the target would divert the write out of the root.
@@ -624,15 +649,19 @@ void sync_engine::download_file(const std::string& node_id, const fs::path& path
         fs::remove(path, ec);
     }
     // Temp + rename with the stream state checked: a full disk must not
-    // truncate the existing local file into a silent zero-byte "new version".
+    // truncate the existing file into a silent zero-byte "new version". The
+    // body streams straight into the temp file, never through whole-file RAM.
     const fs::path tmp =
         path.parent_path() /
         (".ether-tmp-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     {
         std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
+        api_.download_to(node_id, [&](std::span<const std::byte> chunk) {
+            out.write(reinterpret_cast<const char*>(chunk.data()),
+                      static_cast<std::streamsize>(chunk.size()));
+            return static_cast<bool>(out);
+        });
         out.flush();
         if (!out) {
             std::error_code ignore;
@@ -989,7 +1018,8 @@ bool sync_engine::pull_delta(state_map& state) {
                 }
                 continue;
             }
-            if (prior == state.end() && fs::exists(path)) {
+            const auto local_mtime = try_mtime(path);
+            if (prior == state.end() && local_mtime.has_value()) {
                 // Unknown local file wins over a remote commit for the same
                 // name: it was never uploaded, so overwriting it here would
                 // destroy data the delta path never saw. Record the mapping;
@@ -999,10 +1029,10 @@ bool sync_engine::pull_delta(state_map& state) {
                                         .version_id = change.version_id.value_or(""),
                                         .is_dir = false,
                                         .size = fs::file_size(path, ec),
-                                        .mtime = mtime_of(path)};
+                                        .mtime = *local_mtime};
                 where[change.node_id] = key;
-            } else if (prior != state.end() && prior->second.mtime != mtime_of(path) &&
-                       fs::exists(path)) {
+            } else if (prior != state.end() && local_mtime.has_value() &&
+                       prior->second.mtime != *local_mtime) {
                 // Local edits race the remote change: the next push pass
                 // resolves it; do not clobber, just record the version.
                 state[key] = file_state{.node_id = change.node_id,
@@ -1030,6 +1060,12 @@ bool sync_engine::pull_delta(state_map& state) {
             if (fs::exists(old_path)) {
                 fs::create_directories(path.parent_path(), ec);
                 fs::rename(old_path, path, ec);
+                if (ec) {
+                    // Advancing state past a failed rename strands the file;
+                    // the full walk reconciles both sides instead.
+                    last_.errors.push_back("pull " + key + ": rename failed: " + ec.message());
+                    return false;
+                }
             }
             auto node = state.extract(old->second);
             node.key() = key;
@@ -1109,7 +1145,7 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
                                     .version_id = node.current_version_id.value_or(""),
                                     .size = static_cast<std::uintmax_t>(node.size),
                                     .mtime = mtime_of(path)};
-        } else if (!unchanged && prior != state.end() && prior->second.mtime == mtime_of(path)) {
+        } else if (!unchanged && prior != state.end() && prior->second.mtime == try_mtime(path)) {
             // remote moved ahead and the local copy is untouched: take remote
             if (!remote_writable(path, last_)) {
                 continue;
@@ -1147,17 +1183,20 @@ void sync_engine::reconcile_deletions(state_map& state, const std::set<std::stri
         } else if (ec) {
             throw std::runtime_error("cannot stat " + key + ": " + ec.message());
         } else {
-            unmodified = entry.size == fs::file_size(path, ec) && entry.mtime == mtime_of(path);
+            const auto local_mtime = try_mtime(path);
+            unmodified = local_mtime.has_value() && entry.size == fs::file_size(path, ec) &&
+                         entry.mtime == *local_mtime;
         }
         if (entry.is_dir) {
             // remove only when nothing inside is locally modified
             bool dirty = false;
             for (const auto& [inner_key, inner] : state) {
-                if (inner_key.rfind(key + "/", 0) == 0 &&
-                    (!really_missing(opts_.root / fs::path{inner_key}, ec) ||
-                     inner.mtime != mtime_of(opts_.root / fs::path{inner_key}))) {
-                    dirty = true;
-                    break;
+                if (inner_key.rfind(key + "/", 0) == 0) {
+                    const auto im = try_mtime(opts_.root / fs::path{inner_key});
+                    if (!im.has_value() || *im != inner.mtime) {
+                        dirty = true;
+                        break;
+                    }
                 }
             }
             if (dirty) {
