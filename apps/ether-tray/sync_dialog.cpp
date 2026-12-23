@@ -192,8 +192,9 @@ void SyncDialog::add_binding() {
     for (const auto& space : spaces) {
         // Only folder-shaped kinds make sense on disk; board, calendar,
         // recipe and feed spaces are database-backed pages, not file trees.
+        // Audio counts: its tracks ride the node tree like any other file.
         if (space.kind != "files" && space.kind != "gallery" && space.kind != "office" &&
-            space.kind != "diagrams") {
+            space.kind != "diagrams" && space.kind != "audio") {
             continue;
         }
         syncable = true;
@@ -209,7 +210,7 @@ void SyncDialog::add_binding() {
             this, tr("Bind a space"),
             syncable ? tr("Every syncable space already has a folder — unbind one first.")
                      : tr("No syncable spaces yet — folder sync covers files, gallery, "
-                          "office and diagrams spaces."));
+                          "office, diagrams and audio spaces."));
         return;
     }
     QDialog picker{this};
