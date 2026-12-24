@@ -135,6 +135,39 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
                                         std::string_view space_id, std::string_view principal_type,
                                         std::string_view principal_id,
                                         std::string_view principal_name, std::string_view role) {
+    // Cross-server space sharing rides admin-paired peers only: a TOFU social
+    // pin (some user befriended across) carries chat and friendships, never
+    // spaces. The gate covers user grants and group grants alike — a group
+    // fans its grant out to every federated member's home.
+    if (std::string_view{principal_type} == "user") {
+        auto fed_user =
+            co_await pool.query("SELECT domain FROM users WHERE id = $1::uuid AND domain <> ''",
+                                params_of(std::string{principal_id}));
+        if (!fed_user.rows.empty()) {
+            const std::string domain{*fed_user.rows[0].cells[0]};
+            auto paired = co_await pool.query(
+                "SELECT 1 FROM federation_peers WHERE domain = $1 AND mode = 'paired'",
+                params_of(domain));
+            if (paired.rows.empty()) {
+                throw http::http_error{
+                    http::status::forbidden, "Server not paired",
+                    "chat and friendships work across " + domain +
+                        ", but sharing spaces needs your admin to pair with it first"};
+            }
+        }
+    } else if (std::string_view{principal_type} == "group") {
+        auto fed_members = co_await pool.query(
+            "SELECT DISTINCT u.domain FROM group_members m JOIN users u ON u.id = m.user_id "
+            "WHERE m.group_id = $1::uuid AND u.domain <> '' "
+            "AND NOT EXISTS (SELECT 1 FROM federation_peers p "
+            "WHERE p.domain = u.domain AND p.mode = 'paired')",
+            params_of(std::string{principal_id}));
+        if (!fed_members.rows.empty()) {
+            throw http::http_error{http::status::forbidden, "Server not paired",
+                                   "the group has a member on " + *fed_members.rows[0].cells[0] +
+                                       " — sharing spaces there needs an admin pairing first"};
+        }
+    }
     db::result inserted;
     try {
         const std::string space{space_id}, ptype{principal_type}, pid{principal_id}, role_s{role};

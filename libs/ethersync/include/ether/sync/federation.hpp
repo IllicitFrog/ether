@@ -39,6 +39,7 @@ namespace net = boost::asio;
 struct friend_pin {
     std::string domain;
     std::string pair;           // "client" (we dial out) | "server" (peer dials us)
+    std::string mode{"social"}; // "paired" (admin approved) | "social" (TOFU pin)
     std::string public_key_b64; // raw ed25519 public key, base64
     std::string fingerprint;    // short sha256 hex of the raw key
 };
@@ -115,7 +116,11 @@ class instance final : public http::federation_hooks {
 // ---- endpoints (wired under /federation/v1, all signed) ----------------------
 //
 // GET  /federation/v1/ping                      handshake + identity probe
-// GET  /federation/v1/directory/{username}      chat public key of a local user
+// GET  /federation/v1/directory/{username}      chat public key of one local
+//                                               user — never a listing; remote
+//                                               discovery discloses the two
+//                                               domains and the one searched
+//                                               name, nothing else
 // GET  /federation/v1/updates?after=<seq>       my outbox for the friend
 // POST /federation/v1/ingest                    friend pushes its outbox events
 // POST /federation/v1/pair/request              admin-initiated pairing (the
@@ -129,6 +134,11 @@ class instance final : public http::federation_hooks {
 // POST /federation/v1/pair/revoke               signed revocation notice: the
 //                                               sender unpins us on its side,
 //                                               so both sides converge
+// POST /federation/v1/social/introduce          first-contact friend request
+//                                               (TOFU): inline-verified like
+//                                               pair/request; the peer pins us
+//                                               as mode='social' and stores the
+//                                               pending friendship
 void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed);
 
 // ---- replication plumbing (DB side, no crypto) -------------------------------
@@ -186,6 +196,21 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
                                             std::string_view peer_domain, std::string_view method,
                                             std::string_view target,
                                             const http::json::value& body = {});
+
+// First-contact friend request to a server we have no pin for (TOFU): the
+// introduce carries our instance key, so the peer pins us on sight over
+// its TLS and answers with the ONLY disclosure — whether the one named
+// user exists, their chat key, and the peer's own instance key so we can
+// pin it back. Throws on unreachable/unwilling peers.
+struct introduce_answer {
+    bool found{false};
+    std::string public_key;      // the peer's instance key (raw base64)
+    std::string target_chat_key; // the named user's ECDH public key
+};
+net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
+                                                std::string_view peer_domain,
+                                                std::string_view requester_handle,
+                                                std::string_view target_username);
 
 // Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
 std::string peer_fingerprint(const std::string& public_key_b64);

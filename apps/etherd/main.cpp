@@ -193,11 +193,13 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     // the config beyond this identity domain.
     std::optional<ether::fed::instance> fed;
     if (!cfg.server_domain.empty()) {
-        auto peers = co_await pool.query("SELECT domain, public_key, pair FROM federation_peers");
+        auto peers =
+            co_await pool.query("SELECT domain, public_key, pair, mode FROM federation_peers");
         std::vector<ether::fed::friend_pin> pins;
         for (const auto& row : peers.rows) {
             ether::fed::friend_pin pin{.domain = *row.cells[0],
                                        .pair = row.cells[2].value_or("client"),
+                                       .mode = row.cells[3].value_or("social"),
                                        .public_key_b64 = row.cells[1].value_or(""),
                                        .fingerprint = ""};
             pin.fingerprint = ether::fed::peer_fingerprint(pin.public_key_b64);

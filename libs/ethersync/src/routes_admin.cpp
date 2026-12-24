@@ -60,17 +60,18 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                                           {"storage_bytes", std::stoll(*c[4])}});
                });
 
-    // Directory of active accounts on this instance (for sharing, group and
-    // chat pickers). Email addresses stay admin-visible: pickers need id and
-    // name, not contact data for everyone.
+    // Directory of active LOCAL accounts (for pickers). Federated friends
+    // never appear here — a shadow is visible only to whoever befriended it,
+    // through the friends and chat-people lists. Email addresses stay
+    // admin-visible: pickers need id and name, not contact data.
     routes.add(
         http::verb::get, "/api/v1/users",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             auto rows =
                 co_await pool.query("SELECT id::text, username::text, email::text FROM users "
-                                    "WHERE NOT disabled AND approved AND deleted_at IS NULL "
-                                    "AND id <> $1::uuid ORDER BY username",
+                                    "WHERE domain = '' AND NOT disabled AND approved "
+                                    "AND deleted_at IS NULL AND id <> $1::uuid ORDER BY username",
                                     std::vector<std::optional<std::string>>{actor.id});
             json::array out;
             const bool show_email = actor.role == "admin";

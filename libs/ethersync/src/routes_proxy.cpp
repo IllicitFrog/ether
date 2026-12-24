@@ -147,8 +147,8 @@ struct remote_chunk_source : http::body_source {
 http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
     return [pool, fed](const request& req) -> net::awaitable<std::optional<http::response>> {
         spdlog::debug("proxy gate: invoked target={} fed-null={} domain='{}'",
-                     std::string{req.target()}, fed == nullptr,
-                     fed != nullptr ? fed->domain() : std::string{"(none)"});
+                      std::string{req.target()}, fed == nullptr,
+                      fed != nullptr ? fed->domain() : std::string{"(none)"});
         if (fed == nullptr || fed->domain().empty()) {
             co_return std::nullopt;
         }
@@ -174,7 +174,7 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         }
         const auto sid = space_of(req);
         spdlog::debug("proxy gate: target={} sid={}", target,
-                     sid.has_value() ? *sid : std::string{"(none)"});
+                      sid.has_value() ? *sid : std::string{"(none)"});
         if (!sid.has_value()) {
             co_return std::nullopt;
         }

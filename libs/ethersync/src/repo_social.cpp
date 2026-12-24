@@ -80,11 +80,10 @@ net::awaitable<std::vector<friend_entry>> list_friends(db::pool& pool, const aut
     co_return out;
 }
 
-net::awaitable<friend_request_row> send_friend_request(db::pool& pool, const auth::user& actor,
-                                                       std::string_view target_id,
-                                                       std::string_view target_username,
-                                                       std::string_view target_domain,
-                                                       std::string_view my_domain) {
+net::awaitable<friend_request_row>
+send_friend_request(db::pool& pool, const auth::user& actor, std::string_view target_id,
+                    std::string_view target_username, std::string_view target_domain,
+                    std::string_view my_domain, bool remote_already_delivered) {
     if (target_id == actor.id) {
         throw http::http_error{http::status::bad_request, "Cannot friend yourself"};
     }
@@ -128,7 +127,7 @@ net::awaitable<friend_request_row> send_friend_request(db::pool& pool, const aut
     if (out.domain.empty()) {
         co_await notify_user(pool, out.user_id, "friend",
                              actor.username + " sent you a friend request", "", "", out.id);
-    } else {
+    } else if (!remote_already_delivered) {
         co_await fed::outbox_append(
             pool, out.domain, "friend-request",
             friend_payload(actor.username + "@" + std::string{my_domain}, out.handle, "pending"));

@@ -524,10 +524,15 @@ TEST_CASE("federation keep-list preserves friend and group domains", "[fed]") {
 TEST_CASE("federation applier maintains remote space access", "[fed]") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(ether::db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE users, federation_space_access, notifications CASCADE"));
+    ether::test::run(pool.exec("TRUNCATE users, federation_peers, federation_space_access, "
+                               "notifications CASCADE"));
 
     ether::test::run(
         pool.query("INSERT INTO users (username, domain, pass_hash) VALUES ('bob', '', 'x')"));
+    // Space events ride admin-paired channels only — the emitter must hold a
+    // paired peers row or the applier refuses them.
+    ether::test::run(pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                                "VALUES ('a.ca', 'peer-key', 'client', 'paired')"));
 
     const auto granted = boost::json::parse(R"([
       {"kind": "grant",

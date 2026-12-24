@@ -783,14 +783,14 @@ struct friend_request_row {
 };
 
 net::awaitable<std::vector<friend_entry>> list_friends(db::pool& pool, const auth::user& actor);
+
 // target_id/username/domain arrive resolved by the route (local user or an
 // upserted federation shadow). my_domain is needed to address the peer on
 // the wire for federated addressees.
-net::awaitable<friend_request_row> send_friend_request(db::pool& pool, const auth::user& actor,
-                                                       std::string_view target_id,
-                                                       std::string_view target_username,
-                                                       std::string_view target_domain,
-                                                       std::string_view my_domain);
+net::awaitable<friend_request_row>
+send_friend_request(db::pool& pool, const auth::user& actor, std::string_view target_id,
+                    std::string_view target_username, std::string_view target_domain,
+                    std::string_view my_domain, bool remote_already_delivered = false);
 net::awaitable<std::vector<friend_request_row>> list_friend_requests(db::pool& pool,
                                                                      const auth::user& actor);
 net::awaitable<void> accept_friend_request(db::pool& pool, const auth::user& actor,

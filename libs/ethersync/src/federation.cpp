@@ -771,6 +771,17 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                     params_of(principal_part(payload.at("uuid"))));
             } else if (kind == "grant" || kind == "grant-revoked" || kind == "space-meta" ||
                        kind == "space-deleted") {
+                // Space access rides admin-paired channels only: a TOFU
+                // social pin carries chat and friendships, never spaces —
+                // a social peer must not be able to fabricate listings.
+                auto paired = co_await pool.query(
+                    "SELECT 1 FROM federation_peers WHERE domain = $1 AND mode = 'paired'",
+                    params_of(std::string{emitter_domain}));
+                if (paired.rows.empty()) {
+                    spdlog::warn("federation: ignored space event from non-paired {}",
+                                 emitter_domain);
+                    continue;
+                }
                 // Space grants crossing the pair: the origin enforces access
                 // live on every proxied request — this registry only feeds
                 // the grantee's Shared-with-me listing and proxy routing.
@@ -940,12 +951,14 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 const bool we_dial = fed.domain() < domain;
                 const std::string pair_role = we_dial ? "client" : "server";
                 co_await pool.query(
-                    "INSERT INTO federation_peers (domain, public_key, pair) VALUES ($1, $2, $3) "
+                    "INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                    "VALUES ($1, $2, $3, 'paired') "
                     "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
-                    "updated_at = now()",
+                    "mode = 'paired', updated_at = now()",
                     {domain, public_key, pair_role});
                 fed.pin_peer(friend_pin{.domain = domain,
                                         .pair = pair_role,
+                                        .mode = "paired",
                                         .public_key_b64 = public_key,
                                         .fingerprint = peer_fingerprint(public_key)});
                 co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
@@ -1030,6 +1043,15 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    if (sender.empty()) {
                        throw http::http_error{http::status::unauthorized, "Unauthorized"};
                    }
+                   // Space sessions are the paired-only channel's plumbing:
+                   // a TOFU social pin gets chat and friendships, not this.
+                   auto paired = co_await pool.query(
+                       "SELECT 1 FROM federation_peers WHERE domain = $1 AND mode = 'paired'",
+                       params_of(sender));
+                   if (paired.rows.empty()) {
+                       throw http::http_error{http::status::forbidden, "Not paired",
+                                              "space sessions need an admin-approved pairing"};
+                   }
                    const auto body = http::require_object(req);
                    const std::string principal{principal_part(body.at("principal"))};
                    if (!principal_on_domain(principal, sender)) {
@@ -1068,21 +1090,115 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                             {"fingerprint", fed.fingerprint()}});
                });
 
-    // Directory listing: usernames of our local users who hold a chat
-    // identity, so the friend's picker can offer them. Public data.
-    routes.add(http::verb::get, "/federation/v1/directory",
-               [&pool](const request&, const params&) -> http::net::awaitable<response> {
-                   auto rows = co_await pool.query(
-                       "SELECT u.username FROM users u JOIN chat_identities i ON "
-                       "i.user_id = u.id WHERE u.domain = '' AND NOT u.disabled AND "
-                       "u.deleted_at IS NULL AND i.public_key <> '' ORDER BY u.username");
-                   json::array users;
-                   for (const auto& row : rows.rows) {
-                       users.push_back(json::string(*row.cells[0]));
-                   }
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"users", std::move(users)}});
-               });
+    // First-contact friend request (TOFU introduce): signed inline against
+    // the claimed instance key in the body — no pin exists yet, and the
+    // recipient binding in the signature proves the request is for us. The
+    // disclosure is exactly one person: whether the named local user exists,
+    // and if so their chat key plus our instance key so the requester can
+    // pin us back. The sender's domain lands in federation_peers as
+    // mode='social' — its admin sees the pin (fingerprint included) and can
+    // promote it to a full pairing or revoke it.
+    routes.add(
+        http::verb::post, "/federation/v1/social/introduce",
+        [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto body = http::require_object(req);
+            const auto* requester_v = body.if_contains("requester");
+            const auto* target_v = body.if_contains("target");
+            const auto* key_v = body.if_contains("public_key");
+            const std::string requester{requester_v != nullptr && requester_v->is_string()
+                                            ? std::string{requester_v->get_string()}
+                                            : std::string{}};
+            const std::string target{target_v != nullptr && target_v->is_string()
+                                         ? std::string{target_v->get_string()}
+                                         : std::string{}};
+            const std::string public_key{key_v != nullptr && key_v->is_string()
+                                             ? std::string{key_v->get_string()}
+                                             : std::string{}};
+            const auto at = requester.rfind('@');
+            const std::string domain =
+                at == std::string::npos ? std::string{} : requester.substr(at + 1);
+            const std::string requester_name =
+                at == std::string::npos ? std::string{} : requester.substr(0, at);
+            if (requester_name.empty() || domain.empty() || domain == fed.domain() ||
+                domain.size() > 253 || target.empty() || target.size() > 64 ||
+                target.find('@') != std::string::npos || public_key.empty() ||
+                public_key.size() > 200) {
+                throw http::http_error{http::status::bad_request, "Invalid request",
+                                       "expected requester user@domain, a bare target username and "
+                                       "the sender's public key"};
+            }
+            const friend_pin claimed{.domain = domain,
+                                     .pair = "client",
+                                     .mode = "social",
+                                     .public_key_b64 = public_key,
+                                     .fingerprint = peer_fingerprint(public_key)};
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            if (!fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed)
+                     .has_value()) {
+                throw http::http_error{http::status::unauthorized, "Bad signature",
+                                       "the introduce does not match its key"};
+            }
+            // The only target disclosure: one local user with a chat key.
+            // Nothing else about this instance's people leaves here.
+            auto target_rows =
+                co_await pool.query("SELECT u.id::text, i.public_key FROM users u "
+                                    "JOIN chat_identities i ON i.user_id = u.id "
+                                    "WHERE u.username = $1 AND u.domain = '' AND NOT u.disabled "
+                                    "AND u.deleted_at IS NULL AND i.public_key <> ''",
+                                    params_of(target));
+            if (target_rows.rows.empty()) {
+                co_return http::make_json(http::status::ok, json::object{{"found", false}});
+            }
+            const std::string target_id{*target_rows.rows[0].cells[0]};
+            // The requester's shadow only materializes once the target is
+            // real: probes for absent people must not litter shadows.
+            const std::string requester_id =
+                co_await resolve_principal(pool, fed.domain(), requester);
+            if (co_await sync::is_blocked(pool, requester_id, target_id)) {
+                // A block outranks the graph — and the requester learns
+                // nothing about why.
+                co_return http::make_json(http::status::ok, json::object{{"found", false}});
+            }
+            // Pending row in the receiver's orientation, same rules as the
+            // outbox applier: an accepted friendship is never demoted.
+            co_await pool.query(
+                "INSERT INTO friendships (requester, addressee, state) "
+                "VALUES ($1::uuid, $2::uuid, 'pending') "
+                "ON CONFLICT (requester, addressee) DO UPDATE SET state = 'pending', "
+                "responded_at = NULL, created_at = now() "
+                "WHERE friendships.state <> 'accepted'",
+                params_of(requester_id, target_id));
+            co_await sync::notify_user(pool, target_id, "friend",
+                                       requester_name + " sent you a friend request", "", "", "");
+            // TOFU pin: an existing row keeps its mode and dial role (a
+            // paired peer re-introducing is not a downgrade); only the key
+            // refreshes.
+            co_await pool.query(
+                "INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                "VALUES ($1, $2, $3, 'social') "
+                "ON CONFLICT (domain) DO UPDATE SET public_key = EXCLUDED.public_key, "
+                "updated_at = now()",
+                params_of(domain, public_key,
+                          fed.domain() < domain ? std::string{"client"} : std::string{"server"}));
+            auto pin_rows = co_await pool.query(
+                "SELECT pair, mode FROM federation_peers WHERE domain = $1", params_of(domain));
+            fed.pin_peer(friend_pin{.domain = domain,
+                                    .pair = *pin_rows.rows[0].cells[0],
+                                    .mode = *pin_rows.rows[0].cells[1],
+                                    .public_key_b64 = public_key,
+                                    .fingerprint = claimed.fingerprint});
+            spdlog::info("federation: social pin {} (key {}) via friend request from {}", domain,
+                         claimed.fingerprint, requester_name);
+            co_return http::make_json(
+                http::status::ok, json::object{{"found", true},
+                                               {"domain", fed.domain()},
+                                               {"public_key", fed.public_key_b64()},
+                                               {"fingerprint", fed.fingerprint()},
+                                               {"target", target},
+                                               {"target_chat_key", *target_rows.rows[0].cells[1]}});
+        });
 
     // Directory lookup: the chat public key of one of OUR local users, so
     // the friend can wrap a conversation key for them. Public data.
@@ -1271,6 +1387,25 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
     co_return res.body().empty() ? http::json::value{} : http::json::parse(res.body());
 }
 
+net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
+                                                std::string_view peer_domain,
+                                                std::string_view requester_handle,
+                                                std::string_view target_username) {
+    const auto answer =
+        co_await pair_call(ex, fed, peer_domain, "POST", "/federation/v1/social/introduce",
+                           http::json::object{{"requester", std::string{requester_handle}},
+                                              {"target", std::string{target_username}},
+                                              {"public_key", fed.public_key_b64()}});
+    const auto& obj = answer.as_object();
+    introduce_answer out;
+    out.found = obj.contains("found") && obj.at("found").is_bool() && obj.at("found").as_bool();
+    if (out.found) {
+        out.public_key = std::string{obj.at("public_key").as_string()};
+        out.target_chat_key = std::string{obj.at("target_chat_key").as_string()};
+    }
+    co_return out;
+}
+
 // Signed raw call: same channel as call(), but the upstream status,
 // content type and body pass through untouched — the cross-federation
 // space proxy relays them to the requesting client verbatim.
@@ -1339,8 +1474,8 @@ net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view 
     co_return co_await sync::prune_federation_shadows(pool, keep);
 }
 
-// Admin federation API: pairing requests (approve/deny), peers (list/revoke).
-// Wired only when the instance exists.
+// Admin federation API: pairing requests (approve/deny), peers
+// (list/promote/revoke). Wired only when the instance exists.
 void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) {
     const auto admin = [&pool](const request& req) -> net::awaitable<auth::user> {
         auto actor = co_await auth::require_user(pool, req);
@@ -1349,28 +1484,37 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
         }
         co_return actor;
     };
+    const auto audit = [&pool](const auth::user& actor, std::string action,
+                               std::string target) -> net::awaitable<void> {
+        co_await pool.query(
+            "INSERT INTO audit_log (actor_id, actor, action, target) "
+            "VALUES ($1::uuid, $2, $3, $4)",
+            params_of(actor.id, actor.username, std::move(action), std::move(target)));
+    };
 
     // Outbound pairing request: stores the pending row locally and the
     // pairing loop dials the peer until approved or denied.
-    routes.add(
-        http::verb::post, "/api/v1/admin/federation/request",
-        [&pool, &fed, admin](const request& req, const params&) -> http::net::awaitable<response> {
-            (void)co_await admin(req);
-            const auto body = http::require_object(req);
-            const auto* domain_v = body.if_contains("domain");
-            const std::string domain{domain_v != nullptr && domain_v->is_string()
-                                         ? std::string{domain_v->get_string()}
-                                         : std::string{}};
-            if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
-                throw http::http_error{http::status::bad_request, "Invalid request", "bad domain"};
-            }
-            co_await pool.query("INSERT INTO federation_pair_requests "
-                                "(domain, state, outbound) VALUES ($1, 'pending', true) "
-                                "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
-                                "outbound = true, requested_at = now()",
-                                {domain});
-            co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
-        });
+    routes.add(http::verb::post, "/api/v1/admin/federation/request",
+               [&pool, &fed, admin, audit](const request& req,
+                                           const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await admin(req);
+                   const auto body = http::require_object(req);
+                   const auto* domain_v = body.if_contains("domain");
+                   const std::string domain{domain_v != nullptr && domain_v->is_string()
+                                                ? std::string{domain_v->get_string()}
+                                                : std::string{}};
+                   if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
+                       throw http::http_error{http::status::bad_request, "Invalid request",
+                                              "bad domain"};
+                   }
+                   co_await pool.query("INSERT INTO federation_pair_requests "
+                                       "(domain, state, outbound) VALUES ($1, 'pending', true) "
+                                       "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
+                                       "outbound = true, requested_at = now()",
+                                       {domain});
+                   co_await audit(actor, "admin.federation.request", domain);
+                   co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
+               });
 
     routes.add(http::verb::get, "/api/v1/admin/federation/requests",
                [&pool, admin](const request& req, const params&) -> http::net::awaitable<response> {
@@ -1395,9 +1539,9 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
 
     routes.add(
         http::verb::post, "/api/v1/admin/federation/requests/{id}/approve",
-        [&pool, &fed, admin](const request& req,
-                             const params& p) -> http::net::awaitable<response> {
-            (void)co_await admin(req);
+        [&pool, &fed, admin, audit](const request& req,
+                                    const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await admin(req);
             auto rows =
                 co_await pool.query("SELECT domain, public_key FROM federation_pair_requests "
                                     "WHERE id = $1::uuid",
@@ -1417,44 +1561,51 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
             const std::string pair_role = fed.domain() < domain ? "client" : "server";
             const friend_pin pin{.domain = domain,
                                  .pair = pair_role,
+                                 .mode = "paired",
                                  .public_key_b64 = public_key,
                                  .fingerprint = peer_fingerprint(public_key)};
-            co_await pool.query(
-                "INSERT INTO federation_peers (domain, public_key, pair) VALUES ($1, $2, $3) "
-                "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
-                "updated_at = now()",
-                {domain, public_key, pair_role});
+            co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                                "VALUES ($1, $2, $3, 'paired') "
+                                "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
+                                "mode = 'paired', updated_at = now()",
+                                {domain, public_key, pair_role});
             fed.pin_peer(pin);
             // The row must leave the pending list, or the approver's card
             // keeps offering Approve/Deny for a peer that is already paired.
             co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
                                 "WHERE id = $1::uuid",
                                 {std::string{p.at("id")}});
+            co_await audit(actor, "admin.federation.approve", domain);
             co_return http::make_json(
                 http::status::ok,
                 json::object{{"ok", true}, {"domain", domain}, {"pair", pair_role}});
         });
 
-    routes.add(
-        http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
-        [&pool, admin](const request& req, const params& p) -> http::net::awaitable<response> {
-            (void)co_await admin(req);
-            co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' "
-                                "WHERE id = $1::uuid",
-                                {std::string{p.at("id")}});
-            co_return http::make_json(http::status::ok, json::object{{"ok", true}});
-        });
+    routes.add(http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
+               [&pool, admin, audit](const request& req,
+                                     const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await admin(req);
+                   co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' "
+                                       "WHERE id = $1::uuid",
+                                       {std::string{p.at("id")}});
+                   co_await audit(actor, "admin.federation.deny", std::string{p.at("id")});
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
 
     routes.add(
         http::verb::get, "/api/v1/admin/federation/peers",
         [&pool, &fed, admin](const request& req, const params&) -> http::net::awaitable<response> {
             (void)co_await admin(req);
             auto rows = co_await pool.query(
-                "SELECT domain, pair, created_at::text FROM federation_peers ORDER BY domain");
+                "SELECT domain, pair, mode, public_key, created_at::text FROM federation_peers "
+                "ORDER BY mode DESC, domain");
             json::array out;
             for (const auto& r : rows.rows) {
-                out.push_back(json::object{
-                    {"domain", *r.cells[0]}, {"pair", *r.cells[1]}, {"created_at", *r.cells[2]}});
+                out.push_back(json::object{{"domain", *r.cells[0]},
+                                           {"pair", *r.cells[1]},
+                                           {"mode", *r.cells[2]},
+                                           {"fingerprint", peer_fingerprint(*r.cells[3])},
+                                           {"created_at", *r.cells[4]}});
             }
             co_return http::make_json(http::status::ok,
                                       json::object{{"domain", fed.domain()},
@@ -1462,14 +1613,41 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                                                    {"peers", std::move(out)}});
         });
 
+    // Promote a TOFU social pin to a full pairing: the admin's trust act for
+    // a server a user already befriended across. Space sharing rides both
+    // sides' paired rows, so the peer's admin promotes on their end too.
+    routes.add(http::verb::post, "/api/v1/admin/federation/peers/{domain}/pair",
+               [&pool, &fed, admin, audit](const request& req,
+                                           const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await admin(req);
+                   const std::string domain{std::string{p.at("domain")}};
+                   auto rows = co_await pool.query(
+                       "UPDATE federation_peers SET mode = 'paired', updated_at = now() "
+                       "WHERE domain = $1 RETURNING public_key, pair",
+                       params_of(domain));
+                   if (rows.rows.empty()) {
+                       throw http::http_error{http::status::not_found, "Peer not found",
+                                              "no pinned peer for " + domain};
+                   }
+                   fed.pin_peer(
+                       friend_pin{.domain = domain,
+                                  .pair = *rows.rows[0].cells[1],
+                                  .mode = "paired",
+                                  .public_key_b64 = *rows.rows[0].cells[0],
+                                  .fingerprint = peer_fingerprint(*rows.rows[0].cells[0])});
+                   co_await audit(actor, "admin.federation.pair", domain);
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"ok", true}, {"domain", domain}});
+               });
+
     // Revoke: unpin, drop the row, and prune the domain's shadows, mirrors
     // and grants — the boot-time unfriend rule applied to one domain. The
     // peer gets a signed revocation notice first (best-effort: if it is
     // unreachable it stays paired and its admin revokes manually).
     routes.add(http::verb::delete_, "/api/v1/admin/federation/peers/{domain}",
-               [&pool, &fed, admin](const request& req,
-                                    const params& p) -> http::net::awaitable<response> {
-                   (void)co_await admin(req);
+               [&pool, &fed, admin, audit](const request& req,
+                                           const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await admin(req);
                    const std::string domain{std::string{p.at("domain")}};
                    if (const auto peer = fed.friend_by_domain(domain); peer.has_value()) {
                        const auto ex = co_await net::this_coro::executor;
@@ -1480,6 +1658,7 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                        }
                    }
                    const auto pruned = co_await revoke_peer(pool, fed, domain);
+                   co_await audit(actor, "admin.federation.revoke", domain);
                    co_return http::make_json(http::status::ok,
                                              json::object{{"ok", true}, {"pruned", pruned}});
                });
@@ -1525,12 +1704,14 @@ net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& 
                 // Roles are complementary by construction: the same
                 // domain-name tie-break runs on both sides (smaller dials).
                 const std::string pair_role = fed.domain() < domain ? "client" : "server";
-                co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair) "
-                                    "VALUES ($1, $2, $3) "
+                co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                                    "VALUES ($1, $2, $3, 'paired') "
                                     // The peer may already be pinned with the tie-broken
-                                    // role — keep it, only refresh the key.
+                                    // role — keep it, only refresh the key. Approval
+                                    // promotes a TOFU social pin to a full pairing.
                                     "ON CONFLICT (domain) DO UPDATE SET public_key = $2, "
-                                    "pair = federation_peers.pair, updated_at = now()",
+                                    "pair = federation_peers.pair, mode = 'paired', "
+                                    "updated_at = now()",
                                     {domain, peer_key, pair_role});
                 // The running instance must trust the peer NOW, not after the
                 // next restart: without this pin the poll-approved side
@@ -1538,6 +1719,7 @@ net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& 
                 // until the process restarts.
                 fed.pin_peer(friend_pin{.domain = domain,
                                         .pair = pair_role,
+                                        .mode = "paired",
                                         .public_key_b64 = peer_key,
                                         .fingerprint = peer_fingerprint(peer_key)});
                 co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
