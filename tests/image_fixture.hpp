@@ -13,6 +13,8 @@
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #include <stb_image.h>
 #include <stb_image_write.h>
+#include <webp/decode.h>
+#include <webp/encode.h>
 #pragma GCC diagnostic pop
 
 namespace image_fixture {
@@ -167,9 +169,104 @@ void append_exif_segment(std::vector<Byte>& jpeg, const std::vector<Byte>& tiff_
     return out;
 }
 
+// Lossless-encoded webp gradient: pixel-exact round-trips for the rotate and
+// crop assertions a lossy encoding would blur.
+[[maybe_unused]] std::vector<Byte> lossless_webp(int width, int height) {
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) *
+                                      static_cast<std::size_t>(height) * 4);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                   static_cast<std::size_t>(x)) *
+                                  4U;
+            pixels[i] = static_cast<unsigned char>(x * 4);
+            pixels[i + 1] = static_cast<unsigned char>(y * 4);
+            pixels[i + 2] = 0xE3;
+            pixels[i + 3] = 0xFF;
+        }
+    }
+    uint8_t* encoded = nullptr;
+    const std::size_t size =
+        WebPEncodeLosslessRGBA(pixels.data(), width, height, width * 4, &encoded);
+    if (encoded == nullptr || size == 0) {
+        return {};
+    }
+    std::vector<Byte> out;
+    out.reserve(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        out.push_back(static_cast<Byte>(encoded[i]));
+    }
+    WebPFree(encoded);
+    return out;
+}
+
+// A webp carrying the fixture EXIF block: the RIFF container is rebuilt with
+// the TIFF payload spliced in as a trailing EXIF chunk, the place metadata
+// occupies in files phones save.
+[[maybe_unused]] std::vector<Byte> exif_webp(const std::vector<Byte>& base, const std::string& make,
+                                             const std::string& model, const std::string& taken,
+                                             int orientation) {
+    const auto tiff = exif_tiff(make, model, taken, false, false, orientation).data;
+    std::vector<Byte> payload;
+    for (const char c : std::string{"Exif\0\0", 6}) {
+        payload.push_back(b(static_cast<unsigned char>(c)));
+    }
+    payload.insert(payload.end(), tiff.begin(), tiff.end());
+
+    std::vector<Byte> out;
+    const auto put32 = [&out](std::uint32_t v) {
+        for (int shift = 0; shift <= 24; shift += 8) {
+            out.push_back(b(static_cast<unsigned char>((v >> shift) & 0xFF)));
+        }
+    };
+    const std::size_t chunk_len = payload.size() + (payload.size() % 2);
+    out.insert(out.end(), base.begin(), base.begin() + 4); // "RIFF"
+    put32(static_cast<std::uint32_t>(base.size() - 8 + chunk_len));
+    out.insert(out.end(), base.begin() + 8, base.end()); // "WEBP" + image chunks
+    for (const char c : std::string{"EXIF"}) {
+        out.push_back(b(static_cast<unsigned char>(c)));
+    }
+    put32(static_cast<std::uint32_t>(payload.size()));
+    out.insert(out.end(), payload.begin(), payload.end());
+    if (payload.size() % 2 == 1) {
+        out.push_back(b(0)); // chunk payloads pad to even
+    }
+    return out;
+}
 // The historical 64x64 case, kept for the thumbnail tests.
 [[maybe_unused]] std::vector<Byte> tiny_jpeg() {
     return rect_jpeg(64, 64);
+}
+
+// Same gradient as rect_jpeg, lossy-encoded via libwebp (the real VP8 path
+// third-party exports carry; stb cannot decode it, so only the server's webp
+// branch can read these back).
+[[maybe_unused]] std::vector<Byte> rect_webp(int width, int height) {
+    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) *
+                                      static_cast<std::size_t>(height) * 4);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                   static_cast<std::size_t>(x)) *
+                                  4U;
+            pixels[i] = static_cast<unsigned char>(x * 4);
+            pixels[i + 1] = static_cast<unsigned char>(y * 4);
+            pixels[i + 2] = 0xE3;
+            pixels[i + 3] = 0xFF;
+        }
+    }
+    uint8_t* encoded = nullptr;
+    const std::size_t size = WebPEncodeRGBA(pixels.data(), width, height, width * 4, 80, &encoded);
+    if (encoded == nullptr || size == 0) {
+        return {};
+    }
+    std::vector<Byte> out;
+    out.reserve(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        out.push_back(static_cast<Byte>(encoded[i]));
+    }
+    WebPFree(encoded);
+    return out;
 }
 
 // A real-pixel rect_jpeg carrying the full EXIF block: capture metadata that

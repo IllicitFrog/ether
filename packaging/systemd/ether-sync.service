@@ -1,0 +1,48 @@
+# etherctl folder sync — one pass over every [[sync]] pair in ctl.toml.
+# Driven by ether-sync.timer (below); install with:
+#   sudo cp packaging/systemd/ether-sync.service /etc/systemd/system/
+#   sudo cp packaging/systemd/ether-sync.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ether-sync.timer
+# Run `sudo -u <user> etherctl login` and `sudo -u <user> etherctl sync --add …`
+# as the user in User= below first — the timer only replays saved pairs.
+# Configure pairs with direction=pull on mirrors that must never push.
+
+[Unit]
+Description=Ether folder sync — one pass over configured pairs
+After=network-online.target
+Wants=network-online.target
+# A pair whose folder is on an automount should pull that in:
+# After=mnt-myfiles.automount
+
+[Service]
+Type=oneshot
+User=ether
+Group=ether
+# Sync state lives under the user's state root; the ether system user has no
+# home, so pin it into the managed state directory instead.
+Environment=XDG_STATE_HOME=/var/lib/ether-sync
+StateDirectory=ether-sync
+# Overlapping runs (slow pass vs next timer tick) flock each folder and skip
+# cleanly, so a re-trigger is harmless rather than a failure.
+ExecStart=/opt/ether/etherctl sync
+# Unattended: never prompt. Login happens beforehand; an expired token just
+# fails the unit loudly.
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+# Synced folders usually live under /mnt or /srv — keep those writable.
+ProtectSystem=strict
+ReadWritePaths=-/mnt -/srv
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

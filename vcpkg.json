@@ -10,9 +10,13 @@
     "boost-url",
     "catch2",
     "libpq",
+    "libwebp",
     "openssl",
+    "pugixml",
     "spdlog",
+    "taglib",
     "tomlplusplus",
+    "yaml-cpp",
     "zstd"
   ]
 }

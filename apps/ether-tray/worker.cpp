@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QJsonArray>
+#include <optional>
 
 #include <filesystem>
 #include <vector>
@@ -9,6 +10,37 @@
 namespace {
 
 constexpr auto kNamesRefresh = std::chrono::seconds{10};
+
+// Semver-ish dotted compare: true when the server's version is NEWER than the
+// tray's. Components compare numerically with missing ones counting as 0
+// (1.2 == 1.2.0); a version that does not parse at all counts as different —
+// an odd build should not silence the warning.
+bool server_is_newer(const QString& server, const QString& self) {
+    const auto parse = [](const QString& v) -> std::optional<std::vector<int>> {
+        std::vector<int> out;
+        for (const auto& part : v.split('.')) {
+            bool ok = false;
+            out.push_back(part.trimmed().toInt(&ok));
+            if (!ok) {
+                return std::nullopt;
+            }
+        }
+        return out;
+    };
+    const auto server_parsed = parse(server);
+    const auto self_parsed = parse(self);
+    if (!server_parsed.has_value() || !self_parsed.has_value()) {
+        return server != self;
+    }
+    for (std::size_t i = 0; i < std::max(server_parsed->size(), self_parsed->size()); ++i) {
+        const int a = i < server_parsed->size() ? (*server_parsed)[i] : 0;
+        const int b = i < self_parsed->size() ? (*self_parsed)[i] : 0;
+        if (a != b) {
+            return a > b;
+        }
+    }
+    return false;
+}
 
 } // namespace
 
@@ -40,6 +72,12 @@ void SyncWorker::init() {
     connect(&notify_timer_, &QTimer::timeout, this, &SyncWorker::poll_notifications);
     notify_timer_.setInterval(std::chrono::seconds{15});
     notify_timer_.start();
+    // Version drift is checked shortly after start and then on a slow
+    // cadence: a stale tray warns without waiting for the first interval.
+    connect(&version_timer_, &QTimer::timeout, this, &SyncWorker::check_version);
+    version_timer_.setInterval(std::chrono::minutes{30});
+    QTimer::singleShot(std::chrono::seconds{3}, this, &SyncWorker::check_version);
+    version_timer_.start();
 }
 
 void SyncWorker::set_paused(bool paused) {
@@ -47,16 +85,39 @@ void SyncWorker::set_paused(bool paused) {
 }
 
 void SyncWorker::bind_folder(const QString& space_id, const QString& space_name,
-                             const QString& folder) {
+                             const QString& folder, const QString& direction) {
     FolderBinding binding;
     binding.space_id = space_id;
     binding.space_name = space_name;
     binding.folder = folder;
+    // Bindings saved before the direction existed read back empty: they are
+    // plain both-ways pairs, which is what they always were.
+    binding.direction = direction.isEmpty() ? QStringLiteral("both") : direction;
     bindings_[space_id] = binding;
-    engines_[space_id] = std::make_unique<ether::client::sync_engine>(
-        *api_,
-        ether::client::sync_engine::options{.root = std::filesystem::path{folder.toStdWString()},
-                                            .space_id = space_id.toStdString()});
+    // Narrow UTF-8 paths everywhere but Windows, where native wide is the
+    // only lossless spelling (std::filesystem reads narrow as the ANSI codepage).
+#if defined(_WIN32)
+    const std::filesystem::path root{folder.toStdWString()};
+#else
+    const std::filesystem::path root{folder.toStdString()};
+#endif
+    try {
+        const auto engine_direction = direction == "push"   ? ether::client::sync_direction::push
+                                      : direction == "pull" ? ether::client::sync_direction::pull
+                                                            : ether::client::sync_direction::both;
+        engines_[space_id] = std::make_unique<ether::client::sync_engine>(
+            // state_dir = {} keeps the engine-derived user state root.
+            *api_, ether::client::sync_engine::options{.root = root,
+                                                       .space_id = space_id.toStdString(),
+                                                       .direction = engine_direction,
+                                                       .state_dir = {}});
+    } catch (const std::exception& err) {
+        // A failed ctor leaves no engine: forget the half-made binding and
+        // say why — the throw must not reach the worker thread.
+        bindings_.erase(space_id);
+        emit status(tr("Cannot bind %1: %2").arg(folder, QString::fromStdString(err.what())));
+        return;
+    }
     emit bindings_changed(bindings_description());
     sync_all();
 }
@@ -74,6 +135,7 @@ QJsonObject SyncWorker::bindings_description() const {
             QJsonObject{{"space_id", binding.space_id},
                         {"space_name", binding.space_name},
                         {"folder", binding.folder},
+                        {"direction", binding.direction},
                         {"busy", binding.busy},
                         {"error", binding.last_error},
                         {"last_pass", binding.last_pass},
@@ -160,6 +222,28 @@ void SyncWorker::poll_notifications() {
     emit unread_chats(unread_chats_count);
 }
 
+void SyncWorker::check_version() {
+    QString server;
+    try {
+        server = QString::fromStdString(api_->server_version());
+    } catch (const ether::client::client_error&) {
+        return; // server too old to answer, or unreachable: retry next tick
+    } catch (const std::exception&) {
+        return;
+    }
+    // Only a tray OLDER than its server is out of date: a newer tray against
+    // a lagging server is the operator's problem, not a user-facing nag.
+    if (!server_is_newer(server, QLatin1String(ETHER_VERSION))) {
+        return;
+    }
+    // One toast per distinct server version per run: a nag every 30 minutes
+    // trains people to dismiss it, and a restart re-warns (cheap to see).
+    if (!warned_versions_.insert(server).second) {
+        return;
+    }
+    emit update_available(server);
+}
+
 void SyncWorker::sync_all() {
     if (paused_) {
         return;
@@ -175,13 +259,18 @@ void SyncWorker::run_binding(FolderBinding& binding) {
     if (it == engines_.end() || binding.busy) {
         return;
     }
+    // Per-binding back-off: skip until this binding's next attempt is due.
+    if (std::chrono::steady_clock::now() < binding.next_attempt) {
+        return;
+    }
     binding.busy = true;
     emit state_changed(bindings_description());
     emit status(tr("Syncing %1…").arg(binding.space_name));
     try {
         binding.last_stats = it->second->sync_once();
         binding.last_error.clear();
-        consecutive_errors_ = 0;
+        binding.consecutive_errors = 0;
+        binding.next_attempt = {};
         binding.last_pass = QLocale{}.toString(QDateTime::currentDateTime(), QLocale::ShortFormat);
         emit status(tr("%1 up to date (%2 pushed, %3 pulled)")
                         .arg(binding.space_name)
@@ -195,19 +284,19 @@ void SyncWorker::run_binding(FolderBinding& binding) {
             binding.last_error = QString::fromStdString(err.title());
             emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
         }
-        ++consecutive_errors_;
+        ++binding.consecutive_errors;
     } catch (const std::exception& err) {
         binding.last_error = QString::fromLocal8Bit(err.what());
         emit status(tr("%1 error: %2").arg(binding.space_name, binding.last_error));
-        ++consecutive_errors_;
+        ++binding.consecutive_errors;
     }
     binding.busy = false;
-    // An unreachable server should not be retried at full cadence forever:
-    // back off exponentially (5s base, x2, capped at 60s) until a pass
-    // succeeds again.
-    ticker_.setInterval(
-        consecutive_errors_ > 0
-            ? std::chrono::seconds{std::min(60, 5 * (1 << std::min(4, consecutive_errors_ - 1)))}
-            : std::chrono::seconds{5});
+    if (binding.consecutive_errors > 0) {
+        // Exponential back-off (5s base, x2, capped at 60s); other bindings
+        // keep their own cadence.
+        binding.next_attempt = std::chrono::steady_clock::now() +
+                               std::chrono::seconds{std::min(
+                                   60, 5 * (1 << std::min(4, binding.consecutive_errors - 1)))};
+    }
     emit state_changed(bindings_description());
 }

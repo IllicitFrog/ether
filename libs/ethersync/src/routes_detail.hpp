@@ -13,15 +13,13 @@
 #include <ether/http/router.hpp>
 #include <ether/http/server.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/federation.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/routes.hpp>
-
-#include <ether/sync/federation.hpp>
 
 namespace ether::sync {
 
 namespace http = ether::http;
-namespace fed = ether::fed;
 namespace auth = ether::auth;
 namespace db = ether::db;
 namespace store = ether::store;
@@ -34,6 +32,9 @@ using params = std::map<std::string, std::string>;
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_collab_routes(http::router& routes, db::pool& pool);
 void wire_board_routes(http::router& routes, db::pool& pool);
+void wire_notes_routes(http::router& routes, db::pool& pool);
+void wire_feeds_routes(http::router& routes, db::pool& pool);
+void wire_audio_routes(http::router& routes, db::pool& pool);
 void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_contacts_routes(http::router& routes, db::pool& pool);
@@ -60,9 +61,15 @@ json::value grant_json(const grant_info& grant);
 json::value shared_json(const shared_entry& entry);
 json::value entry_json(const journal_entry& entry);
 json::value post_json(const board_post& post);
+// One serializer for the shared transport state: routes (with can_edit) and
+// the journal NOTIFY (without) must stay byte-compatible for listeners.
+json::object audio_player_state_json(const audio_player_state& state);
 std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64_t& size);
 std::string_view content_mime(std::string_view name);
 http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storage,
+                                            const auth::user& actor, const std::string& space_id,
+                                            const node_info& node);
+http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storage,
                                             const auth::user& actor, const std::string& space_id,
                                             const node_info& node);
 

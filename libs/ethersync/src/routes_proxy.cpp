@@ -63,7 +63,7 @@ net::awaitable<std::string> origin_session(net::any_io_executor ex, fed::instanc
 // node-scoped and chunk routes (a client-supplied hint — it only picks
 // WHICH origin to ask; the origin's own grants do the authorizing).
 std::optional<std::string> space_of(const request& req) {
-    spdlog::warn("space_of: target={}", std::string{req.target()});
+    spdlog::debug("space_of: target={}", std::string{req.target()});
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {
         return std::nullopt;
@@ -146,7 +146,7 @@ struct remote_chunk_source : http::body_source {
 
 http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
     return [pool, fed](const request& req) -> net::awaitable<std::optional<http::response>> {
-        spdlog::warn("proxy gate: invoked target={} fed-null={} domain='{}'",
+        spdlog::debug("proxy gate: invoked target={} fed-null={} domain='{}'",
                      std::string{req.target()}, fed == nullptr,
                      fed != nullptr ? fed->domain() : std::string{"(none)"});
         if (fed == nullptr || fed->domain().empty()) {
@@ -156,7 +156,7 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         // Websocket upgrades and the auth surface never proxy.
         if (!target.starts_with("/api/v1/") || target.starts_with("/api/v1/events") ||
             target.starts_with("/api/v1/auth")) {
-            spdlog::warn("proxy gate: skip target {}", target);
+            spdlog::debug("proxy gate: skip target {}", target);
             co_return std::nullopt;
         }
         // Bearer header first (the SPA's normal auth); ?token= as the media
@@ -164,16 +164,16 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         const auto token =
             auth::bearer_token(req).has_value() ? auth::bearer_token(req) : auth::query_token(req);
         if (!token.has_value()) {
-            spdlog::warn("proxy gate: skip no token");
+            spdlog::debug("proxy gate: skip no token");
             co_return std::nullopt;
         }
         const auto actor = co_await auth::resolve_session(*pool, *token);
         if (!actor.has_value()) {
-            spdlog::warn("proxy gate: skip no session");
+            spdlog::debug("proxy gate: skip no session");
             co_return std::nullopt;
         }
         const auto sid = space_of(req);
-        spdlog::warn("proxy gate: target={} sid={}", target,
+        spdlog::debug("proxy gate: target={} sid={}", target,
                      sid.has_value() ? *sid : std::string{"(none)"});
         if (!sid.has_value()) {
             co_return std::nullopt;

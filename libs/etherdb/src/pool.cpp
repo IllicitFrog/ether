@@ -20,6 +20,8 @@ struct pool_conn {
     PGconn* pg{nullptr};
     std::mutex mu;
     bool busy{false};
+    bool session_ready{false}; // session pragma applied to the live socket
+    bool synchronous_commit_off{false};
 };
 
 struct pool_impl {
@@ -116,21 +118,34 @@ result collect(PGresult* res) {
 
 // A dropped or server-restarted connection must heal itself: libpq will not
 // reconnect on its own, and a pool full of dead sockets means every query
-// fails until the process restarts. Cheap no-op while healthy.
-void ensure_connected(PGconn* pg) {
-    if (PQstatus(pg) == CONNECTION_OK) {
+// fails until the process restarts. Cheap no-op while healthy. The session
+// pragma rides along here, not only at open: PQreset yields a fresh session
+// with server defaults, so every reconnect re-applies it.
+void exec_sql(PGconn* pg, const std::string& sql);
+
+void ensure_connected(detail::pool_conn& conn) {
+    if (PQstatus(conn.pg) == CONNECTION_OK && conn.session_ready) {
         return;
     }
-    PQreset(pg);
-    if (PQstatus(pg) != CONNECTION_OK) {
-        fail(nullptr, pg);
+    if (PQstatus(conn.pg) != CONNECTION_OK) {
+        PQreset(conn.pg);
+        if (PQstatus(conn.pg) != CONNECTION_OK) {
+            fail(nullptr, conn.pg);
+        }
+        conn.session_ready = false;
+    }
+    if (!conn.session_ready) {
+        if (conn.synchronous_commit_off) {
+            exec_sql(conn.pg, "SET synchronous_commit TO OFF");
+        }
+        conn.session_ready = true;
     }
 }
 
 result exec_params_blocking(detail::pool_conn& conn, const std::string& sql,
                             const std::vector<std::optional<std::string>>& params) {
     const std::lock_guard lock{conn.mu};
-    ensure_connected(conn.pg);
+    ensure_connected(conn);
     std::vector<const char*> argv;
     argv.reserve(params.size());
     for (const auto& param : params) {
@@ -150,7 +165,7 @@ result exec_params_blocking(detail::pool_conn& conn, const std::string& sql,
 
 result exec_plain_blocking(detail::pool_conn& conn, const std::string& sql) {
     const std::lock_guard lock{conn.mu};
-    ensure_connected(conn.pg);
+    ensure_connected(conn);
     PGresult* res = PQexec(conn.pg, sql.c_str());
     if (res == nullptr) {
         fail(nullptr, conn.pg);
@@ -231,11 +246,12 @@ net::awaitable<result> session::exec(std::string_view sql) {
     co_return exec_plain_blocking(conn_, std::string{sql});
 }
 
-pool::pool(std::string dsn, unsigned connections)
+pool::pool(std::string dsn, unsigned connections, bool synchronous_commit)
     : impl_(std::make_unique<detail::pool_impl>(connections, dsn)) {
     for (unsigned i = 0; i < connections; ++i) {
         auto conn = std::make_unique<detail::pool_conn>();
         conn->pg = PQconnectdb(dsn.c_str());
+        conn->synchronous_commit_off = !synchronous_commit;
         if (conn->pg == nullptr || PQstatus(conn->pg) != CONNECTION_OK) {
             const std::string message =
                 conn->pg != nullptr ? PQerrorMessage(conn->pg) : "PQconnectdb failed";
@@ -298,7 +314,7 @@ pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) 
             auto& conn = impl_->acquire();
             try {
                 const std::lock_guard lock{conn.mu};
-                ensure_connected(conn.pg);
+                ensure_connected(conn);
                 exec_sql(conn.pg, "BEGIN");
             } catch (...) {
                 // BEGIN failed: the connection was never opened for business,

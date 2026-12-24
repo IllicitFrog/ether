@@ -6,14 +6,15 @@
 #include <ether/http/router.hpp>
 #include <ether/http/server.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/federation.hpp>
 #include <ether/sync/repo.hpp>
 
-#include <ether/sync/federation.hpp>
 #include <functional>
 
 namespace ether::sync {
 
 // Registers the sync API routes (spaces, nodes, versions, chunks, changes).
+// `fed` is null when federation is off (no server.domain configured).
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
                       fed::instance* fed = nullptr);
 
@@ -21,6 +22,17 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
 // instead of the file's whole size (shared by node, share and WOPI routes).
 http::net::awaitable<http::response> streamed_content(db::pool& pool, store::store& storage,
                                                       const node_info& node, std::string_view mime);
+
+// The same streamer honoring a single-byte Range header (206 slices, 416 on
+// unsatisfiable): audio/video elements seek by re-requesting ranges. The
+// plain form above stays for protocols that never ask for ranges (WOPI).
+// A non-empty `download_name` adds Content-Disposition: attachment — the
+// download button's way to force a save in every engine.
+http::net::awaitable<http::response> streamed_content_ranged(db::pool& pool, store::store& storage,
+                                                             const node_info& node,
+                                                             std::string_view mime,
+                                                             const http::request& req,
+                                                             std::string_view download_name = {});
 
 // Registers the WOPI host endpoints (/wopi/files/...) plus the SPA's office
 // helper routes. Empty `office_url` keeps editing disabled (editor-info and
@@ -32,6 +44,19 @@ http::net::awaitable<http::response> streamed_content(db::pool& pool, store::sto
 void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storage,
                       std::string office_url, std::string office_wopi_url,
                       std::string office_jwt_secret, bool same_origin_proxy = false);
+
+// Disaster-recovery routes (admin role): the store manifest / raw objects /
+// master key + pg_dump stream for backup sync, and the restore-mode write
+// side (objects straight into the empty store, staged dump pieces, finalize
+// and the page-armed apply that exits the process for a systemd restart).
+// `on_restart` runs ~500 ms after a successful apply (response flushed):
+// etherd's default exits the process with code 42 so systemd restarts onto
+// the restored data; tests pass a no-op to keep the process alive.
+void wire_dr_routes(http::router& routes, db::pool& pool, store::store& storage,
+                    std::function<void()> on_restart = {});
+
+// The server's version banner for native clients (GET /api/v1/version).
+void wire_client_routes(http::router& routes, std::string version);
 
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.

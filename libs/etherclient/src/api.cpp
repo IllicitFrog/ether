@@ -72,7 +72,16 @@ remote_node parse_node(const json::object& obj) {
 } // namespace
 
 api_client::api_client(std::string host, std::string port, bool tls, bool verify)
-    : http_(std::move(host), std::move(port), tls, verify) {}
+    : host_(std::move(host)), port_(std::move(port)), tls_(tls), verify_(verify),
+      http_(host_, port_, tls_, verify_) {}
+
+api_client api_client::sibling() const {
+    api_client out{host_, port_, tls_, verify_};
+    out.token_ = token_;
+    out.username_ = username_;
+    out.http_.set_pinned_cert(http_.pinned_cert());
+    return out;
+}
 
 http_response api_client::send_json(std::string_view target, std::string_view body_text) {
     const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(body_text.data()),
@@ -220,23 +229,22 @@ std::vector<remote_change> api_client::pull_changes(std::string_view space_id, s
     return out;
 }
 
-std::vector<std::byte> api_client::download(std::string_view node_id) {
-    const auto res = send("GET", "/api/v1/nodes/" + std::string{node_id} + "/content", {}, "");
-    check(res);
-    return {reinterpret_cast<const std::byte*>(res.body.data()),
-            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
+void api_client::download_to(std::string_view node_id, const body_sink& sink) {
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    // check() runs on the header phase, so a non-2xx (missing node, auth,
+    // quota) rejects before any body byte reaches the sink.
+    http_.request_stream(
+        "GET", "/api/v1/nodes/" + std::string{node_id} + "/content", {}, "", headers,
+        [](const http_response& res) { check(res); }, sink);
 }
 
-bool api_client::chunk_exists(std::string_view hash_hex) {
-    const auto res = send("HEAD", "/api/v1/chunks/" + std::string{hash_hex}, {}, "");
-    if (res.status == 200) {
-        return true;
-    }
-    if (res.status == 404) {
-        return false;
-    }
+std::string api_client::server_version() {
+    const auto res = send("GET", "/api/v1/version", {}, "");
     check(res);
-    return false;
+    return std::string{json::parse(res.body).as_object().at("version").as_string()};
 }
 
 void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed) {
@@ -246,6 +254,54 @@ void api_client::put_chunk(std::string_view hash_hex, std::span<const std::byte>
         headers["Authorization"] = "Bearer " + token_;
     }
     check(http_.post_bytes("/api/v1/chunks", compressed, "application/octet-stream", headers));
+}
+
+std::vector<std::string> api_client::missing_chunks(std::span<const std::string> hash_hex) {
+    if (hash_hex.empty()) {
+        return {};
+    }
+    json::array hashes;
+    for (const auto& hash : hash_hex) {
+        hashes.emplace_back(hash);
+    }
+    const auto res = send_json("/api/v1/chunks/exists",
+                               json::serialize(json::object{{"hashes", std::move(hashes)}}));
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    std::vector<std::string> missing;
+    const auto& arr = obj.at("missing").as_array();
+    missing.reserve(arr.size());
+    for (const auto& hash : arr) {
+        missing.emplace_back(std::string{hash.as_string()});
+    }
+    return missing;
+}
+
+void api_client::put_chunks_batch(
+    std::span<const std::pair<std::string, std::vector<std::byte>>> chunks) {
+    std::vector<std::byte> body;
+    std::size_t total = 0;
+    for (const auto& chunk : chunks) {
+        total += 4 + 32 + chunk.second.size();
+    }
+    body.reserve(total);
+    const auto put_u32_le = [&body](std::uint32_t value) {
+        body.push_back(static_cast<std::byte>(value & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 8) & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 16) & 0xffu));
+        body.push_back(static_cast<std::byte>((value >> 24) & 0xffu));
+    };
+    for (const auto& [hash, compressed] : chunks) {
+        put_u32_le(static_cast<std::uint32_t>(compressed.size()));
+        const auto digest = store::from_hex(hash);
+        body.insert(body.end(), digest.begin(), digest.end());
+        body.insert(body.end(), compressed.begin(), compressed.end());
+    }
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    check(http_.post_bytes("/api/v1/chunks/batch", body, "application/octet-stream", headers));
 }
 
 commit_outcome api_client::create_file(std::string_view space_id,
@@ -317,6 +373,95 @@ remote_node api_client::mkdir(std::string_view space_id, const std::optional<std
     return parse_node(json::parse(res.body).as_object());
 }
 
+// ---- disaster recovery ------------------------------------------------------
+
+http_response api_client::admin_raw(std::string_view method, std::string_view target,
+                                    std::span<const std::byte> body, std::string_view content_type,
+                                    std::chrono::seconds budget) {
+    std::map<std::string, std::string> headers;
+    if (!token_.empty()) {
+        headers["Authorization"] = "Bearer " + token_;
+    }
+    return http_.request_for(method, target, body, content_type, headers, budget);
+}
+
+std::vector<std::byte> body_bytes(const http_response& res) {
+    return {reinterpret_cast<const std::byte*>(res.body.data()),
+            reinterpret_cast<const std::byte*>(res.body.data()) + res.body.size()};
+}
+
+api_client::manifest_page api_client::admin_store_manifest(const std::optional<std::string>& after,
+                                                           std::uint64_t limit) {
+    std::string target = "/api/v1/admin/store/manifest?limit=" + std::to_string(limit);
+    if (after.has_value()) {
+        target += "&after=" + *after;
+    }
+    const auto res = admin_raw("GET", target, {}, "");
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    manifest_page out;
+    for (const auto& hash : obj.at("hashes").as_array()) {
+        out.hashes.emplace_back(std::string{hash.as_string()});
+    }
+    if (obj.at("next").is_string()) {
+        out.next = std::string{obj.at("next").as_string()};
+    }
+    return out;
+}
+
+std::vector<std::byte> api_client::admin_store_object(std::string_view hash) {
+    const auto res = admin_raw("GET", "/api/v1/admin/store/objects/" + std::string{hash}, {}, "");
+    check(res);
+    return body_bytes(res);
+}
+
+std::vector<std::byte> api_client::admin_store_key() {
+    const auto res = admin_raw("GET", "/api/v1/admin/store/key", {}, "");
+    check(res);
+    return body_bytes(res);
+}
+
+std::vector<std::byte> api_client::admin_db_dump() {
+    const auto res =
+        admin_raw("POST", "/api/v1/admin/backup/db", {}, "", std::chrono::seconds{3600});
+    check(res);
+    return body_bytes(res);
+}
+
+void api_client::admin_restore_put_object(std::string_view hash, std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/store/objects/" + std::string{hash}, bytes,
+                    "application/octet-stream"));
+}
+
+void api_client::admin_restore_put_db_piece(unsigned seq, std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/restore/db/" + std::to_string(seq), bytes,
+                    "application/octet-stream"));
+}
+
+void api_client::admin_restore_put_key(std::span<const std::byte> bytes) {
+    check(admin_raw("PUT", "/api/v1/admin/restore/key", bytes, "application/octet-stream"));
+}
+
+std::string api_client::admin_restore_finalize(std::uint64_t dump_size,
+                                               std::string_view dump_blake3,
+                                               std::uint64_t objects) {
+    const auto res = admin_raw("POST", "/api/v1/admin/restore/finalize",
+                               store::as_bytes(json::serialize(
+                                   json::object{{"dump_size", static_cast<std::int64_t>(dump_size)},
+                                                {"dump_blake3", std::string{dump_blake3}},
+                                                {"objects", static_cast<std::int64_t>(objects)}})),
+                               "application/json");
+    check(res);
+    return res.body;
+}
+
+std::string api_client::admin_restore_status() {
+    const auto res = admin_raw("GET", "/api/v1/admin/restore/status", {}, "");
+    check(res);
+    return res.body;
+}
+
+std::string admin_restore_status();
 void api_client::trash(std::string_view node_id) {
     check(send("DELETE", "/api/v1/nodes/" + std::string{node_id}, {}, ""));
 }
@@ -335,10 +480,9 @@ commit_outcome api_client::upload_file(const std::filesystem::path& path, std::s
     std::uint64_t offset = 0;
     const auto upload_one = [&](std::vector<std::byte>& chunk) {
         const std::string hash_hex = store::hash_hex(chunk);
-        if (!chunk_exists(hash_hex)) {
-            api_client* self = this;
-            self->put_chunk(hash_hex, store::zstd_compress(chunk, 3));
-        }
+        // No HEAD probe: the POST is idempotent server-side (verified ingest,
+        // ON CONFLICT DO NOTHING), so one request per chunk beats two.
+        put_chunk(hash_hex, store::zstd_compress(chunk, 3));
         manifest.push_back(
             manifest_chunk{.hash_hex = hash_hex, .size = chunk.size(), .offset = offset});
         offset += chunk.size();
@@ -677,28 +821,6 @@ void api_client::mark_conversation_read(std::string_view cid) {
     check(res);
 }
 
-std::vector<chat_domain> api_client::chat_domains() {
-    const auto res = send("GET", "/api/v1/chat/domains", {}, "");
-    check(res);
-    std::vector<chat_domain> out;
-    for (const auto& item : field(json::parse(res.body).as_object(), "domains").as_array()) {
-        const auto obj = item.as_object();
-        out.push_back(
-            chat_domain{.domain = opt_string(obj, "domain"), .label = opt_string(obj, "label")});
-    }
-    return out;
-}
-
-std::vector<chat_person> api_client::chat_people(std::string_view domain) {
-    const auto res = send("GET", "/api/v1/chat/people?domain=" + std::string{domain}, {}, "");
-    check(res);
-    std::vector<chat_person> out;
-    for (const auto& name : field(json::parse(res.body).as_object(), "people").as_array()) {
-        out.push_back(chat_person{.id = "", .handle = std::string{name.as_string()}});
-    }
-    return out;
-}
-
 std::vector<chat_person> api_client::list_chat_users() {
     const auto res = send("GET", "/api/v1/users?domain=", {}, "");
     check(res);
@@ -709,16 +831,6 @@ std::vector<chat_person> api_client::list_chat_users() {
             chat_person{.id = opt_string(obj, "id"), .handle = opt_string(obj, "username")});
     }
     return out;
-}
-
-chat_person api_client::resolve_chat_handle(std::string_view handle) {
-    const json::object body{{"handle", handle}};
-    const auto res = send_json("/api/v1/chat/resolve", json::serialize(body));
-    check(res);
-    const auto obj = json::parse(res.body).as_object();
-    const std::string name = opt_string(obj, "handle");
-    return chat_person{.id = opt_string(obj, "id"),
-                       .handle = name.empty() ? std::string{handle} : name};
 }
 
 chat_conversation api_client::create_conversation(const std::vector<std::string>& member_ids,

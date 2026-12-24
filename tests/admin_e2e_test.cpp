@@ -309,6 +309,29 @@ TEST_CASE("admin api manages users, gc and audit log") {
     CHECK(audit.body().find("admin.gc") != std::string::npos);
     CHECK(audit.body().find("admin.user.vault_reset") != std::string::npos);
 
+    // Newest-first ordering is numeric: alternating real-diff settings saves
+    // push ids past the digit boundary, where a text sort would order 9
+    // above 10 and the newest entries would fall off page one.
+    for (int i = 0; i < 12; ++i) {
+        REQUIRE(send(s.port, http::verb::patch, "/api/v1/admin/settings", boss_token,
+                     json::serialize(json::object{{"feed_poll_minutes", i % 2 == 0 ? 7 : 8}}))
+                    .result_int() == 200);
+    }
+    const auto ordered = send(s.port, http::verb::get, "/api/v1/admin/audit?limit=100", boss_token);
+    REQUIRE(ordered.result_int() == 200);
+    const auto entries = json::parse(ordered.body()).as_object().at("entries").as_array();
+    REQUIRE(entries.size() >= 11);
+    bool descending = true;
+    std::int64_t previous = 0;
+    for (const auto& entry : entries) {
+        const std::int64_t id = entry.as_object().at("id").as_int64();
+        if (previous != 0 && id >= previous) {
+            descending = false;
+        }
+        previous = id;
+    }
+    CHECK(descending);
+
     // Admin-initiated password recovery: temporary password, sessions revoked,
     // rotation forced at next login.
     const auto carol =

@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <ether/api/api.hpp>
 #include <ether/auth/password.hpp>
@@ -382,7 +383,7 @@ TEST_CASE("auth end-to-end over TLS") {
                     .result_int() == 200);
     }
 
-    SECTION("three failed logins lock the account for a cooldown") {
+    SECTION("five failed logins lock the account for a cooldown") {
         // Generous in-memory budget so the DB-backed lockout is what answers.
         server_stack generous{pool, {.login_per_min = 100, .register_per_min = 100}};
         const std::string port = generous.api_port();
@@ -399,11 +400,13 @@ TEST_CASE("auth end-to-end over TLS") {
                                                                          {"password", password}})));
         };
 
-        // Two failures are tolerated; a success clears the counter.
+        // Four failures are tolerated; a success clears the counter.
         expect_problem(attempt("wrong pass one"), 401);
         expect_problem(attempt("wrong pass two"), 401);
         REQUIRE(attempt("correct horse battery").result_int() == 200);
-        // Three consecutive failures lock …
+        // Five consecutive failures lock …
+        expect_problem(attempt("wrong pass one"), 401);
+        expect_problem(attempt("wrong pass two"), 401);
         expect_problem(attempt("wrong pass three"), 401);
         expect_problem(attempt("wrong pass four"), 401);
         expect_problem(attempt("wrong pass five"), 401);
@@ -431,11 +434,71 @@ TEST_CASE("auth end-to-end over TLS") {
         expect_problem(attempt("wrong pass six"), 401);
         expect_problem(attempt("wrong pass seven"), 401);
         expect_problem(attempt("wrong pass eight"), 401);
+        expect_problem(attempt("wrong pass nine"), 401);
+        expect_problem(attempt("wrong pass ten"), 401);
         server_stack restarted{pool, {.login_per_min = 100, .register_per_min = 100}};
         expect_problem(tls_request(api_host, restarted.api_port(),
                                    make_request(http::verb::post, "/api/v1/auth/login",
                                                 json::serialize(credentials))),
                        429);
+    }
+
+    SECTION("username case variants share one lockout counter") {
+        server_stack generous{pool, {.login_per_min = 100, .register_per_min = 100}};
+        const std::string port = generous.api_port();
+        const json::object credentials{{"username", "CaseRot"},
+                                       {"password", "correct horse battery"}};
+        REQUIRE(tls_request(api_host, port,
+                            make_request(http::verb::post, "/api/v1/auth/register",
+                                         json::serialize(credentials)))
+                    .result_int() == 201);
+        const auto attempt = [&](const std::string& username, const std::string& password) {
+            return tls_request(api_host, port,
+                               make_request(http::verb::post, "/api/v1/auth/login",
+                                            json::serialize(json::object{{"username", username},
+                                                                         {"password", password}})));
+        };
+        // Usernames are citext: one account, one counter. Five failures
+        // spread across spellings lock, though no single spelling failed
+        // more than twice.
+        expect_problem(attempt("CaseRot", "wrong pass one"), 401);
+        expect_problem(attempt("caserot", "wrong pass two"), 401);
+        expect_problem(attempt("CASEROT", "wrong pass three"), 401);
+        expect_problem(attempt("CaSeRoT", "wrong pass four"), 401);
+        expect_problem(attempt("caserot", "wrong pass five"), 401);
+        expect_problem(attempt("CASEROT", "correct horse battery"), 429);
+        // Exactly one durable row, keyed case-folded.
+        const auto rows = ether::test::run(
+            pool.query("SELECT subject::text FROM login_throttles WHERE subject ILIKE 'caserot'"));
+        REQUIRE(rows.rows.size() == 1);
+        CHECK(*rows.rows[0].cells.at(0) == "caserot");
+    }
+
+    SECTION("password change budgets wrong-current attempts") {
+        const json::object credentials{{"username", "pwbudget"},
+                                       {"password", "correct horse battery"}};
+        REQUIRE(tls_request(api_host, stack.api_port(),
+                            make_request(http::verb::post, "/api/v1/auth/register",
+                                         json::serialize(credentials)))
+                    .result_int() == 201);
+        const auto login = tls_request(
+            api_host, stack.api_port(),
+            make_request(http::verb::post, "/api/v1/auth/login", json::serialize(credentials)));
+        REQUIRE(login.result_int() == 200);
+        const std::string token = std::string{body_json(login).at("token").as_string()};
+        const auto change = [&](const std::string& current) {
+            return tls_request(
+                api_host, stack.api_port(),
+                authorized(http::verb::post, "/api/v1/auth/password", token,
+                           json::serialize(json::object{{"current", current},
+                                                        {"next", "a better pass phrase"}})));
+        };
+        // Five wrong currents answer 401; the sixth is a 429 without an
+        // argon2 run — a stolen token gets no unlimited guessing.
+        for (int i = 1; i <= 5; ++i) {
+            expect_problem(change("wrong pass " + std::to_string(i)), 401);
+        }
+        expect_problem(change("correct horse battery"), 429);
     }
 
     SECTION("the API listener serves no ops endpoints") {
@@ -480,4 +543,23 @@ TEST_CASE("auth end-to-end over TLS") {
                                                    "admin123", ether::auth::password_params{})))
                         .has_value());
     }
+}
+
+TEST_CASE("ws tickets are bounded and single-use") {
+    etherd::ws_tickets tickets;
+    std::vector<std::string> issued;
+    issued.push_back(tickets.issue("first"));
+    // Flood past the cap: the live set stays bounded even though eviction
+    // order among unordered entries is arbitrary.
+    for (int i = 0; i < 5000; ++i) {
+        issued.push_back(tickets.issue("u" + std::to_string(i)));
+    }
+    int alive = 0;
+    for (const auto& t : issued) {
+        alive += tickets.consume(t).has_value() ? 1 : 0;
+    }
+    CHECK(alive <= 4096);
+    CHECK(alive >= 1);
+    // Consumed tickets do not come back.
+    CHECK_FALSE(tickets.consume(issued.back()).has_value());
 }

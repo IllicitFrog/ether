@@ -35,20 +35,21 @@ body_response fetch(int port, const body_request& req) {
     return res;
 }
 
-// The operator flow: copy the friend's instance.pub over, list the file in
-// [[friends]].keys, boot. Here: pin b's pub into a's tree, return the new a.
-ether::fed::instance pin_friend(const ether::test::temp_dir& a_keys,
-                                const ether::test::temp_dir& b_keys) {
-    const std::string pin_path = (a_keys.path / "friend-b.pub").string();
-    {
-        std::ifstream in{(b_keys.path / "instance.pub").string()};
-        std::ofstream out{pin_path};
-        out << in.rdbuf();
-    }
-    return ether::fed::instance{
-        a_keys.path,
-        "a.ca",
-        {ether::core::friend_server{.domain = "b.ca", .keys = pin_path, .pair = "client"}}};
+// A pin built straight from a live instance's exposed public key — the
+// DB-backed pairing path (peers arrive as raw-key base64 pins).
+ether::fed::friend_pin pin_of(const ether::fed::instance& peer, std::string_view pair) {
+    return ether::fed::friend_pin{.domain = peer.domain(),
+                                  .pair = std::string{pair},
+                                  .public_key_b64 = peer.public_key_b64(),
+                                  .fingerprint =
+                                      ether::fed::peer_fingerprint(peer.public_key_b64())};
+}
+
+// Instance over a temp storage root with optional pre-pinned peers.
+ether::fed::instance make_instance(const std::filesystem::path& root, std::string domain,
+                                   std::vector<ether::fed::friend_pin> pins = {}) {
+    return ether::fed::instance{ether::fed::instance::from_pins, root.string(), std::move(domain),
+                                std::move(pins)};
 }
 
 std::int64_t now_seconds() {
@@ -77,8 +78,8 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
     ether::test::temp_dir b_keys{"ether-fed-b-"};
 
     SECTION("keys are generated once; fingerprints are stable; pub half exists") {
-        ether::fed::instance first{a_keys.path, "a.ca", {}};
-        ether::fed::instance second{a_keys.path, "a.ca", {}};
+        ether::fed::instance first = make_instance(a_keys.path, "a.ca");
+        ether::fed::instance second = make_instance(a_keys.path, "a.ca");
         CHECK(second.fingerprint() == first.fingerprint());
         CHECK(first.fingerprint().find(':') != std::string::npos);
         std::ifstream pub{(a_keys.path / "instance.pub").string()};
@@ -86,8 +87,8 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
     }
 
     SECTION("pinned request verifies; tamper, replay, stale, unknown fail") {
-        ether::fed::instance a{a_keys.path, "a.ca", {}};
-        ether::fed::instance b{b_keys.path, "b.ca", {}};
+        ether::fed::instance a = make_instance(a_keys.path, "a.ca");
+        ether::fed::instance b = make_instance(b_keys.path, "b.ca");
 
         const auto now = now_seconds();
 
@@ -99,7 +100,7 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
         auto once = signed_request(b, "");
         CHECK(a.verify_request(once, now).has_value() == false);
 
-        auto pinned = pin_friend(a_keys, b_keys);
+        auto pinned = make_instance(a_keys.path, "a.ca", {pin_of(b, "client")});
         const auto good = pinned.verify_request(once, now);
         REQUIRE(good.has_value());
         CHECK(good->domain == "b.ca");
@@ -136,18 +137,9 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
     SECTION("responses sign and verify against the pin of the signer") {
         // a exists first so b can pin a's public half: the response is
         // signed by a, so the verifier needs A's key.
-        ether::fed::instance a{a_keys.path, "a.ca", {}};
-        const std::string pin_a = (b_keys.path / "friend-a.pub").string();
-        {
-            std::ifstream in{(a_keys.path / "instance.pub").string()};
-            std::ofstream out{pin_a};
-            out << in.rdbuf();
-        }
-        ether::fed::instance b{
-            b_keys.path,
-            "b.ca",
-            {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
-        auto pinned = pin_friend(a_keys, b_keys);
+        ether::fed::instance a = make_instance(a_keys.path, "a.ca");
+        ether::fed::instance b = make_instance(b_keys.path, "b.ca", {pin_of(a, "server")});
+        auto pinned = make_instance(a_keys.path, "a.ca", {pin_of(b, "client")});
 
         const auto a_pin = b.friend_by_domain("a.ca");
         REQUIRE(a_pin.has_value());
@@ -173,25 +165,16 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                                "federation_outbox, federation_state CASCADE"));
     ether::test::temp_dir a_keys{"ether-fed-srv-"};
     ether::test::temp_dir b_keys{"ether-fed-b-srv-"};
-    ether::fed::instance a{a_keys.path, "a.ca", {}};
-    const std::string pin_a = (b_keys.path / "friend-a.pub").string();
-    {
-        std::ifstream in{(a_keys.path / "instance.pub").string()};
-        std::ofstream out{pin_a};
-        out << in.rdbuf();
-    }
-    ether::fed::instance b{
-        b_keys.path,
-        "b.ca",
-        {ether::core::friend_server{.domain = "a.ca", .keys = pin_a, .pair = "server"}}};
-    auto pinned = pin_friend(a_keys, b_keys);
+    ether::fed::instance a = make_instance(a_keys.path, "a.ca");
+    ether::fed::instance b = make_instance(b_keys.path, "b.ca", {pin_of(a, "server")});
+    auto pinned = make_instance(a_keys.path, "a.ca", {pin_of(b, "client")});
 
     net::io_context io;
     ether::http::router routes;
     ether::http::registry metrics;
     ether::fed::wire_federation_routes(routes, pool, pinned);
-    ether::http::server server{io,      {"127.0.0.1", 0}, routes,      metrics, std::nullopt,
-                               nullptr, nullptr,          1024 * 1024, nullptr, &pinned};
+    ether::http::server server{io,      {"127.0.0.1", 0}, routes,  metrics, std::nullopt, nullptr,
+                               nullptr, 1024 * 1024,      nullptr, {},      &pinned};
     server.start();
     const auto port = server.port();
     auto guard = net::make_work_guard(io);

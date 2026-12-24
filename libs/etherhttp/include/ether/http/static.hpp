@@ -16,4 +16,15 @@ namespace ether::http {
 void serve_directory(router& routes, const std::filesystem::path& root,
                      const std::string& frame_origin = "");
 
+// Serves a third-party static app (the draw.io editor) at a literal prefix
+// with arbitrary depth and no SPA fallback. Responses are frameable (the SPA
+// embeds it in an iframe) but otherwise carry the same strict header set.
+// Register BEFORE serve_directory: routes match by registration order and
+// its /{a} patterns would otherwise swallow the subtree.
+void serve_subtree(router& routes, const std::string& prefix, const std::filesystem::path& root);
+
+// Serves a single file at a literal url (get + head, no SPA fallback).
+// Register BEFORE serve_directory: its /{a} catch-alls would swallow it.
+void serve_file(router& routes, const std::string& url, const std::filesystem::path& path);
+
 } // namespace ether::http

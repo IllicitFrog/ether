@@ -16,13 +16,14 @@ interface CropRect {
 }
 
 // Rotating the whole image maps the crop rect with it, so a selection stays
-// on the same picture region across turns.
+// on the same picture region across turns. Matches the server's rearrange:
+// CW carries src columns to dst rows, CCW the reverse.
 function rotateCrop(crop: CropRect, turns: number, w: number, hgt: number): CropRect {
   if (turns % 4 === 2) {
     return { x: w - crop.x - crop.w, y: hgt - crop.y - crop.h, w: crop.w, h: crop.h };
   }
   // one quarter CW or CCW swaps the axes
-  const along = turns % 4 === 1 ? hgt - crop.y - crop.h : crop.x;
+  const along = turns % 4 === 1 ? hgt - crop.y - crop.h : crop.y;
   const across = turns % 4 === 1 ? crop.x : w - crop.x - crop.w;
   return { x: along, y: across, w: crop.h, h: crop.w };
 }

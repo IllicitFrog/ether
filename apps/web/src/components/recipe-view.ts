@@ -2,7 +2,7 @@
 // search, scraping recipes straight from popular sites, a per-recipe page at
 // #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
-import { api, mediaSrc, safeUrl, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
+import { api, recipeThumbSrc, safeUrl, saveAs, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { go, sharedTag } from './app-shell';
@@ -108,6 +108,65 @@ function scrapeDialog(books: RecipeBook[]): Promise<{ url: string; book_ids: str
     });
     document.body.append(backdrop);
     url.focus();
+  });
+}
+
+// Import recipes from a zip bundle: ether-recipes exports plus the native
+// exports of Recipya, Mealie and Tandoor. The dialog explains the scope and
+// demands an explicit Import click — mass imports are not easily undone.
+function importDialog(): Promise<File | null> {
+  return new Promise((resolve) => {
+    let picked: File | null = null;
+    const backdrop = h('div', { class: 'modal-backdrop' });
+    const done = (value: File | null): void => {
+      backdrop.remove();
+      resolve(value);
+    };
+    const fileInput = h('input', { type: 'file', accept: '.zip' }) as HTMLInputElement;
+    fileInput.addEventListener('change', () => {
+      picked = fileInput.files?.[0] ?? null;
+      chosen.textContent = picked ? picked.name : 'No file selected';
+      if (picked) {
+        submit.removeAttribute('disabled');
+      } else {
+        submit.setAttribute('disabled', 'true');
+      }
+    });
+    const chosen = h('span', { class: 'p-muted' }, 'No file selected');
+    const choose = h('button', { class: 'btn', type: 'button' }, 'Choose file…');
+    choose.addEventListener('click', () => fileInput.click());
+    const errorBox = h('div', { class: 'form-error' });
+    const submit = h('button', { class: 'btn primary', type: 'submit', disabled: true },
+      'Import');
+    const form = h('form', {
+      onSubmit: (event: Event) => {
+        event.preventDefault();
+        if (picked == null) {
+          errorBox.textContent = 'Choose a .zip export first.';
+          return;
+        }
+        submit.textContent = 'Importing…';
+        done(picked);
+      },
+    },
+      h('p', { class: 'p-muted' },
+        'Supported: ether-recipes bundles and the native exports of Recipya, ',
+        'Mealie and Tandoor. Images are imported together with the recipes.'),
+      h('p', { class: 'p-muted' },
+        'Recipes whose title already exists in this space are skipped. ',
+        'An import cannot be undone in bulk — double-check the file.'),
+      h('div', { class: 'field' }, h('label', null, 'Export archive (.zip)'),
+        h('div', { class: 'row-between' }, choose, chosen)),
+      errorBox,
+      h('div', { class: 'row-between' },
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
+        submit));
+    backdrop.append(h('div', { class: 'modal' },
+      h('div', { class: 'modal-head' }, h('h2', null, 'Import recipes')), form));
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) done(null);
+    });
+    document.body.append(backdrop);
   });
 }
 
@@ -282,7 +341,7 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
     },
       thumb
         ? h('div', { class: 'recipe-card-img' },
-          h('img', { src: mediaSrc(thumb), alt: r.title, loading: 'lazy' }))
+          h('img', { src: recipeThumbSrc(thumb, 256), alt: r.title, loading: 'lazy' }))
         : h('div', { class: 'recipe-card-img empty' }, icon('photo')),
       h('div', { class: 'recipe-card-body' },
         h('h3', { class: 'recipe-card-title' }, r.title),
@@ -322,6 +381,44 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
     const create = h('button', { class: 'btn primary' }, icon('plus'), 'New recipe');
     create.addEventListener('click', () => go(`#/s/${spaceId}/r/new`));
 
+    // Whole-space bundles: export downloads an ether-recipes zip; import
+    // accepts ether, Recipya, Mealie and Tandoor exports (server-side
+    // adapters — see docs/recipes-import-export.md).
+    const exportBtn = h('button', { class: 'btn soft' }, icon('download'), 'Export');
+    exportBtn.addEventListener('click', async () => {
+      try {
+        const saved = await saveAs(`ether-recipes-${spaceId.slice(0, 8)}.zip`,
+          () => api.exportRecipes(spaceId));
+        if (saved) {
+          toast('Exported', 'success');
+        }
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    const importBtn = h('button', { class: 'btn soft' }, icon('upload'), 'Import');
+    importBtn.addEventListener('click', () => {
+      void (async () => {
+        const file = await importDialog();
+        if (!file) return;
+        toast('Importing…');
+        try {
+          const report = await api.importRecipes(spaceId, file);
+          toast(`Imported ${report.imported} recipe${report.imported === 1 ? '' : 's'} `
+            + `(${report.images} image${report.images === 1 ? '' : 's'}), `
+            + `skipped ${report.skipped.length}, failed ${report.failed.length}`, 'success');
+          if (report.failed.length > 0) {
+            const lines = report.failed
+              .map((f) => `“${f.title}”: ${f.error}`).join('\n');
+            await confirmDialog('Some recipes failed to import', lines, 'OK');
+          }
+          await refresh();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      })();
+    });
+
     const tagsRow = tagChips();
     body.replaceChildren(
       h('div', { class: 'recipe-head' },
@@ -329,6 +426,8 @@ export async function recipeView(main: HTMLElement, spaceId: string): Promise<vo
         sharedTag(spaceId),
         h('span', { class: 'spacer' }),
         h('div', { class: 'recipe-search' }, icon('search'), search),
+        exportBtn,
+        importBtn,
         newBook, scrape, create),
       bookChips(),
       ...(tagsRow ? [tagsRow] : []),
@@ -372,7 +471,7 @@ function slideshow(urls: string[], alt: string): HTMLElement {
   const stage = h('div', { class: 'recipe-slide' });
   const dots = h('div', { class: 'recipe-slide-dots' });
   const show = () => {
-    stage.replaceChildren(h('img', { src: mediaSrc(urls[index]), alt }));
+    stage.replaceChildren(h('img', { src: recipeThumbSrc(urls[index], 1024), alt }));
     dots.replaceChildren(...urls.map((_, i) => h('button', {
       class: `recipe-slide-dot${i === index ? ' on' : ''}`,
       'aria-label': `Picture ${i + 1}`,
@@ -687,7 +786,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
           },
         }, icon('chevronLeft'));
         const cell = h('div', { class: 'recipe-pic' },
-          h('img', { src: mediaSrc(url), alt: `Picture ${i + 1}` }),
+          h('img', { src: recipeThumbSrc(url, 256), alt: `Picture ${i + 1}` }),
           i === 0 ? h('span', { class: 'recipe-pic-badge' }, 'Thumbnail') : null,
           front, remove);
         if (i === 0) front.style.display = 'none';
@@ -718,7 +817,6 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
           }
           imageUrls.push(await api.uploadRecipeImage(spaceId, file));
         }
-        link.value = '';
         syncThumbs();
         toast('Pictures added', 'success');
       } catch (err) {

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,29 +35,57 @@ struct http_response {
     std::string body;
 };
 
-// Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS. One connection
-// per request; blocking calls are meant to run on a worker thread. `verify`
-// enables CA + hostname verification; `set_pinned_cert` switches to the SSH
-// trust-on-first-use model instead — only the pinned certificate (SHA-256 of
-// the DER leaf, lowercase hex) is accepted, which is what self-signed LAN
+// Streaming body consumer: return false to abort the transfer.
+using body_sink = std::function<bool(std::span<const std::byte>)>;
+
+// Synchronous HTTP/1.1 client over Boost.Beast, plain or TLS: one persistent
+// keep-alive connection, reconnected transparently when the server closes an
+// idle one; requests serialize on it. Blocking calls run on a worker thread.
+// `verify` enables CA + hostname verification; `set_pinned_cert` switches to
+// SSH-style trust-on-first-use — only the pinned certificate (SHA-256 of the
+// DER leaf, lowercase hex) is accepted, which is what self-signed LAN
 // deployments should store after the first connect.
 class http_transport {
   public:
     http_transport(std::string host, std::string port, bool tls = false, bool verify = true);
     ~http_transport();
 
+    // Movable only so sibling transports can live in containers; a
+    // moved-from transport is an empty shell and must not be dialed.
+    http_transport(http_transport&&) noexcept;
+    http_transport& operator=(http_transport&&) noexcept;
+
     http_transport(const http_transport&) = delete;
     http_transport& operator=(const http_transport&) = delete;
 
     // SHA-256 hex of the peer certificate served by the last TLS handshake,
     // populated even when verification is off. Empty until one happened.
-    [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept { return fingerprint_; }
+    [[nodiscard]] const std::string& last_cert_fingerprint() const noexcept;
+
+    // The pin currently configured, if any (sibling transports copy it).
+    [[nodiscard]] const std::string& pinned_cert() const noexcept;
 
     void set_pinned_cert(std::string sha256_hex);
 
     http_response request(std::string_view method, std::string_view target,
                           std::span<const std::byte> body, std::string_view content_type,
                           const std::map<std::string, std::string>& headers);
+    // Same request with a custom read budget: long-running server work (a
+    // pg_dump stream) needs minutes; the default is for content moves.
+    http_response request_for(std::string_view method, std::string_view target,
+                              std::span<const std::byte> body, std::string_view content_type,
+                              const std::map<std::string, std::string>& headers,
+                              std::chrono::seconds io_budget);
+
+    // Streams the response body through sink (return false to abort) instead
+    // of buffering it. on_headers fires before the first body byte — throw
+    // from it to reject. Returns status and headers with an empty body.
+    http_response request_stream(std::string_view method, std::string_view target,
+                                 std::span<const std::byte> body, std::string_view content_type,
+                                 const std::map<std::string, std::string>& headers,
+                                 const std::function<void(const http_response&)>& on_headers,
+                                 const std::function<bool(std::span<const std::byte>)>& sink,
+                                 std::chrono::seconds io_budget = std::chrono::seconds{60});
 
     http_response get(std::string_view target,
                       const std::map<std::string, std::string>& headers = {});
@@ -67,12 +98,8 @@ class http_transport {
                       const std::map<std::string, std::string>& headers = {});
 
   private:
-    std::string host_;
-    std::string port_;
-    bool tls_{false};
-    bool verify_{true};
-    std::string pinned_;
-    std::string fingerprint_;
+    struct impl;
+    std::unique_ptr<impl> impl_;
 };
 
 } // namespace ether::client

@@ -18,6 +18,7 @@
 #include <ether/db/migrations.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/http/metrics.hpp>
+#include <ether/http/problem.hpp>
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
 #include <ether/store/store.hpp>
@@ -97,6 +98,12 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
             co_await pool.query(
                 "DELETE FROM login_throttles WHERE updated_at < now() - interval '30 days'");
         });
+        co_await phase("session prune", [&]() -> asio::awaitable<void> {
+            const auto removed = co_await ether::auth::prune_expired_sessions(pool);
+            if (removed > 0) {
+                spdlog::info("retention: pruned {} expired sessions", removed);
+            }
+        });
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
@@ -107,6 +114,49 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
         co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
         if (ec == asio::error::operation_aborted) {
             co_return;
+        }
+    }
+}
+
+// Feed poller: every minute, offer each due feed a fetch. fetch_due_feeds
+// records per-feed trouble in the feed row itself, so a broken feed shows on
+// the page; an escaping error here would only mean the database hiccuped,
+// and the next tick retries. Cancelled on shutdown like the retention sweep.
+asio::awaitable<void> feed_loop(ether::db::pool& pool, std::shared_ptr<asio::steady_timer> timer) {
+    for (;;) {
+        timer->expires_after(std::chrono::minutes{1});
+        boost::system::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec == asio::error::operation_aborted) {
+            co_return;
+        }
+        try {
+            const auto fetched = co_await ether::sync::fetch_due_feeds(pool);
+            if (fetched > 0) {
+                spdlog::info("feeds: fetched {} due feeds", fetched);
+            }
+        } catch (const std::exception& err) {
+            spdlog::error("feeds: pass failed: {}", err.what());
+        }
+    }
+}
+
+// Audio transport: every second, advance playing players whose extrapolated
+// position passed their track's end. State changes stay editor-driven; the
+// loop only fires the transition no editor is around to press (track ended).
+// Cancelled on shutdown like the other sweeps.
+asio::awaitable<void> audio_loop(ether::db::pool& pool, std::shared_ptr<asio::steady_timer> timer) {
+    for (;;) {
+        timer->expires_after(std::chrono::seconds{1});
+        boost::system::error_code ec;
+        co_await timer->async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec == asio::error::operation_aborted) {
+            co_return;
+        }
+        try {
+            co_await ether::sync::advance_audio_players(pool);
+        } catch (const std::exception& err) {
+            spdlog::error("audio: advance pass failed: {}", err.what());
         }
     }
 }
@@ -139,16 +189,10 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                                                 .open_registration = cfg.open_registration},
                             ws_tickets);
     // Federation identity: only when a domain is configured. Peers live in
-    // the database (admin request/approve); [[friends]] is a deprecated
-    // bootstrap — key files import once, then the config section is ignored.
+    // the database (admin request/approve) — nothing federation-shaped in
+    // the config beyond this identity domain.
     std::optional<ether::fed::instance> fed;
     if (!cfg.server_domain.empty()) {
-        for (const auto& friend_ : cfg.friends) {
-            const std::string pub = ether::fed::public_key_from_file(friend_.keys);
-            co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair) "
-                                "VALUES ($1, $2, $3) ON CONFLICT (domain) DO NOTHING",
-                                {friend_.domain, pub, friend_.pair});
-        }
         auto peers = co_await pool.query("SELECT domain, public_key, pair FROM federation_peers");
         std::vector<ether::fed::friend_pin> pins;
         for (const auto& row : peers.rows) {
@@ -171,12 +215,59 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         }
     }
     ether::sync::wire_sync_routes(api_routes, pool, storage, fed.has_value() ? &*fed : nullptr);
+    ether::sync::wire_dr_routes(api_routes, pool, storage);
+    ether::sync::wire_client_routes(api_routes, ETHER_VERSION);
     ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
                                   cfg.office_jwt_secret, cfg.office_proxy);
     if (!cfg.office_url.empty()) {
         spdlog::info("office editing via {} (wopi {})", cfg.office_url, cfg.office_wopi_url);
     }
     if (!cfg.web_root.empty() && std::filesystem::is_directory(cfg.web_root)) {
+        // The draw.io webapp as a frameable subtree (web.drawio_dir, default
+        // web_root/drawio); registered first — /{a} catch-alls would swallow it.
+        const std::filesystem::path diagrams_root =
+            cfg.drawio_dir.empty() ? std::filesystem::path(cfg.web_root) / "drawio"
+                                   : std::filesystem::path(cfg.drawio_dir);
+        if (std::filesystem::is_directory(diagrams_root)) {
+            ether::http::serve_subtree(api_routes, "/diagrams", diagrams_root);
+            spdlog::info("diagrams editor served from {}", diagrams_root.string());
+        } else {
+            // Keep the subtree out of the SPA catch-alls so the web UI's
+            // editor probe sees a clean miss instead of index.html.
+            for (const char* pattern :
+                 {"/diagrams", "/diagrams/{a}", "/diagrams/{a}/{b}", "/diagrams/{a}/{b}/{c}",
+                  "/diagrams/{a}/{b}/{c}/{d}", "/diagrams/{a}/{b}/{c}/{d}/{e}"}) {
+                const auto unavailable = [](const ether::http::request&,
+                                            const ether::http::router::params&)
+                    -> asio::awaitable<ether::http::response> {
+                    co_return ether::http::make_problem(
+                        boost::beast::http::status::not_implemented,
+                        "Diagram editing not configured",
+                        "this server has no draw.io webapp in its web root");
+                };
+                api_routes.add(boost::beast::http::verb::get, pattern, unavailable);
+                api_routes.add(boost::beast::http::verb::head, pattern, unavailable);
+            }
+        }
+        // The Windows tray installer, served at the filename the web ui's
+        // download chip links so it can live outside the web root.
+        if (!cfg.tray_exe.empty()) {
+            if (std::filesystem::is_regular_file(cfg.tray_exe)) {
+                ether::http::serve_file(api_routes, "/ether-tray-setup-x64.exe", cfg.tray_exe);
+                spdlog::info("windows tray installer served from {}", cfg.tray_exe);
+            } else {
+                spdlog::warn("web.tray_exe points at a missing file: {}", cfg.tray_exe);
+            }
+        }
+        // The macOS tray dmg — same arrangement, mac browsers only.
+        if (!cfg.tray_dmg.empty()) {
+            if (std::filesystem::is_regular_file(cfg.tray_dmg)) {
+                ether::http::serve_file(api_routes, "/ether-tray-mac.dmg", cfg.tray_dmg);
+                spdlog::info("macos tray dmg served from {}", cfg.tray_dmg);
+            } else {
+                spdlog::warn("web.tray_dmg points at a missing file: {}", cfg.tray_dmg);
+            }
+        }
         // The editor service is the one CSP exception: its origin is allowed
         // as a frame src / form action so the SPA can embed it.
         std::string editor_origin;
@@ -227,6 +318,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
 
     // Chunk uploads carry one compressed chunk (<= max chunk + envelope slack).
+    // Recipe import bundles ride the same listener with a bigger body cap:
+    // the override applies only to the import suffix, not the API at large.
     ether::http::server api_server{io,
                                    {cfg.host, cfg.port},
                                    api_routes,
@@ -236,6 +329,7 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                                    &events_ws,
                                    (cfg.chunk_max_kib + 1024u) * 1024u,
                                    office_proxy.has_value() ? &*office_proxy : nullptr,
+                                   {{"/recipes/import", 256u * 1024u * 1024u}},
                                    fed.has_value() ? &*fed : nullptr};
     ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
     api_server.start();
@@ -258,7 +352,10 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         pairing_clock = std::make_shared<asio::steady_timer>(io);
         asio::co_spawn(io, ether::fed::pairing_loop(io, *fed, pool, pairing_clock), asio::detached);
     }
-
+    auto feeds_timer = std::make_shared<asio::steady_timer>(io);
+    asio::co_spawn(io, feed_loop(pool, feeds_timer), asio::detached);
+    auto audio_timer = std::make_shared<asio::steady_timer>(io);
+    asio::co_spawn(io, audio_loop(pool, audio_timer), asio::detached);
     spdlog::info("etherd {} — ready (api {}:{} {}, ops {})", ETHER_VERSION, cfg.host, cfg.port,
                  tls.has_value() ? "tls" : "plain",
                  cfg.health_port != 0 ? std::to_string(ops_server.port()) : "disabled");
@@ -272,6 +369,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     if (federation_clock != nullptr) {
         federation_clock->cancel();
     }
+    feeds_timer->cancel();
+    audio_timer->cancel();
     api_server.stop();
     if (cfg.health_port != 0) {
         ops_server.stop();
@@ -332,7 +431,7 @@ int main(int argc, char* argv[]) {
 
     std::optional<ether::db::pool> pool;
     try {
-        pool.emplace(cfg.db_dsn, cfg.db_pool_size);
+        pool.emplace(cfg.db_dsn, cfg.db_pool_size, cfg.db_synchronous_commit);
     } catch (const std::exception& err) {
         std::print(stderr, "etherd: {}\n", err.what());
         return 1;

@@ -2,6 +2,7 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/channel.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/ssl.hpp>
@@ -10,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -95,12 +97,24 @@ request build_upstream_request(const request& req, const target& t, bool is_upgr
 }
 
 net::awaitable<tcp_stream> dial(const target& t) {
+    using namespace net::experimental::awaitable_operators;
     auto executor = co_await net::this_coro::executor;
     tcp_stream upstream{executor};
+    net::ip::tcp::resolver resolver{executor};
+
+    // async_resolve runs off the io loop — a synchronous resolve here froze
+    // the whole server whenever the documentserver's name stalled. The
+    // budget bounds a hung lookup so the client isn't held open-ended.
+    net::steady_timer budget{executor};
+    budget.expires_after(std::chrono::seconds{5});
+    auto resolved =
+        co_await (resolver.async_resolve(t.host, std::to_string(t.port), net::use_awaitable) ||
+                  budget.async_wait(net::use_awaitable));
+    if (resolved.index() == 1) {
+        throw std::runtime_error{"resolving the documentserver timed out"};
+    }
     upstream.expires_after(std::chrono::seconds{5});
-    co_await upstream.async_connect(
-        net::ip::tcp::resolver{executor}.resolve(t.host, std::to_string(t.port)),
-        net::use_awaitable);
+    co_await upstream.async_connect(std::move(std::get<0>(resolved)), net::use_awaitable);
     co_return upstream;
 }
 

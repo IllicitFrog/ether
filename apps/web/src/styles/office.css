@@ -1,0 +1,135 @@
+/* ---- office view (office spaces) ---- */
+
+.office {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.office-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.office-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px 14px;
+  border: 1px solid var(--c-line, #f0e2d6);
+  border-radius: 12px;
+  background: var(--c-surface, #fff);
+  cursor: pointer;
+  text-align: left;
+  position: relative;
+}
+
+.office-tile:hover {
+  border-color: var(--c-orange, #ff8340);
+}
+
+.office-crumbs {
+  margin: 2px 0 14px;
+}
+
+/* Rename + trash controls tucked into the tile's top-right corner. */
+.office-tile-actions {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+}
+
+/* Folder tree reused as a move-destination picker inside a modal. */
+.move-tree {
+  max-height: 46vh;
+  overflow-y: auto;
+  margin: 12px 0;
+}
+
+.move-tree .folder-tree {
+  width: auto;
+  position: static;
+}
+
+.office-tile-icon .icon {
+  width: 26px;
+  height: 26px;
+  color: var(--c-primary, #e35336);
+}
+
+.office-tile-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.office-tile-meta {
+  font-size: 12.5px;
+  color: var(--c-ink-soft, #8a7365);
+}
+
+.office-note {
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.office-editor {
+  width: 100%;
+  min-height: 60vh;
+  height: calc(100vh - 150px);
+  border: 1px solid var(--c-line, #f0e2d6);
+  border-radius: 12px;
+  background: var(--c-surface, #fff);
+}
+
+/* Fullscreen toggle: the editor iframe itself goes full-viewport. */
+.office-editor:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.office-new-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+  padding: 4px 0 12px;
+}
+
+/* The space-kind picker widens its modal (the 520px one leaves only ~457px
+   under its scrollbar — enough for 3 tiles, not 4) and drops the tile floor
+   to 140px so auto-fill lays out exactly 4 tiles per row at that width;
+   narrow screens still fall back gracefully. The office template picker
+   keeps the roomy 3-wide tiles of the shared .office-new-grid. */
+.kind-modal {
+  width: min(680px, 100%);
+}
+
+.kind-grid {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+}
+
+.office-new-tile {
+  align-items: center;
+  text-align: center;
+}
+
+.office-new-tile.picked {
+  border-color: var(--c-primary, #e35336);
+  background: rgba(227, 83, 54, 0.06);
+}
+
+.p-badge.warn {
+  background: var(--c-danger);
+  color: #fff;
+}
+

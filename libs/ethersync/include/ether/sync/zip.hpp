@@ -13,10 +13,12 @@
 
 namespace ether::sync {
 
-// Minimal ZIP codec, method 0 (stored) only. Backups need no compression
-// (photos and documents dominate and are already compressed) and staying
-// store-only keeps both writer and reader small and dependency-free; archives
-// open in any unzipper and ether-tray can expand them with plain extraction.
+// Minimal ZIP codec. The writer emits method-0 (stored) entries only —
+// backups need no compression (photos and documents dominate and are already
+// compressed) — but the reader also inflates method-8 (deflate) entries via
+// zlib, because third-party archives (recipe imports) arrive compressed.
+// Archives open in any unzipper and ether-tray can expand them with plain
+// extraction.
 namespace zip {
 
 namespace net = boost::asio;
@@ -25,8 +27,10 @@ std::uint32_t crc32(std::span<const std::byte> data, std::uint32_t seed = 0);
 
 struct entry {
     std::string name;
-    std::uint64_t offset{0}; // local file header, from archive start
-    std::uint64_t size{0};   // uncompressed == compressed (stored)
+    std::uint64_t offset{0};          // local file header, from archive start
+    std::uint64_t size{0};            // uncompressed size
+    std::uint64_t compressed_size{0}; // == size for stored entries
+    std::uint16_t method{0};          // 0 = stored, 8 = deflate
     std::uint32_t crc{0};
 };
 

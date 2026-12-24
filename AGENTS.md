@@ -11,6 +11,8 @@ Hard constraints for anyone (human or agent) working in this repository.
   (build output, logs, failing test) before changing code; no speculative
   fixes.
 - **No commits unless explicitly asked.** Never push.
+- **Commit messages stay under 20 words.** The code carries the detail; the
+  message says what changed and why in one breath. No essays.
 - **No version pinning.** Track upstream: FetchContent uses branch refs
   (`GIT_TAG main`), vcpkg manifests carry no `builtin-baseline`, CI does not
   pin tool versions. Git submodules are the one mechanical exception (they
@@ -60,7 +62,12 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
   — TOML parsed with tomlplusplus (`libs/ethercore/src/config.cpp`).
 - Space kinds are native and closed: files, gallery (EXIF on commit +
   media clients), board (sanitized HTML posts), calendar, recipes, messages
-  (E2EE chat, federated across paired servers) and vaults. `apps/ether-tray`
+  (E2EE chat, federated across paired servers), vaults, notes (collaborative
+  line cards) and feeds (server-fetched RSS/Atom news page — outbound fetches
+  honor the scraper's public-hosts-only SSRF guard). Audio spaces ride the
+  node tree too: TagLib tags on commit (057), playlists + queue-aware shared
+  transport (058), opt-in MusicBrainz lookup (verified TLS, 1 rps, side-table
+  only — never rewrite committed files). `apps/ether-tray`
   is a thin native shell (tray, server picker, folder sync) hosting the web
   UI in a QtWebEngine view — new kinds need server routes plus web pages only.
 - Design and roadmap: `docs/design/ether-design.drawio` (8 pages).

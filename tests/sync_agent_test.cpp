@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -79,6 +81,51 @@ struct temp_dir {
     }
 };
 
+// Redirects the platform's state-root variable so derived state lands in a
+// temp dir, never the user's real one. Process-wide state, but Catch2 runs
+// cases and sections sequentially in one process.
+struct env_guard {
+    explicit env_guard(const std::string& value) {
+#if defined(_WIN32)
+        put("APPDATA", value);
+#else
+        put("XDG_STATE_HOME", value);
+#endif
+    }
+    ~env_guard() {
+#if defined(_WIN32)
+        if (!had_prev_) {
+            _putenv("APPDATA="); // empty value removes the variable
+            return;
+        }
+        _putenv(("APPDATA=" + prev_).c_str());
+#else
+        if (!had_prev_) {
+            unsetenv("XDG_STATE_HOME");
+            return;
+        }
+        setenv("XDG_STATE_HOME", prev_.c_str(), 1);
+#endif
+    }
+    env_guard(const env_guard&) = delete;
+    env_guard& operator=(const env_guard&) = delete;
+
+  private:
+    void put(const std::string& name, const std::string& value) {
+        if (const char* prev = std::getenv(name.c_str()); prev != nullptr) {
+            had_prev_ = true;
+            prev_ = prev;
+        }
+#if defined(_WIN32)
+        _putenv((name + "=" + value).c_str());
+#else
+        setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+    bool had_prev_{false};
+    std::string prev_;
+};
+
 std::vector<std::byte> make_random(std::size_t size, std::uint64_t seed) {
     std::mt19937_64 rng{seed};
     std::vector<std::byte> out;
@@ -114,6 +161,19 @@ ether::client::api_client make_client(const agent_stack& stack) {
 
 } // namespace
 
+TEST_CASE("sync state derives under the user state root, outside the folder") {
+    temp_dir xdg{"ether-xdg-"};
+    env_guard guard{xdg.path.string()};
+    const auto dir = ether::client::state_dir_for("/mnt/git");
+    CHECK(dir.string().starts_with((xdg.path / "ether" / "sync").string()));
+    CHECK(dir.filename().string().size() == 16); // blake3 prefix over the path
+    // spellings of one folder must land on one state dir
+    CHECK(ether::client::state_dir_for("/mnt/git/") == dir);
+#if defined(_WIN32) || defined(__APPLE__)
+    CHECK(ether::client::state_dir_for("/MNT/GIT") == dir);
+#endif
+}
+
 TEST_CASE("sync agent pushes a folder and another agent converges") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
@@ -146,6 +206,10 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
 
     temp_dir dir_a{"ether-agent-a-"};
     temp_dir dir_b{"ether-agent-b-"};
+    temp_dir state_root{"ether-agentstate-"};
+    env_guard state_env{state_root.path.string()};
+    const auto state_a = ether::client::state_dir_for(dir_a.path);
+    const auto state_b = ether::client::state_dir_for(dir_b.path);
 
     SECTION("full round trip: push, converge, update, delete, conflict") {
         const auto big = make_random(300 * 1024, 7);
@@ -157,15 +221,40 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
 
         ether::client::api_client api_a = make_client(stack);
         api_a.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        // An index corrupted by a crashed writer must not break the bind:
+        // the engine starts it over instead of failing construction.
+        write_file(state_a.parent_path() / "index.json", to_bytes("{not json"));
+        std::vector<std::uint64_t> progress_samples;
+        ether::client::sync_engine engine_a{
+            api_a,
+            {.root = dir_a.path,
+             .space_id = space_id,
+             .state_dir = state_a,
+             .on_progress = [&progress_samples](const ether::client::sync_engine::stats& s) {
+                 progress_samples.push_back(s.pushed_files);
+             }}};
         const auto pushed = engine_a.sync_once();
         CHECK(pushed.pushed_files == 4);
         CHECK(pushed.uploaded_chunks >= 3); // 300 KiB spans several chunks
+        CHECK(std::filesystem::exists(state_a / "state.json"));
+        CHECK(std::filesystem::exists(state_a.parent_path() / "index.json"));
+        // the corrupt index was rewritten, not propagated as an error
+        boost::system::error_code idx_ec;
+        std::ifstream idx{state_a.parent_path() / "index.json"};
+        const std::string idx_text{std::istreambuf_iterator<char>{idx},
+                                   std::istreambuf_iterator<char>{}};
+        CHECK(boost::json::parse(idx_text, idx_ec).is_object());
+        CHECK_FALSE(idx_ec.failed());
+        // Progress fired per pushed file, monotonically.
+        REQUIRE(!progress_samples.empty());
+        CHECK(progress_samples.back() == 4);
+        CHECK(std::is_sorted(progress_samples.begin(), progress_samples.end()));
 
         // agent B converges from scratch
         ether::client::api_client api_b = make_client(stack);
         api_b.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
+        ether::client::sync_engine engine_b{
+            api_b, {.root = dir_b.path, .space_id = space_id, .state_dir = state_b}};
         const auto pulled = engine_b.sync_once();
         CHECK(pulled.pulled_files == 4);
         CHECK(read_file(dir_b.path / "big.bin") == big);
@@ -211,14 +300,54 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         write_file(dir_a.path / "huge.bin", huge);
         ether::client::api_client api_a = make_client(stack);
         api_a.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_a{api_a, {.root = dir_a.path, .space_id = space_id}};
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a}};
         const auto pushed = engine_a.sync_once();
         CHECK(pushed.pushed_files >= 1);
 
         ether::client::api_client api_b = make_client(stack);
         api_b.login("agent", "correct horse battery");
-        ether::client::sync_engine engine_b{api_b, {.root = dir_b.path, .space_id = space_id}};
+        ether::client::sync_engine engine_b{
+            api_b, {.root = dir_b.path, .space_id = space_id, .state_dir = state_b}};
         engine_b.sync_once();
         CHECK(read_file(dir_b.path / "huge.bin") == huge);
+    }
+
+    SECTION("push-only direction skips the pull pass") {
+        // Remote content must not land while the binding is push-only.
+        write_file(dir_a.path / "seed.txt", to_bytes("seed\n"));
+        ether::client::api_client api_a = make_client(stack);
+        api_a.login("agent", "correct horse battery");
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a}};
+        engine_a.sync_once();
+
+        ether::client::api_client api_b = make_client(stack);
+        api_b.login("agent", "correct horse battery");
+        ether::client::sync_engine push_only{api_b,
+                                             {.root = dir_b.path,
+                                              .space_id = space_id,
+                                              .direction = ether::client::sync_direction::push,
+                                              .state_dir = state_b}};
+        const auto idle = push_only.sync_once();
+        CHECK(idle.pulled_files == 0);
+        CHECK_FALSE(std::filesystem::exists(dir_b.path / "seed.txt"));
+
+        // Local work still uploads under push-only.
+        write_file(dir_b.path / "local.txt", to_bytes("from b\n"));
+        const auto pushed = push_only.sync_once();
+        CHECK(pushed.pushed_files == 1);
+
+        // A sees B's file; a pull-only pass brings the seed into B.
+        engine_a.sync_once();
+        CHECK(std::filesystem::exists(dir_a.path / "local.txt"));
+        ether::client::sync_engine pull_only{api_b,
+                                             {.root = dir_b.path,
+                                              .space_id = space_id,
+                                              .direction = ether::client::sync_direction::pull,
+                                              .state_dir = state_b}};
+        const auto pulled = pull_only.sync_once();
+        CHECK(pulled.pulled_files >= 1);
+        CHECK(std::filesystem::exists(dir_b.path / "seed.txt"));
     }
 }

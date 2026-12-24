@@ -6,6 +6,16 @@ import { fmtBytes } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
 
+import { audioBarPlay, AUDIO_EXT, measureUploadedAudio } from './audio-player';
+import { downloadNode, go, sharedTag } from './app-shell';
+import { bulkRenameDialog } from './bulk-rename-dialog';
+import { confirmDialog, promptDialog } from './dialog';
+import { makeFolderTree } from './folder-tree';
+import { moveDialog } from './move-dialog';
+import { DIAG_EXT, DIAGRAM_SEED } from './office-view';
+import { dropdown } from './dropdown';
+import { shareDialog } from './share-dialog';
+
 // Write access: owned space, a space-level grant, or a grant on the dir or an
 // ancestor. The server enforces the same rule; this only grooms the UI.
 export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
@@ -18,13 +28,6 @@ export function canWriteIn(spaceId: string, chainIds: string[]): boolean {
   }
   return false;
 }
-import { downloadNode, go, sharedTag } from './app-shell';
-import { bulkRenameDialog } from './bulk-rename-dialog';
-import { makeFolderTree } from './folder-tree';
-import { moveDialog } from './move-dialog';
-import { confirmDialog, promptDialog } from './dialog';
-import { dropdown } from './dropdown';
-import { shareDialog } from './share-dialog';
 import { toast } from './toast';
 
 interface UploadJob {
@@ -72,6 +75,7 @@ export async function browserView(
   root: HTMLElement,
   spaceId: string,
   dirId: string | null,
+  spaceKind = 'files',
 ): Promise<void> {
   state.spaceId = spaceId;
   let sortMode: FileSort = 'name';
@@ -107,7 +111,7 @@ export async function browserView(
       class: `crumb${dirId ? '' : ' here'}`,
       onClick: () => go(`#/s/${spaceId}`),
     },
-    'Home',
+    'Root',
   ));
   chain.forEach((entry, index) => {
     const last = index === chain.length - 1;
@@ -128,6 +132,7 @@ export async function browserView(
     type: 'file',
     multiple: 'multiple',
     class: 'hidden',
+    ...(spaceKind === 'audio' ? { accept: '.mp3,.m4a,.m4b,.aac,.ogg,.oga,.opus,.wav,.flac,.webm,.weba' } : {}),
     onChange: () => {
       void handleFiles(Array.from((fileInput as HTMLInputElement).files ?? []));
       (fileInput as HTMLInputElement).value = '';
@@ -263,14 +268,44 @@ export async function browserView(
       }
     },
   }, 'Create') : null;
-  const tree = makeFolderTree(spaceId, 'Home', 'folder', dirId, (id) =>
-    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined);
+  const tree = makeFolderTree(spaceId, 'Root', 'folder', dirId, (id) =>
+    go(id ? `#/s/${spaceId}/n/${id}` : `#/s/${spaceId}`), newFolderBtn ?? undefined, {
+    canDelete: () => writable,
+    // Browsing a deleted folder leaves the view orphaned: fall back to its
+    // nearest surviving ancestor (the space root above it).
+    onDeleted: (folder) => {
+      const index = chain.findIndex((c) => c.id === folder.id);
+      if (index < 0) return;
+      go(index > 0 ? `#/s/${spaceId}/n/${chain[index - 1].id}` : `#/s/${spaceId}`);
+    },
+  });
 
+  const newDiagramBtn =
+    writable && spaceKind === 'diagrams'
+      ? h('button', {
+          class: 'btn primary',
+          onClick: () => {
+            void (async () => {
+              const name = await promptDialog('New diagram', 'Diagram name');
+              if (!name) return;
+              const finalName = DIAG_EXT.test(name) ? name : name + '.drawio';
+              const file = new File([DIAGRAM_SEED], finalName, { type: 'application/xml' });
+              try {
+                await api.uploadFile(spaceId, dirId, file);
+                await refresh();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            })();
+          },
+        }, icon('diagrams'), 'New diagram')
+      : null;
   const toolbarButtons = h('div', { class: 'row-between' },
     writable ? h('button', {
       class: 'btn',
       onClick: () => (fileInput as HTMLInputElement).click(),
     }, icon('upload'), 'Upload') : h('span', { class: 'badge soft' }, 'view-only'),
+    newDiagramBtn,
   );
   // The toolbar spans the header width (page-head is itself a flex row and
   // would otherwise shrink this row to its content), so the spacer can push
@@ -278,28 +313,6 @@ export async function browserView(
   toolbar.style.flex = '1';
   toolbar.append(h('span', { class: 'spacer' }), toolbarButtons);
   const pageHead = h('div', { class: 'page-head' }, toolbar);
-  if (writable && dirId) {
-    // Delete lives at the far right of the header, only inside a folder.
-    toolbarButtons.append(h('button', {
-      class: 'btn soft danger-hover browser-delete',
-      title: 'Delete folder',
-      onClick: async () => {
-        const current = chain[chain.length - 1];
-        const ok = await confirmDialog('Delete folder',
-          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
-          'Delete folder');
-        if (!ok) return;
-        try {
-          await api.trash(dirId);
-          toast(`Folder “${current.name}” deleted`, 'success');
-          tree.refresh();
-          go(`#/s/${spaceId}${chain.length > 1 ? `/n/${chain[chain.length - 2].id}` : ''}`);
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      },
-    }, icon('trash'), 'Delete'));
-  }
 
   function rowFor(node: NodeInfo): HTMLTableRowElement {
     const check = writable
@@ -312,14 +325,38 @@ export async function browserView(
         syncSelection();
       });
     }
+    const isTrack = spaceKind === 'audio' && !node.is_dir && AUDIO_EXT.test(node.name);
     const nameCell = h(
       'td',
       null,
-      h('span', { class: 'node-name' }, icon('file'), h('span', null, node.name)),
+      h('span', { class: 'node-name' }, icon(isTrack ? 'audio' : 'file'),
+        h('span', null, node.name)),
     );
     const actions = h(
       'td',
       { class: 'cell-actions' },
+      // Diagrams open the draw.io editor instead of the download pane.
+      spaceKind === 'diagrams' && !node.is_dir && DIAG_EXT.test(node.name)
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Edit diagram',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              go(`#/s/${spaceId}/n/${node.id}`);
+            },
+          }, icon('diagrams'))
+        : null,
+      // Audio rows play in the space's player bar.
+      isTrack
+        ? h('button', {
+            class: 'icon-btn',
+            title: 'Play',
+            onClick: (event: Event) => {
+              event.stopPropagation();
+              audioBarPlay(node.id, spaceId, canWriteIn(spaceId, []));
+            },
+          }, icon('play'))
+        : null,
       h('button', {
         class: 'icon-btn',
         title: 'Download',
@@ -381,7 +418,11 @@ export async function browserView(
           }, icon('trash'))
         : null,
     );
-    const row = h('tr', { class: 'row' },
+    const row = h('tr', {
+      class: 'row',
+      // A track row plays itself; other rows keep the actions-only flow.
+      ...(isTrack ? { onClick: () => audioBarPlay(node.id, spaceId, canWriteIn(spaceId, [])) } : {}),
+    },
       ...(check != null ? [h('td', { class: 'cell-check' }, check)] : []),
       nameCell,
       h('td', { class: 'cell-size' }, fmtBytes(node.size)), actions);
@@ -434,6 +475,8 @@ export async function browserView(
           const created = await api.uploadFile(spaceId, dirId, file,
             withProgress(job, file.name));
           existingNames.set(created.name, created.id);
+          // The uploader holds the bytes: measure the duration now.
+          measureUploadedAudio(created.id, file);
         }
         job.label.textContent = `${file.name} · done`;
         setTimeout(() => job.el.remove(), 1800);

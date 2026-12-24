@@ -59,7 +59,7 @@ net::awaitable<void> require_space_owner(db::pool& pool, const auth::user& actor
 }
 
 // Seeing the space (owner, or a grant — direct or via a group) is the bar
-// for the grant-read paths.
+// for the grant-read paths and for a member re-sharing with their groups.
 net::awaitable<void> require_space_access(db::pool& pool, const auth::user& actor,
                                           const std::string& space_id) {
     if ((co_await role_on_space(pool, actor, space_id)) < access_role::viewer) {
@@ -184,7 +184,11 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
             std::vector<std::string> member_ids;
             member_ids.reserve(members.rows.size());
             for (const auto& row : members.rows) {
-                member_ids.push_back(*row.cells[0]);
+                // The sharer is often a member too (the owner always is): a
+                // bell about your own share is noise, not news.
+                if (*row.cells[0] != actor.id) {
+                    member_ids.emplace_back(*row.cells[0]);
+                }
             }
             co_await notify_users(pool, member_ids, "space",
                                   actor.username + " shared " + space_name + " with your group",
@@ -231,8 +235,8 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
     std::string principal_id;
     std::string principal_name;
     if (principal_type == "user") {
-        // Sharing stays with the owner: a space shared with you is for your
-        // use, not for handing onward.
+        // Sharing a space with an individual stays with the owner: a grantee
+        // re-sharing to users would hand out access they were never given.
         co_await require_space_owner(pool, actor, space_id);
         const auto record = co_await auth::find_user_by_username(pool, principal);
         if (!record.has_value()) {
@@ -249,11 +253,32 @@ net::awaitable<grant_info> create_grant(db::pool& pool, const auth::user& actor,
         principal_id = record->u.id;
         principal_name = record->u.username;
     } else if (principal_type == "group") {
-        co_await require_space_owner(pool, actor, space_id);
-        auto group = co_await pool.query("SELECT name FROM groups WHERE id = $1::uuid",
-                                         params_of(std::string{principal}));
+        // A group member knows the group's people, so they may extend a space
+        // they can already see to it — a stake on both sides: access to the
+        // space, and a place in the group. A non-owner cannot share above
+        // their own role.
+        const access_role mine = co_await role_on_space(pool, actor, space_id);
+        if (mine < access_role::viewer) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you cannot see this space"};
+        }
+        auto group = co_await pool.query(
+            "SELECT name, (owner_id = $2::uuid)::int, EXISTS (SELECT 1 FROM group_members m "
+            "WHERE m.group_id = g.id AND m.user_id = $2::uuid)::int FROM groups g "
+            "WHERE g.id = $1::uuid",
+            params_of(std::string{principal}, actor.id));
         if (group.rows.empty()) {
             throw http::http_error{http::status::not_found, "Unknown group"};
+        }
+        const bool owns_group = *group.rows[0].cells[1] == "1";
+        const bool in_group = *group.rows[0].cells[2] == "1";
+        if (!owns_group && !in_group) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you are not part of that group"};
+        }
+        if (role == "editor" && mine < access_role::editor) {
+            throw http::http_error{http::status::forbidden, "Forbidden",
+                                   "you can only share with your own role"};
         }
         principal_id = std::string{principal};
         principal_name = *group.rows[0].cells[0];
@@ -279,7 +304,8 @@ net::awaitable<grant_info> create_grant_for_user_id(db::pool& pool, const auth::
         throw http::http_error{http::status::bad_request, "Redundant grant",
                                "user_id must be another user's id"};
     }
-    // Locals and federation shadows alike; shadows display qualified.
+    // Display name: bare for local accounts, qualified if a domain ever
+    // carried one (legacy rows).
     auto record = co_await pool.query(
         "SELECT CASE WHEN domain = '' THEN username::text ELSE (username || '@' || domain)::text "
         "END FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
@@ -335,9 +361,10 @@ net::awaitable<void> revoke_grant(db::pool& pool, const auth::user& actor, std::
     const std::string pid = *rows.rows[0].cells[2];
     const std::string granted_by = *rows.rows[0].cells[3];
 
-    // The space owner revokes any grant; a grantee can remove themselves.
-    // granted_by == actor also covers re-share grants from before sharing
-    // became owner-only, so operators can still clean those up.
+    // The space owner revokes any grant; a direct grantee can remove
+    // themselves; whoever created a share (a member re-sharing with their
+    // own group) can undo it. Group shares are otherwise left by removing
+    // yourself from the group.
     if ((co_await role_on_space(pool, actor, space_id)) >= access_role::owner ||
         (ptype == "user" && pid == actor.id) || granted_by == actor.id) {
         // Federated principals covered by this grant lose their listing.
@@ -381,7 +408,7 @@ net::awaitable<std::vector<shared_entry>> shared_with_me(db::pool& pool, const a
         "JOIN users u ON u.id = s.owner_id "
         "LEFT JOIN nodes n ON n.id = g.node_id AND n.deleted_at IS NULL "
         "LEFT JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
-        "WHERE s.deleted_at IS NULL AND ("
+        "WHERE s.deleted_at IS NULL AND s.owner_id <> $1::uuid AND ("
         "  (g.principal_type = 'user' AND g.principal_id = $1::uuid)"
         "  OR (g.principal_type = 'group' AND g.principal_id IN"
         "      (SELECT group_id FROM group_members WHERE user_id = $1::uuid))"
@@ -441,13 +468,18 @@ net::awaitable<group_info> create_group(db::pool& pool, const auth::user& actor,
     group.owned = true;
     group.members = 0;
     group.created_at = *rows.rows[0].cells[2];
+    // The owner is a member like anyone else: shares made through the group
+    // must reach them (see 049's backfill for groups created before this).
+    co_await pool.query("INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid)",
+                        {group.id, actor.id});
     co_return group;
 }
 
 net::awaitable<std::vector<group_info>> list_groups(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
         "SELECT g.id::text, g.name, (g.owner_id = $1::uuid)::int, "
-        "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id)::text, "
+        "(SELECT count(*) FROM group_members m WHERE m.group_id = g.id "
+        "AND m.user_id <> g.owner_id)::text, "
         "CASE WHEN ou.domain = '' THEN ou.username::text ELSE "
         "(ou.username || '@' || ou.domain)::text END AS owner_name, "
         "g.created_at::text FROM groups g JOIN users ou ON ou.id = g.owner_id "
@@ -734,6 +766,54 @@ net::awaitable<space_transfers> list_space_transfers(db::pool& pool, const auth:
     co_return out;
 }
 
+net::awaitable<group_member_info> add_group_member(db::pool& pool, const auth::user& actor,
+                                                   std::string_view gid,
+                                                   std::string_view username) {
+    const auto record = co_await auth::find_user_by_username(pool, username);
+    if (!record.has_value()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that username exists on this instance"};
+    }
+    co_return co_await add_group_member_by_id(pool, actor, gid, record->u.id);
+}
+
+// Accepts any active users row. Returns the display name: bare for local
+// accounts, qualified if a domain ever carried one (legacy rows).
+net::awaitable<group_member_info> add_group_member_by_id(db::pool& pool, const auth::user& actor,
+                                                         std::string_view gid,
+                                                         std::string_view user_id) {
+    co_await require_group_access(pool, actor, gid, true);
+    auto record = co_await pool.query(
+        "SELECT username::text, domain::text, CASE WHEN domain = '' THEN username::text ELSE "
+        "(username || '@' || domain)::text END AS shown FROM users WHERE id = $1::uuid "
+        "AND NOT disabled AND deleted_at IS NULL",
+        {std::string{user_id}});
+    if (record.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Unknown user",
+                               "no account with that id exists on this instance"};
+    }
+    // Adding to a group grants space access: respect the invitee's blocks.
+    if (co_await is_blocked(pool, user_id, actor.id)) {
+        throw http::http_error{http::status::forbidden, "Blocked", "this user has blocked you"};
+    }
+    std::string added_at;
+    try {
+        auto inserted = co_await pool.query(
+            "INSERT INTO group_members (group_id, user_id) VALUES ($1::uuid, $2::uuid) "
+            "RETURNING added_at::text",
+            {std::string{gid}, std::string{user_id}});
+        added_at = *inserted.rows[0].cells[0];
+    } catch (const db::error& err) {
+        if (err.sqlstate() == "23505") {
+            throw http::http_error{http::status::conflict, "Already a member"};
+        }
+        throw;
+    }
+    co_return group_member_info{.user_id = std::string{user_id},
+                                .username = *record.rows[0].cells[2],
+                                .added_at = added_at};
+}
+
 net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor,
                                          std::string_view gid, std::string_view uid) {
     // The owner removes anyone; members may remove themselves (leave).
@@ -741,6 +821,15 @@ net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor
         co_await require_group_access(pool, actor, gid, true);
     } else {
         co_await require_group_access(pool, actor, gid, false);
+    }
+    // The owner's membership row IS their share of the group's access — it
+    // cannot be dropped, only handed over with the group itself.
+    auto owner = co_await pool.query("SELECT (owner_id = $2::uuid)::int FROM groups "
+                                     "WHERE id = $1::uuid",
+                                     params_of(std::string{gid}, std::string{uid}));
+    if (!owner.rows.empty() && *owner.rows[0].cells[0] == "1") {
+        throw http::http_error{http::status::bad_request, "Owner cannot leave",
+                               "transfer the group to leave it"};
     }
     co_await pool.query(
         "DELETE FROM group_members WHERE group_id = $1::uuid AND user_id = $2::uuid",

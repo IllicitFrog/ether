@@ -1,0 +1,94 @@
+/* ---- buttons ------------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 9px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--c-primary);
+  color: #fff;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn:hover {
+  background: var(--c-primary-dark);
+}
+
+.btn.ghost {
+  background: var(--c-surface);
+  border-color: var(--c-line);
+  color: var(--c-ink);
+}
+
+/* Toggle buttons (the feed view's Unread filter) need visible on-state. */
+.btn.ghost.picked {
+  background: #fdefe4;
+  border-color: var(--c-peach);
+  color: var(--c-primary-dark);
+}
+
+.btn.danger {
+  background: #c0392b;
+}
+
+.btn.danger:hover {
+  background: #a93226;
+}
+
+.btn.ghost:hover {
+  border-color: var(--c-orange);
+  color: var(--c-primary-dark);
+  background: var(--c-surface);
+}
+
+.btn.soft {
+  background: var(--c-peach);
+  color: var(--c-ink);
+}
+
+.btn.soft:hover {
+  background: var(--c-orange);
+  color: #fff;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+  /* Anchors the notification bell's unread badge. */
+  position: relative;
+}
+
+.icon-btn:hover {
+  background: var(--c-peach);
+  color: var(--c-ink);
+}
+
+.icon-btn.danger:hover {
+  background: #fde3e3;
+  color: var(--c-danger);
+}
+
+/* Hoisted from the settings section: the shared danger-hover variant
+   for destructive action-row buttons. */
+.btn.danger-hover:hover {
+  background: #fde3e3;
+  color: #991b1b;
+}

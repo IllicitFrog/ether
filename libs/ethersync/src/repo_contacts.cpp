@@ -1,6 +1,5 @@
 // Contacts domain: the address-book space kind — people cards with the
-// standard fields, optionally linked to an account on this server or a
-// friend domain (shadow users live in the same users table with a domain).
+// standard fields, optionally linked to an account on this server.
 #include "ether/sync/repo.hpp"
 #include "repo_shared.hpp"
 
@@ -83,8 +82,7 @@ contact parse_contact(const db::row& row) {
     return c;
 }
 
-// The linked account joins for its display handle (user@domain for
-// friend-domain shadows, the bare username for locals) and presence.
+// The linked account joins for its display handle and presence.
 std::string contact_select() {
     return "SELECT c.id::text, c.name, c.organization, array_to_string(c.emails, chr(10)), "
            "array_to_string(c.phones, chr(10)), c.address, c.birthday, c.notes, "
@@ -148,9 +146,10 @@ const contact_input& validate_contact(const contact_input& input) {
     return input;
 }
 
-// The linked account must exist, be active, and be one of the editor's
-// friends: locals and federation shadows alike (shadows are rows in the same
-// users table with a non-empty domain).
+// The linked account must exist and be active on this server. Local
+// accounts are linkable by anyone (they are available by default); a
+// federated shadow (users row with a non-empty domain) must be one of the
+// editor's accepted friends.
 net::awaitable<void> validate_linked_user(db::pool& pool, const auth::user& actor,
                                           const std::string& user_id) {
     // Shape-check before the uuid cast: a malformed id would surface as an
@@ -164,18 +163,18 @@ net::awaitable<void> validate_linked_user(db::pool& pool, const auth::user& acto
                                "linked_user_id must be an account id"};
     }
     auto rows = co_await pool.query(
-        "SELECT 1 FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
+        "SELECT domain FROM users WHERE id = $1::uuid AND NOT disabled AND deleted_at IS NULL",
         {user_id});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::bad_request, "Invalid contact",
-                               "linked_user_id must be an account on this server or a friend "
-                               "domain"};
+                               "linked_user_id must be an account on this server"};
     }
-    // Your own account is linkable (a self card); anyone else must be a
-    // friend.
-    if (user_id != actor.id && !(co_await are_friends(pool, actor.id, user_id))) {
+    // Remote principals ride the social graph: only an accepted friend of
+    // the editor's is linkable.
+    const std::string domain = rows.rows[0].cells[0].value_or("");
+    if (!domain.empty() && !(co_await are_friends(pool, actor.id, user_id))) {
         throw http::http_error{http::status::forbidden, "Forbidden",
-                               "contacts can only be linked to friends"};
+                               "remote contacts can only be linked to friends"};
     }
 }
 

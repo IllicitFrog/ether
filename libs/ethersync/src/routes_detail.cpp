@@ -1,8 +1,11 @@
 #include "routes_detail.hpp"
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
+#include <cstdint>
+#include <format>
 #include <optional>
 #include <string>
 
@@ -18,6 +21,8 @@
 #include <ether/sync/scraper.hpp>
 
 namespace ether::sync {
+
+namespace audio = ether::audio;
 
 http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed::instance* fed,
                                                             const std::string& handle) {
@@ -112,10 +117,14 @@ std::int64_t query_int(const request& req, std::string_view key, std::int64_t fa
 }
 
 json::value space_json(const space_info& space) {
-    return json::object{{"id", space.id},        {"name", space.name},
-                        {"kind", space.kind},    {"retention_versions", space.retention_versions},
-                        {"seq", space.seq},      {"created_at", space.created_at},
-                        {"notify", space.notify}};
+    json::array groups;
+    for (const auto& name : space.groups) {
+        groups.emplace_back(name);
+    }
+    return json::object{{"id", space.id},         {"name", space.name},
+                        {"kind", space.kind},     {"retention_versions", space.retention_versions},
+                        {"seq", space.seq},       {"created_at", space.created_at},
+                        {"notify", space.notify}, {"groups", std::move(groups)}};
 }
 
 json::value node_json(const node_info& node) {
@@ -200,14 +209,18 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
 }
 
 // Content types for the download/media route; unknown extensions stay
-// generic (browsers download instead of playing).
+// generic (browsers download instead of playing). Audio types matter for
+// the player: <audio> refuses to play application/octet-stream sources.
 std::string_view content_mime(std::string_view name) {
     static constexpr std::pair<std::string_view, std::string_view> kTypes[] = {
         {".mp4", "video/mp4"},       {".m4v", "video/mp4"},        {".webm", "video/webm"},
-        {".mov", "video/quicktime"}, {".mkv", "video/x-matroska"}, {".jpg", "image/jpeg"},
-        {".jpeg", "image/jpeg"},     {".png", "image/png"},        {".gif", "image/gif"},
-        {".webp", "image/webp"},     {".bmp", "image/bmp"},        {".pdf", "application/pdf"},
-        {".txt", "text/plain"},      {".md", "text/markdown"},
+        {".mov", "video/quicktime"}, {".mkv", "video/x-matroska"}, {".mp3", "audio/mpeg"},
+        {".m4a", "audio/mp4"},       {".m4b", "audio/mp4"},        {".aac", "audio/aac"},
+        {".ogg", "audio/ogg"},       {".oga", "audio/ogg"},        {".opus", "audio/ogg"},
+        {".wav", "audio/wav"},       {".flac", "audio/flac"},      {".weba", "audio/webm"},
+        {".jpg", "image/jpeg"},      {".jpeg", "image/jpeg"},      {".png", "image/png"},
+        {".gif", "image/gif"},       {".webp", "image/webp"},      {".bmp", "image/bmp"},
+        {".pdf", "application/pdf"}, {".txt", "text/plain"},       {".md", "text/markdown"},
     };
     for (const auto& [ext, type] : kTypes) {
         if (name.size() >= ext.size() && name.substr(name.size() - ext.size()) == ext) {
@@ -240,6 +253,42 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
     co_return;
 }
 
+// Extracts tags for files committed into audio spaces, same warn-and-continue
+// contract as the photo indexer. webm/aac streams carry no tags; oversize
+// files fall back to the browser's measured duration instead of loading their
+// whole content into memory for a title.
+constexpr std::int64_t kMaxAudioIndexBytes = 128 * 1024 * 1024;
+
+bool audio_tag_extension(std::string_view name) {
+    static constexpr std::string_view kTaggedExts[] = {".mp3", ".m4a",  ".m4b", ".ogg",
+                                                       ".oga", ".opus", ".wav", ".flac"};
+    for (const auto ext : kTaggedExts) {
+        if (name.size() >= ext.size() && name.substr(name.size() - ext.size()) == ext) {
+            return true;
+        }
+    }
+    return false;
+}
+
+http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storage,
+                                            const auth::user& actor, const std::string& space_id,
+                                            const node_info& node) {
+    if (node.is_dir || node.size > kMaxAudioIndexBytes || !node.current_version_id.has_value() ||
+        !audio_tag_extension(node.name)) {
+        co_return;
+    }
+    try {
+        const auto content = co_await node_content(pool, storage, actor, node.id);
+        const auto meta = audio::extract_meta(content);
+        if (meta.has_value()) {
+            co_await upsert_audio_meta(pool, node.id, space_id, *meta);
+        }
+    } catch (const std::exception& err) {
+        spdlog::warn("audio indexing failed for {}: {}", node.name, err.what());
+    }
+    co_return;
+}
+
 json::value post_json(const board_post& post) {
     json::object out{{"id", post.id},
                      {"author", post.author},
@@ -263,30 +312,183 @@ json::value post_json(const board_post& post) {
 }
 
 // Streams a node's bytes chunk-by-chunk: the response costs one chunk of
-// memory, not the file's size.
-net::awaitable<response> streamed_content(db::pool& pool, store::store& storage,
-                                          const node_info& node, std::string_view mime) {
-    auto hashes = co_await content_hashes(pool, node);
+// memory, not the file's size. With a Range request, only the asked-for
+// slice streams — audio/video elements seek by re-requesting ranges, and a
+// full re-download per seek is a non-starter. WOPI keeps the plain form.
+struct content_chunk {
+    std::string hash;
+    std::uint64_t offset{0};
+    std::uint64_t size{0};
+};
+
+net::awaitable<std::vector<content_chunk>> content_layout(db::pool& pool, const node_info& node) {
+    if (node.is_dir || !node.current_version_id.has_value()) {
+        throw http::http_error{http::status::conflict, "No content",
+                               "directories and empty nodes have no content"};
+    }
+    auto rows =
+        co_await pool.query("SELECT encode(chunk_id, 'hex'), plain_offset, size FROM chunk_refs "
+                            "WHERE version_id = $1::uuid ORDER BY idx",
+                            {*node.current_version_id});
+    std::vector<content_chunk> out;
+    out.reserve(rows.rows.size());
+    for (const auto& row : rows.rows) {
+        out.push_back(content_chunk{.hash = *row.cells[0],
+                                    .offset = static_cast<std::uint64_t>(std::stoll(*row.cells[1])),
+                                    .size = static_cast<std::uint64_t>(std::stoll(*row.cells[2]))});
+    }
+    co_return out;
+}
+
+struct range_request {
+    enum kind_t { full, slice, unsatisfiable } kind{full};
+    std::uint64_t start{0};
+    std::uint64_t end{0}; // inclusive; valid when kind == slice
+};
+
+// One byte-range only: multi-range and malformed headers fall back to the
+// full body (RFC 7233 says a server MAY ignore them, and no media element
+// sends more than one).
+range_request parse_range_header(const request& req, std::uint64_t total) {
+    range_request out;
+    const std::string header{req[http::field::range]};
+    if (header.empty() || !header.starts_with("bytes=")) {
+        return out;
+    }
+    const std::string spec = header.substr(6);
+    const auto dash = spec.find('-');
+    if (dash == std::string::npos || spec.find(',') != std::string::npos) {
+        return out;
+    }
+    const std::string first = spec.substr(0, dash);
+    const std::string second = spec.substr(dash + 1);
+    auto digits = [](const std::string& s) {
+        return !s.empty() &&
+               std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    if (first.empty() && second.empty()) {
+        return out; // "bytes=-": malformed, ignored
+    }
+    out.kind = range_request::unsatisfiable; // any real spec beyond this point is a range ask
+    if (total == 0) {
+        return out;
+    }
+    try {
+        if (first.empty()) {
+            // Suffix form: the last N bytes.
+            if (!digits(second)) {
+                out.kind = range_request::full;
+                return out;
+            }
+            const std::uint64_t n = std::stoull(second);
+            if (n == 0) {
+                return out; // unsatisfiable
+            }
+            out.start = total >= n ? total - n : 0;
+        } else {
+            if (!digits(first)) {
+                out.kind = range_request::full;
+                return out;
+            }
+            out.start = std::stoull(first);
+            if (out.start >= total) {
+                return out; // unsatisfiable
+            }
+            out.end = second.empty() || !digits(second)
+                          ? total - 1
+                          : std::min<std::uint64_t>(std::stoull(second), total - 1);
+        }
+        if (out.end < out.start) {
+            out.end = total - 1;
+        }
+        out.kind = range_request::slice;
+    } catch (const std::exception&) {
+        out = range_request{}; // overflow or garbage: serve the whole file
+    }
+    return out;
+}
+
+net::awaitable<response> streamed_node_content(db::pool& pool, store::store& storage,
+                                               const node_info& node, std::string_view mime,
+                                               const request* req, std::string_view download_name) {
+    const auto chunks = co_await content_layout(pool, node);
+    const std::uint64_t total = static_cast<std::uint64_t>(std::max<std::int64_t>(node.size, 0));
+    const range_request range = req != nullptr ? parse_range_header(*req, total) : range_request{};
+    if (range.kind == range_request::unsatisfiable) {
+        auto res = http::make_problem(http::status::range_not_satisfiable, "Range not satisfiable",
+                                      "the requested range lies beyond the file's size");
+        res.set(http::field::content_range, std::format("bytes */{}", total));
+        co_return res;
+    }
+    std::string disposition;
+    if (!download_name.empty()) {
+        // The browser downloads without rendering — the deterministic answer
+        // to engines that preview displayable types despite download intents.
+        disposition = "attachment; filename=\"";
+        for (const char c : download_name) {
+            disposition += c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20 ? '_' : c;
+        }
+        disposition += '"';
+    }
+    const std::uint64_t start = range.kind == range_request::slice ? range.start : 0;
+    const std::uint64_t end =
+        range.kind == range_request::slice ? range.end : (total > 0 ? total - 1 : 0);
     class store_source : public http::body_source {
       public:
-        store_source(store::store& st, std::vector<std::string> hashes)
-            : store_{st}, hashes_{std::move(hashes)} {}
+        store_source(store::store& st, std::vector<content_chunk> chunks, std::uint64_t start,
+                     std::uint64_t end)
+            : store_{st}, chunks_{std::move(chunks)}, cursor_{start}, end_{end} {}
         net::awaitable<std::optional<std::vector<std::byte>>> next() override {
-            if (at_ == hashes_.size()) {
-                co_return std::nullopt;
+            while (at_ < chunks_.size() && cursor_ <= end_) {
+                const auto& chunk = chunks_[at_];
+                if (chunk.offset + chunk.size <= cursor_) {
+                    ++at_; // whole chunk below the slice
+                    continue;
+                }
+                auto bytes = co_await store_.get(chunk.hash);
+                const std::uint64_t from = cursor_ - chunk.offset;
+                const std::uint64_t to =
+                    std::min<std::uint64_t>(end_, chunk.offset + chunk.size - 1) - chunk.offset;
+                cursor_ = chunk.offset + to + 1;
+                ++at_;
+                co_return std::vector<std::byte>{bytes.begin() + static_cast<std::ptrdiff_t>(from),
+                                                 bytes.begin() +
+                                                     static_cast<std::ptrdiff_t>(to + 1)};
             }
-            co_return co_await store_.get(hashes_[at_++]);
+            co_return std::nullopt;
         }
 
       private:
         store::store& store_;
-        std::vector<std::string> hashes_;
+        std::vector<content_chunk> chunks_;
         std::size_t at_{0};
+        std::uint64_t cursor_;
+        std::uint64_t end_;
     };
-    http::response_base head{http::status::ok, 11};
+    http::response_base head{
+        range.kind == range_request::slice ? http::status::partial_content : http::status::ok, 11};
     head.set(http::field::content_type, mime);
-    co_return response::streamed(std::move(head),
-                                 std::make_unique<store_source>(storage, std::move(hashes)));
+    head.set(http::field::accept_ranges, "bytes");
+    if (!disposition.empty()) {
+        head.set(http::field::content_disposition, disposition);
+    }
+    if (range.kind == range_request::slice) {
+        head.set(http::field::content_range, std::format("bytes {}-{}/{}", start, end, total));
+    }
+    co_return response::streamed(
+        std::move(head), std::make_unique<store_source>(storage, std::move(chunks), start, end));
+}
+
+net::awaitable<response> streamed_content(db::pool& pool, store::store& storage,
+                                          const node_info& node, std::string_view mime) {
+    co_return co_await streamed_node_content(pool, storage, node, mime, nullptr, {});
+}
+
+net::awaitable<response> streamed_content_ranged(db::pool& pool, store::store& storage,
+                                                 const node_info& node, std::string_view mime,
+                                                 const request& req,
+                                                 std::string_view download_name) {
+    co_return co_await streamed_node_content(pool, storage, node, mime, &req, download_name);
 }
 
 } // namespace ether::sync

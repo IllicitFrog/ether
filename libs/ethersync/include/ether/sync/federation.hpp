@@ -1,16 +1,18 @@
 #pragma once
 
-// Federation v1 — chat relay across closed friend pairs ([[friends]]).
+// Federation v1 — signed peer channel across admin-paired or TOFU-pinned
+// servers.
 //
 // Trust model: each server holds an ed25519 instance keypair in the storage
-// root; friend configs pin the remote PUBLIC key by file path. Friend links
-// ride opportunistic TLS (self-signed accepted) because every request AND
-// response is signed and the pinned key is the identity — the SSH model.
-// Requests sign method·target·body-hash·timestamp·nonce·recipient·sender
-// (±30s window, nonce cache): binding the recipient stops a friend from
-// replaying a captured request at a third server. Responses sign
-// status·body-hash·request-nonce, which closes the response-tampering hole a
-// request-only scheme leaves open.
+// root; the remote PUBLIC key is pinned in the federation_peers table — by
+// an admin approving a pairing request, or TOFU on a first signed friend
+// request. Peer links ride opportunistic TLS (self-signed accepted) because
+// every request AND response is signed and the pinned key is the identity —
+// the SSH model. Requests sign method·target·body-hash·timestamp·nonce·
+// recipient·sender (±30s window, nonce cache): binding the recipient stops
+// a peer from replaying a captured request at a third server. Responses sign
+// status·body-hash·request-nonce, which closes the response-tampering hole
+// a request-only scheme leaves open.
 
 #include <boost/asio/awaitable.hpp>
 #include <cstdint>
@@ -31,9 +33,9 @@ namespace ether::fed {
 
 namespace net = boost::asio;
 
-// A pinned friend, loaded from [[friends]] + the keys file at boot, or from
-// the federation_peers table (admin-approved pairings) — mutable at runtime
-// through pin_peer/unpin_peer when an admin approves a pairing.
+// A pinned peer, loaded from the federation_peers table (admin-approved
+// pairings and TOFU social pins) — mutable at runtime through
+// pin_peer/unpin_peer when an admin approves a pairing or revokes one.
 struct friend_pin {
     std::string domain;
     std::string pair;           // "client" (we dial out) | "server" (peer dials us)
@@ -46,14 +48,9 @@ struct friend_pin {
 class instance final : public http::federation_hooks {
   public:
     // Loads (or generates) the instance keypair under the storage root and
-    // pins every friend's public key from its configured path. Throws on a
-    // missing or unparsable key file — fail-fast beats a silently open pair.
-    instance(const std::string& storage_root, std::string domain,
-             const std::vector<core::friend_server>& friends);
-
-    // Same, but the peer keys arrive as raw-key base64 pins — the DB-backed
-    // pairing path (peers were loaded from federation_peers). The tag keeps
-    // optional::emplace unambiguous against the vector<form>-style overload.
+    // takes the peer keys as raw-key base64 pins — the DB-backed pairing
+    // path (peers were loaded from federation_peers). The tag keeps
+    // optional::emplace unambiguous against future overloads.
     struct from_pins_t {
         explicit from_pins_t() = default;
     };
@@ -189,10 +186,6 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
                                             std::string_view peer_domain, std::string_view method,
                                             std::string_view target,
                                             const http::json::value& body = {});
-
-// Reads a public key PEM file into the raw-key base64 the peer tables pin.
-// Used by the boot-time [[friends]] import; throws on unreadable key files.
-std::string public_key_from_file(const std::string& path);
 
 // Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
 std::string peer_fingerprint(const std::string& public_key_b64);

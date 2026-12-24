@@ -8,6 +8,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <set>
 
 #include <ether/client/api.hpp>
 #include <ether/client/sync.hpp>
@@ -22,10 +23,17 @@ class SyncWorker : public QObject {
         QString space_id;
         QString space_name;
         QString folder;
+        // "both" | "push" | "pull" — read-only sources sync with push, the
+        // same shape ctl.toml pairs carry.
+        QString direction{"both"};
         bool busy{false};
         QString last_error;
         QString last_pass;
         ether::client::sync_engine::stats last_stats{};
+        // Per-binding error back-off: a flaky server for one space must not
+        // hammer (or stall) the others' cadence.
+        int consecutive_errors{0};
+        std::chrono::steady_clock::time_point next_attempt{};
     };
 
     explicit SyncWorker(QString host, QString port, QString token, bool tls,
@@ -35,13 +43,17 @@ class SyncWorker : public QObject {
     // Timer wiring; must run on the worker thread (QThread::started).
     void init();
     void set_paused(bool paused);
-    void bind_folder(const QString& space_id, const QString& space_name, const QString& folder);
+    void bind_folder(const QString& space_id, const QString& space_name, const QString& folder,
+                     const QString& direction);
     void unbind_folder(const QString& space_id);
     void sync_all();
     void watch_event();
     // Polls GET /notifications for the tray toast. Runs on its own timer,
     // independent of the sync pause.
     void poll_notifications();
+    // Compares this build against the server's version; a mismatch raises a
+    // one-time out-of-date toast (see the update_available signal).
+    void check_version();
 
   signals:
     // The set of bindings changed (bind/unbind/config load) or a bound space
@@ -55,6 +67,9 @@ class SyncWorker : public QObject {
     void notify_arrived(const QString& title, const QString& body, const QString& link);
     // Outstanding unread chat messages (drives the tray icon badge dot).
     void unread_chats(int count);
+    // This build is OLDER than the connected server's (server version
+    // string). Fired at most once per distinct server version per tray run.
+    void update_available(const QString& server_version);
 
   private:
     // Applies the server's current space names to bound folders, at most once
@@ -67,15 +82,17 @@ class SyncWorker : public QObject {
     QString port_;
     QString token_;
     bool paused_{false};
-    int consecutive_errors_{0};
     std::unique_ptr<ether::client::api_client> api_;
     std::map<QString, std::unique_ptr<ether::client::sync_engine>> engines_;
     std::map<QString, FolderBinding> bindings_;
     QTimer ticker_;
     QTimer debounce_;
     QTimer notify_timer_;
+    QTimer version_timer_;
     std::chrono::steady_clock::time_point names_checked_{};
     // Notification ids already seen (or toasted); seeded on the first poll so
     // a tray start does not toast the whole history.
     std::map<QString, bool> seen_notes_;
+    // Server versions already warned about this run (out-of-date toasts).
+    std::set<QString> warned_versions_;
 };

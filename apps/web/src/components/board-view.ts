@@ -24,8 +24,8 @@ function renderBody(html: string): HTMLElement {
   // whole UI (position:fixed modal backdrop is one class away).
   const box = h('div', { class: 'board-md' });
   box.innerHTML = DOMPurify.sanitize(html, {
-    // Must stay in sync with rich-editor's RICH_SANITIZE: b/i/strike/div are
-    // what document.execCommand actually emits.
+    // Must stay in sync with rich-editor's RICH_SANITIZE: b/i/strike/del are
+    // legacy aliases tiptap still parses, div carries pasted paragraphs.
     ALLOWED_TAGS: ['p', 'br', 'div', 'strong', 'em', 'b', 'i', 'u', 's', 'strike', 'del',
                    'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2',
                    'h3', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'],
@@ -129,7 +129,10 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     const editor = createRichEditor(spaceId, 'Edit the message… (rich text, images)');
     editor.setBody(post.body);
     const backdrop = h('div', { class: 'modal-backdrop' });
-    const done = () => backdrop.remove();
+    const done = () => {
+      editor.destroy();
+      backdrop.remove();
+    };
     const form = h('form', { class: 'board-compose' },
       editor.el,
       h('div', { class: 'row-between' },
@@ -149,13 +152,11 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       } catch (err) {
         toast((err as Error).message, 'error');
       }
-      backdrop.remove();
+      done();
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('pencil'), h('h2', null, 'Edit message')), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     editor.focus();
   };
@@ -282,9 +283,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('board'), h('h2', null, title)), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     name.focus();
   };
@@ -322,9 +321,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     });
     backdrop.append(h('div', { class: 'modal' },
       h('div', { class: 'modal-head' }, icon('board'), h('h2', null, 'New category')), form));
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) done();
-    });
+    // Backdrop clicks never close: these hold in-progress form state.
     document.body.append(backdrop);
     name.focus();
   };
@@ -417,12 +414,20 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         return;
       }
       try {
-        await api.createPost(spaceId, text, {
+        const created = await api.createPost(spaceId, text, {
           parentId: isReply && open ? open : undefined,
           title: isReply ? '' : title.value,
           coverNodeId: isReply ? undefined : coverNodeId,
           categoryId,
         });
+        // Own activity is read activity — stamp immediately, with the
+        // server's timestamp so a skewed clock cannot reopen the thread.
+        const marks = readMarks();
+        const stamp = Date.parse(created.created_at);
+        if (!Number.isNaN(stamp)) {
+          marks[`${spaceId}:${created.parent_id ?? created.id}`] = stamp;
+          writeMarks(marks);
+        }
         toast(isReply ? 'Reply posted' : 'Thread posted', 'success');
         title.value = '';
         coverNodeId = undefined;
@@ -665,33 +670,9 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       open = null;
       void refresh();
     });
-    // Owner/admin move the thread between categories right from its header.
-    const tops = categories.filter((c) => c.parent_id == null);
-    const moveSelect = h('select', { class: 'input board-cat-move' },
-      h('option', { value: '' }, generalLabel),
-      ...tops.flatMap((c) => [
-        h('option', { value: c.id }, c.name),
-        ...categories.filter((s) => s.parent_id === c.id)
-          .map((s) => h('option', { value: s.id }, `${c.name} · ${s.name}`)),
-      ])) as HTMLSelectElement;
-    moveSelect.value = thread.category_id ?? '';
-    moveSelect.addEventListener('click', (ev) => ev.stopPropagation());
-    moveSelect.addEventListener('change', async () => {
-      try {
-        await api.setPostCategory(spaceId, thread.id, moveSelect.value === '' ? null : moveSelect.value);
-        toast('Thread moved', 'success');
-        await refresh();
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      }
-    });
     body.replaceChildren(
       h('div', { class: 'browser-head' },
-        h('div', { class: 'crumbs' }, back,
-          thread.can_move && categories.length > 0
-            ? h('label', { class: 'board-cat-row' },
-                h('span', { class: 'p-muted' }, 'Category'), moveSelect)
-            : null)),
+        h('div', { class: 'crumbs' }, back)),
       h('article', { class: 'card board-op' },
         editButton(thread),
         lockButton(thread),
@@ -740,6 +721,27 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       : composeCard(true));
   };
 
+  // Back-to-top: once the pane scrolls, a round up-arrow rides the pane's
+  // bottom-left corner back to the top. Absolute + scrollTop math rather
+  // than position:sticky — Firefox pins sticky bottoms at the wrong offset
+  // and strands the arrow mid-pane.
+  const topBtn = h('button', {
+    class: 'board-top-btn',
+    type: 'button',
+    title: 'Back to top',
+    'aria-label': 'Back to top',
+  }, icon('chevronUp'));
+  topBtn.addEventListener('click', () => {
+    main.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  const syncTopBtn = (): void => {
+    // Padding-box coordinate of the scrollport's bottom edge, less the
+    // button (42px) and its standoff (18px).
+    topBtn.style.top = `${main.scrollTop + main.clientHeight - 60}px`;
+    topBtn.classList.toggle('show', main.scrollTop > 80);
+  };
+  main.addEventListener('scroll', syncTopBtn, { passive: true });
+
   async function refresh(): Promise<void> {
     const [posts, cats] = await Promise.all([api.listPosts(spaceId), api.listCategories(spaceId)]);
     categories = cats.categories;
@@ -764,5 +766,6 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
 
   await refresh();
   clear(main);
-  main.append(body);
+  main.append(body, topBtn);
+  syncTopBtn();
 }

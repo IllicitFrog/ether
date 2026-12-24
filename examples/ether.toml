@@ -33,15 +33,17 @@ root = "apps/web/dist"
 #     proxying office.url (plain-HTTP upstream) — one port, one cert, no
 #     external reverse proxy.
 #   server.domain — this instance's federated identity; users render as
-#     name@domain (empty = local-only instance).
-#   [[friends]] paired etherd instances — chat federation is live:
-#     [[friends]]
-#     domain = "thefamilyq"   # how the peer is reachable (host or host:port)
-#     keys = "peer.pub"       # path to the peer's instance.pub — copy the
-#                             # file over once (fingerprint is shown in admin)
-#     pair = "client"         # who initiates connections: "client" dials out
-#                             # (firewalled side), "server" must be reachable.
-#     Requires server.domain. Removal cascades: shadows, mirrors, and grants
-#     for that domain are forgotten locally.
+#     name@domain (empty = federation off). Pairing is admin-page work:
+#     an admin enters the peer domain, their admin approves, and the
+#     instance keys/fingerprints are exchanged over the signed channel —
+#     nothing else federation-shaped lives in this file.
+#   web.drawio_dir — directory of the draw.io editor webapp (an upstream
+#     drawio release, operator-provided) served at /diagrams; default
+#     <web.root>/drawio. Not part of the web build.
+#   web.tray_exe — path to the Windows tray installer; etherd serves that
+#     file at /ether-tray-setup-x64.exe (the web ui's download chip), so the
+#     artifact can live outside the web root.
+#   web.tray_dmg — path to the macOS tray dmg; served the same way at
+#     /ether-tray-mac.dmg (the mac download chip).
 # Omit web.root to serve the API without the web UI; the path resolves
 # relative to the etherd working directory.

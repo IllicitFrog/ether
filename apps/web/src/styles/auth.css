@@ -1,0 +1,72 @@
+/* ---- auth view ---------------------------------------------------------------------- */
+
+.auth-wrap {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(600px 400px at 12% 8%, rgb(245 182 115 / 0.5), transparent 65%),
+    radial-gradient(700px 500px at 90% 90%, rgb(227 50 138 / 0.22), transparent 60%),
+    radial-gradient(500px 400px at 85% 12%, rgb(255 131 64 / 0.3), transparent 55%),
+    var(--c-bg);
+}
+
+.auth-card {
+  width: min(400px, 100%);
+  background: var(--c-surface);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+  padding: 36px;
+}
+
+.auth-logo {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: center;
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  margin-bottom: 6px;
+}
+
+.auth-logo .icon {
+  width: 34px;
+  height: 34px;
+  color: var(--c-primary);
+}
+
+.auth-sub {
+  text-align: center;
+  color: var(--c-ink-soft);
+  font-size: 14px;
+  margin: 0 0 24px;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  background: #f4ebe2;
+  border-radius: 10px;
+  padding: 4px;
+  margin-bottom: 20px;
+}
+
+.auth-tab {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px;
+  background: transparent;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--c-ink-soft);
+}
+
+.auth-tab.active {
+  background: var(--c-surface);
+  color: var(--c-primary-dark);
+  box-shadow: 0 1px 3px rgb(45 28 21 / 0.12);
+}
+

@@ -1,14 +1,14 @@
 # Federation pairing
 
-Design for the admin-driven request/approve pairing that replaced
-`[[friends]]` hand-copied key files. Implemented in this tree.
+Design for the admin-driven request/approve pairing. Implemented in this
+tree; the `[[friends]]` config era is gone — the only federation-shaped
+config key is the optional `server.domain` identity, everything else is
+admin-page work.
 
 ## Pairing
 
-- `[[friends]]` in ether.toml is imported into `federation_peers` at boot
-  (one-time, ON CONFLICT DO NOTHING) and the section is deprecated. The
-  running peer set is database-resident; `fed::instance` pins are mutated at
-  runtime by approve/revoke.
+- The running peer set is database-resident (`federation_peers`);
+  `fed::instance` pins are mutated at runtime by approve/revoke.
 - Pairing flow: admin A enters `example.ca` → A signs a pairing request with
   its instance key and POSTs `/federation/v1/pair/request` (the request body
   carries A's domain + public key; the signature is verified INLINE against
@@ -41,7 +41,8 @@ human check.
 
 ## Phases
 
-1. Peers in DB + config import (migration 048, fed runtime switch).
+1. Peers in DB (migrations 060-062 re-create the pairing, social and
+   space-access tables after the 048 removal; fed runtime switch).
 2. Pairing endpoints + admin UI (request/approve/deny/revoke).
 3. Revocation propagation (signed notice) + role tie-break.
 

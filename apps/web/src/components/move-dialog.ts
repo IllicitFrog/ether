@@ -1,5 +1,5 @@
 // Move dialog: pick a destination folder from the shared lazy folder tree
-// (reused as a picker), then PATCH each node's parent. "Home" means the
+// (reused as a picker), then PATCH each node's parent. "Root" means the
 // space root. The server rejects cycles too; the pre-check just avoids the
 // round trip for the obvious case.
 
@@ -52,7 +52,7 @@ export function moveDialog(spaceId: string, nodes: NodeInfo | NodeInfo[]): Promi
         done(true);
       }
     });
-    const tree = makeFolderTree(spaceId, 'Home', 'folder', null, (id) => {
+    const tree = makeFolderTree(spaceId, 'Root', 'folder', null, (id) => {
       picked = id;
     });
     backdrop.append(h('div', { class: 'modal move-modal' },

@@ -1,4 +1,5 @@
 #include "ether/sync/backup.hpp"
+#include "routes_detail.hpp" // index_audio_meta: the restore re-indexes audio
 
 #include <boost/json.hpp>
 
@@ -304,6 +305,33 @@ net::awaitable<std::string> sealed_chat_json(db::pool& pool, const auth::user& a
     co_return json::serialize(out);
 }
 
+// Playlists reference tracks by name: a restore re-commits files with fresh
+// node ids, so ids would be dead on arrival. Empty when the space has none.
+net::awaitable<std::string> audio_playlists_json(db::pool& pool, const std::string& sid) {
+    const auto lists = co_await pool.query(
+        "SELECT p.id::text, p.name FROM audio_playlists p WHERE p.space_id = $1::uuid "
+        "ORDER BY p.name, p.id",
+        {sid});
+    if (lists.rows.empty()) {
+        co_return "";
+    }
+    json::array out;
+    for (const auto& list : lists.rows) {
+        const auto items = co_await pool.query(
+            "SELECT n.name FROM audio_playlist_items i JOIN nodes n ON n.id = i.node_id "
+            "WHERE i.playlist_id = $1::uuid ORDER BY i.position",
+            {*list.cells[0]});
+        json::array tracks;
+        for (const auto& item : items.rows) {
+            tracks.push_back(json::value{*item.cells[0]});
+        }
+        out.push_back(
+            json::object{{"name", list.cells[1].value_or("")}, {"tracks", std::move(tracks)}});
+    }
+    co_return json::serialize(
+        json::object{{"format", "ether-audio-playlists"}, {"playlists", std::move(out)}});
+}
+
 net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) {
     auto spaces =
         co_await pool.query("SELECT id::text, name, kind FROM spaces WHERE owner_id = $1::uuid "
@@ -328,8 +356,18 @@ net::awaitable<backup_plan> build_plan(db::pool& pool, const auth::user& actor) 
             sp.grants.push_back(json::object{{"username", g.cells[0].value_or("")},
                                              {"role", g.cells[1].value_or("")}});
         }
-        if (kind == "files" || kind == "gallery" || kind == "office") {
+        if (kind == "files" || kind == "gallery" || kind == "office" || kind == "diagrams" ||
+            kind == "audio") {
             sp.items = co_await file_items(pool, sid, sp.zip_prefix);
+            if (kind == "audio") {
+                const std::string playlists = co_await audio_playlists_json(pool, sid);
+                if (!playlists.empty()) {
+                    plan_item item;
+                    item.name = sp.zip_prefix + "/playlists.json";
+                    item.text = std::move(playlists);
+                    sp.items.push_back(std::move(item));
+                }
+            }
         } else if (kind == "board") {
             plan_item item;
             item.name = std::format("data/{}-board.md", zip::safe_name(name));
@@ -636,8 +674,9 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
         const std::string space_kind = std::string{kind->as_string()};
         const std::string zip_prefix = std::string{prefix->as_string()};
 
-        const bool node_kind =
-            space_kind == "files" || space_kind == "gallery" || space_kind == "office";
+        const bool node_kind = space_kind == "files" || space_kind == "gallery" ||
+                               space_kind == "office" || space_kind == "diagrams" ||
+                               space_kind == "audio";
         const std::string restore_name =
             std::format("Restored {} ({})", space_name, date_compact());
         const auto space =
@@ -645,6 +684,10 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
         folder_nodes.clear();
         std::int64_t files = 0;
         std::int64_t bytes = 0;
+        // Playlists come back by track name, so the restore remembers what it
+        // committed and rehydrates the lists once every file exists.
+        std::optional<std::string> playlists_json;
+        std::vector<std::pair<std::string, std::string>> committed; // name -> node id
         if (!node_kind) {
             notes.push_back(json::value{std::format(
                 "{} space \"{}\" restored as documents in a files space", space_kind, space_name)});
@@ -674,6 +717,10 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
             const std::string file_name = slash == std::string::npos ? rel : rel.substr(slash + 1);
             const std::string parent_id = co_await ensure_dir(ensure_dir, space.id, parent_path);
 
+            if (space_kind == "audio" && file_name == "playlists.json") {
+                playlists_json = std::string{data->begin(), data->end()};
+                continue;
+            }
             auto stored = co_await storage.put(std::span<const std::byte>{*data});
             commit_request req;
             req.name = file_name;
@@ -687,7 +734,13 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
                 offset += chunk.plain_size;
             }
             req.size = offset;
-            co_await commit(pool, actor, space.id, req);
+            const auto done = co_await commit(pool, actor, space.id, req);
+            if (space_kind == "audio") {
+                // Covers and durations are derived from the file bytes;
+                // re-extracting them is what makes a restored library whole.
+                co_await index_audio_meta(pool, storage, actor, space.id, done.node);
+                committed.emplace_back(file_name, done.node.id);
+            }
             ++files;
             bytes += static_cast<std::int64_t>(offset);
         }
@@ -695,6 +748,52 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
                                        {"kind", node_kind ? space_kind : "files"},
                                        {"files", files},
                                        {"bytes", bytes}});
+
+        if (playlists_json.has_value()) {
+            const auto doc = json::parse(*playlists_json, {});
+            if (doc.is_object()) {
+                const auto& obj = doc.as_object();
+                if (const auto* lists = obj.if_contains("playlists");
+                    lists != nullptr && lists->is_array()) {
+                    for (const auto& entry : lists->as_array()) {
+                        if (!entry.is_object()) {
+                            continue;
+                        }
+                        const auto& pl = entry.as_object();
+                        const auto* pl_name = pl.if_contains("name");
+                        const auto* pl_tracks = pl.if_contains("tracks");
+                        if (pl_name == nullptr || !pl_name->is_string() || pl_tracks == nullptr ||
+                            !pl_tracks->is_array()) {
+                            continue;
+                        }
+                        const auto list = co_await audio_playlist_create(pool, actor, space.id,
+                                                                         pl_name->get_string());
+                        std::vector<std::string> ids;
+                        for (const auto& track_name : pl_tracks->as_array()) {
+                            if (!track_name.is_string()) {
+                                continue;
+                            }
+                            const std::string wanted = std::string{track_name.get_string()};
+                            const auto found =
+                                std::ranges::find_if(committed, [&wanted](const auto& pair) {
+                                    return pair.first == wanted;
+                                });
+                            if (found == committed.end()) {
+                                notes.push_back(json::value{std::format(
+                                    "playlist \"{}\": track \"{}\" was not in the backup",
+                                    pl_name->get_string().c_str(), wanted)});
+                                continue;
+                            }
+                            ids.push_back(found->second);
+                        }
+                        if (!ids.empty()) {
+                            co_await audio_playlist_put(pool, actor, space.id, list.id,
+                                                        std::nullopt, ids);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Account-level sealed/data entries land in their own files space so a

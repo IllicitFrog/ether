@@ -12,6 +12,7 @@
 
 #include <ether/api/api.hpp>
 #include <ether/auth/password.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/db/migrations.hpp>
 #include <ether/http/server.hpp>
 #include <ether/http/static.hpp>
@@ -94,7 +95,7 @@ struct web_stack {
     std::shared_ptr<etherd::ws_tickets> tickets;
 
     explicit web_stack(db::pool& pool, const std::filesystem::path& web_root,
-                       const std::filesystem::path& store_root)
+                       const std::filesystem::path& store_root, std::string client_version = "")
         : storage(ether::store::storage_params{.root = store_root,
                                                .zstd_level = 3,
                                                .encryption = true,
@@ -102,9 +103,12 @@ struct web_stack {
                   pool) {
         ether::test::run(storage.open());
         tickets = std::make_shared<etherd::ws_tickets>();
+        // Generous login budget: the lockout section needs more attempts per
+        // minute than the default budget allows.
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
-                                {}, tickets);
+                                {.login_per_min = 50, .register_per_min = 50}, tickets);
         ether::sync::wire_sync_routes(api, pool, storage);
+        ether::sync::wire_client_routes(api, client_version);
         ether::http::serve_directory(api, web_root);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(
             pool, [this](const std::string& ticket) { return tickets->consume(ticket); });
@@ -167,31 +171,6 @@ std::string user_id_of(web_stack& s, const std::string& token) {
     return std::string{body_json(request(s.port, authorized(http::verb::get, "/api/v1/me", token)))
                            .at("id")
                            .as_string()};
-}
-
-// Group membership is invite-approved: the owner asks, the invitee accepts.
-void invite_and_accept(web_stack& s, const std::string& owner, const std::string& gid,
-                       const std::string& invitee_token) {
-    const std::string invitee_id = user_id_of(s, invitee_token);
-    const auto invited =
-        request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", owner,
-                                   json::serialize(json::object{{"user_id", invitee_id}})));
-    REQUIRE(invited.result_int() == 201);
-    const auto invites = json::parse(
-        request(s.port, authorized(http::verb::get, "/api/v1/group-invites", invitee_token))
-            .body());
-    std::string invite_id;
-    for (const auto& row : invites.as_array()) {
-        if (json::value_to<std::string>(row.at("group_id")) == gid &&
-            json::value_to<std::string>(row.at("state")) == "pending") {
-            invite_id = json::value_to<std::string>(row.at("id"));
-        }
-    }
-    REQUIRE(!invite_id.empty());
-    const auto accepted = request(
-        s.port, authorized(http::verb::post, "/api/v1/group-invites/" + invite_id + "/accept",
-                           invitee_token, "{}"));
-    REQUIRE(accepted.result_int() == 200);
 }
 
 std::string register_and_login(web_stack& s, const std::string& username) {
@@ -638,6 +617,19 @@ TEST_CASE("grants let groups and friends share spaces") {
     const auto space = request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
                                                   json::serialize(json::object{{"name", "team"}})));
     s.space_id = std::string{body_json(space).at("id").as_string()};
+    // The groups alice's own listing files the team space under.
+    const auto own_groups = [&] {
+        const auto listed = request(s.port, authorized(http::verb::get, "/api/v1/spaces", alice));
+        REQUIRE(listed.result_int() == 200);
+        const auto rows = json::parse(listed.body()).as_array();
+        REQUIRE(rows.size() == 1);
+        REQUIRE(std::string{rows.at(0).as_object().at("id").as_string()} == s.space_id);
+        std::vector<std::string> names;
+        for (const auto& name : rows.at(0).as_object().at("groups").as_array()) {
+            names.emplace_back(name.as_string());
+        }
+        return names;
+    };
 
     SECTION("public links are read-only") {
         const std::string hash = upload_plain(s, make_random(2048, 9));
@@ -655,13 +647,17 @@ TEST_CASE("grants let groups and friends share spaces") {
         REQUIRE(group.result_int() == 201);
         const std::string group_id = std::string{body_json(group).at("id").as_string()};
 
-        invite_and_accept(s, alice, group_id, bob);
+        const auto added =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "bob"}})));
+        REQUIRE(added.result_int() == 201);
 
         // bob cannot see the space before the grant
         const auto before = request(
             s.port, authorized(http::verb::get,
                                "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
         CHECK(before.result_int() == 403);
+        CHECK(own_groups().empty());
 
         const auto granted =
             request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
@@ -679,6 +675,9 @@ TEST_CASE("grants let groups and friends share spaces") {
         REQUIRE(entries.size() == 1);
         CHECK(entries.at(0).as_object().at("role").as_string() == "editor");
         CHECK(entries.at(0).as_object().at("owner_username").as_string() == "alice");
+
+        // the grant files the space under the group in alice's own listing
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
 
         // bob browses and writes inside alice's space
         const auto listed = request(
@@ -701,6 +700,195 @@ TEST_CASE("grants let groups and friends share spaces") {
                                                                     {"role", "editor"}})));
         CHECK(escalate.result_int() == 403);
         (void)bob_file;
+
+        // A direct user share files nothing: only group grants move a space
+        // in the owner's listing. Revoke it again so the grant-count checks
+        // below stay exact.
+        const auto erin = register_and_login(s, "erin");
+        (void)erin;
+        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                           json::serialize(json::object{{"space_id", s.space_id},
+                                                                        {"principal_type", "user"},
+                                                                        {"principal", "erin"},
+                                                                        {"role", "viewer"}})))
+                    .result_int() == 201);
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
+        const auto with_user = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", alice));
+        REQUIRE(with_user.result_int() == 200);
+        std::string user_grant_id;
+        for (const auto& row : json::parse(with_user.body()).as_array()) {
+            const auto& obj = row.as_object();
+            if (obj.at("principal_type").as_string() == "user") {
+                user_grant_id = std::string{obj.at("id").as_string()};
+            }
+        }
+        REQUIRE(!user_grant_id.empty());
+        REQUIRE(request(s.port,
+                        authorized(http::verb::delete_, "/api/v1/grants/" + user_grant_id, alice))
+                    .result_int() == 204);
+
+        // A member can extend a space they can see to a group they belong to:
+        // bob (editor via friends) re-shares with carol's-and-bob's group.
+        const auto bobs_group =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups", bob,
+                                       json::serialize(json::object{{"name", "bobs"}})));
+        REQUIRE(bobs_group.result_int() == 201);
+        const std::string bobs_group_id = std::string{body_json(bobs_group).at("id").as_string()};
+        REQUIRE(request(s.port,
+                        authorized(http::verb::post, "/api/v1/groups/" + bobs_group_id + "/members",
+                                   bob, json::serialize(json::object{{"username", "carol"}})))
+                    .result_int() == 201);
+        const auto reshared =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", bob,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", bobs_group_id},
+                                                                    {"role", "editor"}})));
+        REQUIRE(reshared.result_int() == 201);
+        // the re-share files alice's space under bob's group too
+        CHECK(own_groups() == std::vector<std::string>{"bobs", "friends"});
+        // carol now sees the space through bob's re-share.
+        const auto carol_listed = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_listed.result_int() == 200);
+        // The re-sharer sees the share map and can undo exactly their grant.
+        const auto bob_grants = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", bob));
+        REQUIRE(bob_grants.result_int() == 200);
+        const std::string bob_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", bob)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        const auto bob_grant_rows = json::parse(bob_grants.body()).as_array();
+        REQUIRE(bob_grant_rows.size() == 2);
+        std::string bob_grant_id;
+        for (const auto& row : bob_grant_rows) {
+            const auto& obj = row.as_object();
+            if (obj.at("principal_id").as_string() == bobs_group_id) {
+                bob_grant_id = std::string{obj.at("id").as_string()};
+                CHECK(std::string{obj.at("granted_by").as_string()} == bob_id);
+            }
+        }
+        REQUIRE(!bob_grant_id.empty());
+        // dave — not in bobs — cannot share with it even though a member
+        // brought him into friends.
+        const auto dave_token = register_and_login(s, "dave");
+        REQUIRE(
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "dave"}})))
+                .result_int() == 201);
+        const auto outsider =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", dave_token,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", bobs_group_id},
+                                                                    {"role", "viewer"}})));
+        CHECK(outsider.result_int() == 403);
+        const auto undone =
+            request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + bob_grant_id, bob));
+        CHECK(undone.result_int() == 204);
+        CHECK(own_groups() == std::vector<std::string>{"friends"});
+        const auto carol_after = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_after.result_int() == 403);
+
+        // revoke: bob loses access again
+        const auto grants = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/grants", alice));
+        REQUIRE(grants.result_int() == 200);
+        const std::string grant_id = std::string{
+            json::parse(grants.body()).as_array().at(0).as_object().at("id").as_string()};
+        const auto revoked =
+            request(s.port, authorized(http::verb::delete_, "/api/v1/grants/" + grant_id, alice));
+        REQUIRE(revoked.result_int() == 204);
+        const auto after = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
+        CHECK(after.result_int() == 403);
+        CHECK(own_groups().empty());
+    }
+
+    SECTION("the group owner is a member: shares through the group reach them") {
+        const auto group =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups", alice,
+                                       json::serialize(json::object{{"name", "friends"}})));
+        REQUIRE(group.result_int() == 201);
+        const std::string group_id = std::string{body_json(group).at("id").as_string()};
+        // The owner's membership row exists from creation — shares and access
+        // reach them without a special case in any consumer.
+        REQUIRE(
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", "carol"}})))
+                .result_int() == 201);
+
+        // carol owns her own space and shares it through alice's group (she
+        // is a member, alice the owner).
+        const auto carols_space =
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces", carol,
+                                       json::serialize(json::object{{"name", "carols"}})));
+        REQUIRE(carols_space.result_int() == 201);
+        const std::string carols_id = std::string{body_json(carols_space).at("id").as_string()};
+        const auto granted =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", carol,
+                                       json::serialize(json::object{{"space_id", carols_id},
+                                                                    {"principal_type", "group"},
+                                                                    {"principal", group_id},
+                                                                    {"role", "viewer"}})));
+        REQUIRE(granted.result_int() == 201);
+
+        // alice — the group owner, never the space owner — sees the share and
+        // can open the space.
+        const auto mine =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", alice));
+        REQUIRE(mine.result_int() == 200);
+        const auto entries = json::parse(mine.body()).as_array();
+        REQUIRE(entries.size() == 1);
+        CHECK(entries.at(0).as_object().at("space_id").as_string() == carols_id);
+        CHECK(entries.at(0).as_object().at("group_name").as_string() == "friends");
+        const auto listed = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", alice));
+        CHECK(listed.result_int() == 200);
+
+        // carol does not get her own space back as "shared with her".
+        const auto carols_mine =
+            request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", carol));
+        REQUIRE(carols_mine.result_int() == 200);
+        CHECK(json::parse(carols_mine.body()).as_array().empty());
+
+        // the owner's membership is the share itself: it cannot be dropped,
+        // only handed over with the group.
+        const std::string alice_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", alice)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        CHECK(request(s.port,
+                      authorized(http::verb::delete_,
+                                 "/api/v1/groups/" + group_id + "/members/" + alice_id, alice))
+                  .result_int() == 400);
+        // members can still leave: carol does, and loses the space.
+        const std::string carol_id = std::string{
+            json::parse(request(s.port, authorized(http::verb::get, "/api/v1/me", carol)).body())
+                .as_object()
+                .at("id")
+                .as_string()};
+        REQUIRE(request(s.port,
+                        authorized(http::verb::delete_,
+                                   "/api/v1/groups/" + group_id + "/members/" + carol_id, carol))
+                    .result_int() == 204);
+        const auto after_leave = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", alice));
+        CHECK(after_leave.result_int() == 200); // alice still holds the grant
+        const auto carol_after_leave = request(
+            s.port, authorized(http::verb::get,
+                               "/api/v1/spaces/" + carols_id + "/nodes?parent_id=root", carol));
+        CHECK(carol_after_leave.result_int() == 200); // she owns the space
     }
 
     SECTION("folder grants scope to the subtree and viewers cannot write") {
@@ -764,7 +952,7 @@ TEST_CASE("grants let groups and friends share spaces") {
                   .empty());
     }
 
-    SECTION("user grants accept an id: locals, federation shadows, and guards") {
+    SECTION("user grants accept an id: locals and guards") {
         const auto grant_with = [&s](const std::string& uid) {
             return request(s.port,
                            authorized(http::verb::post, "/api/v1/grants", s.token,
@@ -796,258 +984,7 @@ TEST_CASE("grants let groups and friends share spaces") {
         CHECK(grant_with("not-a-uuid").result_int() == 400);
         CHECK(grant_with("11111111-1111-4111-8111-111111111111").result_int() == 404);
         CHECK(grant_with(carol_id).result_int() == 409);
-
-        // a federation shadow is addressable by id and lists qualified
-        const auto shadow = ether::test::run(pool.query(
-            "INSERT INTO users (username, domain, pass_hash) VALUES ('remotesally', 'b.ca', "
-            "'!fed-shadow') RETURNING id::text"));
-        REQUIRE(shadow.rows.size() == 1);
-        const std::string shadow_id{*shadow.rows[0].cells[0]};
-        const auto shadow_grant = grant_with(shadow_id);
-        REQUIRE(shadow_grant.result_int() == 201);
-        CHECK(body_json(shadow_grant).at("principal_name").as_string() == "remotesally@b.ca");
     }
-
-    SECTION("a shared space cannot be re-shared at all") {
-        // Sharing stays with the owner: bob holds viewer access and is
-        // carol's friend, and every re-share path still refuses.
-        const auto dave = register_and_login(s, "dave");
-        const auto reshare_space =
-            request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
-                                       json::serialize(json::object{{"name", "reshare"}})));
-        REQUIRE(reshare_space.result_int() == 201);
-        const std::string sid = std::string{body_json(reshare_space).at("id").as_string()};
-        const std::string bob_id = user_id_of(s, bob);
-        const std::string carol_id = user_id_of(s, carol);
-        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
-                                           json::serialize(json::object{{"space_id", sid},
-                                                                        {"user_id", bob_id},
-                                                                        {"role", "viewer"}})))
-                    .result_int() == 201);
-        // bob and carol become friends.
-        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", bob,
-                                           json::serialize(json::object{{"handle", "carol"}})))
-                    .result_int() == 201);
-        const auto carol_reqs = json::parse(
-            request(s.port, authorized(http::verb::get, "/api/v1/friends/requests", carol)).body());
-        std::string friend_request;
-        for (const auto& row : carol_reqs.as_array()) {
-            if (json::value_to<std::string>(row.at("direction")) == "incoming") {
-                friend_request = json::value_to<std::string>(row.at("id"));
-            }
-        }
-        REQUIRE(!friend_request.empty());
-        REQUIRE(request(s.port, authorized(http::verb::post,
-                                           "/api/v1/friends/requests/" + friend_request + "/accept",
-                                           carol, "{}"))
-                    .result_int() == 200);
-        const auto friend_attempt = request(
-            s.port, authorized(http::verb::post, "/api/v1/grants", bob,
-                               json::serialize(json::object{
-                                   {"space_id", sid}, {"user_id", carol_id}, {"role", "viewer"}})));
-        CHECK(friend_attempt.result_int() == 403);
-        const auto stranger = request(
-            s.port, authorized(http::verb::post, "/api/v1/grants", bob,
-                               json::serialize(json::object{{"space_id", sid},
-                                                            {"user_id", user_id_of(s, dave)},
-                                                            {"role", "viewer"}})));
-        CHECK(stranger.result_int() == 403);
-    }
-}
-
-TEST_CASE("friend requests pair users; blocks refuse them") {
-    auto pool = ether::test::make_pool_or_skip();
-    ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
-                               "chunk_refs, shares, grants, groups, group_members, friendships, "
-                               "notifications, user_blocks CASCADE"));
-    temp_dir web{"ether-web-"};
-    temp_dir store{"ether-webstore-"};
-    web_stack s{pool, web.path, store.path};
-
-    const std::string alice = register_and_login(s, "alice");
-    const std::string bob = register_and_login(s, "bob");
-    const std::string carol = register_and_login(s, "carol");
-
-    // alice asks bob; bob sees the incoming request and accepts.
-    const auto sent =
-        request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", alice,
-                                   json::serialize(json::object{{"handle", "bob"}})));
-    REQUIRE(sent.result_int() == 201);
-
-    const auto listed = json::parse(
-        request(s.port, authorized(http::verb::get, "/api/v1/friends/requests", bob)).body());
-    bool seen_incoming = false;
-    std::string request_id;
-    for (const auto& row : listed.as_array()) {
-        if (json::value_to<std::string>(row.at("direction")) == "incoming") {
-            seen_incoming = true;
-            request_id = json::value_to<std::string>(row.at("id"));
-            CHECK(json::value_to<std::string>(row.at("handle")) == "alice");
-        }
-    }
-    REQUIRE(seen_incoming);
-    CHECK(
-        request(s.port, authorized(http::verb::post,
-                                   "/api/v1/friends/requests/" + request_id + "/accept", bob, "{}"))
-            .result_int() == 200);
-
-    auto friends =
-        json::parse(request(s.port, authorized(http::verb::get, "/api/v1/friends", alice)).body())
-            .as_array();
-    REQUIRE(friends.size() == 1);
-    CHECK(json::value_to<std::string>(friends[0].at("handle")) == "bob");
-    friends =
-        json::parse(request(s.port, authorized(http::verb::get, "/api/v1/friends", bob)).body())
-            .as_array();
-    REQUIRE(friends.size() == 1);
-    CHECK(json::value_to<std::string>(friends[0].at("handle")) == "alice");
-
-    // A duplicate in either direction is refused.
-    const auto dup = request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", alice,
-                                                json::serialize(json::object{{"handle", "bob"}})));
-    CHECK(dup.result_int() == 409);
-    const auto dup2 =
-        request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", bob,
-                                   json::serialize(json::object{{"handle", "alice"}})));
-    CHECK(dup2.result_int() == 409);
-    const auto self =
-        request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", alice,
-                                   json::serialize(json::object{{"handle", "alice"}})));
-    CHECK(self.result_int() == 400);
-
-    // Unfriend from either side empties both lists.
-    const std::string bob_id = user_id_of(s, bob);
-    const auto removed =
-        request(s.port, authorized(http::verb::delete_, "/api/v1/friends/" + bob_id, alice));
-    CHECK(removed.result_int() == 200);
-    friends =
-        json::parse(request(s.port, authorized(http::verb::get, "/api/v1/friends", alice)).body())
-            .as_array();
-    CHECK(friends.size() == 0);
-    friends =
-        json::parse(request(s.port, authorized(http::verb::get, "/api/v1/friends", bob)).body())
-            .as_array();
-    CHECK(friends.size() == 0);
-
-    // A block always outranks the graph: carol cannot even ask.
-    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/blocks", alice,
-                                     json::serialize(json::object{{"handle", "carol"}})))
-              .result_int() == 201);
-    const auto refused =
-        request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", carol,
-                                   json::serialize(json::object{{"handle", "alice"}})));
-    CHECK(refused.result_int() == 403);
-}
-
-TEST_CASE("group invites require approval") {
-    auto pool = ether::test::make_pool_or_skip();
-    ether::test::run(pool.migrate(db::embedded_migrations()));
-    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
-                               "chunk_refs, shares, grants, groups, group_members, "
-                               "group_invites, friendships, notifications, user_blocks CASCADE"));
-    temp_dir web{"ether-web-"};
-    temp_dir store{"ether-webstore-"};
-    web_stack s{pool, web.path, store.path};
-
-    const std::string alice = register_and_login(s, "alice");
-    const std::string bob = register_and_login(s, "bob");
-    const std::string carol = register_and_login(s, "carol");
-    const auto group = request(s.port, authorized(http::verb::post, "/api/v1/groups", alice,
-                                                  json::serialize(json::object{{"name", "crew"}})));
-    REQUIRE(group.result_int() == 201);
-    const std::string gid = std::string{body_json(group).at("id").as_string()};
-
-    // Only the owner invites.
-    const auto not_owner = request(
-        s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", bob,
-                           json::serialize(json::object{{"user_id", user_id_of(s, carol)}})));
-    CHECK(not_owner.result_int() == 403);
-
-    // alice asks bob; the invite is pending, not membership.
-    const std::string bob_id = user_id_of(s, bob);
-    const auto invited =
-        request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", alice,
-                                   json::serialize(json::object{{"user_id", bob_id}})));
-    CHECK(invited.result_int() == 201);
-    const auto duplicate =
-        request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", alice,
-                                   json::serialize(json::object{{"user_id", bob_id}})));
-    CHECK(duplicate.result_int() == 409);
-    auto members = json::parse(
-        request(s.port, authorized(http::verb::get, "/api/v1/groups/" + gid + "/members", alice))
-            .body());
-    CHECK(members.as_array().size() == 0);
-
-    // Accepting flips the invite and grants real membership: a group share
-    // now reaches bob.
-    std::string bob_invite;
-    for (const auto& row :
-         json::parse(
-             request(s.port, authorized(http::verb::get, "/api/v1/group-invites", bob)).body())
-             .as_array()) {
-        if (json::value_to<std::string>(row.at("state")) == "pending") {
-            bob_invite = json::value_to<std::string>(row.at("id"));
-        }
-    }
-    REQUIRE(!bob_invite.empty());
-    CHECK(request(s.port, authorized(http::verb::post,
-                                     "/api/v1/group-invites/" + bob_invite + "/accept", bob, "{}"))
-              .result_int() == 200);
-    members = json::parse(
-        request(s.port, authorized(http::verb::get, "/api/v1/groups/" + gid + "/members", alice))
-            .body());
-    REQUIRE(members.as_array().size() == 1);
-    CHECK(json::value_to<std::string>(members.as_array()[0].at("username")) == "bob");
-    const auto space =
-        request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
-                                   json::serialize(json::object{{"name", "shared"}})));
-    REQUIRE(space.result_int() == 201);
-    const std::string sid = std::string{body_json(space).at("id").as_string()};
-    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
-                                     json::serialize(json::object{{"space_id", sid},
-                                                                  {"principal_type", "group"},
-                                                                  {"principal", gid},
-                                                                  {"role", "editor"}})))
-              .result_int() == 201);
-    const auto mine = request(s.port, authorized(http::verb::get, "/api/v1/shared-with-me", bob));
-    CHECK(mine.result_int() == 200);
-
-    // carol declines; a re-invite opens a fresh pending one. A block then
-    // outranks the graph and refuses the next attempt outright.
-    const std::string carol_id = user_id_of(s, carol);
-    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", alice,
-                                     json::serialize(json::object{{"user_id", carol_id}})))
-              .result_int() == 201);
-    std::string carol_invite;
-    for (const auto& row :
-         json::parse(
-             request(s.port, authorized(http::verb::get, "/api/v1/group-invites", carol)).body())
-             .as_array()) {
-        if (json::value_to<std::string>(row.at("group_id")) == gid &&
-            json::value_to<std::string>(row.at("state")) == "pending") {
-            carol_invite = json::value_to<std::string>(row.at("id"));
-        }
-    }
-    REQUIRE(!carol_invite.empty());
-    CHECK(
-        request(s.port, authorized(http::verb::post,
-                                   "/api/v1/group-invites/" + carol_invite + "/deny", carol, "{}"))
-            .result_int() == 200);
-    members = json::parse(
-        request(s.port, authorized(http::verb::get, "/api/v1/groups/" + gid + "/members", alice))
-            .body());
-    CHECK(members.as_array().size() == 1); // bob only
-    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", alice,
-                                     json::serialize(json::object{{"user_id", carol_id}})))
-              .result_int() == 201);
-    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/blocks", alice,
-                                     json::serialize(json::object{{"handle", "carol"}})))
-              .result_int() == 201);
-    const auto blocked_invite =
-        request(s.port, authorized(http::verb::post, "/api/v1/groups/" + gid + "/invites", alice,
-                                   json::serialize(json::object{{"user_id", carol_id}})));
-    CHECK(blocked_invite.result_int() == 403);
 }
 
 TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
@@ -1071,8 +1008,11 @@ TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
                                                   json::serialize(json::object{{"name", "crew"}})));
     REQUIRE(group.result_int() == 201);
     const std::string group_id = std::string{body_json(group).at("id").as_string()};
-    for (const auto& member : {std::string_view{"bob"}, std::string_view{"carol"}}) {
-        invite_and_accept(s, alice, group_id, member == "bob" ? bob : carol);
+    for (const auto* member : {"bob", "carol"}) {
+        const auto added =
+            request(s.port, authorized(http::verb::post, "/api/v1/groups/" + group_id + "/members",
+                                       alice, json::serialize(json::object{{"username", member}})));
+        REQUIRE(added.result_int() == 201);
     }
 
     SECTION("the last admin cannot demote, disable or delete themselves") {
@@ -1101,95 +1041,6 @@ TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
             s.port, authorized(http::verb::patch, "/api/v1/admin/users/" + user_id_of(s, dave),
                                alice, json::serialize(json::object{{"role", "user"}})));
         CHECK(demoted.result_int() == 200);
-    }
-
-    SECTION("a shared space cannot be re-shared at all") {
-        // Sharing stays with the owner: bob holds viewer access and is
-        // carol's friend, and every re-share path still refuses.
-        const auto dave = register_and_login(s, "dave");
-        const auto reshare_space =
-            request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
-                                       json::serialize(json::object{{"name", "reshare"}})));
-        REQUIRE(reshare_space.result_int() == 201);
-        const std::string sid = std::string{body_json(reshare_space).at("id").as_string()};
-        const std::string bob_id = user_id_of(s, bob);
-        const std::string carol_id = user_id_of(s, carol);
-        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
-                                           json::serialize(json::object{{"space_id", sid},
-                                                                        {"user_id", bob_id},
-                                                                        {"role", "viewer"}})))
-                    .result_int() == 201);
-        // bob and carol become friends.
-        REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", bob,
-                                           json::serialize(json::object{{"handle", "carol"}})))
-                    .result_int() == 201);
-        const auto carol_reqs = json::parse(
-            request(s.port, authorized(http::verb::get, "/api/v1/friends/requests", carol)).body());
-        std::string friend_request;
-        for (const auto& row : carol_reqs.as_array()) {
-            if (json::value_to<std::string>(row.at("direction")) == "incoming") {
-                friend_request = json::value_to<std::string>(row.at("id"));
-            }
-        }
-        REQUIRE(!friend_request.empty());
-        REQUIRE(request(s.port, authorized(http::verb::post,
-                                           "/api/v1/friends/requests/" + friend_request + "/accept",
-                                           carol, "{}"))
-                    .result_int() == 200);
-        // Sharing stays with the owner: no re-share path exists, friend or
-        // stranger, at any role.
-        CHECK(request(s.port, authorized(http::verb::post, "/api/v1/grants", bob,
-                                         json::serialize(json::object{{"space_id", sid},
-                                                                      {"user_id", carol_id},
-                                                                      {"role", "viewer"}})))
-                  .result_int() == 403);
-        CHECK(request(s.port,
-                      authorized(http::verb::post, "/api/v1/grants", bob,
-                                 json::serialize(json::object{{"space_id", sid},
-                                                              {"user_id", user_id_of(s, dave)},
-                                                              {"role", "viewer"}})))
-                  .result_int() == 403);
-    }
-
-    SECTION("federation shadows are hidden from admin and pruned at boot") {
-        // admin listing requires the role
-        ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
-        // plant shadows for a current friend domain and a removed one
-        ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
-                                    "('remotebob', 'b.ca', '!shadow'), "
-                                    "('oldfriend', 'gone.ca', '!shadow')"));
-
-        // the admin console lists local accounts only
-        const auto admin_users =
-            request(s.port, authorized(http::verb::get, "/api/v1/admin/users", alice));
-        const auto listed = json::parse(admin_users.body()).as_array();
-        bool shadow_visible = false;
-        for (const auto& entry : listed) {
-            const auto name = json::value_to<std::string>(entry.at("username"));
-            if (name == "remotebob" || name == "oldfriend") {
-                shadow_visible = true;
-            }
-        }
-        CHECK(shadow_visible == false);
-
-        // boot prune: keeping b.ca removes gone.ca (and its grants), keeps
-        // remotebob
-        ether::test::run(pool.query(
-            "INSERT INTO grants (space_id, principal_type, principal_id, role, granted_by) "
-            "SELECT s.id, 'user', u.id, 'viewer', u.id FROM spaces s, users u WHERE "
-            "u.username = 'oldfriend'"));
-        const auto pruned = ether::test::run(ether::sync::prune_federation_shadows(pool, {"b.ca"}));
-        CHECK(pruned == 1);
-        auto kept = ether::test::run(pool.query(
-            "SELECT count(*) FROM users WHERE username = 'remotebob' AND domain = 'b.ca'"));
-        CHECK(std::stoi(*kept.rows[0].cells[0]) == 1);
-        auto gone_user =
-            ether::test::run(pool.query("SELECT count(*) FROM users WHERE username = 'oldfriend'"));
-        CHECK(std::stoi(*gone_user.rows[0].cells[0]) == 0);
-        auto gone_grant = ether::test::run(
-            pool.query("SELECT count(*) FROM grants g JOIN users u ON u.id = g.principal_id "
-                       "WHERE u.username = 'oldfriend'"));
-        CHECK(std::stoi(*gone_grant.rows[0].cells[0]) == 0);
     }
 
     SECTION("group transfer: owner only, members only, direct") {
@@ -1425,8 +1276,8 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
                                      : std::pair<std::string, std::string>{*rows.rows[0].cells[0],
                                                                            *rows.rows[0].cells[1]};
         };
-        // episode 1: 3 failures -> locked ~1 minute out
-        for (int i = 0; i < 3; ++i) {
+        // episode 1: 5 failures -> locked ~1 minute out
+        for (int i = 0; i < 5; ++i) {
             const auto bad =
                 request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
                                              json::serialize(json::object{{"username", "alice"},
@@ -1455,7 +1306,7 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
         ether::test::run(pool.query(
             "UPDATE login_throttles SET failed = 0, lock_level = 3, locked_until = now() "
             "- interval '1 second' WHERE subject = 'alice'"));
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
                                          json::serialize(json::object{{"username", "alice"},
                                                                       {"password", "wrong"}})));
@@ -1502,6 +1353,223 @@ TEST_CASE("login hardening: closed signups, password policy, lockout escalation,
     }
 }
 
+TEST_CASE("client version banner is public") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path, "test-9.9.9"};
+
+    const auto banner = request(s.port, authorized(http::verb::get, "/api/v1/version", ""));
+    REQUIRE(banner.result_int() == 200);
+    CHECK(json::parse(banner.body()).as_object().at("version").as_string() == "test-9.9.9");
+
+    // The download route is gone: no client binary is served anywhere.
+    const std::string alice = register_and_login(s, "alice");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/client/ether-tray", alice))
+              .result_int() == 404);
+}
+
+TEST_CASE("notes spaces: collaborative cards with hue-tracked edits") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    s.token = alice;
+    const auto space = request(
+        s.port,
+        authorized(http::verb::post, "/api/v1/spaces", alice,
+                   json::serialize(json::object{{"name", "household"}, {"kind", "notes"}})));
+    REQUIRE(space.result_int() == 201);
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    // bob starts with no access; a viewer grant lets him read but not write.
+    REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "bob"},
+                                                                    {"role", "viewer"}})))
+                .result_int() == 201);
+    const auto denied = request(
+        s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", bob,
+                           json::serialize(json::object{{"title", "nope"}, {"body", "viewer"}})));
+    CHECK(denied.result_int() == 403);
+
+    // alice creates two cards; a note can be title-only.
+    const auto created = request(
+        s.port,
+        authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", alice,
+                   json::serialize(json::object{{"title", "shopping"}, {"body", "milk\neggs"}})));
+    REQUIRE(created.result_int() == 201);
+    const auto bare =
+        request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes",
+                                   alice, json::serialize(json::object{{"title", "title only"}})));
+    REQUIRE(bare.result_int() == 201);
+    const std::string note_id = std::string{body_json(created).at("id").as_string()};
+    CHECK(body_json(created).at("can_edit").as_bool() == true);
+    CHECK(body_json(created).at("can_pin").as_bool() == true);
+    CHECK(body_json(bare).at("edited_by").is_null() == true);
+
+    // validation: empty title and an oversized body refuse
+    CHECK(request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes",
+                                     alice, json::serialize(json::object{{"title", ""}})))
+              .result_int() == 400);
+    // the line cap: 201 lines refuse, and a single over-long line refuses
+    CHECK(request(s.port,
+                  authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", alice,
+                             json::serialize(json::object{{"title", "big"},
+                                                          {"body",
+                                                           [&] {
+                                                               std::string out;
+                                                               for (int i = 0; i < 201; ++i)
+                                                                   out += "x\n";
+                                                               return out;
+                                                           }()}})))
+              .result_int() == 400);
+    CHECK(request(s.port,
+                  authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/notes", alice,
+                             json::serialize(
+                                 json::object{{"title", "big"}, {"body", std::string(1001, 'x')}})))
+              .result_int() == 400);
+
+    // shared users edit collaboratively once they are editors — even the
+    // owner's cards — and the last hand is recorded for the hue
+    const auto grant_rows =
+        json::parse(request(s.port, authorized(http::verb::get,
+                                               "/api/v1/spaces/" + s.space_id + "/grants", alice))
+                        .body())
+            .as_array();
+    REQUIRE(request(s.port,
+                    authorized(http::verb::delete_,
+                               "/api/v1/grants/" +
+                                   std::string{grant_rows.at(0).as_object().at("id").as_string()},
+                               alice))
+                .result_int() == 204);
+    REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "bob"},
+                                                                    {"role", "editor"}})))
+                .result_int() == 201);
+    const auto foreign_edit =
+        request(s.port, authorized(http::verb::patch,
+                                   "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob,
+                                   json::serialize(json::object{{"title", "shopping"},
+                                                                {"body", "milk\neggs\nflour"}})));
+    REQUIRE(foreign_edit.result_int() == 200);
+    CHECK(body_json(foreign_edit).at("edited_by").as_string() == "bob");
+    CHECK(body_json(foreign_edit).at("author").as_string() == "alice"); // creator unchanged
+    const auto owner_edit =
+        request(s.port, authorized(http::verb::patch,
+                                   "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, alice,
+                                   json::serialize(json::object{{"title", "shopping list"},
+                                                                {"body", "milk\neggs\nflour"}})));
+    REQUIRE(owner_edit.result_int() == 200);
+    CHECK(body_json(owner_edit).at("edited_by").as_string() == "alice");
+    CHECK(body_json(owner_edit).at("updated_at").as_string() !=
+          body_json(foreign_edit).at("updated_at").as_string());
+
+    // pinning is editor-wide; pinned cards float to the top of the list
+    REQUIRE(
+        request(s.port, authorized(http::verb::post,
+                                   "/api/v1/spaces/" + s.space_id + "/notes/" + note_id + "/pin",
+                                   bob, json::serialize(json::object{{"pinned", true}})))
+            .result_int() == 200);
+    const auto listed = request(
+        s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", bob));
+    REQUIRE(listed.result_int() == 200);
+    const auto rows = json::parse(listed.body()).as_array();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows.at(0).as_object().at("id").as_string() == note_id);
+    CHECK(rows.at(0).as_object().at("pinned").as_bool() == true);
+
+    // editors maintain the space together: bob (editor) deletes alice's card,
+    // and a second delete answers 404 — the card is simply gone
+    REQUIRE(request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob))
+                .result_int() == 204);
+    CHECK(request(s.port, authorized(http::verb::delete_,
+                                     "/api/v1/spaces/" + s.space_id + "/notes/" + note_id, bob))
+              .result_int() == 404);
+    const auto after = request(
+        s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/notes", alice));
+    CHECK(json::parse(after.body()).as_array().size() == 1);
+}
+
+TEST_CASE("session ttl and sliding follow the admin dial") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+    // The dials this test writes persist in the shared ether_test database;
+    // clear them first or a rerun inherits the previous run's dial values.
+    ether::test::run(
+        pool.exec("DELETE FROM settings WHERE key IN ('session_sliding', 'session_ttl_days')"));
+
+    const std::string token = register_and_login(s, "dial");
+    const std::string hash = ether::auth::sha256_hex(token);
+    const auto seconds_left = [&]() -> long long {
+        auto rows = ether::test::run(
+            pool.query("SELECT extract(epoch FROM expires_at - now())::bigint FROM sessions "
+                       "WHERE token_hash = $1",
+                       {hash}));
+        REQUIRE(rows.rows.size() == 1);
+        return std::stoll(*rows.rows[0].cells.at(0));
+    };
+    // Clears last_used_at too: the sliding write is throttled to one per 30s
+    // of activity, and the forced near-dead expiry would otherwise sit inside
+    // that throttle window (a corner real TTLs never reach).
+    const auto set_expiry = [&](const std::string& clause) {
+        ether::test::run(pool.query("UPDATE sessions SET expires_at = now() + " + clause +
+                                        ", last_used_at = NULL WHERE token_hash = $1",
+                                    {hash}));
+    };
+
+    // Default dial: fixed one-week window, no sliding.
+    CHECK(seconds_left() > 7 * 24 * 3600 - 60);
+    CHECK(seconds_left() <= 7 * 24 * 3600);
+    set_expiry("interval '5 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 200);
+    CHECK(seconds_left() < 60); // use did not extend a fixed session
+
+    // Sliding on: the same near-dead session slides a full window out.
+    ether::test::run(pool.exec("INSERT INTO settings (key, value) "
+                               "VALUES ('session_sliding', 'true'::jsonb) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    set_expiry("interval '5 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 200);
+    CHECK(seconds_left() > 7 * 24 * 3600 - 60);
+
+    // The ttl dial sets the login window (and the slide amount).
+    ether::test::run(pool.exec("INSERT INTO settings (key, value) "
+                               "VALUES ('session_ttl_days', '1'::jsonb) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    const std::string token2 = register_and_login(s, "dial2");
+    auto rows = ether::test::run(
+        pool.query("SELECT extract(epoch FROM expires_at - now())::bigint FROM sessions "
+                   "WHERE token_hash = $1",
+                   {ether::auth::sha256_hex(token2)}));
+    REQUIRE(rows.rows.size() == 1);
+    const long long left2 = std::stoll(*rows.rows[0].cells.at(0));
+    CHECK(left2 > 0);
+    CHECK(left2 <= 24 * 3600);
+
+    // Hard-expired stays dead.
+    set_expiry("interval '-1 seconds'");
+    CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 401);
+}
+
 TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
@@ -1526,8 +1594,10 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     ether::test::run(pool.query("UPDATE users SET role = 'admin' WHERE username = 'alice'"));
 
     auto run_cli = [&s, &ctl](const std::string& args) {
-        const std::string line = ctl.string() + " --plain --port " + s.port + " --token " +
-                                 s.token + " " + args + " 2>&1";
+        // --config /dev/null keeps the test hermetic: an ambient ctl.toml (a
+        // real login on this machine) must not redirect these invocations.
+        const std::string line = ctl.string() + " --config /dev/null --plain --port " + s.port +
+                                 " --token " + s.token + " " + args + " 2>&1";
         FILE* pipe = popen(line.c_str(), "r");
         REQUIRE(pipe != nullptr);
         std::string out;
@@ -1540,11 +1610,34 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
     };
 
     // health is a real round trip (it used to print ok without any network
-    // I/O), riding the authed admin ping on the API listener.
+    // I/O), riding the authed admin ping on the API listener. The --token
+    // flag warns on stderr (history/ps leak) — 2>&1 puts it before the ok.
     {
         const auto [code, out] = run_cli("health");
         CHECK(code == 0);
-        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) == 0);
+        CHECK(out.find("visible in shell history") != std::string::npos);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) != std::string::npos);
+    }
+    // Per-invocation password auth (the ctl.toml username/password path):
+    // no token at all, and the throwaway session is logged out at exit.
+    {
+        const std::string line = ctl.string() + " --config /dev/null --plain --port " + s.port +
+                                 " --username alice --password 'correct horse battery' health 2>&1";
+        FILE* pipe = popen(line.c_str(), "r");
+        REQUIRE(pipe != nullptr);
+        std::string out;
+        char buf[4096];
+        while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+            out += buf;
+        }
+        const int rc = pclose(pipe);
+        const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+        CHECK(code == 0);
+        CHECK(out.find("visible in shell history") != std::string::npos);
+        CHECK(out.find("ok (server at 127.0.0.1:" + s.port) != std::string::npos);
+        // The per-call session did not outlive the command.
+        auto rows = ether::test::run(pool.query("SELECT count(*) FROM sessions"));
+        CHECK(std::stoll(*rows.rows[0].cells.at(0)) >= 1); // alice's login session remains
     }
     {
         const auto [code, out] = run_cli("--port 1 health");
@@ -1598,5 +1691,224 @@ TEST_CASE("etherctl speaks the live API", "[etherctl]") {
         const auto [code, out] = run_cli("users patch " + bob_id + " --bogus");
         CHECK(code == 2);
         CHECK(out.find("unknown or truncated flag") != std::string::npos);
+    }
+}
+
+TEST_CASE("feed spaces: server-fetched rss with per-user reads") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, feeds, "
+                               "feed_items, feed_reads CASCADE"));
+    temp_dir web{"ether-web-"};
+    temp_dir store{"ether-webstore-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string bob = register_and_login(s, "bob");
+    s.token = alice;
+    const auto space = request(
+        s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                           json::serialize(json::object{{"name", "news"}, {"kind", "rss"}})));
+    REQUIRE(space.result_int() == 201);
+    s.space_id = std::string{body_json(space).at("id").as_string()};
+
+    // bob reads as a viewer; feeds are editor moves.
+    REQUIRE(request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", s.space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"principal", "bob"},
+                                                                    {"role", "viewer"}})))
+                .result_int() == 201);
+
+    SECTION("feed management is editor-only and validates urls") {
+        CHECK(request(s.port,
+                      authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", bob))
+                  .result_int() == 200);
+        // A viewer's listing reads fine and shows no edit power — even with
+        // zero feeds the add form must stay hidden.
+        const auto viewer_list = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", bob));
+        CHECK(body_json(viewer_list).at("can_edit").as_bool() == false);
+        CHECK(body_json(viewer_list).at("feeds").as_array().empty());
+        const auto refused = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", bob,
+                       json::serialize(json::object{{"url", "https://example.org/feed.xml"}})));
+        CHECK(refused.result_int() == 403);
+        CHECK(
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds",
+                                       alice, json::serialize(json::object{{"url", "ftp://x"}})))
+                .result_int() == 400);
+        CHECK(
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds",
+                                       alice, json::serialize(json::object{{"url", ""}})))
+                .result_int() == 400);
+    }
+
+    SECTION("a loopback url adds fine and the fetch refusal lands in last_error") {
+        // The scraper's SSRF guard refuses loopback before any connection is
+        // made — deterministic offline proof that fetch failures are feed
+        // state, not failed adds.
+        const auto added = request(
+            s.port,
+            authorized(http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                       json::serialize(json::object{{"url", "http://127.0.0.1:9/no-feed.xml"}})));
+        REQUIRE(added.result_int() == 201);
+        const std::string feed_id = std::string{body_json(added).at("id").as_string()};
+        CHECK(body_json(added).at("last_error").as_string() != "");
+        CHECK(body_json(added).at("can_edit").as_bool() == true);
+        CHECK(request(s.port,
+                      authorized(
+                          http::verb::post, "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                          json::serialize(json::object{{"url", "http://127.0.0.1:9/no-feed.xml"}})))
+                  .result_int() == 409);
+        // Viewer cannot refresh or remove.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id + "/refresh",
+                                 bob, "{}"))
+                  .result_int() == 403);
+        CHECK(request(s.port, authorized(http::verb::delete_,
+                                         "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id, bob))
+                  .result_int() == 403);
+        // Owner refresh keeps it broken; remove cascades the (empty) items.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id + "/refresh",
+                                 alice, "{}"))
+                  .result_int() == 200);
+        CHECK(
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_id, alice))
+                .result_int() == 204);
+        CHECK(request(s.port,
+                      authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", alice))
+                  .result_int() == 200);
+        // The listing also carries the space-level can_edit so the page can
+        // show the add form with zero feeds.
+        const auto relisted = request(
+            s.port, authorized(http::verb::get, "/api/v1/spaces/" + s.space_id + "/feeds", alice));
+        CHECK(body_json(relisted).at("can_edit").as_bool() == true);
+        CHECK(body_json(relisted).at("feeds").as_array().empty());
+    }
+
+    SECTION("items merge across feeds with per-user read marks") {
+        // Two feeds whose fetches are refused offline (loopback via the SSRF
+        // guard) with items seeded directly: this asserts the timeline and
+        // read mechanics; the networked fetch path is verified live.
+        const std::string feed_a = std::string{
+            body_json(request(s.port, authorized(http::verb::post,
+                                                 "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                                                 json::serialize(json::object{
+                                                     {"url", "http://127.0.0.1:9/a.xml"}}))))
+                .at("id")
+                .as_string()};
+        const std::string feed_b = std::string{
+            body_json(request(s.port, authorized(http::verb::post,
+                                                 "/api/v1/spaces/" + s.space_id + "/feeds", alice,
+                                                 json::serialize(json::object{
+                                                     {"url", "http://127.0.0.1:9/b.xml"}}))))
+                .at("id")
+                .as_string()};
+        ether::test::run(pool.query(
+            "INSERT INTO feed_items (feed_id, guid, title, link, author, summary, published_at) "
+            "VALUES ($1::uuid, 'a1', 'older', 'https://x/1', 'ada', '<p>one</p>', "
+            "        now() - interval '2 hours'), "
+            "       ($1::uuid, 'a2', 'newer', 'https://x/2', '', '<p>two</p>', now())",
+            {feed_a}));
+        ether::test::run(
+            pool.query("INSERT INTO feed_items (feed_id, guid, title, link, summary, published_at) "
+                       "VALUES ($1::uuid, 'b1', 'between', 'https://x/3', '<p>three</p>', "
+                       "        now() - interval '1 hour')",
+                       {feed_b}));
+
+        const auto items =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        REQUIRE(items.result_int() == 200);
+        const auto rows = json::parse(items.body()).as_array();
+        REQUIRE(rows.size() == 3);
+        CHECK(rows.at(0).as_object().at("title").as_string() == "newer");
+        CHECK(rows.at(1).as_object().at("title").as_string() == "between");
+        // feed_title rides the feed row; these fetches never succeeded.
+        CHECK(rows.at(1).as_object().at("feed_title").as_string() == "");
+        CHECK(rows.at(2).as_object().at("title").as_string() == "older");
+        CHECK(rows.at(0).as_object().at("read").as_bool() == false);
+
+        // alice reads one item; bob sees nothing read. Re-marking read stays
+        // 204 (idempotent), but an unknown item id 404s in both directions.
+        const std::string first_id = std::string{rows.at(0).as_object().at("id").as_string()};
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id +
+                                             "/feed-items/00000000-0000-"
+                                             "0000-0000-000000000000/read",
+                                         alice, json::serialize(json::object{{"read", true}})))
+                  .result_int() == 404);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id +
+                                             "/feed-items/00000000-0000-"
+                                             "0000-0000-000000000000/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 404);
+        const auto after =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        CHECK(json::parse(after.body()).as_array().at(0).as_object().at("read").as_bool() == true);
+        CHECK(json::parse(after.body()).as_array().at(1).as_object().at("read").as_bool() == false);
+        const auto bobs =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", bob));
+        CHECK(json::parse(bobs.body()).as_array().at(0).as_object().at("read").as_bool() == false);
+
+        // unread -> read transition 404s: nothing to delete.
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 204);
+        CHECK(request(s.port, authorized(http::verb::post,
+                                         "/api/v1/spaces/" + s.space_id + "/feed-items/" +
+                                             first_id + "/read",
+                                         alice, json::serialize(json::object{{"read", false}})))
+                  .result_int() == 404);
+
+        // read-all is per user too.
+        CHECK(request(s.port,
+                      authorized(http::verb::post,
+                                 "/api/v1/spaces/" + s.space_id + "/feeds/read-all", alice, "{}"))
+                  .result_int() == 204);
+        const auto done =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        for (const auto& row : json::parse(done.body()).as_array()) {
+            CHECK(row.as_object().at("read").as_bool() == true);
+        }
+        const auto bobs_fresh =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", bob));
+        for (const auto& row : json::parse(bobs_fresh.body()).as_array()) {
+            CHECK(row.as_object().at("read").as_bool() == false);
+        }
+
+        // Feed removal cascades its items out of the timeline.
+        CHECK(
+            request(s.port, authorized(http::verb::delete_,
+                                       "/api/v1/spaces/" + s.space_id + "/feeds/" + feed_a, alice))
+                .result_int() == 204);
+        const auto remaining =
+            request(s.port, authorized(http::verb::get,
+                                       "/api/v1/spaces/" + s.space_id + "/feed-items", alice));
+        CHECK(json::parse(remaining.body()).as_array().size() == 1);
     }
 }

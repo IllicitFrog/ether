@@ -22,7 +22,7 @@ external/blake3/    vendored BLAKE3 reference C library (git submodule)
 cmake/              shared CMake helpers
 tests/              Catch2 test suite
 examples/           example configuration
-docs/design/        design diagrams (draw.io, 7 pages)
+docs/design/        design diagrams (draw.io, 8 pages)
 ```
 
 ## Requirements
@@ -179,10 +179,12 @@ are checked by `apps/etherbench`, which boots the full stack in-process:
 
 ## Documentation
 
-The operator book lives in `docs/book` (render with `mdbook build docs/book`):
-quickstart, admin guide, performance and security. The security posture is
-documented in [docs/security/threat-model.md](docs/security/threat-model.md)
-(STRIDE) and [docs/security/asvs-checklist.md](docs/security/asvs-checklist.md)
+The operator docs live in `docs/` as a [docmd](https://github.com/mnesarho/docmd)
+site (`cd docs && docmd build`, or `docs/publish.sh`): getting started, the
+`etherctl` CLI, deployment, admin guide, performance budgets, recipes and
+security. The security posture is documented in
+[docs/security/threat-model.md](docs/security/threat-model.md) (STRIDE) and
+[docs/security/asvs-checklist.md](docs/security/asvs-checklist.md)
 (OWASP ASVS L2).
 
 ## CI

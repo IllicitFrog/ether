@@ -1,10 +1,15 @@
 #include "ether/store/store.hpp"
 
+#include <algorithm>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <chrono>
+#include <fcntl.h>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 #include "ether/content/compress.hpp"
 #include "ether/content/hash.hpp"
@@ -156,6 +161,88 @@ net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
          params_.encryption ? "t" : "f", "t"});
 }
 
+net::awaitable<std::vector<std::string>>
+store::missing_hashes(std::span<const std::string> hex_hashes) {
+    if (hex_hashes.empty()) {
+        co_return std::vector<std::string>{}; // braced co_return does not deduce
+    }
+    // bytea literals carry a \x prefix and hex never contains a comma, so one
+    // comma-joined text param maps cleanly onto a bytea[] comparison against
+    // the chunks.hash unique index.
+    std::string joined;
+    for (const auto& hash : hex_hashes) {
+        joined += "\\x";
+        joined += hash;
+        joined += ',';
+    }
+    joined.pop_back();
+    const auto res = co_await database_.query("SELECT encode(hash, 'hex') FROM chunks "
+                                              "WHERE hash = ANY(string_to_array($1, ',')::bytea[])",
+                                              {joined});
+    std::set<std::string> found;
+    for (const auto& r : res.rows) {
+        if (!r.cells.empty() && r.cells[0].has_value()) {
+            found.insert(*r.cells[0]);
+        }
+    }
+    std::vector<std::string> missing;
+    missing.reserve(hex_hashes.size());
+    for (const auto& hash : hex_hashes) {
+        if (found.count(hash) == 0) {
+            missing.push_back(hash);
+        }
+    }
+    co_return missing;
+}
+
+net::awaitable<void>
+store::ingest_batch(std::vector<std::pair<std::string, std::vector<std::byte>>> chunks) {
+    const std::size_t count = chunks.size();
+    std::vector<std::uint64_t> plain_sizes(count);
+    std::vector<std::uint64_t> stored_sizes(count, 0);
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &chunks, &plain_sizes, &stored_sizes]() -> net::awaitable<void> {
+            // Verify every chunk before anything is written: one bad item
+            // rejects the whole batch instead of half-committing it.
+            for (std::size_t i = 0; i < chunks.size(); ++i) {
+                auto& [hex, compressed] = chunks[i];
+                const std::uint64_t plain_size =
+                    checked_plain_size(zstd_plain_size(compressed), params_.chunking.max_size);
+                const std::vector<std::byte> plain = zstd_decompress(compressed, plain_size);
+                if (to_hex(hash_bytes(plain)) != hex) {
+                    throw std::runtime_error{"chunk hash mismatch for " + hex};
+                }
+                envelope env;
+                env.compressed = true;
+                env.encrypted = aead_.has_value();
+                if (aead_.has_value()) {
+                    env.payload = aead_->seal(std::move(compressed),
+                                              std::span<const std::byte>{from_hex(hex)});
+                } else {
+                    env.payload = std::move(compressed);
+                }
+                env.plain_size = plain_size;
+                const std::vector<std::byte> encoded = encode_envelope(env);
+                stored_sizes[i] = encoded.size();
+                plain_sizes[i] = plain_size;
+                objects_.put(hex, encoded);
+            }
+            co_return;
+        },
+        net::use_awaitable);
+
+    co_await database_.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        for (std::size_t i = 0; i < count; ++i) {
+            co_await tx.query(
+                "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+                "VALUES (decode($1, 'hex'), $2, $3, 0, $4, 't') ON CONFLICT (hash) DO NOTHING",
+                {chunks[i].first, std::to_string(plain_sizes[i]), std::to_string(stored_sizes[i]),
+                 params_.encryption ? "t" : "f"});
+        }
+    });
+}
+
 net::awaitable<std::string> store::ingest_plain(std::span<const std::byte> plain) {
     std::vector<std::byte> input{plain.begin(), plain.end()};
     const std::string hex = to_hex(hash_bytes(input));
@@ -249,12 +336,17 @@ net::awaitable<std::uint64_t> store::gc() {
     // (spaces, nodes, users) drop chunk_refs and recipe_images rows without
     // telling the store, so refcounts drift upward and stale chunks would
     // never look collectable.
+    // One aggregate scan per reference table, not a count per chunk row —
+    // the correlated form seq-scanned both unindexed tables once per chunk.
     co_await database_.query(
-        "UPDATE chunks c SET refcount = sub.refs FROM ("
-        "  SELECT ch.hash AS hash,"
-        "         (SELECT count(*) FROM chunk_refs r WHERE r.chunk_id = ch.hash)"
-        "       + (SELECT count(*) FROM recipe_images i WHERE i.chunk_hash = ch.hash) AS refs"
-        "  FROM chunks ch) sub"
+        "WITH refs AS (SELECT chunk_id AS hash, count(*) AS n FROM chunk_refs GROUP BY chunk_id),"
+        "     imgs AS (SELECT chunk_hash AS hash, count(*) AS n"
+        "              FROM recipe_images GROUP BY chunk_hash)"
+        " UPDATE chunks c SET refcount = sub.refs FROM ("
+        "  SELECT ch.hash AS hash, COALESCE(r.n, 0) + COALESCE(i.n, 0) AS refs"
+        "  FROM chunks ch"
+        "  LEFT JOIN refs r ON r.hash = ch.hash"
+        "  LEFT JOIN imgs i ON i.hash = ch.hash) sub"
         " WHERE c.hash = sub.hash AND c.refcount <> sub.refs");
     const auto stale = co_await database_.query(
         // Only collect chunks that have been unreferenced for a full day:
@@ -305,6 +397,250 @@ net::awaitable<std::uint64_t> store::sweep_orphans() {
         ++removed;
     }
     co_return removed;
+}
+
+// ---- disaster-recovery support ---------------------------------------------
+
+namespace {
+
+void write_all(int fd, std::span<const std::byte> data) {
+    while (!data.empty()) {
+        const ssize_t n = ::write(fd, data.data(), data.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error{"staging write failed"};
+        }
+        data = data.subspan(static_cast<std::size_t>(n));
+    }
+}
+
+// Staging writes mirror the object-store discipline: temp file, fsync, rename
+// — a crash mid-restore never leaves a torn staging file behind.
+void write_stage_file(const std::filesystem::path& dst, std::span<const std::byte> bytes) {
+    std::filesystem::create_directories(dst.parent_path());
+    const auto tmp = dst.parent_path() /
+                     ("." + dst.filename().string() + ".tmp-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        throw std::runtime_error{"cannot create staging file: " + tmp.string()};
+    }
+    try {
+        write_all(fd, bytes);
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error{"fsync failed on staging file"};
+        }
+    } catch (...) {
+        ::close(fd);
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        throw;
+    }
+    ::close(fd);
+    std::error_code ec;
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error{"cannot move staging file into place: " + dst.string()};
+    }
+}
+
+std::uint64_t count_objects_blocking(const std::filesystem::path& root) {
+    std::uint64_t count = 0;
+    std::error_code ec;
+    for (const auto& shard : std::filesystem::directory_iterator(root / "objects", ec)) {
+        if (!shard.is_directory()) {
+            continue;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(shard.path(), ec)) {
+            if (entry.is_regular_file()) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+} // namespace
+
+net::awaitable<std::vector<std::byte>> store::raw_object(const std::string& hex_hash) {
+    std::vector<std::byte> out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, hex_hash, &out]() -> net::awaitable<void> {
+            out = objects_.get(hex_hash);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<std::optional<std::vector<std::byte>>> store::raw_master_key() {
+    std::optional<std::vector<std::byte>> out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &out]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto path = params_.root / "master.key";
+            if (!std::filesystem::exists(path, ec) || master_.has_value() == false) {
+                co_return; // unencrypted store: nothing to mirror
+            }
+            std::ifstream in{path, std::ios::binary};
+            if (!in) {
+                throw std::runtime_error{"cannot read master.key"};
+            }
+            std::vector<std::byte> bytes;
+            char buf[4096];
+            while (in) {
+                in.read(buf, sizeof(buf));
+                const auto got = static_cast<std::size_t>(in.gcount());
+                if (got == 0) {
+                    break;
+                }
+                bytes.insert(bytes.end(), reinterpret_cast<std::byte*>(buf),
+                             reinterpret_cast<std::byte*>(buf) + got);
+            }
+            out = std::move(bytes);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<void> store::restore_put_object(const std::string& hex_hash,
+                                               std::span<const std::byte> bytes) {
+    co_await net::co_spawn(
+        file_pool_,
+        [this, hex_hash, bytes]() -> net::awaitable<void> {
+            objects_.put(hex_hash, bytes);
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<void> store::stage_write(const std::string& relpath,
+                                        std::span<const std::byte> bytes) {
+    co_await net::co_spawn(
+        file_pool_,
+        [this, relpath, bytes]() -> net::awaitable<void> {
+            write_stage_file(params_.root / relpath, bytes);
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<void> store::apply_key_swap() {
+    co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto staged = params_.root / "master.key.restore";
+            if (!std::filesystem::exists(staged, ec)) {
+                co_return; // nothing staged: keep the fresh key
+            }
+            std::filesystem::rename(staged, params_.root / "master.key", ec);
+            if (ec) {
+                throw std::runtime_error{"cannot swap staged master key"};
+            }
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+net::awaitable<struct store::staged_state> store::staged_state(bool count_objects) {
+    struct store::staged_state out;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &out, count_objects]() -> net::awaitable<void> {
+            std::error_code ec;
+            const auto dir = params_.root / "restore";
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (!entry.is_regular_file() ||
+                    entry.path().filename().string().rfind("db.dump.", 0) != 0) {
+                    continue;
+                }
+                out.pieces.emplace_back(entry.path().filename().string(), entry.file_size(ec));
+            }
+            std::sort(out.pieces.begin(), out.pieces.end());
+            // Only callers that gate on completeness pay the shard walk; a
+            // polling status endpoint must not walk 100k objects per call.
+            out.object_count = count_objects ? count_objects_blocking(params_.root) : 0;
+            out.key_staged = std::filesystem::exists(params_.root / "master.key.restore", ec);
+            co_return;
+        },
+        net::use_awaitable);
+    co_return out;
+}
+
+net::awaitable<std::string> store::restore_finalize() {
+    std::string hex;
+    co_await net::co_spawn(
+        file_pool_,
+        [this, &hex]() -> net::awaitable<void> {
+            const auto dir = params_.root / "restore";
+            const auto dst = dir / "db.dump";
+            std::vector<std::pair<std::string, std::uint64_t>> pieces;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                const auto name = entry.path().filename().string();
+                if (name.rfind("db.dump.", 0) == 0 && name != "db.dump") {
+                    pieces.emplace_back(name, entry.file_size(ec));
+                }
+            }
+            std::sort(pieces.begin(), pieces.end());
+            if (pieces.empty()) {
+                throw std::runtime_error{"no staged db dump pieces"};
+            }
+            hasher h;
+            std::ofstream out{dst, std::ios::binary | std::ios::trunc};
+            if (!out) {
+                throw std::runtime_error{"cannot assemble restore dump"};
+            }
+            for (const auto& [name, size] : pieces) {
+                std::ifstream in{dir / name, std::ios::binary};
+                if (!in) {
+                    throw std::runtime_error{"staged piece vanished: " + name};
+                }
+                std::vector<char> buf(1 << 20);
+                while (in) {
+                    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+                    const auto got = static_cast<std::size_t>(in.gcount());
+                    if (got == 0) {
+                        break;
+                    }
+                    h.update(std::span<const std::byte>{
+                        reinterpret_cast<const std::byte*>(buf.data()), got});
+                    out.write(buf.data(), static_cast<std::streamsize>(got));
+                }
+            }
+            out.flush();
+            if (!out) {
+                throw std::runtime_error{"failed assembling restore dump"};
+            }
+            hex = to_hex(h.finish());
+            for (const auto& [name, size] : pieces) {
+                std::filesystem::remove(dir / name, ec);
+            }
+            // The staged master key swap deliberately happens in
+            // apply_key_swap, after pg_restore succeeds: finalize must leave
+            // the server able to boot on its fresh key if apply never runs.
+            co_return;
+        },
+        net::use_awaitable);
+    co_return hex;
+}
+
+net::awaitable<void> store::restore_stage_clear() {
+    co_await net::co_spawn(
+        file_pool_,
+        [this]() -> net::awaitable<void> {
+            std::error_code ec;
+            std::filesystem::remove_all(params_.root / "restore", ec);
+            co_return;
+        },
+        net::use_awaitable);
 }
 
 } // namespace ether::store

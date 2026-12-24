@@ -84,6 +84,18 @@ TEST_CASE("exif metadata extraction") {
         const std::vector<Byte> noise(64, b(0xAB));
         CHECK_FALSE(image::extract_meta({noise.data(), noise.size()}).has_value());
     }
+
+    SECTION("webp headers report dimensions without EXIF fields") {
+        const auto meta = image::extract_meta(image_fixture::rect_webp(64, 32));
+        REQUIRE(meta.has_value());
+        CHECK(meta->width == 64);
+        CHECK(meta->height == 32);
+        CHECK(meta->make.empty());
+        CHECK(meta->taken_at.empty());
+        const std::vector<Byte> junk{b('R'), b('I'), b('F'), b('F'), b(0),   b(0),
+                                     b(0),   b(0),   b('W'), b('E'), b('B'), b('P')};
+        CHECK_FALSE(image::extract_meta({junk.data(), junk.size()}).has_value());
+    }
 }
 
 TEST_CASE("thumbnail generation") {
@@ -144,6 +156,58 @@ TEST_CASE("thumbnail generation") {
         CHECK_FALSE(image::make_thumbnail({png.data(), png.size()}, 32).has_value());
     }
 
+    SECTION("webp decodes and scales like the other formats") {
+        // Recipya exports and scraped covers arrive as webp; stb cannot read
+        // them, the libwebp branch must.
+        const auto webp = image_fixture::rect_webp(64, 64);
+        REQUIRE(!webp.empty());
+        const auto thumb = image::make_thumbnail(webp, 32);
+        REQUIRE(thumb.has_value());
+        int w = 0;
+        int h = 0;
+        int comp = 0;
+        REQUIRE(stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(thumb->data()),
+                                      static_cast<int>(thumb->size()), &w, &h, &comp) != 0);
+        CHECK(w <= 32);
+        CHECK(h <= 32);
+        // Small enough that the target keeps it square.
+        CHECK(w == h);
+    }
+
+    SECTION("webp garbage is not decodable") {
+        std::vector<Byte> junk{b('R'), b('I'), b('F'), b('F'), b(0),   b(0),
+                               b(0),   b(0),   b('W'), b('E'), b('B'), b('P')};
+        for (int i = 0; i < 16; ++i) {
+            junk.push_back(b(0x11));
+        }
+        CHECK_FALSE(image::make_thumbnail({junk.data(), junk.size()}, 32).has_value());
+    }
+
+    SECTION("absurd webp dimensions are refused before decoding") {
+        // RIFF/WEBP container with a VP8X header declaring 16384x16384 (~268
+        // MP): WebPGetInfo parses the canvas size without touching pixels, so
+        // the dimension guard must stop it first.
+        std::vector<Byte> huge;
+        const auto put32 = [&huge](std::uint32_t value) {
+            for (int shift = 0; shift <= 24; shift += 8) {
+                huge.push_back(b(static_cast<unsigned char>((value >> shift) & 0xFF)));
+            }
+        };
+        const auto put24 = [&huge](std::uint32_t value) {
+            huge.push_back(b(static_cast<unsigned char>(value & 0xFF)));
+            huge.push_back(b(static_cast<unsigned char>((value >> 8) & 0xFF)));
+            huge.push_back(b(static_cast<unsigned char>((value >> 16) & 0xFF)));
+        };
+        huge.insert(huge.end(), {b('R'), b('I'), b('F'), b('F')});
+        put32(4 + 8 + 10); // riff size: "WEBP" + VP8X header + payload
+        huge.insert(huge.end(), {b('W'), b('E'), b('B'), b('P'), b('V'), b('P'), b('8'), b('X')});
+        put32(10);    // VP8X payload size
+        put32(0);     // flags
+        put24(16383); // canvas width - 1
+        put24(16383); // canvas height - 1
+        CHECK_FALSE(image::make_thumbnail({huge.data(), huge.size()}, 32).has_value());
+    }
+
     SECTION("exif orientation bakes sideways pixels upright") {
         // Stored 32x64 with orientation 6 (rotate 90° CW to display): the
         // thumb must come out landscape, not sideways-portrait.
@@ -194,6 +258,98 @@ TEST_CASE("exif orientation parsing") {
         CHECK(meta->make == "TestCam");
         CHECK(meta->width == 32);
         CHECK(meta->height == 64);
+    }
+}
+
+TEST_CASE("webp rotate, crop and exif chunk") {
+    // stb cannot decode webp output, so pixel assertions decode via libwebp.
+    const auto decode_webp_rgba = [](const std::vector<Byte>& bytes) {
+        int w = 0;
+        int h = 0;
+        uint8_t* raw =
+            WebPDecodeRGBA(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &w, &h);
+        REQUIRE(raw != nullptr);
+        decoded d;
+        d.w = w;
+        d.h = h;
+        d.pixels.assign(raw, raw + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U);
+        WebPFree(raw);
+        return d;
+    };
+
+    SECTION("lossless webp rotates with exact pixels and stays lossless") {
+        const auto edited =
+            image::edit_image(image_fixture::lossless_webp(32, 64), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 64);
+        CHECK(edited->height == 32);
+        const std::string_view out{reinterpret_cast<const char*>(edited->bytes.data()),
+                                   edited->bytes.size()};
+        CHECK(out.substr(0, 4) == "RIFF");
+        CHECK(out.substr(8, 4) == "WEBP");
+        CHECK(out.substr(12, 4) == "VP8L"); // lossless in, lossless out
+        const auto img = decode_webp_rgba(edited->bytes);
+        // dst(dx,dy) = src(dy, 63-dx); blue and alpha are constants, so the
+        // gradient corners pin the geometry exactly.
+        const auto px = [&img](int x, int y) {
+            return (static_cast<std::size_t>(y) * static_cast<std::size_t>(img.w) +
+                    static_cast<std::size_t>(x)) *
+                   4U;
+        };
+        CHECK(at(img, 0, 0) == std::array<int, 3>{0, 252, 227});
+        CHECK(img.pixels[px(63, 0) + 1] == 0);
+        CHECK(img.pixels[px(63, 31)] == 124);
+        CHECK(img.pixels[px(5, 5) + 3] == 255);
+    }
+
+    SECTION("lossy webp keeps its class through an edit") {
+        const auto edited = image::edit_image(image_fixture::rect_webp(48, 32), 1, std::nullopt);
+        REQUIRE(edited.has_value());
+        const std::string_view out{reinterpret_cast<const char*>(edited->bytes.data()),
+                                   edited->bytes.size()};
+        CHECK(out.substr(12, 4) == "VP8 ");
+        int w = 0;
+        int h = 0;
+        REQUIRE(WebPGetInfo(reinterpret_cast<const uint8_t*>(edited->bytes.data()),
+                            edited->bytes.size(), &w, &h) != 0);
+        CHECK(w == 32);
+        CHECK(h == 48);
+    }
+
+    SECTION("crop cuts the requested window") {
+        const auto edited = image::edit_image(image_fixture::lossless_webp(32, 64), 0,
+                                              image::crop_rect{.x = 8, .y = 16, .w = 16, .h = 16});
+        REQUIRE(edited.has_value());
+        CHECK(edited->width == 16);
+        CHECK(edited->height == 16);
+        const auto img = decode_webp_rgba(edited->bytes);
+        // dst(0,0) = src(8,16): red 32, green 64 — exact under lossless.
+        CHECK(at(img, 0, 0) == std::array<int, 3>{32, 64, 227});
+    }
+
+    SECTION("exif chunk orientation bakes upright in thumbnails") {
+        const auto sideways = image_fixture::exif_webp(
+            image_fixture::lossless_webp(32, 64), "TestCam", "X-100", "2026:12:07 10:30:00", 6);
+        CHECK(image::exif_orientation(sideways) == 6);
+        const auto thumb = image::make_thumbnail(sideways, 256);
+        REQUIRE(thumb.has_value());
+        int w = 0;
+        int h = 0;
+        int comp = 0;
+        REQUIRE(stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(thumb->data()),
+                                      static_cast<int>(thumb->size()), &w, &h, &comp) != 0);
+        CHECK(w > h); // stored portrait, displayed landscape
+    }
+
+    SECTION("extract_meta reads capture data from the exif chunk") {
+        const auto meta = image::extract_meta(image_fixture::exif_webp(
+            image_fixture::lossless_webp(32, 64), "TestCam", "X-100", "2026:12:07 10:30:00", 6));
+        REQUIRE(meta.has_value());
+        CHECK(meta->make == "TestCam");
+        CHECK(meta->model == "X-100");
+        CHECK(meta->taken_at == "2026:12:07 10:30:00");
+        CHECK(meta->width == 64); // orientation 6 swaps displayed dims
+        CHECK(meta->height == 32);
     }
 }
 

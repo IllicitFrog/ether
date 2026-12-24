@@ -34,7 +34,8 @@ class MainWindow : public QMainWindow {
     void navigate_to(const QString& hash);
 
   signals:
-    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder);
+    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder,
+                        const QString& direction);
     void unbind_requested(const QString& space_id);
     void sync_now_requested();
     // A notification landed server-side: the worker should poll for toasts

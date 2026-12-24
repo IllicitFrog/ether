@@ -1,5 +1,6 @@
 #include "sync_dialog.hpp"
 
+#include <QDir>
 #include <QSettings>
 
 #include <QBrush>
@@ -75,14 +76,16 @@ SyncDialog::SyncDialog(const QString& host, const QString& port, const QString& 
     resize(700, 380);
 
     tree_ = new QTreeWidget{this};
-    tree_->setColumnCount(4);
-    tree_->setHeaderLabels({tr("Space"), tr("Folder"), tr("Status"), tr("Last pass")});
+    tree_->setColumnCount(5);
+    tree_->setHeaderLabels(
+        {tr("Space"), tr("Folder"), tr("Direction"), tr("Status"), tr("Last pass")});
     tree_->setRootIsDecorated(false);
     tree_->header()->setStretchLastSection(false);
-    tree_->header()->resizeSection(0, 160);
-    tree_->header()->resizeSection(1, 220);
-    tree_->header()->resizeSection(2, 150);
-    tree_->header()->setSectionResizeMode(3, QHeaderView::Stretch);
+    tree_->header()->resizeSection(0, 150);
+    tree_->header()->resizeSection(1, 190);
+    tree_->header()->resizeSection(2, 80);
+    tree_->header()->resizeSection(3, 130);
+    tree_->header()->setSectionResizeMode(4, QHeaderView::Stretch);
     // Selection color from the palette, not the system theme: clicking a
     // space highlights orange with dark text, consistently.
     pin_item_colors(tree_);
@@ -135,6 +138,8 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
         pause_button_->blockSignals(false);
     }
     tree_->clear();
+    bound_ids_.clear();
+    bound_folders_.clear();
     for (const auto& value : state["bindings"].toArray()) {
         const QJsonObject binding = value.toObject();
         QString status;
@@ -150,14 +155,17 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
         auto* row = new QTreeWidgetItem{tree_};
         row->setText(0, binding["space_name"].toString());
         row->setText(1, binding["folder"].toString());
-        row->setText(2, status);
-        row->setText(3, binding["last_pass"].toString());
-        row->setToolTip(2, tr("%1 chunks uploaded, %2 deduplicated")
+        row->setText(2, binding["direction"].toString());
+        row->setText(3, status);
+        row->setText(4, binding["last_pass"].toString());
+        row->setToolTip(3, tr("%1 chunks uploaded, %2 deduplicated")
                                .arg(static_cast<int>(binding["uploaded"].toDouble()))
                                .arg(static_cast<int>(binding["deduped"].toDouble())));
         row->setData(0, Qt::UserRole, binding["space_id"].toString());
+        bound_ids_.insert(binding["space_id"].toString());
+        bound_folders_.insert(QDir{binding["folder"].toString()}.absolutePath());
         if (!binding["error"].toString().isEmpty()) {
-            row->setForeground(2, QBrush{QColor{"#D92B2B"}});
+            row->setForeground(3, QBrush{QColor{"#D92B2B"}});
         }
     }
 }
@@ -180,18 +188,29 @@ void SyncDialog::add_binding() {
         return;
     }
     QStringList names;
+    bool syncable = false;
     for (const auto& space : spaces) {
-        // Only folder-shaped kinds make sense on disk; board, calendar and
-        // recipe spaces are database-backed pages, not file trees.
-        if (space.kind != "files" && space.kind != "gallery" && space.kind != "office") {
+        // Only folder-shaped kinds make sense on disk; board, calendar,
+        // recipe and feed spaces are database-backed pages, not file trees.
+        // Audio counts: its tracks ride the node tree like any other file.
+        if (space.kind != "files" && space.kind != "gallery" && space.kind != "office" &&
+            space.kind != "diagrams" && space.kind != "audio") {
+            continue;
+        }
+        syncable = true;
+        // Already bound: re-binding one space to two folders would just fight
+        // itself, so the picker skips it.
+        if (bound_ids_.contains(QString::fromStdString(space.id))) {
             continue;
         }
         names << QString::fromStdString(space.name);
     }
     if (names.isEmpty()) {
-        QMessageBox::information(this, tr("Bind a space"),
-                                 tr("No syncable spaces yet — folder sync covers files, gallery "
-                                    "and office spaces."));
+        QMessageBox::information(
+            this, tr("Bind a space"),
+            syncable ? tr("Every syncable space already has a folder — unbind one first.")
+                     : tr("No syncable spaces yet — folder sync covers files, gallery, "
+                          "office, diagrams and audio spaces."));
         return;
     }
     QDialog picker{this};
@@ -200,6 +219,13 @@ void SyncDialog::add_binding() {
     box->addWidget(new QLabel{tr("Space"), &picker});
     auto* combo = new QComboBox{&picker};
     combo->addItems(names);
+    // Direction mirrors ctl.toml pairs: read-only sources (a mounted media
+    // share, say) want push, mirrors that must never push want pull.
+    box->addWidget(new QLabel{tr("Direction"), &picker});
+    auto* direction = new QComboBox{&picker};
+    direction->addItem(tr("Both ways"), "both");
+    direction->addItem(tr("Push only — upload local changes"), "push");
+    direction->addItem(tr("Pull only — download server changes"), "pull");
     // Delegate-painted pills + pinned palette: the popup is white with dark
     // text and an orange selection on every theme (QSS item rules are
     // ignored by the desktop style — verified with an offscreen grab).
@@ -211,6 +237,7 @@ void SyncDialog::add_binding() {
     connect(buttons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
     box->addWidget(combo);
+    box->addWidget(direction);
     box->addWidget(buttons);
     if (picker.exec() != QDialog::Accepted || combo->currentText().isEmpty()) {
         return;
@@ -220,9 +247,17 @@ void SyncDialog::add_binding() {
     if (folder.isEmpty()) {
         return;
     }
+    // Two spaces syncing one directory would push each other's files back and
+    // forth forever; an already-bound root is refused outright.
+    if (bound_folders_.contains(QDir{folder}.absolutePath())) {
+        QMessageBox::warning(this, tr("Bind a space"),
+                             tr("That folder is already syncing a space — pick another one."));
+        return;
+    }
     for (const auto& space : spaces) {
         if (QString::fromStdString(space.name) == chosen) {
-            emit bind_requested(QString::fromStdString(space.id), chosen, folder);
+            emit bind_requested(QString::fromStdString(space.id), chosen, folder,
+                                direction->currentData().toString());
             return;
         }
     }

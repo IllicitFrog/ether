@@ -20,11 +20,13 @@ import { toast } from './toast';
 const IMAGE_EXT = /\.(jpe?g|png|gif|bmp|webp)$/i;
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v|mkv)$/i;
 const isPhoto = (n: NodeInfo) => !n.is_dir && IMAGE_EXT.test(n.name);
-const isVideo = (n:NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
+const isVideo = (n: NodeInfo) => !n.is_dir && VIDEO_EXT.test(n.name);
 const isMedia = (n: NodeInfo) => isPhoto(n) || isVideo(n);
-// The server-side edit path only decodes JPEG and PNG (stb cannot re-encode
-// WebP, and a re-encode would destroy GIF animation).
-const isEditablePhoto = (n: NodeInfo) => isPhoto(n) && /\.(jpe?g|png)$/i.test(n.name);
+// Tree sentinel for the virtual "All media" entry — never a real node id.
+const ALL_MEDIA = 'view:all-media';
+// The server-side edit path decodes JPEG, PNG and WebP (libwebp); GIF is
+// refused, a re-encode would destroy its animation.
+const isEditablePhoto = (n: NodeInfo) => isPhoto(n) && /\.(jpe?g|png|webp)$/i.test(n.name);
 
 type SortMode = 'name' | 'date-desc' | 'date-asc' | 'device' | 'location';
 
@@ -117,6 +119,7 @@ export async function photosView(
   state.spaceId = spaceId;
   const body = h('div', { class: 'photos' });
   let path: Crumb[] = [];
+  let allMode = false; // viewing the "All media" aggregate instead of one folder
   let sortMode: SortMode = 'name';
   // Same rule the file browser grooms its UI by; the server enforces anyway.
   let writable = false;
@@ -242,26 +245,41 @@ export async function photosView(
       }
     },
   }, 'Create');
-  const tree = makeFolderTree(spaceId, 'All media', 'photo', null, (id) => {
+  const tree = makeFolderTree(spaceId, 'Root', 'folder', null, (id) => {
     void (async () => {
-      if (!id) {
-        path = [];
+      if (id === ALL_MEDIA) {
+        allMode = true;
       } else {
-        try {
-          path = (await api.pathTo(id)).map((n) => ({ id: n.id, name: n.name }));
-        } catch {
-          return;
+        allMode = false;
+        if (!id) {
+          path = [];
+        } else {
+          try {
+            path = (await api.pathTo(id)).map((n) => ({ id: n.id, name: n.name }));
+          } catch {
+            return;
+          }
         }
       }
       await refresh();
     })();
-  }, createBtn);
+  }, createBtn, {
+    canDelete: () => writable,
+    // Browsing a deleted folder leaves the grid orphaned: fall back to its
+    // nearest surviving ancestor (Root above it).
+    onDeleted: async (folder) => {
+      const index = path.findIndex((p) => p.id === folder.id);
+      if (index < 0) return;
+      path = path.slice(0, index);
+      tree.setSelected(path.length > 0 ? path[path.length - 1].id : null);
+      allMode = false;
+      await refresh();
+    },
+  }, { id: ALL_MEDIA, label: 'All media', icon: 'photo' });
 
-  const renderFolder = async (parent: string | null) => {
-    const nodes = await api.listChildren(spaceId, parent, false, true);
-    const media = nodes.filter(isMedia);
-    listed = media;
-
+  // The tile grid shared by folder browsing and the All media aggregate:
+  // groups by the active sort mode, overlays bulk-selection checkboxes.
+  const mediaGrid = (media: NodeInfo[]): HTMLElement => {
     const grid = h('div', { class: 'photo-grid' });
     for (const group of groupMedia(media, sortMode)) {
       if (group.label) grid.append(h('div', { class: 'grid-group-head' }, group.label));
@@ -291,6 +309,28 @@ export async function photosView(
         h('span', { class: 'drop-hint' }, 'Add photos or videos with the button above.')));
     }
     return grid;
+  };
+
+  const renderFolder = async (parent: string | null) => {
+    const nodes = await api.listChildren(spaceId, parent, false, true);
+    const media = nodes.filter(isMedia);
+    listed = media;
+    return mediaGrid(media);
+  };
+
+  // All media: every photo and video in the space, all folders included.
+  // The nodes API lists one level at a time, so this walks the tree — the
+  // level fan-out runs in parallel, fine at personal-scale folder counts.
+  const renderAllMedia = async () => {
+    const media: NodeInfo[] = [];
+    const walk = async (parent: string | null): Promise<void> => {
+      const nodes = await api.listChildren(spaceId, parent, false, true);
+      media.push(...nodes.filter(isMedia));
+      await Promise.all(nodes.filter((n) => n.is_dir).map((dir) => walk(dir.id)));
+    };
+    await walk(null);
+    listed = media;
+    return mediaGrid(media);
   };
 
   const thumbTile = (photo: NodeInfo, siblings: NodeInfo[]) => {
@@ -364,6 +404,7 @@ export async function photosView(
       try {
         order[index] = await api.renameNode(current.id, to);
         show();
+        await refresh(); // the grid behind the lightbox still shows the old name
       } catch (err) {
         toast((err as Error).message, 'error');
       }
@@ -381,7 +422,7 @@ export async function photosView(
     edit?.addEventListener('click', () => {
       const current = order[index];
       if (!isEditablePhoto(current)) {
-        toast('Only JPEG and PNG photos can be edited', 'error');
+        toast('Only JPEG, PNG and WebP photos can be edited', 'error');
         return;
       }
       openImageEditor(current, async (updated) => {
@@ -453,26 +494,39 @@ export async function photosView(
       h('button', {
         class: 'crumb',
         onClick: () => {
+          allMode = false;
           path = [];
           tree.setSelected(null);
           void refresh();
         },
-      }, 'All media'));
-    path.forEach((step, i) => {
-      crumbs.append(h('span', { class: 'crumb-sep' }, '›'));
-      crumbs.append(h('button', {
-        class: 'crumb',
-        onClick: () => {
-          path = path.slice(0, i + 1);
-          tree.setSelected(step.id);
-          void refresh();
-        },
-      }, step.name));
-    });
+      }, 'Root'));
     const sharedFrom = sharedTag(spaceId);
     if (sharedFrom != null) crumbs.append(sharedFrom);
 
-    const grid = await renderFolder(parent);
+    let grid: HTMLElement;
+    if (allMode) {
+      // No tree row may read active while the aggregate view is up, and the
+      // crumb is bare "All media": it spans the whole space, Root included.
+      tree.setSelected(ALL_MEDIA);
+      crumbs.replaceChildren(
+        h('button', { class: 'crumb', onClick: () => void refresh() }, 'All media'),
+        sharedFrom ?? '');
+      grid = await renderAllMedia();
+    } else {
+      tree.setSelected(parent);
+      path.forEach((step, i) => {
+        crumbs.append(h('span', { class: 'crumb-sep' }, '›'));
+        crumbs.append(h('button', {
+          class: 'crumb',
+          onClick: () => {
+            path = path.slice(0, i + 1);
+            tree.setSelected(step.id);
+            void refresh();
+          },
+        }, step.name));
+      });
+      grid = await renderFolder(parent);
+    }
     const upload = h('button', { class: 'btn primary' }, icon('upload'), 'Add photos or videos');
     upload.addEventListener('click', async () => {
       const input = h('input', {
@@ -480,15 +534,20 @@ export async function photosView(
       }) as HTMLInputElement;
       input.click();
       input.addEventListener('change', async () => {
+        // Best-effort like the bulk actions: one bad file must not hide the
+        // ones that landed — always refresh at the end.
+        let failed = 0;
         for (const file of input.files ?? []) {
           try {
             await api.uploadFile(spaceId, path.length > 0 ? path[path.length - 1].id : null, file);
           } catch (err) {
-            toast((err as Error).message, 'error');
-            return;
+            failed += 1;
+            toast(`“${file.name}”: ${(err as Error).message}`, 'error');
           }
         }
-        toast('Upload complete', 'success');
+        if (failed === 0) {
+          toast('Upload complete', 'success');
+        }
         await refresh();
       });
     });
@@ -509,33 +568,6 @@ export async function photosView(
       },
     });
 
-    // The delete action lives in the header bar, only inside a folder.
-    let deleteFolderBtn: HTMLElement | null = null;
-    if (path.length > 0 && writable) {
-      const current = path[path.length - 1];
-      deleteFolderBtn = h('button', {
-        class: 'btn soft danger-hover browser-delete',
-        title: 'Delete folder',
-      }, icon('trash'), 'Delete');
-      deleteFolderBtn.addEventListener('click', async () => {
-        const ok = await confirmDialog(
-          'Delete folder',
-          `“${current.name}” and everything inside move to the trash and can be restored from there.`,
-          'Delete folder',
-        );
-        if (!ok || !current.id) return;
-        try {
-          await api.trash(current.id);
-          toast(`Folder “${current.name}” deleted`, 'success');
-          path.pop();
-          await refresh();
-          void tree.reveal(path.length > 0 ? path[path.length - 1].id : null);
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      });
-    }
-
     // The tree-head Create follows the current folder's writability.
     createBtn.hidden = !writable;
     syncSelection();
@@ -543,8 +575,7 @@ export async function photosView(
       h('div', { class: 'browser-head' },
         h('div', { class: 'crumbs' }, crumbs),
         h('div', { class: 'browser-actions' },
-          writable ? upload : h('span', { class: 'badge soft' }, 'view-only'),
-          deleteFolderBtn)),
+          writable ? upload : h('span', { class: 'badge soft' }, 'view-only'))),
       h('div', { class: 'sort-row' }, sortSelect),
       h('div', { class: 'browser-split' },
         tree.el,

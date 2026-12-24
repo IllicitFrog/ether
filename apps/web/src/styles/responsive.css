@@ -1,0 +1,45 @@
+/* ---- responsive --------------------------------------------------------------------------------- */
+
+@media (max-width: 760px) {
+  .shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+
+  .sidebar {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+
+  .side-foot {
+    margin: 0 0 0 auto;
+    flex-direction: row;
+  }
+
+  .spaces {
+    width: 100%;
+  }
+
+  /* Mobile lays the sidebar out as a wrapping row: dissolve the scroll region
+     so its children stay direct flex items (whole sidebar scrolls, as before). */
+  .side-scroll {
+    display: contents;
+  }
+
+  .main {
+    padding: 18px 16px 60px;
+  }
+
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.side-note {
+  font-size: 12px;
+  color: var(--c-sidebar-soft);
+  padding: 4px 10px;
+}
+

@@ -211,9 +211,13 @@ int main(int argc, char** argv) {
             up_run.add(now_ms() - t0);
 
             t0 = now_ms();
-            const auto back = api.download(node.node.id);
+            std::uint64_t pulled = 0;
+            api.download_to(node.node.id, [&](std::span<const std::byte> chunk) {
+                pulled += chunk.size();
+                return true;
+            });
             down_run.add(now_ms() - t0);
-            if (back.size() != payload.size()) {
+            if (pulled != payload.size()) {
                 std::cerr << "download size mismatch\n";
                 ++failures;
             }

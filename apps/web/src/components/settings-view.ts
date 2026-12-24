@@ -237,6 +237,10 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
             `Delete “${r.name}” right now? The grace period is skipped and this cannot be undone.`,
             'Force delete');
           if (!ok) return;
+          // The purge runs storage.gc() inline, so on a large store the 204
+          // takes many seconds — show it working instead of a dead button.
+          purge.disabled = true;
+          purge.replaceChildren(icon('trash'), 'Deleting…');
           try {
             await api.deleteSpace(r.id, true);
             toast(`Space “${r.name}” permanently deleted`, 'success');
@@ -245,6 +249,8 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
             await refreshDeleted();
           } catch (err) {
             toast((err as Error).message, 'error');
+            purge.disabled = false;
+            purge.replaceChildren(icon('trash'), 'Force delete');
           }
         });
         const row = h('div', { class: 'settings-row settings-row-deleted' },

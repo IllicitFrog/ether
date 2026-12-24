@@ -1,0 +1,123 @@
+/* ---- admin console ---------------------------------------------------------------- */
+
+.admin {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  max-width: 980px;
+}
+
+.admin-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.admin-stat {
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+
+.admin-stat-value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+
+.admin-stat-label {
+  font-size: 12px;
+  color: var(--c-ink-soft);
+  margin-top: 2px;
+}
+
+.admin-table-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.audit-pager {
+  border-bottom: 1px solid var(--c-line);
+}
+
+.users-pager {
+  border-top: 1px solid var(--c-line);
+}
+
+.admin-table-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.admin-table th {
+  text-align: left;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--c-ink-soft);
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.admin-table td {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.admin-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.admin-row-disabled td {
+  opacity: 0.5;
+}
+
+.admin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+/* Admin-scoped settings primitives (merged from the browser section, where
+   they sat as overrides — these outrank the base .settings-* rules). */
+.admin .settings-card-body {
+  padding: 18px 22px;
+  gap: 12px;
+}
+
+.admin .settings-row {
+  padding: 12px 0;
+  gap: 16px;
+}
+
+.admin .settings-row-name {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.admin-quota {
+  width: 72px;
+  padding: 4px 6px;
+  font-size: 13px;
+}
+
+.admin-mono,
+.admin-table code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+

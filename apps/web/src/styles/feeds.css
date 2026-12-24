@@ -1,0 +1,204 @@
+/* ---- rss feeds ------------------------------------------------------------- */
+
+.feeds-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.feeds-add input {
+  flex: 1;
+  max-width: 480px;
+}
+
+.feed-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: linear-gradient(180deg, #fdf3e7, #fffbf7);
+  border: 1px solid #f0d9bd;
+  border-radius: 10px;
+  padding: 9px 12px;
+  overflow: hidden;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  /* The rail narrows the stream to one feed: rows read as clickable. */
+  cursor: pointer;
+  user-select: none;
+}
+
+.feed-row:hover {
+  border-color: #e8b99a;
+  box-shadow: 0 2px 10px rgba(43, 31, 26, 0.07);
+}
+
+.feed-row.broken {
+  border-color: #f3c2b4;
+  background: linear-gradient(180deg, #fdefec, #fffaf8);
+}
+
+.feed-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.feed-row-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--c-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.feed-row-meta {
+  font-size: 11.5px;
+  color: var(--c-ink-soft);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.feed-row-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--c-danger);
+  cursor: help;
+}
+
+.feed-row-error .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.feeds-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.feed-card {
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.feed-card:hover {
+  border-color: #f0d9bd;
+  box-shadow: 0 2px 12px rgba(43, 31, 26, 0.09);
+}
+
+.feed-card.unread {
+  border-color: #f0d9bd;
+  background: linear-gradient(180deg, #fdf3e7, #ffffff);
+}
+
+.feed-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.feed-card.unread .feed-card-title {
+  font-weight: 700;
+  color: var(--c-ink);
+}
+
+.feed-read-toggle {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border: 1px solid var(--c-line);
+  border-radius: 50%;
+  background: #fff;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.feed-read-toggle .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.feed-read-toggle:hover {
+  color: var(--c-primary);
+  border-color: var(--c-peach);
+}
+
+.feed-card.unread .feed-read-toggle {
+  color: var(--c-primary);
+}
+
+.feed-card-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--c-ink);
+  text-decoration: none;
+  min-width: 0;
+  flex: 1;
+}
+
+.feed-card-title:hover {
+  color: var(--c-primary-dark);
+  text-decoration: underline;
+}
+
+.feed-card-when {
+  font-size: 11.5px;
+  color: var(--c-ink-soft);
+  white-space: nowrap;
+}
+
+.feed-card-meta {
+  font-size: 11.5px;
+  color: var(--c-ink-soft);
+  margin-top: 3px;
+  padding-left: 32px;
+}
+
+.feed-card .feed-summary {
+  margin-top: 8px;
+  padding-left: 32px;
+  font-size: 13.5px;
+}
+
+.feed-card .feed-summary img {
+  max-width: 320px;
+  height: auto;
+}
+
+.feed-row.picked {
+  border-color: #e8b99a;
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(43, 31, 26, 0.09);
+}
+
+.feed-row.picked .feed-row-title {
+  color: var(--c-primary-dark);
+}
+
+/* Diagrams: the draw.io editor frame fills the content area. */
+.diagrams-frame {
+  display: block;
+  width: 100%;
+  height: max(560px, calc(100vh - 220px));
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius);
+  background: #fff;
+}
+

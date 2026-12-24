@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <string>
 
@@ -19,10 +20,16 @@ TEST_CASE("migrations are idempotent") {
     ether::test::run(pool.migrate(db::embedded_migrations()));
     ether::test::run(pool.migrate(db::embedded_migrations()));
 
-    const auto res = ether::test::run(pool.query("SELECT count(*) FROM schema_migrations"));
-    REQUIRE(res.rows.size() == 1);
-    REQUIRE(res.rows[0].cells.at(0).has_value());
-    CHECK(*res.rows[0].cells.at(0) == "52");
+    // Both runs must land every embedded migration, recorded once (the name PK
+    // rules out dupes). Rows for migrations since dropped from the tree are
+    // database history, not failures — so compare by membership, not count.
+    const auto res = ether::test::run(pool.query("SELECT name FROM schema_migrations"));
+    for (const auto& migration : db::embedded_migrations()) {
+        CAPTURE(migration.name);
+        REQUIRE(std::any_of(res.rows.begin(), res.rows.end(), [&](const auto& row) {
+            return row.cells.at(0).value_or("") == migration.name;
+        }));
+    }
 }
 
 TEST_CASE("duplicate usernames are rejected with a unique violation") {
@@ -85,6 +92,25 @@ TEST_CASE("tokens are stored hashed, never in the clear") {
     const auto stored = res.rows[0].cells.at(0).value();
     CHECK(stored != token);
     CHECK(stored == auth::sha256_hex(token));
+}
+
+TEST_CASE("expired sessions are pruned, live ones survive") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.exec("TRUNCATE users, sessions CASCADE"));
+
+    const auto user = ether::test::run(auth::create_user(pool, "prune-me", "", "hash"));
+    ether::test::run(pool.query("INSERT INTO sessions (user_id, token_hash, expires_at) "
+                                "VALUES ($1::uuid, 'dead', now() - interval '1 hour'), "
+                                "($1::uuid, 'alive', now() + interval '1 hour')",
+                                {user.id}));
+    CHECK(ether::test::run(auth::prune_expired_sessions(pool)) >= 1);
+    const auto left = ether::test::run(pool.query("SELECT token_hash FROM sessions"));
+    bool alive_stays = false;
+    for (const auto& row : left.rows) {
+        REQUIRE(*row.cells.at(0) != "dead");
+        alive_stays = alive_stays || *row.cells.at(0) == "alive";
+    }
+    CHECK(alive_stays);
 }
 
 TEST_CASE("with_transaction commits and rolls back atomically") {

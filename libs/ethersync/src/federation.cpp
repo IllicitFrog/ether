@@ -241,8 +241,8 @@ instance::instance(from_pins_t, const std::string& storage_root, std::string dom
         fflush(key_file);
         ::fsync(fileno(key_file));
         fclose(key_file);
-        // The shareable half lands next to it: this is the file operators
-        // copy to the friend, and what [[friends]].keys points at there.
+        // The shareable half lands next to it: operators copy this file
+        // when they want to eyeball the key a fingerprint stands for.
         BIO* pub_bio = BIO_new_file((storage_root + "/instance.pub").c_str(), "w");
         if (pub_bio == nullptr || PEM_write_bio_PUBKEY(pub_bio, key) != 1) {
             EVP_PKEY_free(key);
@@ -276,21 +276,6 @@ instance::instance(from_pins_t, const std::string& storage_root, std::string dom
         friends_.push_back(pin);
     }
 }
-
-instance::instance(const std::string& storage_root, std::string domain,
-                   const std::vector<core::friend_server>& friends)
-    : instance{from_pins_t{}, storage_root, std::move(domain), [&] {
-                   // File-based pairing: convert the pinned key files into pins.
-                   std::vector<friend_pin> pins;
-                   for (const auto& friend_ : friends) {
-                       pins.push_back(
-                           friend_pin{.domain = friend_.domain,
-                                      .pair = friend_.pair,
-                                      .public_key_b64 = public_key_from_file(friend_.keys),
-                                      .fingerprint = ""});
-                   }
-                   return pins;
-               }()} {}
 
 std::optional<friend_pin> instance::friend_by_domain(std::string_view domain) const {
     std::lock_guard lock(peers_mutex_);
@@ -1333,37 +1318,6 @@ std::string peer_fingerprint(const std::string& public_key_b64) {
 }
 
 // ---- admin pairing & DR API ------------------------------------------------------
-
-std::string public_key_from_file(const std::string& path) {
-    std::ifstream in{path, std::ios::binary};
-    const std::string pem{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    EVP_PKEY* pub = bio != nullptr ? PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr) : nullptr;
-    std::vector<unsigned char> raw(64);
-    std::size_t len = raw.size();
-    if (pub == nullptr || EVP_PKEY_get_raw_public_key(pub, raw.data(), &len) != 1) {
-        EVP_PKEY_free(pub);
-        BIO_free(bio);
-        throw std::runtime_error{"not a readable public key: " + path};
-    }
-    EVP_PKEY_free(pub);
-    BIO_free(bio);
-    std::string out;
-    out.reserve((len * 4 + 2) / 3);
-    static constexpr char kAlphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (std::size_t i = 0; i < len; i += 3) {
-        const std::size_t n = std::min<std::size_t>(3, len - i);
-        const unsigned triple = static_cast<unsigned>(raw[i]) << 16 |
-                                (n > 1 ? static_cast<unsigned>(raw[i + 1]) : 0u) << 8 |
-                                (n > 2 ? static_cast<unsigned>(raw[i + 2]) : 0u);
-        out += kAlphabet[(triple >> 18) & 0x3f];
-        out += kAlphabet[(triple >> 12) & 0x3f];
-        out += n > 1 ? kAlphabet[(triple >> 6) & 0x3f] : '=';
-        out += n > 2 ? kAlphabet[triple & 0x3f] : '=';
-    }
-    return out;
-}
 
 // Unpin the domain, drop its peer row, deny any lingering pair-request row
 // (audit), and prune shadows/mirrors/grants of domains nothing here still

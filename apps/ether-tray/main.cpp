@@ -192,6 +192,12 @@ std::unique_ptr<QLocalServer> claim_single_instance() {
 
 bool sign_in(QWidget* parent, Connection& conn) {
     QSettings settings;
+    // Fail closed: without a pin TLS is unverified, so a stored token would
+    // ride a MitM-readable channel. Fresh sign-in recaptures the pin.
+    if (conn.tls && !conn.token.isEmpty() && settings.value(pin_key(conn)).toString().isEmpty()) {
+        conn.token.clear();
+        settings.remove("token");
+    }
     // Stored session first: no dialog when the token still works.
     if (!conn.token.isEmpty()) {
         try {
@@ -431,15 +437,18 @@ int main(int argc, char** argv) {
                 continue;
             }
             QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
-                                      Q_ARG(QString, name), Q_ARG(QString, folder));
+                                      Q_ARG(QString, name), Q_ARG(QString, folder),
+                                      Q_ARG(QString, settings.value("direction").toString()));
         }
         settings.endGroup();
     };
-    auto save_binding = [&](const QString& space_id, const QString& name, const QString& folder) {
+    auto save_binding = [&](const QString& space_id, const QString& name, const QString& folder,
+                            const QString& direction) {
         settings.beginGroup("bindings");
         settings.beginGroup(space_id);
         settings.setValue("name", name);
         settings.setValue("folder", folder);
+        settings.setValue("direction", direction);
         settings.endGroup();
         settings.endGroup();
     };
@@ -452,6 +461,16 @@ int main(int argc, char** argv) {
     // Spaces are bound through the sync folders dialog; the menu stays lean.
     auto* sync_dialog_action = menu.addAction(QApplication::tr("Sync folders…"));
     QObject::connect(sync_dialog_action, &QAction::triggered, [&]() { window.open_sync_dialog(); });
+
+    // Out-of-date notice: a single toast when this build is older than the
+    // connected server's. No auto-update — the operator upgrades the tray.
+    QObject::connect(worker, &SyncWorker::update_available, &tray, [&tray](const QString& server) {
+        tray.showMessage(QApplication::tr("Ether tray is out of date"),
+                         QApplication::tr("This tray is %1, the server runs "
+                                          "%2 — update the tray.")
+                             .arg(QLatin1String(ETHER_VERSION), server),
+                         QSystemTrayIcon::Warning, 10000);
+    });
 
     auto* chat_action = menu.addAction(QApplication::tr("Chat"));
     QObject::connect(chat_action, &QAction::triggered, [&]() { window.open_chat_dialog(); });
@@ -492,10 +511,12 @@ int main(int argc, char** argv) {
 
     // window <-> worker <-> tray wiring
     QObject::connect(&window, &MainWindow::bind_requested,
-                     [&](const QString& id, const QString& name, const QString& folder) {
-                         save_binding(id, name, folder);
+                     [&](const QString& id, const QString& name, const QString& folder,
+                         const QString& direction) {
+                         save_binding(id, name, folder, direction);
                          QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
-                                                   Q_ARG(QString, name), Q_ARG(QString, folder));
+                                                   Q_ARG(QString, name), Q_ARG(QString, folder),
+                                                   Q_ARG(QString, direction));
                      });
     QObject::connect(&window, &MainWindow::unbind_requested, [&](const QString& id) {
         drop_binding(id);

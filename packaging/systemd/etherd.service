@@ -49,6 +49,9 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # this mask: nothing in the state dir should ever be group/world readable.
 UMask=0077
 
+# The disaster-recovery apply ends the process deliberately with exit 42
+# (the in-memory master key must be reloaded after the staged swap), which
+# this policy turns into a clean restart onto the restored data.
 Restart=on-failure
 RestartSec=3s
 

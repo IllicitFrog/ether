@@ -9,15 +9,6 @@
 
 namespace ether::core {
 
-// A paired etherd instance (`[[friends]]`). Parsed and validated today;
-// federation traffic comes later. `pair` is who initiates the connection:
-// "client" dials out (for boxes behind firewalls), "server" listens.
-struct friend_server {
-    std::string domain;
-    std::string keys;           // key material location; empty = default
-    std::string pair{"client"}; // "client" or "server"
-};
-
 // Runtime configuration, loaded from a TOML file (`ether.toml`).
 // Absent fields keep their defaults; bad configs fail fast.
 struct config {
@@ -27,18 +18,16 @@ struct config {
     unsigned workers{0}; // 0 = one worker per hardware thread
     // [server] explicit TLS request; true without cert/key fails validation
     bool server_tls{false};
-    // [server] this instance's federated domain (hostname or IP). Empty =
-    // local-only instance; users render as name@domain once set.
-    std::string server_domain;
     // [server] closed signups: POST /api/v1/auth/register returns 403 when
     // false (the admin console creates users instead).
     bool open_registration{true};
     // [server] minimum accepted password length for new passwords
     // (8..128). Existing passwords are unaffected — only new sets.
     unsigned min_password_len{10};
-
-    // [[friends]] paired instances (validated, not yet acted upon)
-    std::vector<friend_server> friends;
+    // [server] federation identity: the domain this instance answers to in
+    // user handles (alice@domain). Empty = federation off. Server pairing is
+    // admin-page work; nothing else federation-shaped lives in the config.
+    std::string server_domain;
 
     // [log]
     std::string log_level{"info"};
@@ -55,6 +44,10 @@ struct config {
     // [db]
     std::string db_dsn{"host=/run/postgresql dbname=ether"};
     unsigned db_pool_size{8};
+    // false = SET synchronous_commit TO OFF on every session: commits stop
+    // waiting for the WAL fsync. Trades the last flush window of durability
+    // on an OS crash for throughput on fsync-bound disks.
+    bool db_synchronous_commit{true};
 
     // [tls] both empty = plain HTTP; cert and key must be set together
     std::string tls_cert;
@@ -63,8 +56,17 @@ struct config {
     // [server] 0 disables the plain ops listener
     std::uint16_t health_port{8444};
 
-    // [web] filesystem root of the built SPA; empty = web ui disabled
+    // [web] filesystem root of the built SPA; empty = web ui disabled. The
+    // draw.io editor webapp (upstream release, operator-provided) is served
+    // from drawio_dir (default: a drawio/ folder inside web_root).
     std::string web_root;
+    std::string drawio_dir;
+    // [web] Windows tray installer; when set, etherd serves it at
+    // /ether-tray-setup-x64.exe (the web ui's download link).
+    std::string tray_exe;
+    // [web] macOS tray dmg; when set, etherd serves it at
+    // /ether-tray-mac.dmg (the web ui's mac download link).
+    std::string tray_dmg;
 
     // [office] external WOPI editor service (OnlyOffice/Collabora). Both
     // empty = in-browser editing disabled (office spaces still list and

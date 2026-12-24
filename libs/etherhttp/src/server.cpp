@@ -38,9 +38,10 @@ struct session_ctx {
     ws_hub* hub;
     const ws_config* ws;
     const proxy::target* proxy;
-    federation_hooks* fed;
     std::size_t max_body_bytes;
+    const std::vector<std::pair<std::string, std::size_t>>* body_limit_overrides;
     std::shared_ptr<std::atomic<std::size_t>> live;
+    federation_hooks* fed;
 };
 
 class live_guard {
@@ -160,6 +161,16 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // absolute deadline over both would cut any transfer that needs
             // more than 30 seconds total.
             co_await http::async_read_header(stream, buffer, parser);
+            // Per-path cap overrides: the header names the target, so a
+            // bigger limit (recipe import bundles) applies only to the
+            // configured suffixes, never the API at large.
+            for (const auto& [suffix, cap] : *ctx.body_limit_overrides) {
+                const std::string_view target = parser.get().target();
+                if (target.size() >= suffix.size() && target.ends_with(suffix)) {
+                    parser.body_limit(cap);
+                    break;
+                }
+            }
             set_body_timeout(stream);
             co_await http::async_read(stream, buffer, parser);
             request req = parser.release();
@@ -369,9 +380,11 @@ net::awaitable<void> plain_session(std::shared_ptr<plain_stream> stream, session
 server::server(net::io_context& io, endpoint listen, router& routes, registry& metrics,
                std::optional<std::reference_wrapper<boost::asio::ssl::context>> tls, ws_hub* hub,
                const ws_config* ws, std::size_t max_body_bytes, const proxy::target* proxy,
+               std::vector<std::pair<std::string, std::size_t>> body_limit_overrides,
                federation_hooks* fed)
-    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy), fed_(fed),
-      max_body_bytes_(max_body_bytes) {
+    : io_(io), routes_(routes), metrics_(metrics), tls_(tls), hub_(hub), proxy_(proxy),
+      max_body_bytes_(max_body_bytes), body_limit_overrides_(std::move(body_limit_overrides)),
+      fed_(fed) {
     if (ws != nullptr) {
         ws_ = *ws;
     }
@@ -420,9 +433,10 @@ net::awaitable<void> server::accept_loop() {
                               hub_,
                               ws_.has_value() ? &*ws_ : nullptr,
                               proxy_,
-                              fed_,
                               max_body_bytes_,
-                              live_sessions_};
+                              &body_limit_overrides_,
+                              live_sessions_,
+                              fed_};
         // Refuse (don't queue) beyond the cap: an attacker with 16k silent
         // sockets must not exhaust descriptors for real users.
         if (ctx.live->load(std::memory_order_relaxed) >= kMaxSessions) {

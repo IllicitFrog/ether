@@ -31,6 +31,8 @@ interface AdminSettings {
   user_grace_days: number;
   trash_grace_days: number;
   registration_mode: 'public' | 'approval';
+  feed_poll_minutes: number;
+  mb_contact: string;
 }
 
 interface AuditRow {
@@ -123,6 +125,8 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     user_grace_days: 30,
     trash_grace_days: 30,
     registration_mode: 'public',
+    feed_poll_minutes: 30,
+    mb_contact: '',
   };
 
   // List paging state, kept at view scope so re-renders (any save/toggle
@@ -176,6 +180,13 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       value: String(currentSettings.trash_grace_days),
     }) as HTMLInputElement;
 
+    const mbContact = h('input', {
+      class: 'input admin-contact',
+      type: 'text',
+      placeholder: 'https://you.example.org or mailto:you@example.org',
+      value: currentSettings.mb_contact,
+    }) as HTMLInputElement;
+
     const save = h('button', { class: 'btn primary' }, 'Save settings');
     save.addEventListener('click', async () => {
       try {
@@ -184,6 +195,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           space_grace_days: Number(spaceDays.value),
           user_grace_days: Number(userDays.value),
           trash_grace_days: Number(trashDays.value),
+          mb_contact: mbContact.value.trim(),
         });
         toast('Instance settings saved', 'success');
       } catch (err) {
@@ -216,10 +228,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           '0 keeps items until deleted manually; otherwise purged hourly and on GC')),
       h('span', { class: 'admin-actions' }, trashDays, ' day(s)'));
 
+    const mbRow = h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'MusicBrainz contact'),
+        h('span', { class: 'p-muted' },
+          'Rides the User-Agent of MusicBrainz lookups, per their API policy — a URL or email')),
+      h('span', { class: 'admin-actions' }, mbContact));
+
     const footRow = h('div', { class: 'settings-row settings-foot' }, save);
 
     wrap.append(h('div', { class: 'settings-card-body' }, regRow, spaceRow, userRow, trashRow,
-      footRow));
+      mbRow, footRow));
     return wrap;
   };
 
@@ -611,154 +630,63 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   };
 
-  // Federation: what this server is, its peers, and pairing requests to
-  // approve or deny. Errors render as "not configured" (federation needs
-  // server.domain).
-  function refreshFederationCard(): HTMLElement {
-    const card = h('div', { class: 'card' });
-    card.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Federation'),
-      h('span', { class: 'spacer' })));
-    const body2 = h('div', { class: 'settings-card-body' });
-    card.append(body2);
-    void (async () => {
+  // Restore mode is the fresh server itself (one admin, no spaces): the
+  // panel exists to arm the final step of `etherctl backup restore` — an
+  // apply swaps the database and store and restarts the server, so it stays
+  // behind an explicit button.
+  interface DrStatus {
+    restore_mode: boolean;
+    staged: { objects: number; dump_pieces: number; dump_piece_bytes: number; key_staged: boolean };
+    finalized: { dump_size: number; dump_blake3: string; objects: number } | null;
+  }
+
+  async function renderRestore(): Promise<HTMLElement | null> {
+    let st: DrStatus;
+    try {
+      st = await api.adminGet<DrStatus>('/api/v1/admin/restore/status');
+    } catch {
+      return null; // older server without the DR routes
+    }
+    if (!st.restore_mode) {
+      return null; // a live server: nothing to restore into
+    }
+    const wrap = h('div', { class: 'card' });
+    wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Restore mode')));
+    if (!st.finalized) {
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' },
+          'A client has staged ' + String(st.staged.objects) + ' objects and ' +
+          String(st.staged.dump_pieces) + ' dump pieces' +
+          (st.staged.key_staged ? ' and a master key' : '') + '.'),
+        h('span', { class: 'settings-row-hint' },
+          'Waiting for `etherctl backup restore` to finalize.')));
+      return wrap;
+    }
+    const apply = h('button', { class: 'btn primary' }, 'Apply restore');
+    apply.addEventListener('click', async () => {
+      const ok = await confirmDialog(
+        'Apply restore?',
+        'This replaces the empty database and store with the staged mirror (' +
+          String(st.finalized?.objects ?? 0) + ' objects, dump ' +
+          String(st.finalized?.dump_size ?? 0) + ' bytes) and restarts the server.',
+        'Apply');
+      if (!ok) return;
+      apply.disabled = true;
       try {
-        const fed = await api.adminGet<{
-          domain: string;
-          fingerprint: string;
-          peers: Array<{
-            domain: string;
-            pair: string;
-          }>;
-        }>('/api/v1/admin/federation/peers');
-        body2.append(h('p', { class: 'p-muted' },
-          `This server is @${fed.domain} (key ${fed.fingerprint})`));
-
-        // Pairing requests: a row that carries the peer's key (they delivered
-        // their request — including a mutual one landing on our own outbound
-        // row) is approvable here; a keyless outbound row is still waiting
-        // for the peer's admin (cancelable while pending).
-        try {
-          const reqs = await api.adminGet<{
-            requests: Array<{
-              id: string;
-              domain: string;
-              fingerprint: string;
-              state: string;
-              outbound: boolean;
-              has_key: boolean;
-            }>;
-          }>('/api/v1/admin/federation/requests');
-          const pending = reqs.requests.filter((r) => r.state === 'pending');
-          for (const r of pending) {
-            // My own outbound request is never approvable by me — the peer's
-            // admin decides. A mutual request (both admins asked) pairs
-            // automatically the moment the two requests meet.
-            if (r.outbound) {
-              const cancelBtn = h('button', { class: 'btn soft' }, 'Cancel');
-              cancelBtn.addEventListener('click', async () => {
-                try {
-                  await api.adminPost(`/api/v1/admin/federation/requests/${r.id}/deny`, {});
-                  render();
-                } catch (err) {
-                  toast((err as Error).message, 'error');
-                }
-              });
-              body2.append(h('div', { class: 'settings-row' },
-                h('span', { class: 'settings-row-name' }, icon('link'),
-                  h('span', null, `Asked ${r.domain} to federate`),
-                  h('span', { class: 'p-muted' },
-                    'waiting for their admin to approve (polls every 15 seconds)')),
-                h('div', { class: 'settings-row-actions' }, cancelBtn)));
-              continue;
-            }
-            const approveBtn = h('button', { class: 'btn primary' }, icon('check'), 'Approve');
-            approveBtn.addEventListener('click', async () => {
-              try {
-                await api.adminPost(
-                  `/api/v1/admin/federation/requests/${r.id}/approve`, {});
-                render();
-              } catch (err) {
-                toast((err as Error).message, 'error');
-              }
-            });
-            const denyBtn = h('button', { class: 'btn danger' }, icon('close'), 'Deny');
-            denyBtn.addEventListener('click', async () => {
-              try {
-                await api.adminPost(`/api/v1/admin/federation/requests/${r.id}/deny`, {});
-                render();
-              } catch (err) {
-                toast((err as Error).message, 'error');
-              }
-            });
-            body2.append(h('div', { class: 'settings-row' },
-              h('span', { class: 'settings-row-name' }, icon('key'),
-                h('span', null, `${r.domain} wants to federate`),
-                h('span', { class: 'p-muted' }, `key ${r.fingerprint}`)),
-              h('div', { class: 'settings-row-actions' }, approveBtn, denyBtn)));
-          }
-        } catch { /* requests unavailable — the rest of the card still renders */ }
-        const emptyPeers = fed.peers.length === 0;
-        if (emptyPeers) {
-          body2.append(h('p', { class: 'p-muted' },
-            'No federation peers yet — request one below.'));
-        }
-
-        // Request federation with a peer: the domain must be reachable and
-        // run an etherd with a server.domain. Their admin approves.
-        const peerDomain = h('input', {
-          class: 'input', type: 'text', placeholder: 'peer.example.com',
-        }) as HTMLInputElement;
-        const requestBtn = h('button', { class: 'btn soft' }, icon('link'), 'Request federation');
-        requestBtn.addEventListener('click', async () => {
-          const domain = peerDomain.value.trim();
-          if (!domain) return;
-          try {
-            await api.adminPost('/api/v1/admin/federation/request', { domain });
-            toast(`Federation request sent to ${domain}`, 'success');
-            render();
-          } catch (err) {
-            toast((err as Error).message, 'error');
-          }
-        });
-        body2.append(h('div', { class: 'settings-row' },
-          h('span', { class: 'settings-row-name' }, h('span', null, 'Request federation'),
-            h('span', { class: 'p-muted' },
-              'The peer admin approves in their Admin tab; if they also asked ' +
-              'for us, the smaller domain\'s admin gets the approve button and ' +
-              'one approval pairs both')),
-          h('span', { class: 'admin-actions' }, peerDomain, requestBtn)));
-        for (const peer of fed.peers) {
-          const row = h('div', { class: 'settings-row' },
-            h('span', { class: 'settings-row-name' }, icon('share'),
-              h('span', null, peer.domain),
-              h('span', { class: 'p-badge' }, peer.pair)));
-          const revoke = h('button', {
-            class: 'btn soft danger-hover',
-            title: 'Revoke federation with this peer',
-          }, icon('trash'));
-          revoke.addEventListener('click', async () => {
-            const ok = await confirmDialog('Revoke peer',
-              `Revoke federation with “${peer.domain}”? Their mirrors and shadow ` +
-                'accounts are removed from this server, and the peer is asked to ' +
-                'revoke the pair in turn.',
-              'Revoke');
-            if (!ok) return;
-            try {
-              await api.adminDelete(`/api/v1/admin/federation/peers/${peer.domain}`);
-              render();
-            } catch (err) {
-              toast((err as Error).message, 'error');
-            }
-          });
-          row.append(revoke);
-          body2.append(row);
-        }
-      } catch {
-        body2.append(h('p', { class: 'p-muted' },
-          'Federation is not configured (set server.domain in ether.toml).'));
+        await api.adminPost('/api/v1/admin/restore/apply', {});
+        toast('Restore applied — the server is restarting', 'success');
+      } catch (err) {
+        toast(String(err), 'error');
+        apply.disabled = false;
       }
-    })();
-    return card;
+    });
+    wrap.append(h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        'Staged mirror: ' + String(st.finalized.objects) + ' objects, dump ' +
+        bytes(st.finalized.dump_size) + ' (blake3 ' + st.finalized.dump_blake3.slice(0, 12) +
+        '…)' + (st.staged.key_staged ? ', master key' : '')),
+      apply));
+    return wrap;
   }
 
   async function render(): Promise<void> {
@@ -768,7 +696,10 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const fresh = h('div');
     fresh.append(h('h1', { class: 'page-title' }, 'Admin'));
     fresh.append(await refreshStats());
-    fresh.append(refreshFederationCard());
+    const restorePanel = await renderRestore();
+    if (restorePanel !== null) {
+      fresh.append(restorePanel);
+    }
     fresh.append(await renderInstance());
     fresh.append(await renderUsers());
     fresh.append(await renderAudit());

@@ -42,6 +42,16 @@ net::awaitable<void> journal_append(db::session& tx, const std::string& space_id
                       {space_id + ":" + *res.rows[0].cells[0]});
 }
 
+std::string conflict_suffix() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+    localtime_r(&time, &tm);
+    return std::format(" (conflicted copy {:04}-{:02}-{:02})", tm.tm_year + 1900, tm.tm_mon + 1,
+                       tm.tm_mday);
+}
+} // namespace
+
 // True when any ancestor of the node is soft-deleted. Trashing a folder
 // marks only the folder row; its children keep their flags clear, so
 // node.trashed alone does not mean "hidden under the trash".
@@ -59,16 +69,6 @@ net::awaitable<bool> under_trashed_ancestor(db::pool& pool, const node_info& nod
     co_return !rows.rows.empty();
 }
 
-std::string conflict_suffix() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t time = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-    localtime_r(&time, &tm);
-    return std::format(" (conflicted copy {:04}-{:02}-{:02})", tm.tm_year + 1900, tm.tm_mon + 1,
-                       tm.tm_mday);
-}
-} // namespace
-
 net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
                                      std::string_view sid) {
     if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
@@ -81,9 +81,10 @@ net::awaitable<space_info> get_space(db::pool& pool, const auth::user& actor,
         throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
     }
     auto rows = co_await pool.query(
-        "SELECT s.id::text, s.name, s.retention_versions::text, "
-        "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind FROM spaces s WHERE s.id = $1::uuid",
+        std::string{"SELECT s.id::text, s.name, s.retention_versions::text, "} +
+            "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
+            "s.created_at::text, s.kind, " +
+            std::string{kSpaceGroupsSelect} + " FROM spaces s WHERE s.id = $1::uuid",
         {std::string{sid}});
     if (rows.rows.empty()) {
         auto exists =
@@ -403,13 +404,16 @@ net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
         throw http::http_error{http::status::forbidden, "Forbidden", "editor access is required"};
     }
     // Billing was already settled when the node was trashed; descendants and
-    // dependent rows (versions, journal, shares, photo meta) cascade.
+    // dependent rows (versions, journal, shares, photo/audio meta) cascade.
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         auto res = co_await tx.query(
             "DELETE FROM nodes WHERE id = $1::uuid AND deleted_at IS NOT NULL", {node.id});
         if (res.affected != 1) {
             throw http::http_error{http::status::conflict, "Node is not trashed"};
         }
+        // audio_meta rows just cascaded; drop covers nothing references.
+        co_await tx.query("DELETE FROM audio_covers c WHERE NOT EXISTS (SELECT 1 FROM audio_meta m "
+                          "WHERE m.space_id = c.space_id AND m.cover_hash = c.hash)");
         co_await journal_append(tx, node.space_id, node.id, "purged", node.name, node.parent_id,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
@@ -785,7 +789,9 @@ net::awaitable<std::vector<journal_entry>> pull_changes(db::pool& pool, const au
     auto rows = co_await pool.query(
         "SELECT seq::text, node_id::text, kind, name, parent_id::text, version_id::text, "
         "is_dir::int, size::text, ts::text FROM journal WHERE space_id = $1::uuid AND seq > $2 "
-        "ORDER BY seq LIMIT $3::bigint",
+        // Table-qualified: a bare seq would bind to the seq::text output
+        // alias and sort lexicographically, skipping pages of the journal.
+        "ORDER BY journal.seq LIMIT $3::bigint",
         {std::string{sid}, std::to_string(cursor), std::to_string(limit)});
     std::vector<journal_entry> out;
     for (const auto& row : rows.rows) {

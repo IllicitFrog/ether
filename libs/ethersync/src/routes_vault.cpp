@@ -91,7 +91,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                  opt_string(body, "kdf", "pbkdf2-sha256"), http::require_string(body, "salt"),
                  std::to_string(static_cast<long long>(
                      body.if_contains("iterations") != nullptr && body.at("iterations").is_int64()
-                         ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
+                         ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 600000,
                                                     10000000)
                          : 600000)),
                  http::require_string(body, "check_blob"), opt_string(body, "recovery_salt"),
@@ -324,7 +324,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                      std::to_string(static_cast<long long>(
                          body.if_contains("iterations") != nullptr &&
                                  body.at("iterations").is_int64()
-                             ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 100000,
+                             ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 600000,
                                                         10000000)
                              : 600000)),
                      http::require_string(body, "check_blob"), opt_string(body, "recovery_salt"),
@@ -425,8 +425,7 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
     routes.add(
         http::verb::get, "/api/v1/nodes/{nid}/thumb",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            // <img> tags cannot send headers; accept ?token= like the events socket
-            // Media elements cannot send headers: the token rides in the query string.
+            // Media elements cannot send headers; the token rides in the query.
             std::optional<std::string> bearer = auth::bearer_token(req);
             if (!bearer.has_value()) {
                 bearer = query_param(req, "token");
@@ -462,18 +461,6 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
             res.set(http::field::content_type, "image/jpeg");
             res.set(http::field::cache_control, "private, max-age=86400");
             res.body().assign(reinterpret_cast<const char*>(thumb->data()), thumb->size());
-            res.prepare_payload();
-            co_return res;
-        });
-
-    routes.add(
-        http::verb::get, "/api/v1/chunks/{hash}",
-        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            co_await auth::require_user(pool, req);
-            const auto chunk = co_await storage.get(p.at("hash"));
-            response res{http::status::ok, 11};
-            res.set(http::field::content_type, "application/octet-stream");
-            res.body().assign(reinterpret_cast<const char*>(chunk.data()), chunk.size());
             res.prepare_payload();
             co_return res;
         });

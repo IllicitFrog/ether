@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QJsonObject>
+#include <QSet>
 #include <QString>
 
 class QPushButton;
@@ -20,7 +21,8 @@ class SyncDialog : public QDialog {
     void refresh_bindings(const QJsonObject& state);
 
   signals:
-    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder);
+    void bind_requested(const QString& space_id, const QString& space_name, const QString& folder,
+                        const QString& direction);
     void unbind_requested(const QString& space_id);
     void sync_now_requested();
     void pause_toggled(bool paused);
@@ -34,4 +36,8 @@ class SyncDialog : public QDialog {
     bool tls_{false};
     QTreeWidget* tree_{nullptr};
     QPushButton* pause_button_{nullptr};
+    // Spaces already bound: the add picker skips them. Their folders too —
+    // one directory must not sync into two spaces.
+    QSet<QString> bound_ids_;
+    QSet<QString> bound_folders_;
 };

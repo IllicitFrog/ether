@@ -1,0 +1,326 @@
+/* ---- shell layout ---------------------------------------------------------- */
+
+.shell {
+  display: grid;
+  grid-template-columns: 264px 1fr;
+  height: 100%;
+}
+
+.sidebar {
+  background: linear-gradient(180deg, var(--c-sidebar) 0%, #21100c 100%);
+  color: var(--c-sidebar-ink);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 14px;
+  gap: 18px;
+  overflow-y: auto;
+}
+
+/* The spaces region scrolls on its own so the logo, search, Trash/Sharing
+   links and user footer stay in view; only when even those fixed parts
+   outweigh a very short viewport does the sidebar scroll as a whole. */
+.side-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.logo .icon {
+  width: 26px;
+  height: 26px;
+  color: var(--c-orange);
+}
+
+.logo em {
+  font-style: normal;
+  background: linear-gradient(90deg, var(--c-orange), var(--c-magenta));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.side-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--c-sidebar-soft);
+  padding: 0 10px;
+  margin: 4px 0 -10px;
+}
+
+/* Collapsible section headers: the whole label is the toggle; the caret
+   shows − expanded / + collapsed, and the body just hides. */
+button.side-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin: 4px 0 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  border-radius: 6px;
+}
+
+button.side-section-head:hover {
+  color: var(--c-sidebar-ink);
+}
+
+button.side-section-head:hover .side-caret {
+  color: var(--c-sidebar-ink);
+}
+
+.side-caret {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--c-sidebar-soft);
+}
+
+.side-section-body.side-collapsed {
+  display: none;
+}
+
+/* The shared sections live in their own box (no sidebar gap inside), so the
+   label keeps a small positive margin there instead of the shared -10px. */
+.shared-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shared-box .side-label {
+  margin: 4px 0 6px;
+}
+
+.spaces {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.space-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-sidebar-ink);
+  cursor: pointer;
+  text-align: left;
+  font-size: 14px;
+}
+
+.space-item:hover {
+  background: rgb(255 131 64 / 0.14);
+}
+
+.space-item.active {
+  background: var(--c-primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+.space-item .icon {
+  color: var(--c-peach);
+}
+
+.space-item.active .icon {
+  color: #fff;
+}
+
+.side-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgb(255 255 255 / 0.07);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--c-sidebar-soft);
+}
+
+.side-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--c-sidebar-ink);
+  font: inherit;
+  outline: none;
+}
+
+.side-search input::placeholder {
+  color: var(--c-sidebar-soft);
+}
+
+.side-links {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: auto; /* pin Trash/Sharing just above the user footer */
+}
+
+.side-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-sidebar-ink);
+  cursor: pointer;
+  text-align: left;
+  font-size: 14px;
+}
+
+.side-link:hover {
+  background: rgb(255 131 64 / 0.14);
+}
+
+.side-link.active {
+  color: var(--c-orange);
+  font-weight: 600;
+}
+
+.side-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.user-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.06);
+  font-size: 13px;
+  color: var(--c-sidebar-soft);
+  overflow: hidden;
+}
+
+.user-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 4px;
+}
+
+.user-chip span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* the app-download button hugs the chip's right edge, clear of the name */
+.user-chip .icon-btn {
+  margin-left: auto;
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+.avatar {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--c-orange), var(--c-magenta));
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.main {
+  overflow-y: auto;
+  padding: 28px 36px 80px;
+  position: relative;
+}
+
+/* ---- page scaffolding -------------------------------------------------------- */
+
+.page-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.page-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: var(--c-ink-soft);
+}
+
+.crumb {
+  border: 0;
+  background: none;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.crumb:hover {
+  background: var(--c-peach);
+  color: var(--c-ink);
+}
+
+.crumb.here {
+  color: var(--c-ink);
+  font-weight: 600;
+  cursor: default;
+}
+
+.crumb.here:hover {
+  background: none;
+}
+
+.crumb-sep {
+  color: var(--c-line);
+  display: inline-flex;
+}
+
+.spacer {
+  flex: 1;
+}
+

@@ -1,12 +1,13 @@
 // App chrome: logo, space list, search entry, trash, user chip. Renders the
 // sidebar and returns the <main> element views mount into.
 
-import { api, clearAuth, getToken, saveBlob, type SharedEntry } from '../api';
+import { api, clearAuth, getToken, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
 import { icon, spaceKindIcon } from '../icons';
 import { emit, on, state, type UserInfo } from '../state';
 import { watchUser } from '../ws';
-import {newSpaceDialog} from './dialog';
+import { takeSidePlayerEl } from './audio-player';
+import { newSpaceDialog} from './dialog';
 import { toast } from './toast';
 
 export interface Nav {
@@ -18,13 +19,13 @@ export function go(hash: string): void {
   location.hash = hash;
 }
 
-export async function downloadNode(nodeId: string, name: string): Promise<void> {
-  try {
-    toast(`Downloading ${name}…`);
-    saveBlob(name, await api.download(nodeId));
-  } catch (err) {
-    toast(`Download failed: ${(err as Error).message}`, 'error');
-  }
+export function downloadNode(nodeId: string, name: string): void {
+  // The server's Content-Disposition does the forcing; the browser streams
+  // the file natively instead of fetching it into a blob first.
+  const anchor = document.createElement('a');
+  anchor.href = api.nodeDownloadUrl(nodeId);
+  anchor.download = name;
+  anchor.click();
 }
 
 // Inline tag beside a shared space's title or crumbs: who it came from — the
@@ -46,24 +47,64 @@ let sharedSectionsRefresher: ((entries: SharedEntry[]) => void) | null = null;
 export function appShell(
   root: HTMLElement,
   nav: Nav,
-  spaces: Array<{ id: string; name: string; kind: string }>,
+  spaces: Array<{ id: string; name: string; kind: string; groups?: string[] }>,
   user: UserInfo | null,
   shared: SharedEntry[],
 ): HTMLElement {
-  const spaceList = h('div', { class: 'spaces' });
-  for (const space of spaces) {
-    spaceList.append(
-      h(
-        'button',
-        {
-          class: `space-item${space.id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
-          onClick: () => go(`#/s/${space.id}`),
-        },
-        icon(spaceKindIcon(space.kind)),
-        h('span', null, space.name),
-      ),
+  // A space shared to a group is filed under that group's sidebar section
+  // and leaves the owner's own Spaces list; dropping the share files it back.
+  const plainSpaces = spaces.filter((space) => (space.groups ?? []).length === 0);
+  const filedSpaces = spaces.filter((space) => (space.groups ?? []).length > 0);
+
+  const spaceRow = (space: { id: string; name: string; kind: string }): HTMLElement =>
+    h(
+      'button',
+      {
+        class: `space-item${space.id === nav.spaceId && nav.view === 'files' ? ' active' : ''}`,
+        onClick: () => go(`#/s/${space.id}`),
+      },
+      icon(spaceKindIcon(space.kind)),
+      h('span', null, space.name),
     );
+
+  const spaceList = h('div', { class: 'spaces' });
+  for (const space of plainSpaces) {
+    spaceList.append(spaceRow(space));
   }
+
+  // Sidebar sections collapse behind a −/+ toggle on the header; the
+  // per-section selection persists in localStorage across reloads.
+  const sideSection = (key: string, label: string, body: HTMLElement): HTMLElement => {
+    const sidePrefKey = `ether.sidebar.collapsed.${key}`;
+    const isCollapsed = (): boolean => {
+      try {
+        return localStorage.getItem(sidePrefKey) === '1';
+      } catch {
+        return false;
+      }
+    };
+    const collapsed = isCollapsed();
+    const caret = h('span', { class: 'side-caret' }, collapsed ? '+' : '−');
+    const bodyEl = h('div', { class: 'side-section-body' }, body);
+    const head = h('button', {
+      class: 'side-label side-section-head',
+      type: 'button',
+      'aria-expanded': String(!collapsed),
+      onClick: () => {
+        const nowCollapsed = !isCollapsed();
+        try {
+          localStorage.setItem(sidePrefKey, nowCollapsed ? '1' : '0');
+        } catch {
+          /* private mode — the selection just lives for this session */
+        }
+        bodyEl.classList.toggle('side-collapsed', nowCollapsed);
+        caret.textContent = nowCollapsed ? '+' : '−';
+        head.setAttribute('aria-expanded', String(!nowCollapsed));
+      },
+    }, h('span', null, label), caret);
+    if (collapsed) bodyEl.classList.add('side-collapsed');
+    return h('div', { class: 'side-section' }, head, bodyEl);
+  };
 
   // Sidebar rows are pure navigation — removal lives in Settings' Shared
   // spaces card.
@@ -97,8 +138,22 @@ export function appShell(
       list.push(entry);
       groupShares.set(entry.group_name, list);
     }
+    // Own group-filed spaces ride the same group sections, after the entries
+    // shared with you; unlike shared rows they are never capped away — a
+    // sidebar that hides your own spaces is a lost space.
+    const groupRows = new Map<string, HTMLElement[]>();
+    for (const [groupName, list] of groupShares) {
+      groupRows.set(groupName, list.slice(0, 8).map(sharedRow));
+    }
+    for (const space of filedSpaces) {
+      for (const groupName of space.groups ?? []) {
+        const rows = groupRows.get(groupName) ?? [];
+        rows.push(spaceRow(space));
+        groupRows.set(groupName, rows);
+      }
+    }
     const sections: HTMLElement[] = [];
-    if (directShares.length > 0 || groupShares.size === 0) {
+    if (directShares.length > 0 || groupRows.size === 0) {
       const directList = h('div', { class: 'spaces' });
       if (directShares.length > 0) {
         for (const entry of directShares.slice(0, 8)) {
@@ -107,14 +162,15 @@ export function appShell(
       } else {
         directList.append(h('div', { class: 'side-note' }, 'Nothing shared with you yet'));
       }
-      sections.push(h('div', { class: 'side-label' }, 'Shared with me'), directList);
+      sections.push(sideSection('shared', 'Shared with me', directList));
     }
-    for (const [groupName, list] of groupShares) {
+    const names = [...groupRows.keys()].sort((a, b) => a.localeCompare(b));
+    for (const groupName of names) {
       const box = h('div', { class: 'spaces' });
-      for (const entry of list.slice(0, 8)) {
-        box.append(sharedRow(entry));
+      for (const row of groupRows.get(groupName) ?? []) {
+        box.append(row);
       }
-      sections.push(h('div', { class: 'side-label' }, groupName), box);
+      sections.push(sideSection(`group:${groupName}`, groupName, box));
     }
     sharedBox.replaceChildren(...sections);
   };
@@ -150,6 +206,9 @@ export function appShell(
 
   state.ownedSpaceIds = new Set(spaces.map((space) => space.id));
   const main = h('main', { class: 'main' });
+  // The persistent audio mini player parks here, right above the user chip;
+  // the player element itself survives route re-renders and is re-adopted.
+  const playerSlot = h('div', { class: 'side-player-slot' });
 
   clear(root);
   root.append(
@@ -161,10 +220,15 @@ export function appShell(
         { class: 'sidebar' },
         h('div', { class: 'logo' }, icon('ether'), h('span', null, 'eth', h('em', null, 'er'))),
         h('div', { class: 'side-search' }, icon('search'), searchInput),
-        h('div', { class: 'side-label' }, 'Spaces'),
-        spaceList,
-        newSpace,
-        sharedBox,
+        // Everything between the search box and the Trash/Sharing links
+        // scrolls as one region; logo, search and the user footer stay put.
+        h(
+          'div',
+          { class: 'side-scroll' },
+          sideSection('spaces', 'Spaces', spaceList),
+          newSpace,
+          sharedBox,
+        ),
         h(
           'div',
           { class: 'side-links' },
@@ -177,6 +241,7 @@ export function appShell(
             onClick: () => go('#/sharing'),
           }, icon('share'), 'Sharing'),
         ),
+        playerSlot,
         h(
           'div',
           { class: 'side-foot' },
@@ -185,9 +250,8 @@ export function appShell(
             { class: 'user-chip' },
             h('span', { class: 'avatar' }, user ? (user.username || user.email).slice(0, 2) : '?'),
             h('span', null, user?.username || user?.email || ''),
-            // Windows browsers get the tray installer right beside the name;
-            // the exe is served from the web root next to dist (operators
-            // drop ether-tray-setup-x64.exe there when they publish a build).
+            // The tray installer rides beside the name: Windows gets the exe,
+            // macOS the dmg (Safari UAs hide the chip, so that link is arm64).
             ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Windows')
               ? [h('a', {
                   class: 'icon-btn',
@@ -195,6 +259,15 @@ export function appShell(
                   download: 'ether-tray-setup-x64.exe',
                   title: 'Download the Windows tray app',
                   'aria-label': 'Download the Windows tray app',
+                }, icon('etherBadge'))]
+              : []),
+            ...(typeof navigator.userAgent === 'string' && navigator.userAgent.includes('Mac OS X')
+              ? [h('a', {
+                  class: 'icon-btn',
+                  href: 'ether-tray-mac.dmg',
+                  download: 'ether-tray-mac.dmg',
+                  title: 'Download the macOS tray app',
+                  'aria-label': 'Download the macOS tray app',
                 }, icon('etherBadge'))]
               : []),
           ),
@@ -206,12 +279,6 @@ export function appShell(
               'aria-label': 'Messages',
               onClick: () => go('#/messages'),
             }, icon('chat')),
-            h('button', {
-              class: 'icon-btn',
-              title: 'Social',
-              'aria-label': 'Social',
-              onClick: () => go('#/social'),
-            }, icon('person')),
             h('button', {
               class: 'icon-btn',
               title: 'Password vault',
@@ -253,6 +320,9 @@ export function appShell(
       main,
     ),
   );
+  // A mounted audio player re-homes into the fresh slot after the rebuild.
+  const player = takeSidePlayerEl();
+  if (player != null) playerSlot.append(player);
   return main;
 }
 

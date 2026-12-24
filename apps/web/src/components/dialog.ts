@@ -71,7 +71,11 @@ export type SpaceKind =
   | 'calendar'
   | 'recipe'
   | 'office'
-  | 'contacts';
+  | 'contacts'
+  | 'notes'
+  | 'rss'
+  | 'diagrams'
+  | 'audio';
 
 const SPACE_KINDS: Array<{ kind: SpaceKind; label: string; meta: string; glyph: IconName }> = [
   { kind: 'files', label: 'Files', meta: 'folders & documents', glyph: 'folder' },
@@ -81,6 +85,10 @@ const SPACE_KINDS: Array<{ kind: SpaceKind; label: string; meta: string; glyph: 
   { kind: 'recipe', label: 'Recipes', meta: 'books, tags & scraping', glyph: 'recipe' },
   { kind: 'office', label: 'Office', meta: 'documents & spreadsheets', glyph: 'office' },
   { kind: 'contacts', label: 'Contacts', meta: 'people & linked accounts', glyph: 'contacts' },
+  { kind: 'notes', label: 'Notes', meta: 'note cards & discussion', glyph: 'notes' },
+  { kind: 'rss', label: 'Feeds', meta: 'rss news page', glyph: 'rss' },
+  { kind: 'diagrams', label: 'Diagrams', meta: 'draw.io diagram editing', glyph: 'diagrams' },
+  { kind: 'audio', label: 'Audio', meta: 'music with a shared player', glyph: 'audio' },
 ];
 
 export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | null> {
@@ -121,12 +129,12 @@ export function newSpaceDialog(): Promise<{ name: string; kind: SpaceKind } | nu
     },
       h('div', { class: 'field' }, h('label', null, 'Name'), input),
       h('div', { class: 'field' }, h('label', null, 'Space type'),
-        h('div', { class: 'office-new-grid' }, ...tiles)),
+        h('div', { class: 'office-new-grid kind-grid' }, ...tiles)),
       errorBox,
       h('div', { class: 'row-between' },
         h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),
         h('button', { class: 'btn primary', type: 'submit' }, 'Create space')));
-    backdrop.append(h('div', { class: 'modal' },
+    backdrop.append(h('div', { class: 'modal kind-modal' },
       h('div', { class: 'modal-head' }, h('h2', null, 'New space')), form));
     backdrop.addEventListener('click', (event) => {
       if (event.target === backdrop) done(null);

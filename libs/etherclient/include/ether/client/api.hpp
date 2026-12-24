@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -128,16 +129,10 @@ struct chat_identity_row {
     std::string iv;
 };
 
-// One entry of the new-chat picker: local users carry their id right away;
-// people on a friend domain arrive as name@domain handles and need resolve.
+// One entry of the new-chat picker: a local user, id and username together.
 struct chat_person {
-    std::string id;     // '' for handles until resolved
-    std::string handle; // username, or name@domain for remote
-};
-
-struct chat_domain {
-    std::string domain; // '' = local
-    std::string label;
+    std::string id;
+    std::string handle;
 };
 
 // Typed wrapper over the etherd REST API. All calls throw client_error on
@@ -147,6 +142,11 @@ class api_client {
     // tls=true dials https (wss for events); verify=false accepts self-signed
     // certificates — the LAN deployment default.
     api_client(std::string host, std::string port, bool tls = false, bool verify = true);
+
+    // A sibling client: same server, credentials, and pin, but its own
+    // connection. Chunk uploads parallelize across siblings; credentials are
+    // captured at clone time.
+    [[nodiscard]] api_client sibling() const;
 
     [[nodiscard]] const std::string& token() const noexcept { return token_; }
     void set_token(std::string token) { token_ = std::move(token); }
@@ -170,12 +170,24 @@ class api_client {
                                            const std::optional<std::string>& parent_id);
     std::vector<remote_change> pull_changes(std::string_view space_id, std::int64_t cursor,
                                             std::int64_t limit = 500);
-    std::vector<std::byte> download(std::string_view node_id);
+    // Streams the node's content through sink (return false to cancel): a
+    // multi-gigabyte pull never holds the whole file in RAM. Any non-2xx
+    // throws before the first chunk.
+    void download_to(std::string_view node_id, const body_sink& sink);
+
+    // Server-reported version (unauthenticated): the tray compares its own
+    // build against it to warn the user when they differ. Throws on servers
+    // too old to answer the route.
+    std::string server_version();
 
     // Hash-addressed dedup path: the server verifies the declared hash.
     // put_chunk expects zstd-compressed bytes; the hash covers the plaintext.
-    bool chunk_exists(std::string_view hash_hex);
     void put_chunk(std::string_view hash_hex, std::span<const std::byte> compressed);
+    // Which of the hashes the server does not store yet — one request.
+    std::vector<std::string> missing_chunks(std::span<const std::string> hash_hex);
+    // Bulk ingest: one request carrying up to 64 compressed chunks, framed as
+    // u32_le length | 32 raw hash bytes | payload. Idempotent like put_chunk.
+    void put_chunks_batch(std::span<const std::pair<std::string, std::vector<std::byte>>> chunks);
     commit_outcome create_file(std::string_view space_id, const std::optional<std::string>& parent,
                                std::string_view name, const std::vector<manifest_chunk>& chunks,
                                std::uint64_t size);
@@ -190,6 +202,32 @@ class api_client {
                                const std::optional<std::string>& parent,
                                const std::optional<std::string>& node_id,
                                const std::optional<std::string>& base_version);
+
+    // ---- disaster recovery (admin role) ------------------------------------
+    // One page of the chunk-store manifest; `next` continues the listing.
+    struct manifest_page {
+        std::vector<std::string> hashes;
+        std::optional<std::string> next;
+    };
+    manifest_page admin_store_manifest(const std::optional<std::string>& after,
+                                       std::uint64_t limit);
+    std::vector<std::byte> admin_store_object(std::string_view hash);
+    // The master key bytes; throws client_error 404 on an unencrypted store.
+    std::vector<std::byte> admin_store_key();
+    // The server's pg_dump (custom format) — long read budget on purpose:
+    // weak hardware dumps for minutes before bytes start flowing.
+    std::vector<std::byte> admin_db_dump();
+    // Restore-mode write side: objects go straight into the empty store,
+    // dump pieces and the staged key into the server's staging area.
+    void admin_restore_put_object(std::string_view hash, std::span<const std::byte> bytes);
+    void admin_restore_put_db_piece(unsigned seq, std::span<const std::byte> bytes);
+    void admin_restore_put_key(std::span<const std::byte> bytes);
+    // Assembles the staged pieces server-side and seals the declaration.
+    std::string admin_restore_finalize(std::uint64_t dump_size, std::string_view dump_blake3,
+                                       std::uint64_t objects);
+    // Drives the pg_restore import + restart (the admin page's Apply button
+    // calls the same endpoint; etherctl only polls for the restart).
+    std::string admin_restore_status();
 
     // Raw admin passthrough: the caller parses the JSON payload (etherctl
     // prints it; the web console shapes it itself).
@@ -249,24 +287,28 @@ class api_client {
                                    const std::optional<int>& key_generation = std::nullopt);
     void mark_conversation_read(std::string_view cid);
 
-    // New-chat picker: domains ('' = local), the addressable people on one
-    // (ids for local, name@domain handles for friends), handle resolution,
-    // and creation (member ids, optional group title). Creating a DM that
-    // already exists returns it (200) instead of duplicating.
-    std::vector<chat_domain> chat_domains();
-    std::vector<chat_person> chat_people(std::string_view domain);
+    // New-chat picker: the local user directory and creation (member ids,
+    // optional group title). Creating a DM that already exists returns it
+    // (200) instead of duplicating.
     std::vector<chat_person> list_chat_users();
-    chat_person resolve_chat_handle(std::string_view handle);
     chat_conversation create_conversation(const std::vector<std::string>& member_ids,
                                           std::string_view title);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 
   private:
+    static constexpr std::chrono::seconds kDefaultBudget{60};
+    http_response admin_raw(std::string_view method, std::string_view target,
+                            std::span<const std::byte> body, std::string_view content_type,
+                            std::chrono::seconds budget = kDefaultBudget);
     http_response send_json(std::string_view target, std::string_view body_text);
     http_response send(std::string_view method, std::string_view target,
                        std::span<const std::byte> body, std::string_view content_type);
 
+    std::string host_;
+    std::string port_;
+    bool tls_{false};
+    bool verify_{true};
     http_transport http_;
     std::string token_;
     std::string username_;

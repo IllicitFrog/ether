@@ -1,0 +1,159 @@
+/* ---- audio spaces ---------------------------------------------------------------- */
+
+/* The persistent mini player parks in the sidebar's slot, right above the
+   user chip, and survives route re-renders (the shell re-adopts the element;
+   playback must not restart). */
+
+.side-player-slot {
+  flex: none;
+}
+
+.side-player-slot:empty {
+  display: none;
+}
+
+.side-player {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 4px 12px;
+  border-top: 1px solid rgb(255 244 236 / 0.14);
+}
+
+.side-player-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.side-player-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Cover thumb beside the title over artist/album. */
+.side-player-cover {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(255 244 236 / 0.1);
+  color: var(--c-sidebar-soft);
+}
+
+.side-player-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.side-player-cover .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.side-player-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  color: var(--c-sidebar-ink);
+}
+
+.side-player-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.side-player-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--c-sidebar-soft);
+}
+
+/* Indicator only: the Sync toggle lives in the audio space header. */
+.side-player-sync {
+  display: inline-flex;
+  align-items: center;
+  color: var(--c-sidebar-soft);
+  opacity: 0.4;
+  transition: opacity 0.15s ease;
+}
+
+.side-player-sync.on {
+  opacity: 1;
+  color: var(--c-orange);
+}
+
+.side-player-sync .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.side-player .icon-btn {
+  color: var(--c-sidebar-ink);
+}
+
+.side-player .icon-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.side-player .icon-btn:disabled .icon {
+  opacity: 0.45;
+}
+
+.side-player .side-player-close {
+  color: var(--c-sidebar-soft);
+}
+
+.side-player .side-player-close:hover {
+  background: rgb(255 244 236 / 0.12);
+  color: var(--c-sidebar-ink);
+}
+
+.side-player-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Blocked autoplay: the play button itself becomes the join action. */
+.side-player .side-player-play.join .icon {
+  color: var(--c-orange);
+  animation: side-player-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes side-player-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.side-player-seek {
+  flex: 1;
+  min-width: 40px;
+  accent-color: var(--c-orange);
+}
+
+.side-player-time {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--c-sidebar-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

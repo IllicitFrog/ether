@@ -56,14 +56,20 @@ std::string sha256_hex(std::string_view data) {
 net::awaitable<user> create_user(db::pool& pool, std::string_view username, std::string_view email,
                                  std::string_view pass_hash, bool approved,
                                  bool must_change_password, std::string_view domain) {
+    // Named locals: gcc's -Wdangling-pointer misfires on the braced params
+    // temporary inside this coroutine (frame analysis, not a real dangle).
+    const std::vector<std::optional<std::string>> params = {std::string{username},
+                                                            std::string{email},
+                                                            std::string{pass_hash},
+                                                            approved ? "true" : "false",
+                                                            must_change_password ? "true" : "false",
+                                                            std::string{domain}};
     const auto res = co_await pool.query(
         "INSERT INTO users (username, email, pass_hash, approved, must_change_password, domain) "
         "VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6) "
         "RETURNING id::text, username::text, email::text, role::text, "
         "must_change_password::int::text",
-        {std::string{username}, std::string{email}, std::string{pass_hash},
-         approved ? "true" : "false", must_change_password ? "true" : "false",
-         std::string{domain}});
+        params);
     if (res.rows.size() != 1) {
         throw std::runtime_error{"create_user: unexpected result set"};
     }
@@ -87,6 +93,31 @@ net::awaitable<std::optional<user_record>> find_user_by_username(db::pool& pool,
         .u = std::move(found), .pass_hash = *res.rows[0].cells.at(5), .approved = approved};
 }
 
+net::awaitable<session_policy> read_session_policy(db::pool& pool) {
+    session_policy policy;
+    auto rows = co_await pool.query("SELECT key, value #>> '{}' FROM settings "
+                                    "WHERE key IN ('session_ttl_days', 'session_sliding')");
+    for (const auto& row : rows.rows) {
+        if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
+            continue;
+        }
+        const std::string& key = *row.cells[0];
+        const std::string& val = *row.cells[1];
+        if (key == "session_ttl_days") {
+            try {
+                const int days = std::stoi(val);
+                if (days >= 1 && days <= 365) {
+                    policy.ttl = std::chrono::seconds{days * 24 * 3600};
+                }
+            } catch (const std::exception&) {
+            }
+        } else if (key == "session_sliding" && (val == "true" || val == "false")) {
+            policy.sliding = val == "true";
+        }
+    }
+    co_return policy;
+}
+
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,
                                           std::chrono::seconds ttl) {
     const std::string token = new_session_token();
@@ -107,12 +138,20 @@ net::awaitable<std::optional<user>> resolve_session(db::pool& pool, std::string_
     if (res.rows.empty()) {
         co_return std::nullopt;
     }
-    // Presence rides the freshest session activity; throttled to one write per
-    // half minute so hot request loops (sync passes, polls) do not spam the table.
+    // Presence rides the freshest session activity, and — only when the admin
+    // turned sliding on — the expiry slides a full TTL out, making the real
+    // deadline "ttl since last use". Sliding off (the default) keeps the
+    // expiry fixed at login: no eternal tokens. Throttled to one write per
+    // half minute so hot request loops (sync passes, polls) do not spam.
+    const auto policy = co_await read_session_policy(pool);
     (void)co_await pool.query(
-        "UPDATE sessions SET last_used_at = now() WHERE token_hash = $1 "
+        "UPDATE sessions SET last_used_at = now(), "
+        "expires_at = CASE WHEN $2::bool THEN now() + ($3::bigint * interval '1 second') "
+        "ELSE expires_at END "
+        "WHERE token_hash = $1 "
         "AND (last_used_at IS NULL OR last_used_at < now() - interval '30 seconds')",
-        {sha256_hex(token)});
+        {sha256_hex(token), policy.sliding ? std::string{"true"} : std::string{"false"},
+         std::to_string(policy.ttl.count())});
     co_return parse_user(res.rows[0]);
 }
 
@@ -133,6 +172,13 @@ net::awaitable<bool> replace_password(db::pool& pool, std::string_view user_id,
     auto left =
         co_await pool.query("SELECT 1 FROM users WHERE id = $1::uuid", {std::string{user_id}});
     co_return !left.rows.empty();
+}
+
+net::awaitable<int> prune_expired_sessions(db::pool& pool) {
+    // Plain DELETE (no RETURNING): the driver's affected count is only
+    // reliable without a returning clause.
+    const auto res = co_await pool.query("DELETE FROM sessions WHERE expires_at < now()");
+    co_return static_cast<int>(res.affected);
 }
 
 net::awaitable<std::optional<user>> ensure_default_admin(db::pool& pool,

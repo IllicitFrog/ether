@@ -435,3 +435,123 @@ TEST_CASE("chat and notification inserts push over the user ws channel") {
     CHECK(json::parse(chat_frame).as_object().at("chat").as_bool());
     CHECK(json::parse(notif_frame).as_object().at("notif").as_bool());
 }
+
+TEST_CASE("chunk batch ingest: probe, bulk store, verification") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members CASCADE"));
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root =
+        std::filesystem::temp_directory_path() / ("ether-batch-" + std::to_string(stamp));
+    std::filesystem::create_directories(root);
+    struct cleanup {
+        std::filesystem::path path;
+        ~cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    stack s{pool, root};
+
+    const auto registered =
+        request(s.port, make_request(http::verb::post, "/api/v1/auth/register",
+                                     json::serialize(json::object{{"username", "batcher"},
+                                                                  {"password", "correct horse"}})));
+    REQUIRE(registered.result_int() == 201);
+    const auto login =
+        request(s.port, make_request(http::verb::post, "/api/v1/auth/login",
+                                     json::serialize(json::object{{"username", "batcher"},
+                                                                  {"password", "correct horse"}})));
+    REQUIRE(login.result_int() == 200);
+    const auto token = std::string{body_json(login).at("token").as_string()};
+
+    const auto chunk1 = make_random(2000, 11);
+    const auto chunk2 = make_random(2000, 12);
+    const auto hex1 = ether::store::hash_hex(chunk1);
+    const auto hex2 = ether::store::hash_hex(chunk2);
+    const std::string hex_fake(64, 'a'); // valid shape, never stored
+
+    const auto probe = [&](const std::vector<std::string>& hashes) {
+        json::array arr;
+        for (const auto& hash : hashes) {
+            arr.emplace_back(hash);
+        }
+        return request(s.port,
+                       authorized(http::verb::post, "/api/v1/chunks/exists", token,
+                                  json::serialize(json::object{{"hashes", std::move(arr)}})));
+    };
+    const auto missing_of = [](const body_response& res) {
+        std::vector<std::string> out;
+        for (const auto& hash : body_json(res).at("missing").as_array()) {
+            out.emplace_back(std::string{hash.as_string()});
+        }
+        return out;
+    };
+
+    // Nothing stored yet: the probe reports every hash missing.
+    {
+        const auto res = probe({hex1, hex2, hex_fake});
+        REQUIRE(res.result_int() == 200);
+        REQUIRE(missing_of(res).size() == 3);
+    }
+
+    // Frame the batch: u32_le len | 32 raw hash bytes | compressed payload.
+    const auto frame = [&](const std::string& hex, const std::vector<std::byte>& payload) {
+        std::vector<std::byte> out;
+        const auto put_u32 = [&out](std::uint32_t value) {
+            out.push_back(static_cast<std::byte>(value & 0xffu));
+            out.push_back(static_cast<std::byte>((value >> 8) & 0xffu));
+            out.push_back(static_cast<std::byte>((value >> 16) & 0xffu));
+            out.push_back(static_cast<std::byte>((value >> 24) & 0xffu));
+        };
+        put_u32(static_cast<std::uint32_t>(payload.size()));
+        const auto digest = ether::store::from_hex(hex);
+        out.insert(out.end(), digest.begin(), digest.end());
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    const auto post_batch = [&](const std::vector<std::byte>& body) {
+        body_request batch = make_request(http::verb::post, "/api/v1/chunks/batch");
+        batch.set(http::field::authorization, "Bearer " + token);
+        batch.set(http::field::content_type, "application/octet-stream");
+        batch.body().assign(reinterpret_cast<const char*>(body.data()), body.size());
+        batch.prepare_payload();
+        return request(s.port, batch);
+    };
+
+    std::vector<std::byte> body = frame(hex1, ether::store::zstd_compress(chunk1, 3));
+    const auto framed2 = frame(hex2, ether::store::zstd_compress(chunk2, 3));
+    body.insert(body.end(), framed2.begin(), framed2.end());
+    REQUIRE(post_batch(body).result_int() == 204);
+
+    // Everything real is stored; only the fabricated hash is missing.
+    {
+        const auto res = probe({hex1, hex2, hex_fake});
+        REQUIRE(res.result_int() == 200);
+        const auto missing = missing_of(res);
+        REQUIRE(missing.size() == 1);
+        REQUIRE(missing[0] == hex_fake);
+    }
+    // Re-ingesting the same batch is a no-op: existing objects are kept and
+    // the rows conflict-skip, and the probe still reports only the fake.
+    REQUIRE(post_batch(body).result_int() == 204);
+    {
+        const auto res = probe({hex1, hex2, hex_fake});
+        REQUIRE(res.result_int() == 200);
+        const auto missing = missing_of(res);
+        REQUIRE(missing.size() == 1);
+        REQUIRE(missing[0] == hex_fake);
+    }
+
+    // A lying hash rejects the whole batch instead of half-committing it.
+    REQUIRE(post_batch(frame(hex2, ether::store::zstd_compress(chunk1, 3))).result_int() == 422);
+
+    // Truncated framing is a client bug, rejected as a bad request.
+    {
+        std::vector<std::byte> truncated(body.begin(), body.begin() + 10);
+        REQUIRE(post_batch(truncated).result_int() == 400);
+    }
+}

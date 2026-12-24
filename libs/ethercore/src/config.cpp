@@ -57,59 +57,6 @@ std::expected<std::optional<bool>, config_error> opt_bool(const toml::table& tbl
     return std::unexpected(config_error{std::format("{} must be a boolean", path)});
 }
 
-// `[[friends]]` array of tables: domain + keys + pair ("client" dials out,
-// "server" listens). Validated now; federation traffic comes later.
-std::expected<std::optional<std::vector<friend_server>>, config_error>
-parse_friends(const toml::table& tbl) {
-    const toml::node_view<const toml::node> node = tbl.at_path("friends");
-    if (!node) {
-        return std::optional<std::vector<friend_server>>{};
-    }
-    const auto* arr = node.as_array();
-    if (arr == nullptr) {
-        return std::unexpected(config_error{"friends must be an array of tables"});
-    }
-    std::vector<friend_server> out;
-    for (const auto& entry : *arr) {
-        const auto* table = entry.as_table();
-        if (table == nullptr) {
-            return std::unexpected(config_error{"friends entries must be tables"});
-        }
-        friend_server friend_;
-        if (auto domain = table->at_path("domain").value<std::string>()) {
-            friend_.domain = *domain;
-        }
-        if (friend_.domain.empty()) {
-            return std::unexpected(config_error{"friends[].domain must be a non-empty string"});
-        }
-        if (friend_.domain.find("://") != std::string::npos ||
-            friend_.domain.find(' ') != std::string::npos) {
-            return std::unexpected(config_error{
-                std::format("friends[{}].domain must be a bare host or host:port", out.size())});
-        }
-        if (auto keys = table->at_path("keys").value<std::string>()) {
-            friend_.keys = *keys;
-        }
-        if (auto pair = table->at_path("pair").value<std::string>()) {
-            friend_.pair = *pair;
-        }
-        if (friend_.pair != "client" && friend_.pair != "server") {
-            return std::unexpected(config_error{
-                std::format("friends[{}].pair must be \"client\" or \"server\"", out.size())});
-        }
-        out.push_back(std::move(friend_));
-    }
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        for (std::size_t j = i + 1; j < out.size(); ++j) {
-            if (out[i].domain == out[j].domain) {
-                return std::unexpected(
-                    config_error{std::format("friends domain {} listed twice", out[i].domain)});
-            }
-        }
-    }
-    return out;
-}
-
 std::expected<config, config_error> validate(config cfg) {
     if (cfg.port == 0) {
         return std::unexpected(config_error{"server.port must be between 1 and 65535"});
@@ -140,17 +87,6 @@ std::expected<config, config_error> validate(config cfg) {
     }
     if (cfg.min_password_len < 8 || cfg.min_password_len > 128) {
         return std::unexpected(config_error{"server.min_password_len must be 8..128"});
-    }
-    if (!cfg.server_domain.empty()) {
-        const std::string& d = cfg.server_domain;
-        const bool domain_ok = d.size() <= 253 && d.find("://") == std::string::npos &&
-                               d.find('/') == std::string::npos &&
-                               d.find(' ') == std::string::npos && d.front() != '.' &&
-                               d.back() != '.';
-        if (!domain_ok) {
-            return std::unexpected(config_error{
-                "server.domain must be a bare hostname or IP (no scheme, path, spaces)"});
-        }
     }
     if (cfg.office_url.empty() && !cfg.office_wopi_url.empty()) {
         return std::unexpected(
@@ -223,11 +159,6 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         cfg.server_tls = **v;
     }
 
-    if (auto v = opt_string(tbl, "server.domain"); !v) {
-        return std::unexpected(v.error());
-    } else if (v->has_value()) {
-        cfg.server_domain = **v;
-    }
     if (auto v = opt_bool(tbl, "server.open_registration"); !v) {
         return std::unexpected(v.error());
     } else if (v->has_value()) {
@@ -238,11 +169,16 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
     } else if (v->has_value()) {
         cfg.min_password_len = static_cast<unsigned>(**v);
     }
-
-    if (auto v = parse_friends(tbl); !v) {
+    if (auto v = opt_string(tbl, "server.domain"); !v) {
         return std::unexpected(v.error());
     } else if (v->has_value()) {
-        cfg.friends = std::move(**v);
+        cfg.server_domain = **v;
+        // Handles are user@domain on the wire: control characters, spaces
+        // and an '@' inside the domain would corrupt every address built
+        // from it.
+        if (cfg.server_domain.find_first_of(" \t\r\n@") != std::string::npos) {
+            return std::unexpected(config_error{"server.domain must be a bare domain"});
+        }
     }
 
     if (auto v = opt_string(tbl, "log.level"); !v) {
@@ -322,6 +258,12 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         cfg.db_pool_size = static_cast<unsigned>(**v);
     }
 
+    if (auto v = opt_bool(tbl, "db.synchronous_commit"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.db_synchronous_commit = **v;
+    }
+
     if (auto v = opt_string(tbl, "tls.cert"); !v) {
         return std::unexpected(v.error());
     } else if (v->has_value()) {
@@ -338,6 +280,23 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.web_root = **v;
+    }
+
+    if (auto v = opt_string(tbl, "web.drawio_dir"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.drawio_dir = **v;
+    }
+
+    if (auto v = opt_string(tbl, "web.tray_exe"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.tray_exe = **v;
+    }
+    if (auto v = opt_string(tbl, "web.tray_dmg"); !v) {
+        return std::unexpected(v.error());
+    } else if (v->has_value()) {
+        cfg.tray_dmg = **v;
     }
 
     if (auto v = opt_string(tbl, "office.url"); !v) {

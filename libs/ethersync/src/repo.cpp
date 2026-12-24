@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/json.hpp>
+
 #include <argon2.h>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -20,6 +22,7 @@
 #include <set>
 
 namespace store = ether::store;
+namespace json = boost::json;
 
 namespace ether::sync {
 
@@ -32,9 +35,10 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
                                         std::string_view name, std::string_view kind) {
     validate_name(name);
     if (!known_space_kind(kind)) {
-        throw http::http_error{http::status::bad_request, "Unknown space kind",
-                               "kind must be one of: files, gallery, board, calendar, recipe, "
-                               "office, contacts"};
+        throw http::http_error{
+            http::status::bad_request, "Unknown space kind",
+            "kind must be one of: files, gallery, board, calendar, recipe, notes, "
+            "office, contacts, rss, diagrams, audio"};
     }
     space_info created;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -52,13 +56,15 @@ net::awaitable<space_info> create_space(db::pool& pool, const auth::user& actor,
 
 net::awaitable<std::vector<space_info>> list_spaces(db::pool& pool, const auth::user& actor) {
     auto rows = co_await pool.query(
-        "SELECT s.id::text, s.name, s.retention_versions::text, "
-        "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
-        "s.created_at::text, s.kind, "
-        "EXISTS (SELECT 1 FROM space_notify n WHERE n.user_id = $1::uuid "
-        "AND n.space_id = s.id)::int::text FROM spaces s "
-        "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
-        "ORDER BY s.position, s.created_at",
+        std::string{"SELECT s.id::text, s.name, s.retention_versions::text, "} +
+            "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = s.id)::text, "
+            "s.created_at::text, s.kind, "
+            "EXISTS (SELECT 1 FROM space_notify n WHERE n.user_id = $1::uuid "
+            "AND n.space_id = s.id)::int::text, " +
+            std::string{kSpaceGroupsSelect} +
+            " FROM spaces s "
+            "WHERE s.owner_id = $1::uuid AND s.deleted_at IS NULL "
+            "ORDER BY s.position, s.created_at",
         {actor.id});
     std::vector<space_info> out;
     for (const auto& row : rows.rows) {
@@ -107,7 +113,8 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
     auto rows = co_await pool.query(
         "SELECT key, value #>> '{}' FROM settings "
         "WHERE key IN ('space_grace_days', 'user_grace_days', 'trash_grace_days', "
-        "'registration_mode')");
+        "'registration_mode', 'feed_poll_minutes', 'mb_contact', "
+        "'session_ttl_days', 'session_sliding')");
     for (const auto& row : rows.rows) {
         if (!row.cells[0].has_value() || !row.cells[1].has_value()) {
             continue;
@@ -131,11 +138,27 @@ net::awaitable<instance_settings> read_settings(db::pool& pool) {
             }
         } else if (key == "registration_mode" && (val == "public" || val == "approval")) {
             out.registration_mode = val;
+        } else if (key == "feed_poll_minutes") {
+            try {
+                out.feed_poll_minutes = std::stoi(val);
+            } catch (const std::exception&) {
+            }
+        } else if (key == "mb_contact") {
+            out.mb_contact = val;
+        } else if (key == "session_ttl_days") {
+            try {
+                out.session_ttl_days = std::stoi(val);
+            } catch (const std::exception&) {
+            }
+        } else if (key == "session_sliding" && (val == "true" || val == "false")) {
+            out.session_sliding = val == "true";
         }
     }
     out.space_grace_days = std::clamp(out.space_grace_days, 0, 3650);
     out.user_grace_days = std::clamp(out.user_grace_days, 0, 3650);
     out.trash_grace_days = std::clamp(out.trash_grace_days, 0, 3650);
+    out.feed_poll_minutes = std::clamp(out.feed_poll_minutes, 5, 1440);
+    out.session_ttl_days = std::clamp(out.session_ttl_days, 1, 365);
     co_return out;
 }
 
@@ -152,6 +175,37 @@ net::awaitable<void> write_user_grace_days(db::pool& pool, int days) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('user_grace_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_mb_contact(db::pool& pool, std::string_view contact) {
+    // Settings values are jsonb; a JSON string keeps quotes/escapes honest.
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('mb_contact', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {json::serialize(json::value{std::string{contact}})});
+    co_return;
+}
+
+net::awaitable<void> write_feed_poll_minutes(db::pool& pool, int minutes) {
+    minutes = std::clamp(minutes, 5, 1440);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('feed_poll_minutes', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(minutes)});
+    co_return;
+}
+
+net::awaitable<void> write_session_ttl_days(db::pool& pool, int days) {
+    days = std::clamp(days, 1, 365);
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_ttl_days', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {std::to_string(days)});
+    co_return;
+}
+
+net::awaitable<void> write_session_sliding(db::pool& pool, bool sliding) {
+    co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_sliding', $1::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        {sliding ? std::string{"true"} : std::string{"false"}});
     co_return;
 }
 
@@ -289,7 +343,12 @@ net::awaitable<space_info> rename_space(db::pool& pool, const auth::user& actor,
         "UPDATE spaces SET name = $2 WHERE id = $1::uuid AND deleted_at IS NULL "
         "RETURNING id::text, name, retention_versions::text, "
         "(SELECT COALESCE(MAX(seq), 0) FROM journal WHERE space_id = $1::uuid)::text, "
-        "created_at::text, kind",
+        "created_at::text, kind, "
+        // RETURNING has no `s` alias, so the groups subselect correlates by
+        // parameter instead of kSpaceGroupsSelect.
+        "COALESCE((SELECT json_agg(gr.name ORDER BY gr.name)::text FROM grants g "
+        "JOIN groups gr ON g.principal_type = 'group' AND gr.id = g.principal_id "
+        "WHERE g.space_id = $1::uuid AND g.node_id IS NULL), '[]')",
         {std::string{sid}, std::string{name}});
     if (rows.rows.empty()) {
         throw http::http_error{http::status::not_found, "Space not found"};
@@ -382,6 +441,13 @@ net::awaitable<std::int64_t> purge_expired_trash(db::pool& pool) {
     auto res = co_await pool.query("DELETE FROM nodes WHERE deleted_at IS NOT NULL "
                                    "AND deleted_at <= now() - ($1::int * interval '1 day')",
                                    {std::to_string(grace)});
+    if (res.affected > 0) {
+        // audio_meta rows cascade with their nodes; sweep the covers left
+        // with no track pointing at them.
+        co_await pool.query(
+            "DELETE FROM audio_covers c WHERE NOT EXISTS (SELECT 1 FROM "
+            "audio_meta m WHERE m.space_id = c.space_id AND m.cover_hash = c.hash)");
+    }
     co_return static_cast<std::int64_t>(res.affected);
 }
 
@@ -769,7 +835,8 @@ net::awaitable<std::vector<search_hit>> search_all_nodes(db::pool& pool, const a
 
 bool known_space_kind(std::string_view kind) {
     return kind == "files" || kind == "gallery" || kind == "board" || kind == "calendar" ||
-           kind == "recipe" || kind == "office" || kind == "contacts";
+           kind == "recipe" || kind == "office" || kind == "contacts" || kind == "notes" ||
+           kind == "rss" || kind == "diagrams" || kind == "audio";
 }
 
 } // namespace ether::sync
