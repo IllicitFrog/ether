@@ -557,7 +557,8 @@ net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user&
 // ---- contacts spaces ------------------------------------------------------------
 
 // The account a contact is linked to: a local user (domain empty, handle is
-// the bare username) or a friend-domain shadow (handle is user@domain).
+// the bare username) or a befriended remote user's shadow (handle is
+// user@domain, visible only to whoever befriended it).
 struct linked_account {
     std::string id;
     std::string username;

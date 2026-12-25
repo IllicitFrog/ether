@@ -62,7 +62,11 @@ cmake --preset debug && cmake --build --preset debug && ctest --preset debug
   — TOML parsed with tomlplusplus (`libs/ethercore/src/config.cpp`).
 - Space kinds are native and closed: files, gallery (EXIF on commit +
   media clients), board (sanitized HTML posts), calendar, recipes, messages
-  (E2EE chat, federated across paired servers), vaults, notes (collaborative
+  (E2EE chat, federated across admin-paired servers — a user befriending
+  `user@domain` on an unpaired server TOFU-pins it as a social contact;
+  chat and friendships ride social pins, cross-server SPACE sharing needs
+  the admins' pairing; friends live on the Sharing page, never a directory
+  of another server's users), vaults, notes (collaborative
   line cards) and feeds (server-fetched RSS/Atom news page — outbound fetches
   honor the scraper's public-hosts-only SSRF guard). Audio spaces ride the
   node tree too: TagLib tags on commit (057), playlists + queue-aware shared

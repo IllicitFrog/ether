@@ -987,6 +987,137 @@ TEST_CASE("grants let groups and friends share spaces") {
     }
 }
 
+// Friendships are the remote-user mechanism: local users are available
+// directly (no request step), a remote shadow is visible only to whoever
+// befriended it, and cross-server space grants refuse unpinned servers.
+TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, friendships, chat_identities, "
+                               "notifications, federation_peers, federation_space_access, "
+                               "federation_outbox, user_blocks CASCADE"));
+    temp_dir web{"ether-friendweb-"};
+    temp_dir store{"ether-friendweb-store-"};
+    web_stack s{pool, web.path, store.path};
+
+    const std::string alice = register_and_login(s, "alice");
+    const std::string carol = register_and_login(s, "carol");
+    s.token = alice;
+
+    SECTION("local handles are refused; federation-off is explicit") {
+        const auto local =
+            request(s.port, authorized(http::verb::post, "/api/v1/friends/requests", alice,
+                                       json::serialize(json::object{{"handle", "carol"}})));
+        REQUIRE(local.result_int() == 400);
+        CHECK(std::string{body_json(local).at("detail").as_string()}.find("available directly") !=
+              std::string::npos);
+
+        const auto remote = request(
+            s.port, authorized(http::verb::post, "/api/v1/friends/requests", alice,
+                               json::serialize(json::object{{"handle", "dave@gone.example"}})));
+        CHECK(remote.result_int() == 503); // federation off on this stack
+
+        // Blocking a federated handle needs the pin too; locals still work.
+        const auto remote_block = request(
+            s.port, authorized(http::verb::post, "/api/v1/blocks", alice,
+                               json::serialize(json::object{{"handle", "dave@gone.example"}})));
+        CHECK(remote_block.result_int() == 503);
+        const auto local_block =
+            request(s.port, authorized(http::verb::post, "/api/v1/blocks", alice,
+                                       json::serialize(json::object{{"username", "carol"}})));
+        CHECK(local_block.result_int() == 201);
+    }
+
+    SECTION("a shadow is visible only to its befriender") {
+        // A remote friend materialized: shadow row, chat identity, accepted
+        // friendship with alice.
+        ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) "
+                                    "VALUES ('dave', 'gone.example', '!fed-shadow')"));
+        ether::test::run(
+            pool.query("INSERT INTO chat_identities (user_id, public_key) "
+                       "SELECT id, 'dave-ecdh-public' FROM users WHERE username = 'dave'"));
+        ether::test::run(pool.query("INSERT INTO friendships (requester, addressee, state) "
+                                    "SELECT (SELECT id FROM users WHERE username = 'dave'), "
+                                    "(SELECT id FROM users WHERE username = 'alice'), 'accepted'"));
+        // The merged people list carries keyed locals: give carol a chat
+        // identity so she is legitimately addressable.
+        ether::test::run(pool.query(
+            "INSERT INTO chat_identities (user_id, public_key) "
+            "SELECT id, 'carol-ecdh-public' FROM users WHERE username = 'carol' AND domain = ''"));
+        const std::string dave_id = std::string{
+            ether::test::run(pool.query("SELECT id::text FROM users WHERE username = 'dave'"))
+                .rows[0]
+                .cells[0]
+                .value_or("")};
+
+        // The directory lists locals only — the shadow is not everyone's
+        // user, it is alice's friend.
+        const auto names_of = [&](const std::string& token) {
+            std::vector<std::string> names;
+            for (const auto& row :
+                 json::parse(
+                     request(s.port, authorized(http::verb::get, "/api/v1/users", token)).body())
+                     .as_array()) {
+                names.emplace_back(std::string{row.as_object().at("username").as_string()});
+            }
+            return names;
+        };
+        const auto carol_names = names_of(carol);
+        CHECK(std::find(carol_names.begin(), carol_names.end(), "dave") == carol_names.end());
+        const auto alice_names = names_of(alice);
+        CHECK(std::find(alice_names.begin(), alice_names.end(), "dave") == alice_names.end());
+
+        // The merged chat-people list: everyone gets the locals, only alice
+        // sees her remote friend.
+        const auto people_handles = [&](const std::string& token) {
+            std::vector<std::string> handles;
+            const auto people =
+                request(s.port, authorized(http::verb::get, "/api/v1/chat/people", token));
+            REQUIRE(people.result_int() == 200);
+            for (const auto& person :
+                 json::parse(people.body()).as_object().at("people").as_array()) {
+                handles.emplace_back(std::string{person.as_object().at("handle").as_string()});
+            }
+            return handles;
+        };
+        const auto alice_handles = people_handles(alice);
+        CHECK(std::find(alice_handles.begin(), alice_handles.end(), "carol") !=
+              alice_handles.end());
+        CHECK(std::find(alice_handles.begin(), alice_handles.end(), "dave@gone.example") !=
+              alice_handles.end());
+        const auto carol_handles = people_handles(carol);
+        CHECK(std::find(carol_handles.begin(), carol_handles.end(), "dave@gone.example") ==
+              carol_handles.end());
+
+        // Cross-server space sharing needs the admin's pairing: a grant to
+        // the shadow refuses with the reason, not a silent 500.
+        const auto space =
+            request(s.port, authorized(http::verb::post, "/api/v1/spaces", alice,
+                                       json::serialize(json::object{{"name", "team"}})));
+        const std::string space_id = std::string{body_json(space).at("id").as_string()};
+        const auto grant =
+            request(s.port, authorized(http::verb::post, "/api/v1/grants", alice,
+                                       json::serialize(json::object{{"space_id", space_id},
+                                                                    {"principal_type", "user"},
+                                                                    {"user_id", dave_id},
+                                                                    {"role", "viewer"}})));
+        REQUIRE(grant.result_int() == 403);
+        CHECK(std::string{body_json(grant).at("detail").as_string()}.find("pair") !=
+              std::string::npos);
+
+        // Unfriend works fedless and rides the outbox for the remote side.
+        const auto gone = request(
+            s.port, authorized(http::verb::delete_, "/api/v1/friends/" + dave_id, alice, ""));
+        CHECK(gone.result_int() == 200);
+        auto friends_left = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
+        CHECK(std::stoi(*friends_left.rows[0].cells[0]) == 0);
+        auto outbox = ether::test::run(
+            pool.query("SELECT count(*) FROM federation_outbox WHERE kind = 'friend-remove'"));
+        CHECK(std::stoi(*outbox.rows[0].cells[0]) == 1);
+    }
+}
+
 TEST_CASE("ownership transfer: groups direct, spaces two-phase", "[transfer]") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));

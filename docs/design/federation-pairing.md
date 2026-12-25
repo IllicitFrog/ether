@@ -5,6 +5,29 @@ tree; the `[[friends]]` config era is gone — the only federation-shaped
 config key is the optional `server.domain` identity, everything else is
 admin-page work.
 
+## Friends across servers (TOFU)
+
+- Local users are available directly — no request step exists for them.
+  Friendships are the remote-user mechanism: `myfriend@theirdomain.example`.
+- The Sharing page owns the flow: add by handle, pending incoming
+  (accept/deny), pending outgoing (awaiting/cancel), accepted (unfriend).
+- First contact with an unpinned server rides the TOFU introduce:
+  `POST /federation/v1/social/introduce`, signed inline against the claimed
+  instance key like a pairing request. The peer pins the sender as
+  `mode='social'` (its admin sees the pin with the fingerprint and can
+  promote or revoke), stores the pending row, and answers with the ONLY
+  disclosure — whether the one named user exists, their chat key, and the
+  peer's own instance key. No server ever lists another server's users.
+- Accepted friends behave like local users in chats, contacts and pickers,
+  but only for whoever befriended them: the users directory stays
+  local-only, and remote people enter the merged chat-people list solely
+  through the befriender's friendships.
+- Space sharing across a server needs `mode='paired'` on both sides: grants
+  to federated principals (direct or via a group with remote members) are
+  refused until the admins pair, space events from a social-only emitter
+  are dropped by the applier, and the space-session mint refuses social
+  pins. Chat and friendships ride the social pin fine.
+
 ## Pairing
 
 - The running peer set is database-resident (`federation_peers`);

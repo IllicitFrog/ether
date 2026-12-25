@@ -162,6 +162,7 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
     ether::test::run(pool.migrate(ether::db::embedded_migrations()));
     ether::test::run(pool.exec("TRUNCATE users, spaces, conversations, conversation_members, "
                                "messages, chat_identities, conversation_keys, notifications, "
+                               "friendships, federation_peers, federation_pair_requests, "
                                "federation_outbox, federation_state CASCADE"));
     ether::test::temp_dir a_keys{"ether-fed-srv-"};
     ether::test::temp_dir b_keys{"ether-fed-b-srv-"};
@@ -259,6 +260,160 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(*left.rows[0].cells[0] == "c.ca");
         CHECK(*left.rows[0].cells[1] == "1");
         ether::test::run(pool.exec("DELETE FROM federation_outbox"));
+    }
+
+    // First contact with a server we have no pin for: the pair request is
+    // verified inline against the claimed key and lands for the admin. The
+    // status poll flips once the (simulated) approve pins the peer.
+    SECTION("pairing handshake: request lands, status reflects approval") {
+        ether::test::temp_dir c_keys{"ether-fed-c-srv-"};
+        ether::fed::instance c = make_instance(c_keys.path, "c.ca");
+        const std::string body =
+            R"({"domain":"c.ca","public_key":")" + c.public_key_b64() + R"("})";
+        const auto headers = c.sign_request("POST", "/federation/v1/pair/request", body, "a.ca");
+        http::request<http::string_body> req{http::verb::post, "/federation/v1/pair/request", 11};
+        req.set("X-Ether-Key", headers.key);
+        req.set("X-Ether-Timestamp", headers.timestamp);
+        req.set("X-Ether-Nonce", headers.nonce);
+        req.set("X-Ether-Signature", headers.signature);
+        req.set(http::field::host, "127.0.0.1");
+        req.body() = body;
+        req.prepare_payload();
+        const auto res = fetch(port, req);
+        REQUIRE(res.result_int() == 200);
+        CHECK(boost::json::parse(res.body()).as_object().at("state").as_string() == "pending");
+
+        auto row = ether::test::run(
+            pool.query("SELECT state, outbound::int::text, (public_key IS NOT NULL)::int::text "
+                       "FROM federation_pair_requests WHERE domain = 'c.ca'"));
+        REQUIRE(row.rows.size() == 1);
+        CHECK(*row.rows[0].cells[0] == "pending");
+        CHECK(*row.rows[0].cells[1] == "0"); // inbound: the approver's mirror
+        CHECK(*row.rows[0].cells[2] == "1"); // the requester's key arrived
+
+        // The status poll reads the same pending state (signed against the
+        // row's stored key), then flips once a peers row exists — the
+        // admin's approve click writes exactly that row. Each poll signs
+        // FRESH: the nonce cache would rightly reject a replayed request.
+        const auto signed_status = [&] {
+            const auto headers = c.sign_request("GET", "/federation/v1/pair/status", "", "a.ca");
+            http::request<http::string_body> out{http::verb::get, "/federation/v1/pair/status", 11};
+            out.set("X-Ether-Key", headers.key);
+            out.set("X-Ether-Timestamp", headers.timestamp);
+            out.set("X-Ether-Nonce", headers.nonce);
+            out.set("X-Ether-Signature", headers.signature);
+            out.set(http::field::host, "127.0.0.1");
+            return out;
+        };
+        CHECK(boost::json::parse(fetch(port, signed_status()).body())
+                  .as_object()
+                  .at("state")
+                  .as_string() == "pending");
+
+        // The admin's approve click, in full: the peers row AND the running
+        // instance's pin (the route does exactly these two writes).
+        ether::test::run(pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
+                                    "VALUES ('c.ca', $1, 'server', 'paired')",
+                                    {c.public_key_b64()}));
+        pinned.pin_peer(ether::fed::friend_pin{
+            .domain = "c.ca",
+            .pair = "server",
+            .mode = "paired",
+            .public_key_b64 = c.public_key_b64(),
+            .fingerprint = ether::fed::peer_fingerprint(c.public_key_b64())});
+        const auto approved = fetch(port, signed_status());
+        REQUIRE(approved.result_int() == 200);
+        const auto answer = boost::json::parse(approved.body()).as_object();
+        CHECK(answer.at("state").as_string() == "approved");
+        CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
+    }
+
+    // The bulk directory is gone by design: a signed request for the whole
+    // user listing must find no route.
+    SECTION("no bulk directory endpoint exists") {
+        const auto headers = b.sign_request("GET", "/federation/v1/directory", "", "a.ca");
+        http::request<http::string_body> req{http::verb::get, "/federation/v1/directory", 11};
+        req.set("X-Ether-Key", headers.key);
+        req.set("X-Ether-Timestamp", headers.timestamp);
+        req.set("X-Ether-Nonce", headers.nonce);
+        req.set("X-Ether-Signature", headers.signature);
+        req.set(http::field::host, "127.0.0.1");
+        CHECK(fetch(port, req).result_int() == 404);
+    }
+
+    // TOFU: a friend request from a server we have no pin for. The introduce
+    // is verified inline, pins the sender as 'social', stores the pending
+    // friendship and answers with the ONE person asked about — a probe for
+    // anyone else answers found:false and leaves no shadow behind.
+    SECTION("social introduce pins the sender and discloses one person") {
+        ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) "
+                                    "VALUES ('alice', '', 'x')"));
+        ether::test::run(pool.query(
+            "INSERT INTO chat_identities (user_id, public_key) "
+            "SELECT id, 'alice-ecdh-public' FROM users WHERE username = 'alice' AND domain = ''"));
+
+        const std::string body = R"({"requester":"bob@b.ca","target":"alice","public_key":")" +
+                                 b.public_key_b64() + R"("})";
+        const auto headers =
+            b.sign_request("POST", "/federation/v1/social/introduce", body, "a.ca");
+        http::request<http::string_body> req{http::verb::post, "/federation/v1/social/introduce",
+                                             11};
+        req.set("X-Ether-Key", headers.key);
+        req.set("X-Ether-Timestamp", headers.timestamp);
+        req.set("X-Ether-Nonce", headers.nonce);
+        req.set("X-Ether-Signature", headers.signature);
+        req.set(http::field::host, "127.0.0.1");
+        req.body() = body;
+        req.prepare_payload();
+        const auto res = fetch(port, req);
+        REQUIRE(res.result_int() == 200);
+        const auto answer = boost::json::parse(res.body()).as_object();
+        REQUIRE(answer.at("found").as_bool() == true);
+        CHECK(answer.at("domain").as_string() == "a.ca");
+        CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
+        CHECK(answer.at("target_chat_key").as_string() == "alice-ecdh-public");
+
+        // The sender's domain is TOFU-pinned as a social contact.
+        auto peer = ether::test::run(pool.query("SELECT mode FROM federation_peers "
+                                                "WHERE domain = 'b.ca'"));
+        REQUIRE(peer.rows.size() == 1);
+        CHECK(*peer.rows[0].cells[0] == "social");
+        // The pending row in the receiver's orientation, plus the pull.
+        auto rows = ether::test::run(
+            pool.query("SELECT f.state, (SELECT domain FROM users WHERE id = f.requester), "
+                       "(SELECT username FROM users WHERE id = f.addressee) FROM friendships f"));
+        REQUIRE(rows.rows.size() == 1);
+        CHECK(*rows.rows[0].cells[0] == "pending");
+        CHECK(*rows.rows[0].cells[1] == "b.ca");
+        CHECK(*rows.rows[0].cells[2] == "alice");
+        auto notes =
+            ether::test::run(pool.query("SELECT title FROM notifications WHERE kind = 'friend'"));
+        REQUIRE(notes.rows.size() == 1);
+        CHECK(*notes.rows[0].cells[0] == "bob sent you a friend request");
+
+        // Asking for somebody who is not there answers found:false — and
+        // must not litter a shadow for the PROBE's sender either (bob's
+        // shadow exists already, so count shadows of a fresh probe domain).
+        const std::string nobody_body =
+            R"({"requester":"mallory@d.ca","target":"nobody","public_key":")" + b.public_key_b64() +
+            R"("})";
+        const auto nobody_headers =
+            b.sign_request("POST", "/federation/v1/social/introduce", nobody_body, "a.ca");
+        http::request<http::string_body> probe{http::verb::post, "/federation/v1/social/introduce",
+                                               11};
+        probe.set("X-Ether-Key", nobody_headers.key);
+        probe.set("X-Ether-Timestamp", nobody_headers.timestamp);
+        probe.set("X-Ether-Nonce", nobody_headers.nonce);
+        probe.set("X-Ether-Signature", nobody_headers.signature);
+        probe.set(http::field::host, "127.0.0.1");
+        probe.body() = nobody_body;
+        probe.prepare_payload();
+        const auto probe_res = fetch(port, probe);
+        REQUIRE(probe_res.result_int() == 200);
+        CHECK(boost::json::parse(probe_res.body()).as_object().at("found").as_bool() == false);
+        auto shadows = ether::test::run(pool.query(
+            "SELECT count(*) FROM users WHERE username = 'mallory' AND domain = 'd.ca'"));
+        CHECK(std::stoi(*shadows.rows[0].cells[0]) == 0);
     }
 
     guard.reset();
@@ -591,6 +746,14 @@ TEST_CASE("federation applier maintains remote space access", "[fed]") {
                    "principal": "bob@b.ca"}}
     ])");
     ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", revoked));
+    row = ether::test::run(pool.query("SELECT count(*) FROM federation_space_access"));
+    CHECK(std::stoi(*row.rows[0].cells[0]) == 0);
+
+    // A TOFU social pin carries chat and friendships, never spaces: with the
+    // pairing demoted to social, the same grant event is refused.
+    ether::test::run(pool.query("UPDATE federation_peers SET mode = 'social' "
+                                "WHERE domain = 'a.ca'"));
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", granted));
     row = ether::test::run(pool.query("SELECT count(*) FROM federation_space_access"));
     CHECK(std::stoi(*row.rows[0].cells[0]) == 0);
 }
