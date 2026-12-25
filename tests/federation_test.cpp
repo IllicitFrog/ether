@@ -296,12 +296,12 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         // admin's approve click writes exactly that row. Each poll signs
         // FRESH: the nonce cache would rightly reject a replayed request.
         const auto signed_status = [&] {
-            const auto headers = c.sign_request("GET", "/federation/v1/pair/status", "", "a.ca");
+            const auto sig = c.sign_request("GET", "/federation/v1/pair/status", "", "a.ca");
             http::request<http::string_body> out{http::verb::get, "/federation/v1/pair/status", 11};
-            out.set("X-Ether-Key", headers.key);
-            out.set("X-Ether-Timestamp", headers.timestamp);
-            out.set("X-Ether-Nonce", headers.nonce);
-            out.set("X-Ether-Signature", headers.signature);
+            out.set("X-Ether-Key", sig.key);
+            out.set("X-Ether-Timestamp", sig.timestamp);
+            out.set("X-Ether-Nonce", sig.nonce);
+            out.set("X-Ether-Signature", sig.signature);
             out.set(http::field::host, "127.0.0.1");
             return out;
         };
