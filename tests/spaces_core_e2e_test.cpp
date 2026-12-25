@@ -287,7 +287,7 @@ TEST_CASE("native spaces: deleting a shared space clears it from shares") {
     CHECK(saw_deleted_note);
 }
 
-TEST_CASE("native spaces: no plaintext reads, HEAD is access-scoped") {
+TEST_CASE("native spaces: chunk reads and probes are access-scoped") {
     native_env env;
     native_stack& s = env.stack;
     for (const auto& [user, password] :
@@ -323,9 +323,14 @@ TEST_CASE("native spaces: no plaintext reads, HEAD is access-scoped") {
                      {"chunks",
                       json::array{json::object{{"hash", hash}, {"size", 5}, {"offset", 0}}}}}))
                 .result_int() == 201);
-    // The content GET is gone: the path answers 405 to reads — downloads
-    // go through node routes with access checks.
-    CHECK(send(s.port, http::verb::get, "/api/v1/chunks/" + hash, owner).result_int() == 405);
+    // Reads ride the same gate as the HEAD probe: the owner pulls their
+    // chunk's bytes, a stranger gets a clean miss.
+    {
+        const auto got = send(s.port, http::verb::get, "/api/v1/chunks/" + hash, owner);
+        CHECK(got.result_int() == 200);
+        CHECK(got.body() == "ether");
+    }
+    CHECK(send(s.port, http::verb::get, "/api/v1/chunks/" + hash, other).result_int() == 404);
     // HEAD: the owner probes their chunk, a stranger learns nothing, and
     // a granted viewer may probe (sync clients skip re-uploads they can
     // already read).
@@ -338,6 +343,14 @@ TEST_CASE("native spaces: no plaintext reads, HEAD is access-scoped") {
                                               {"role", "viewer"}}))
                 .result_int() == 201);
     CHECK(send(s.port, http::verb::head, "/api/v1/chunks/" + hash, mate).result_int() == 200);
+    // The grant opens the byte path too — the cross-federation relay pulls
+    // chunk bytes through exactly this gate on the origin.
+    {
+        const auto got = send(s.port, http::verb::get, "/api/v1/chunks/" + hash, mate);
+        CHECK(got.result_int() == 200);
+        CHECK(got.body() == "ether");
+    }
     // An unknown hash stays a clean miss for everyone.
     CHECK(send(s.port, http::verb::head, "/api/v1/chunks/deadbeef", owner).result_int() == 404);
+    CHECK(send(s.port, http::verb::get, "/api/v1/chunks/deadbeef", owner).result_int() == 404);
 }

@@ -30,7 +30,7 @@ using params = std::map<std::string, std::string>;
 
 // ---- domain wiring (routes_*.cpp) -------------------------------------------
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage);
-void wire_collab_routes(http::router& routes, db::pool& pool);
+void wire_collab_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_board_routes(http::router& routes, db::pool& pool);
 void wire_notes_routes(http::router& routes, db::pool& pool);
 void wire_feeds_routes(http::router& routes, db::pool& pool);

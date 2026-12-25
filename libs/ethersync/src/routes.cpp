@@ -13,7 +13,7 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     // spaces whose origin is a federation peer.
     routes.use(federation_proxy_gate(&pool, fed));
     wire_files_routes(routes, pool, storage);
-    wire_collab_routes(routes, pool);
+    wire_collab_routes(routes, pool, storage);
     wire_board_routes(routes, pool);
     wire_notes_routes(routes, pool);
     wire_feeds_routes(routes, pool);

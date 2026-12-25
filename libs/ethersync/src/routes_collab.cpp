@@ -19,7 +19,36 @@
 
 namespace ether::sync {
 
-void wire_collab_routes(http::router& routes, db::pool& pool) {
+namespace {
+
+// Both chunk probes answer for content the caller can read: some live
+// version of a viewable node references the chunk (owner, user or group
+// grant, node-scoped or space-wide) — an unscoped answer would be a
+// server-wide "who holds this file" oracle.
+net::awaitable<bool> readable_chunk(db::pool& pool, const std::string& actor_id,
+                                    const std::string& hash_hex) {
+    auto known = co_await pool.query(
+        "SELECT 1 FROM chunk_refs cr "
+        "JOIN versions v ON v.id = cr.version_id "
+        "JOIN nodes n ON n.id = v.node_id "
+        "JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
+        "WHERE cr.chunk_id = decode($1, 'hex') "
+        "AND (s.owner_id = $2::uuid "
+        "  OR EXISTS (SELECT 1 FROM grants g "
+        "             WHERE g.space_id = s.id "
+        "               AND (g.node_id IS NULL OR g.node_id = n.id) "
+        "               AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid) "
+        "                 OR (g.principal_type = 'group' AND g.principal_id IN "
+        "                     (SELECT group_id FROM group_members "
+        "                      WHERE user_id = $2::uuid))))) "
+        "LIMIT 1",
+        {hash_hex, actor_id});
+    co_return !known.rows.empty();
+}
+
+} // namespace
+
+void wire_collab_routes(http::router& routes, db::pool& pool, store::store& storage) {
     // ---- collaboration ---------------------------------------------------------
     routes.add(http::verb::post, "/api/v1/grants",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -240,28 +269,38 @@ void wire_collab_routes(http::router& routes, db::pool& pool) {
     routes.add(http::verb::head, "/api/v1/chunks/{hash}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   auto known = co_await pool.query(
-                       "SELECT 1 FROM chunk_refs cr "
-                       "JOIN versions v ON v.id = cr.version_id "
-                       "JOIN nodes n ON n.id = v.node_id "
-                       "JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
-                       "WHERE cr.chunk_id = decode($1, 'hex') "
-                       "AND (s.owner_id = $2::uuid "
-                       "  OR EXISTS (SELECT 1 FROM grants g "
-                       "             WHERE g.space_id = s.id "
-                       "               AND (g.node_id IS NULL OR g.node_id = n.id) "
-                       "               AND ((g.principal_type = 'user' AND g.principal_id = "
-                       "$2::uuid) "
-                       "                 OR (g.principal_type = 'group' AND g.principal_id IN "
-                       "                     (SELECT group_id FROM group_members "
-                       "                      WHERE user_id = $2::uuid))))) "
-                       "LIMIT 1",
-                       {p.at("hash"), actor.id});
-                   response res{known.rows.empty() ? http::status::not_found : http::status::ok,
+                   response res{(co_await readable_chunk(pool, actor.id, p.at("hash")))
+                                    ? http::status::ok
+                                    : http::status::not_found,
                                 11};
                    res.prepare_payload();
                    co_return res;
                });
+
+    // Byte re-serve behind the same gate: the cross-federation relay walks the
+    // origin's viewer-gated node hash list and pulls chunks one at a time, so
+    // a multi-gigabyte file never buffers whole on either side.
+    routes.add(
+        http::verb::get, "/api/v1/chunks/{hash}",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            if (!(co_await readable_chunk(pool, actor.id, p.at("hash")))) {
+                co_return http::make_problem(http::status::not_found, "Unknown chunk");
+            }
+            std::vector<std::byte> chunk;
+            try {
+                chunk = co_await storage.get(p.at("hash"));
+            } catch (const std::runtime_error&) {
+                // GC can win the race between the gate check and the
+                // fetch; a vanished object is a miss, not a fault.
+                co_return http::make_problem(http::status::not_found, "Unknown chunk");
+            }
+            response res{http::status::ok, 11};
+            res.set(http::field::content_type, "application/octet-stream");
+            res.body().assign(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+            res.prepare_payload();
+            co_return res;
+        });
 
 } // wire_collab_routes
 
