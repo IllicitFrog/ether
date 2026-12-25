@@ -1,9 +1,13 @@
-// Chat domain: conversations, messages, E2EE key bags, blocks and the
+// Chat domain: conversations, messages, E2EE key bags. Federated members
+// learn everything through the outbox (conversation, membership with bags,
+// message, receipt) — the apply side mirrors it onto the peer.
 #include "ether/sync/repo.hpp"
 #include "repo_shared.hpp"
 
 #include <ether/http/problem.hpp>
+#include <ether/sync/federation.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,12 +19,65 @@ namespace ether::sync {
 
 namespace auth = ether::auth;
 namespace db = ether::db;
+namespace fed = ether::fed;
 namespace http = ether::http;
 namespace json = boost::json;
 
+namespace {
+
+// The federation view of a conversation: home rows carry no origin tag (the
+// local id IS the origin uuid); a mirror is tagged with the home's domain.
+struct fed_convo {
+    std::string origin_uuid; // the HOME's conversation id
+    std::string home_domain; // '' when this server is the home
+    std::string local_id;
+};
+
+net::awaitable<std::optional<fed_convo>> fed_lookup(db::pool& pool, std::string_view cid) {
+    auto rows =
+        co_await pool.query("SELECT id::text, COALESCE(origin_uuid::text, id::text), origin_domain "
+                            "FROM conversations WHERE id = $1::uuid",
+                            params_of(std::string{cid}));
+    if (rows.rows.empty()) {
+        co_return std::nullopt;
+    }
+    co_return fed_convo{.origin_uuid = *rows.rows[0].cells[1],
+                        .home_domain = *rows.rows[0].cells[2],
+                        .local_id = *rows.rows[0].cells[0]};
+}
+
+// Canonical wire principal for a member row (username, domain): locals are
+// addressed with this server's domain on the wire.
+std::string fed_principal(std::string_view username, std::string_view domain,
+                          std::string_view my_domain) {
+    return std::string{username} + "@" +
+           (domain.empty() ? std::string{my_domain} : std::string{domain});
+}
+
+// Distinct remote destinations for a conversation: the home's domain when we
+// mirror, otherwise the domains of remote members.
+net::awaitable<std::vector<std::string>> fed_destinations(db::pool& pool, const fed_convo& convo) {
+    std::vector<std::string> out;
+    if (!convo.home_domain.empty()) {
+        out.push_back(convo.home_domain);
+        co_return out;
+    }
+    auto rows = co_await pool.query(
+        "SELECT DISTINCT u.domain FROM conversation_members m JOIN users u ON u.id = m.user_id "
+        "WHERE m.conversation_id = $1::uuid AND u.domain <> ''",
+        params_of(convo.local_id));
+    for (const auto& row : rows.rows) {
+        out.push_back(*row.cells[0]);
+    }
+    co_return out;
+}
+
+} // namespace
+
 net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
                                                          const std::vector<std::string>& member_ids,
-                                                         std::string_view title, bool* existing) {
+                                                         std::string_view title, bool* existing,
+                                                         std::string_view my_domain) {
     // No chat key, no conversation: without an identity a member could never
     // be wrapped for, so the create is refused up front.
     {
@@ -102,6 +159,49 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
         if (member != actor.id) {
             convo.members.push_back(conversation_member_summary{
                 .user_id = member, .username = "", .read_at = "", .presence = ""});
+        }
+    }
+    // Federated members learn the conversation through the outbox.
+    if (!my_domain.empty()) {
+        // Members carry their chat public keys: the peer's applier creates
+        // shadow identities with them, so the mirror-side member list can
+        // wrap for everyone.
+        auto remote = co_await pool.query(
+            "SELECT u.username, u.domain, COALESCE(i.public_key, '') FROM conversation_members "
+            "m JOIN users u ON u.id = m.user_id LEFT JOIN chat_identities i ON "
+            "i.user_id = u.id WHERE m.conversation_id = $1::uuid AND u.domain <> ''",
+            params_of(convo.id));
+        std::vector<std::string> domains;
+        for (const auto& row : remote.rows) {
+            const std::string domain{*row.cells[1]};
+            if (std::find(domains.begin(), domains.end(), domain) == domains.end()) {
+                domains.push_back(domain);
+            }
+        }
+        auto my_key_rows = co_await pool.query(
+            "SELECT COALESCE(public_key, '') FROM chat_identities WHERE user_id = $1::uuid",
+            {actor.id});
+        const std::string my_key =
+            my_key_rows.rows.empty()
+                ? ""
+                : (my_key_rows.rows[0].cells[0].has_value() ? *my_key_rows.rows[0].cells[0] : "");
+        for (const auto& domain : domains) {
+            json::array members;
+            members.push_back(
+                json::object{{"principal", fed_principal(actor.username, "", my_domain)},
+                             {"public_key", my_key}});
+            for (const auto& row : remote.rows) {
+                members.push_back(json::object{
+                    {"principal", fed_principal(*row.cells[0], *row.cells[1], my_domain)},
+                    {"public_key", row.cells[2].has_value() ? *row.cells[2] : ""}});
+            }
+            co_await fed::outbox_append(
+                pool, domain, "conversation",
+                json::object{{"origin_uuid", convo.id},
+                             {"kind", convo.kind},
+                             {"title", convo.title},
+                             {"created_by", fed_principal(actor.username, "", my_domain)},
+                             {"members", std::move(members)}});
         }
     }
     co_return convo;
@@ -211,7 +311,8 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
 
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
-                                         std::string_view iv, std::optional<int> key_generation) {
+                                         std::string_view iv, std::optional<int> key_generation,
+                                         std::string_view my_domain) {
     co_await require_member(pool, actor, cid);
     // Client-side sealed bodies: base64 ciphertext of up to 8 KiB plaintext.
     if (blob.empty() || blob.size() > 16 * 1024 || iv.empty() || iv.size() > 64) {
@@ -293,6 +394,24 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                               actor.username + " sent you a message", "", "#/messages",
                               std::string{cid});
     }
+    if (!my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
+            const json::object payload{
+                {"origin_uuid", convo->origin_uuid},
+                {"uuid", message_id},
+                {"sender", fed_principal(actor.username, "", my_domain)},
+                {"body", blob_text},
+                {"iv", iv_text},
+                {"key_generation", era},
+                {"created_at", created_at},
+                {"title", fed_principal(actor.username, "", my_domain) + " sent you a message"},
+                {"preview", ""},
+            };
+            for (const auto& domain : co_await fed_destinations(pool, *convo)) {
+                co_await fed::outbox_append(pool, domain, "message", payload);
+            }
+        }
+    }
     co_return message_row{.id = message_id,
                           .sender_id = actor.id,
                           .sender_username = actor.username,
@@ -303,7 +422,7 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
 }
 
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
-                                            std::string_view cid) {
+                                            std::string_view cid, std::string_view my_domain) {
     co_await require_member(pool, actor, cid);
     auto read_rows = co_await pool.query(
         "UPDATE conversation_members SET last_read_at = now() "
@@ -313,11 +432,31 @@ net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& ac
     co_await pool.query("DELETE FROM notifications WHERE user_id = $1::uuid AND kind = 'message' "
                         "AND subject_id = $2",
                         params_of(actor.id, std::string{cid}));
+    if (!my_domain.empty() && !read_rows.rows.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
+            const json::object payload{
+                {"origin_uuid", convo->origin_uuid},
+                {"principal", fed_principal(actor.username, "", my_domain)},
+                {"last_read_at", *read_rows.rows[0].cells[0]},
+            };
+            for (const auto& domain : co_await fed_destinations(pool, *convo)) {
+                co_await fed::outbox_append(pool, domain, "receipt", payload);
+            }
+        }
+    }
     co_return;
 }
 
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
-                                        std::string_view cid) {
+                                        std::string_view cid, std::string_view my_domain) {
+    if (!my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid);
+            convo.has_value() && !convo->home_domain.empty()) {
+            // The home owns membership; a mirror-side leave would desync it.
+            throw http::http_error{http::status::bad_request, "Managed elsewhere",
+                                   "membership is managed by the conversation's home server"};
+        }
+    }
     auto rows = co_await pool.query(
         "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND user_id = $2::uuid "
         "RETURNING 1",
@@ -332,6 +471,18 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
         params_of(std::string{cid}, actor.id));
     co_await pool.query("UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
                         params_of(std::string{cid}));
+    if (!my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
+            const json::object payload{
+                {"origin_uuid", convo->origin_uuid},
+                {"principal", fed_principal(actor.username, "", my_domain)},
+                {"action", "remove"},
+            };
+            for (const auto& domain : co_await fed_destinations(pool, *convo)) {
+                co_await fed::outbox_append(pool, domain, "membership", payload);
+            }
+        }
+    }
     // The last member out deletes the conversation: nobody can see (or
     // decrypt) it anymore, so the row would only linger as cruft.
     co_await pool.query(
@@ -342,7 +493,16 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
 }
 
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
-                                             std::string_view cid, std::string_view user_id) {
+                                             std::string_view cid, std::string_view user_id,
+                                             std::string_view my_domain) {
+    if (!my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid);
+            convo.has_value() && !convo->home_domain.empty()) {
+            // The home owns membership; a mirror-side add would desync it.
+            throw http::http_error{http::status::bad_request, "Managed elsewhere",
+                                   "membership is managed by the conversation's home server"};
+        }
+    }
     co_await require_member(pool, actor, cid);
     if (co_await is_blocked(pool, actor.id, user_id)) {
         throw http::http_error{http::status::forbidden, "Blocked", "you cannot add this user"};
@@ -371,6 +531,26 @@ net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& a
     if (!inserted.rows.empty()) {
         co_await pool.query("UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
                             params_of(std::string{cid}));
+    }
+    // The other side learns the new member through the outbox (their era
+    // wraps ride the keys endpoint, which fans out per remote bag).
+    if (!inserted.rows.empty() && !my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
+            auto principal_rows =
+                co_await pool.query("SELECT username, domain FROM users WHERE id = $1::uuid",
+                                    params_of(std::string{user_id}));
+            if (!principal_rows.rows.empty()) {
+                const json::object payload{
+                    {"origin_uuid", convo->origin_uuid},
+                    {"principal", fed_principal(*principal_rows.rows[0].cells[0],
+                                                *principal_rows.rows[0].cells[1], my_domain)},
+                    {"action", "add"},
+                };
+                for (const auto& domain : co_await fed_destinations(pool, *convo)) {
+                    co_await fed::outbox_append(pool, domain, "membership", payload);
+                }
+            }
+        }
     }
     co_return;
 }
@@ -442,7 +622,7 @@ net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, cons
 net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& actor,
                                           std::string_view cid,
                                           const std::vector<std::pair<std::string, key_bag>>& bags,
-                                          std::string_view mode) {
+                                          std::string_view mode, std::string_view my_domain) {
     co_await require_member(pool, actor, cid);
     if (bags.empty() || bags.size() > 64) {
         throw http::http_error{http::status::bad_request, "Invalid keys",
@@ -530,6 +710,38 @@ net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& acto
                                    "another member wrote the key eras; fetch and retry"};
         }
         throw;
+    }
+    // Bags for remote members ride the outbox: the mirror installs them for
+    // its own users so they can unwrap the era's conversation key.
+    if (!my_domain.empty()) {
+        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
+            for (const auto& [user_id, bag] : bags) {
+                auto target = co_await pool.query(
+                    "SELECT u.username, u.domain, COALESCE(i.public_key, '') FROM users u "
+                    "LEFT JOIN chat_identities i ON i.user_id = u.id WHERE u.id = $1::uuid",
+                    params_of(user_id));
+                if (target.rows.empty() || target.rows[0].cells[1]->empty()) {
+                    continue; // local member: the bag lives here, nothing to ship
+                }
+                co_await fed::outbox_append(
+                    pool, *target.rows[0].cells[1], "membership",
+                    json::object{
+                        {"origin_uuid", convo->origin_uuid},
+                        {"principal", fed_principal(*target.rows[0].cells[0],
+                                                    *target.rows[0].cells[1], my_domain)},
+                        {"action", "add"},
+                        // The mode rides along so the mirror applies the same
+                        // cut: a replace means eras below this one are gone.
+                        {"mode", extend ? "extend" : "replace"},
+                        {"public_key",
+                         target.rows[0].cells[2].has_value() ? *target.rows[0].cells[2] : ""},
+                        {"wrapped", json::object{{"blob", bag.blob},
+                                                 {"iv", bag.iv},
+                                                 {"generation", era},
+                                                 {"wrapped_by",
+                                                  fed_principal(actor.username, "", my_domain)}}}});
+            }
+        }
     }
     co_return era;
 }

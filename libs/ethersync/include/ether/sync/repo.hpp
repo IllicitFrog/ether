@@ -690,21 +690,26 @@ net::awaitable<bool> is_blocked(db::pool& pool, std::string_view a, std::string_
 net::awaitable<std::vector<conversation_summary>>
 list_conversations(db::pool& pool, const auth::user& actor,
                    const std::optional<std::string>& only_id = std::nullopt);
+// my_domain (empty = federation off) gates the outbox emission: every
+// federated mutation rides the replication channel to the peer.
 net::awaitable<conversation_summary> create_conversation(db::pool& pool, const auth::user& actor,
                                                          const std::vector<std::string>& member_ids,
-                                                         std::string_view title, bool* existing);
+                                                         std::string_view title, bool* existing,
+                                                         std::string_view my_domain = "");
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid);
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
                                          std::string_view iv,
-                                         std::optional<int> key_generation = std::nullopt);
+                                         std::optional<int> key_generation = std::nullopt,
+                                         std::string_view my_domain = "");
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
-                                            std::string_view cid);
+                                            std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
-                                        std::string_view cid);
+                                        std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
-                                             std::string_view cid, std::string_view user_id);
+                                             std::string_view cid, std::string_view user_id,
+                                             std::string_view my_domain = "");
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);
@@ -726,7 +731,8 @@ net::awaitable<std::vector<key_bag>> list_conversation_keys(db::pool& pool, cons
 net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& actor,
                                           std::string_view cid,
                                           const std::vector<std::pair<std::string, key_bag>>& bags,
-                                          std::string_view mode = "replace");
+                                          std::string_view mode = "replace",
+                                          std::string_view my_domain = "");
 
 // ---- office: WOPI host (in-browser document editing) ---------------------------
 

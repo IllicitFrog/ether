@@ -102,35 +102,36 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             co_return http::make_json(http::status::ok, out);
         });
 
-    routes.add(
-        http::verb::post, "/api/v1/messages",
-        [&pool, convo_json](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const auto body = http::require_object(req);
-            std::vector<std::string> member_ids;
-            if (const auto* value = body.if_contains("member_ids");
-                value != nullptr && value->is_array()) {
-                for (const auto& id : value->as_array()) {
-                    if (id.is_string()) {
-                        member_ids.push_back(std::string{id.as_string()});
-                    }
-                }
-            }
-            if (member_ids.empty()) {
-                co_return http::make_problem(http::status::bad_request, "Invalid request",
-                                             "member_ids must list at least one user");
-            }
-            std::string title;
-            if (const auto* value = body.if_contains("title");
-                value != nullptr && value->is_string()) {
-                title = std::string{value->get_string()};
-            }
-            bool existing = false;
-            const auto convo =
-                co_await create_conversation(pool, actor, member_ids, title, &existing);
-            co_return http::make_json(existing ? http::status::ok : http::status::created,
-                                      convo_json(convo));
-        });
+    routes.add(http::verb::post, "/api/v1/messages",
+               [&pool, fed, convo_json](const request& req,
+                                        const params&) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::vector<std::string> member_ids;
+                   if (const auto* value = body.if_contains("member_ids");
+                       value != nullptr && value->is_array()) {
+                       for (const auto& id : value->as_array()) {
+                           if (id.is_string()) {
+                               member_ids.push_back(std::string{id.as_string()});
+                           }
+                       }
+                   }
+                   if (member_ids.empty()) {
+                       co_return http::make_problem(http::status::bad_request, "Invalid request",
+                                                    "member_ids must list at least one user");
+                   }
+                   std::string title;
+                   if (const auto* value = body.if_contains("title");
+                       value != nullptr && value->is_string()) {
+                       title = std::string{value->get_string()};
+                   }
+                   bool existing = false;
+                   const auto convo =
+                       co_await create_conversation(pool, actor, member_ids, title, &existing,
+                                                    fed != nullptr ? fed->domain() : std::string{});
+                   co_return http::make_json(existing ? http::status::ok : http::status::created,
+                                             convo_json(convo));
+               });
 
     routes.add(http::verb::get, "/api/v1/messages/{cid}",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -150,7 +151,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
 
     routes.add(
         http::verb::post, "/api/v1/messages/{cid}",
-        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+        [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
             const auto body = http::require_object(req);
             // Omitted key_generation (the tray) lands on the current era.
@@ -161,7 +162,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             }
             const auto message =
                 co_await send_message(pool, actor, p.at("cid"), http::require_string(body, "body"),
-                                      http::require_string(body, "iv"), key_generation);
+                                      http::require_string(body, "iv"), key_generation,
+                                      fed != nullptr ? fed->domain() : std::string{});
             co_return http::make_json(http::status::created,
                                       json::object{{"id", message.id},
                                                    {"sender_id", message.sender_id},
@@ -173,27 +175,30 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
         });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/read",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   co_await mark_conversation_read(pool, actor, p.at("cid"));
+                   co_await mark_conversation_read(pool, actor, p.at("cid"),
+                                                   fed != nullptr ? fed->domain() : std::string{});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
     routes.add(http::verb::delete_, "/api/v1/messages/{cid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   co_await leave_conversation(pool, actor, p.at("cid"));
+                   co_await leave_conversation(pool, actor, p.at("cid"),
+                                               fed != nullptr ? fed->domain() : std::string{});
                    response res{http::status::no_content, 11};
                    res.prepare_payload();
                    co_return res;
                });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/members",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    co_await add_conversation_member(pool, actor, p.at("cid"),
-                                                    http::require_string(body, "user_id"));
+                                                    http::require_string(body, "user_id"),
+                                                    fed != nullptr ? fed->domain() : std::string{});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
@@ -327,7 +332,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
     // highest). replace (default) is the hard cut on a chat-key change;
     // extend appends without touching prior eras — membership additions.
     routes.add(http::verb::put, "/api/v1/conversations/{cid}/keys",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    const auto* bags = body.if_contains("bags");
@@ -360,8 +365,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                                    .blob = std::string{blob->as_string()},
                                                    .iv = std::string{iv->as_string()}});
                    }
-                   const int era =
-                       co_await put_conversation_keys(pool, actor, p.at("cid"), parsed, mode);
+                   const int era = co_await put_conversation_keys(
+                       pool, actor, p.at("cid"), parsed, mode,
+                       fed != nullptr ? fed->domain() : std::string{});
                    co_return http::make_json(http::status::ok,
                                              json::object{{"ok", true}, {"generation", era}});
                });
