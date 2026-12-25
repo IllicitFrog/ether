@@ -15,6 +15,8 @@ export interface NotificationRow {
 export interface BlockEntry {
   user_id: string;
   username: string;
+  domain: string;
+  handle: string;
   created_at: string;
 }
 
@@ -65,18 +67,28 @@ export const notificationsApi = {
   async listBlocks(): Promise<BlockEntry[]> {
     return asArr(await req('GET', '/api/v1/blocks')).map((v) => {
       const o = asObj(v);
+      const domain = String(o.domain ?? '');
+      const username = String(o.username ?? '');
       return {
         user_id: String(o.user_id ?? ''),
-        username: String(o.username ?? ''),
+        username,
+        domain,
+        handle: String(o.handle ?? (domain === '' ? username : `${username}@${domain}`)),
         created_at: String(o.created_at ?? ''),
       };
     });
   },
-  async blockUser(username: string): Promise<BlockEntry> {
-    const o = asObj(await req('POST', '/api/v1/blocks', { username }));
+  // `who` is a local username or a federated user@domain handle.
+  async blockUser(who: string): Promise<BlockEntry> {
+    const body: Record<string, unknown> = who.includes('@') ? { handle: who } : { username: who };
+    const o = asObj(await req('POST', '/api/v1/blocks', body));
+    const domain = String(o.domain ?? '');
+    const username = String(o.username ?? '');
     return {
       user_id: String(o.user_id ?? ''),
-      username: String(o.username ?? ''),
+      username,
+      domain,
+      handle: String(o.handle ?? (domain === '' ? username : `${username}@${domain}`)),
       created_at: String(o.created_at ?? ''),
     };
   },

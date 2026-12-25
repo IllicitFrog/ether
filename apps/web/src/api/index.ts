@@ -9,6 +9,7 @@ import { calendarApi } from './calendar';
 import { chatApi } from './chat';
 import { contactsApi } from './contacts';
 import { feedsApi } from './feeds';
+import { friendsApi } from './friends';
 import { grantsApi } from './grants';
 import { nodesApi } from './nodes';
 import { notesApi } from './notes';
@@ -33,6 +34,7 @@ export const api = {
   ...recipesApi,
   ...contactsApi,
   ...chatApi,
+  ...friendsApi,
   ...notificationsApi,
   ...vaultApi,
   ...sharesApi,
@@ -48,6 +50,7 @@ export * from './chat';
 export * from './contacts';
 export * from './core';
 export * from './feeds';
+export * from './friends';
 export * from './grants';
 export * from './nodes';
 export * from './notes';

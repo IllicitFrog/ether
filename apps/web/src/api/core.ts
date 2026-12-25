@@ -36,6 +36,14 @@ export function asObj(value: unknown): Record<string, unknown> {
 }
 export const asArr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
+// Active-space context for the federation space proxy: requests while a
+// space is open carry its id, so node/chunk routes can be routed to a
+// federated origin (the gate ignores the header for local spaces).
+let spaceContext = '';
+export function setSpaceContext(spaceId: string): void {
+  spaceContext = spaceId;
+}
+
 export async function req(
   method: string,
   path: string,
@@ -45,6 +53,7 @@ export async function req(
   const headers: Record<string, string> = { ...opts.headers };
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (spaceContext && path.startsWith('/api/v1/')) headers['X-Ether-Space'] = spaceContext;
   let payload: BodyInit | undefined;
   if (opts.raw) {
     headers['Content-Type'] ??= 'application/octet-stream';

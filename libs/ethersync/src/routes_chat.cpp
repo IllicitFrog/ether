@@ -232,8 +232,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                              json::object{{"people", std::move(people)}});
                });
 
-    // Domains the caller can address: names only, so the Add-friend field
-    // can hint at known servers. No user of any domain is listed here.
+    // Domains the caller can address: names only (with the trust mode), so
+    // the Add-friend field can hint at known servers. No user of any domain
+    // is listed here.
     routes.add(http::verb::get, "/api/v1/chat/domains",
                [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
                    (void)co_await auth::require_user(pool, req);
@@ -241,8 +242,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    domains.push_back(json::object{{"domain", ""}, {"label", "Local"}});
                    if (fed != nullptr) {
                        for (const auto& friend_ : fed->friends()) {
-                           domains.push_back(
-                               json::object{{"domain", friend_.domain}, {"label", friend_.domain}});
+                           domains.push_back(json::object{{"domain", friend_.domain},
+                                                          {"label", friend_.domain},
+                                                          {"mode", friend_.mode}});
                        }
                    }
                    co_return http::make_json(http::status::ok,

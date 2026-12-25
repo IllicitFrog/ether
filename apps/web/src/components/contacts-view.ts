@@ -145,9 +145,11 @@ function contactDialog(
     if (!accountsLoaded) {
       dropList.replaceChildren(h('span', { class: 'p-muted contacts-drop-empty' }, 'Loading…'));
       try {
-        const users = await api.listUsers();
-        for (const u of users) {
-          accounts.push({ handle: u.username, id: u.id });
+        // Every local account plus the caller's own remote friends —
+        // linkable per the server's gate.
+        const people = await api.chatPeople();
+        for (const person of people) {
+          accounts.push({ handle: person.handle, id: person.id });
         }
         accounts.sort((a, b) => a.handle.toLowerCase().localeCompare(b.handle.toLowerCase()));
         accountsLoaded = true;

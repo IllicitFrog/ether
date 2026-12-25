@@ -4,6 +4,7 @@
 import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { emit } from '../state';
 import { confirmDialog, promptDialog } from './dialog';
 import { presenceDot } from './presence';
 import { dropdown } from './dropdown';
@@ -689,6 +690,185 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   }
 
+  // Federation: server-to-server pairing. An admin asks another server to
+  // pair; theirs approves and both instances pin each other's key. A user
+  // befriending across an unpaired server TOFU-pins it as 'social' here —
+  // promote it (their admin too) to enable cross-server space sharing.
+  interface FedPeer {
+    domain: string;
+    pair: string;
+    mode: 'social' | 'paired';
+    fingerprint: string;
+    created_at: string;
+  }
+  interface FedRequest {
+    id: string;
+    domain: string;
+    fingerprint: string;
+    state: string;
+    requested_at: string;
+    outbound: boolean;
+    has_key: boolean;
+  }
+
+  const renderFederation = async (): Promise<HTMLElement> => {
+    const wrap = h('div', { class: 'card' });
+    wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Federation')));
+
+    let info: { domain: string; fingerprint: string; peers: FedPeer[] };
+    let requests: FedRequest[] = [];
+    try {
+      info = await api.adminGet<{ domain: string; fingerprint: string; peers: FedPeer[] }>(
+        '/api/v1/admin/federation/peers');
+      const req = await api.adminGet<{ requests: FedRequest[] }>(
+        '/api/v1/admin/federation/requests');
+      requests = req.requests ?? [];
+    } catch {
+      // No server.domain configured: the federation routes are not wired.
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'p-muted' },
+          'Federation is off — set server.domain in ether.toml and restart to ',
+          'pair with other servers and let users friend across.')));
+      return wrap;
+    }
+
+    wrap.append(h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, `This server answers as ${info.domain}`),
+        h('span', { class: 'p-muted' }, `instance key ${info.fingerprint}`)),
+      h('span', { class: 'settings-row-hint' },
+        'Pairing pins the peer\u2019s key on approve; users may befriend across ',
+        'unpaired servers (those pins arrive as social contacts below)')));
+
+    // Ask another server to pair.
+    const domainInput = h('input', {
+      class: 'input admin-contact', type: 'text', placeholder: 'theirdomain.example',
+    }) as HTMLInputElement;
+    const requestBtn = h('button', { class: 'btn primary' }, 'Request pairing');
+    requestBtn.addEventListener('click', async () => {
+      const domain = domainInput.value.trim();
+      if (!domain) return;
+      try {
+        await api.adminPost('/api/v1/admin/federation/request', { domain });
+        toast(`Pairing requested from ${domain}`, 'success');
+        await render();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    wrap.append(h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Pair with a server'),
+        h('span', { class: 'p-muted' }, 'their admin sees the request and approves')),
+      h('span', { class: 'admin-actions' }, domainInput, requestBtn)));
+
+    const pending = requests.filter((r) => r.state === 'pending');
+    if (pending.length > 0) {
+      for (const request of pending) {
+        const row = h('div', { class: 'settings-row' },
+          h('span', { class: 'settings-row-name' },
+            h('span', null, request.outbound
+              ? `Waiting for ${request.domain} to approve`
+              : `${request.domain} asks to pair`),
+            h('span', { class: 'p-muted' }, request.has_key
+              ? `key ${request.fingerprint}`
+              : 'their key has not arrived yet')));
+        if (!request.outbound && request.has_key) {
+          row.append(h('span', { class: 'admin-actions' },
+            h('button', {
+              class: 'btn primary',
+              onClick: async () => {
+                try {
+                  await api.adminPost(
+                    `/api/v1/admin/federation/requests/${request.id}/approve`, {});
+                  toast(`Paired with ${request.domain}`, 'success');
+                  await render();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Approve'),
+            h('button', {
+              class: 'btn ghost',
+              onClick: async () => {
+                try {
+                  await api.adminPost(
+                    `/api/v1/admin/federation/requests/${request.id}/deny`, {});
+                  await render();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Deny')));
+        } else if (request.outbound) {
+          row.append(h('span', { class: 'admin-actions' },
+            h('button', {
+              class: 'btn ghost',
+              onClick: async () => {
+                try {
+                  await api.adminPost(
+                    `/api/v1/admin/federation/requests/${request.id}/deny`, {});
+                  await render();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Cancel')));
+        }
+        wrap.append(row);
+      }
+    }
+
+    if (info.peers.length === 0) {
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'p-muted' }, 'No servers paired yet.')));
+    }
+    for (const peer of info.peers) {
+      const actions: HTMLElement[] = [];
+      if (peer.mode === 'social') {
+        actions.push(h('button', {
+          class: 'btn primary',
+          title: 'Promote this pin to a full pairing (their admin should pair too)',
+          onClick: async () => {
+            try {
+              await api.adminPost(`/api/v1/admin/federation/peers/${peer.domain}/pair`, {});
+              toast(`Promoted ${peer.domain} to a full pairing`, 'success');
+              await render();
+            } catch (err) {
+              toast((err as Error).message, 'error');
+            }
+          },
+        }, 'Pair'));
+      }
+      actions.push(h('button', {
+        class: 'btn ghost',
+        onClick: async () => {
+          const ok = await confirmDialog(`Revoke federation with ${peer.domain}?`,
+            'Their users\u2019 accounts and chats here are pruned unless the social graph ' +
+            'still references them; their admin should revoke on their side too.');
+          if (!ok) return;
+          try {
+            await api.adminDelete(`/api/v1/admin/federation/peers/${peer.domain}`);
+            toast(`Revoked ${peer.domain}`);
+            emit('spaces-changed');
+            await render();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+          }
+        },
+      }, 'Revoke'));
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' },
+          h('span', null, peer.domain, ' ',
+            h('span', { class: peer.mode === 'paired' ? 'badge' : 'badge soft' },
+              peer.mode === 'paired' ? 'paired' : 'social contact')),
+          h('span', { class: 'p-muted' },
+            `key ${peer.fingerprint} · ${peer.pair === 'client' ? 'we dial' : 'they dial'}`)),
+        h('span', { class: 'admin-actions' }, ...actions)));
+    }
+    return wrap;
+  };
+
   async function render(): Promise<void> {
     // Atomic swap: the old page stays visible and scroll-stable while the
     // sections refetch; blanking first collapsed the page and threw the
@@ -701,6 +881,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       fresh.append(restorePanel);
     }
     fresh.append(await renderInstance());
+    fresh.append(await renderFederation());
     fresh.append(await renderUsers());
     fresh.append(await renderAudit());
     body.replaceChildren(fresh);

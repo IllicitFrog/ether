@@ -1,5 +1,6 @@
 // Sharing & groups page: whole-space grants per owned space, re-sharing of
-// spaces shared with you (groups only), and group management.
+// spaces shared with you (groups only), group management, and friends —
+// remote people (user@domain) with a pending/accepted request flow.
 
 import { api, type GrantInfo, type GroupInfo, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
@@ -8,12 +9,187 @@ import { icon } from '../icons';
 import { emit, state } from '../state';
 import { confirmDialog, promptDialog } from './dialog';
 import { personPicker } from './person-picker';
+import { presenceDot } from './presence';
 import { toast } from './toast';
 
 export async function sharingView(root: HTMLElement): Promise<void> {
   const spacesBox = h('div', { class: 'sharing-section' });
+  const friendsBox = h('div', { class: 'sharing-section' });
   const sharedBox = h('div', { class: 'sharing-section' });
   const groupsBox = h('div', { class: 'sharing-section' });
+
+  // Friends: remote people only. Local users are available directly; a
+  // request is how someone on ANOTHER server enters your chats and shares.
+  async function renderFriends(): Promise<void> {
+    const [friends, requests] = await Promise.all([
+      api.listFriends(), api.listFriendRequests(),
+    ]);
+    clear(friendsBox);
+    const incoming = requests.filter((r) => r.direction === 'incoming');
+    const outgoing = requests.filter((r) => r.direction === 'outgoing');
+
+    const addFriend = (): void => {
+      void (async () => {
+        // The dialog offers known server domains as a hint — never a
+        // directory of anyone's users.
+        let domainHint = 'Who on another server are you asking for?';
+        try {
+          const domains = (await api.chatDomains()).filter((d) => d.domain !== '');
+          if (domains.length > 0) {
+            domainHint += ` Known servers: ${domains.map((d) => d.domain).join(', ')}`;
+          }
+        } catch {
+          /* the hint is optional */
+        }
+        const handle = await new Promise<string | null>((resolve) => {
+          const errorBox = h('div', { class: 'form-error' });
+          const input = h('input', {
+            class: 'text-input', type: 'text', placeholder: 'myfriend@theirdomain.example',
+          }) as HTMLInputElement;
+          const backdrop = h('div', { class: 'modal-backdrop' });
+          const done = (value: string | null): void => {
+            backdrop.remove();
+            resolve(value);
+          };
+          backdrop.addEventListener('click', (event: Event) => {
+            if (event.target === backdrop) done(null);
+          });
+          const form = h('form', {
+            onSubmit: (event: Event) => {
+              event.preventDefault();
+              const target = input.value.trim();
+              if (!target) {
+                errorBox.textContent = 'Type a handle like myfriend@theirdomain.example';
+                return;
+              }
+              done(target);
+            },
+          },
+            h('div', { class: 'modal-card' },
+              h('div', { class: 'modal-head' }, icon('chat'), h('h2', null, 'Add a friend'),
+                h('button', {
+                  class: 'icon-btn', type: 'button', 'aria-label': 'Close',
+                  onClick: () => done(null),
+                }, icon('close'))),
+              h('p', { class: 'p-muted' }, domainHint),
+              h('div', { class: 'field' }, h('label', null, 'Handle'), input),
+              errorBox,
+              h('button', { class: 'btn primary', type: 'submit' }, 'Send friend request')));
+          backdrop.append(form);
+          document.body.append(backdrop);
+          input.focus();
+        });
+        if (!handle) return;
+        try {
+          await api.sendFriendRequest(handle);
+          toast(`Friend request sent to ${handle}`, 'success');
+          await renderFriends();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      })();
+    };
+
+    friendsBox.append(h('div', { class: 'sharing-section-head' },
+      h('h2', { class: 'page-title' }, 'Friends'),
+      h('button', { class: 'btn soft', onClick: addFriend }, icon('plus'), 'Add friend')));
+
+    if (incoming.length > 0) {
+      const card = h('div', { class: 'card sharing-card' },
+        h('h2', null, 'Requests for you'));
+      for (const request of incoming) {
+        card.append(h('div', { class: 'sharing-list' },
+          h('span', null, request.handle),
+          h('div', { class: 'row-between' },
+            h('button', {
+              class: 'btn primary',
+              onClick: async () => {
+                try {
+                  await api.acceptFriendRequest(request.id);
+                  toast(`${request.handle} is now a friend`, 'success');
+                  await renderFriends();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Accept'),
+            h('button', {
+              class: 'btn ghost',
+              onClick: async () => {
+                try {
+                  await api.denyFriendRequest(request.id);
+                  await renderFriends();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, 'Decline'))));
+      }
+      friendsBox.append(card);
+    }
+
+    if (outgoing.length > 0) {
+      const card = h('div', { class: 'card sharing-card' },
+        h('h2', null, 'Your requests'));
+      for (const request of outgoing) {
+        const waiting = request.state === 'pending';
+        card.append(h('div', { class: 'sharing-list' },
+          h('span', null, request.handle,
+            h('span', { class: 'badge soft' },
+              waiting ? 'awaiting their answer' : 'declined')),
+          h('div', { class: 'row-between' },
+            h('button', {
+              class: 'btn ghost',
+              onClick: async () => {
+                try {
+                  await api.denyFriendRequest(request.id);
+                  toast(`Cancelled the request to ${request.handle}`);
+                  await renderFriends();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, waiting ? 'Cancel' : 'Remove'))));
+      }
+      friendsBox.append(card);
+    }
+
+    if (friends.length > 0) {
+      const card = h('div', { class: 'card sharing-card' },
+        h('h2', null, 'Accepted friends'));
+      for (const friend of friends) {
+        card.append(h('div', { class: 'sharing-list' },
+          h('span', null,
+            presenceDot(friend.presence), ' ', friend.handle,
+            h('span', { class: 'badge soft' }, friend.domain)),
+          h('button', {
+            class: 'icon-btn danger',
+            title: 'Unfriend',
+            onClick: async () => {
+              const sure = await confirmDialog(`Unfriend ${friend.handle}?`,
+                'They disappear from your chats and pickers on this server.');
+              if (!sure) return;
+              try {
+                await api.unfriend(friend.id);
+                toast(`Unfriended ${friend.handle}`);
+                await renderFriends();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, icon('trash'))));
+      }
+      friendsBox.append(card);
+    }
+
+    if (incoming.length === 0 && outgoing.length === 0 && friends.length === 0) {
+      friendsBox.append(h('div', { class: 'empty-state' }, icon('chat'),
+        h('span', null,
+          'Everyone on this server is already available — friend requests are ',
+          'for people on other servers (user@domain)')));
+    }
+  }
+
 
   async function renderSpaces(): Promise<void> {
     const [spaces, groups, users, transfers] = await Promise.all([
@@ -70,7 +246,9 @@ export async function sharingView(root: HTMLElement): Promise<void> {
     }
     for (const space of spaces) {
       const rows = h('div', { class: 'sharing-list' });
-      const person = personPicker();
+      // Cross-server space grants ride admin-paired servers: friends on
+      // TOFU-pinned domains are offered but locked until the pairing.
+      const person = personPicker({ forSharing: true });
       const role = h('select', null,
         h('option', { value: 'viewer' }, 'Viewer — read only'),
         h('option', { value: 'editor' }, 'Editor — can upload')) as HTMLSelectElement;
@@ -377,9 +555,8 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         const members = await api.listGroupMembers(group.id);
         clear(membersBox);
         if (group.owned) {
-          // Domain + person dropdowns, same treatment as the share form:
-          // locals for Local, the friend's live directory for friend domains.
-          const person = personPicker();
+          // Groups stay local: only direct person shares cross servers.
+          const person = personPicker({ localOnly: true });
           membersBox.append(h('form', {
             onSubmit: async (event: Event) => {
               event.preventDefault();
@@ -461,10 +638,12 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('span', { class: 'drop-hint' },
           'Public links are read-only; share with people or groups for edit access')),
       spacesBox,
+      friendsBox,
       sharedBox,
       groupsBox),
   );
   await renderSpaces();
+  await renderFriends();
   await renderShared();
   await renderGroups();
 }

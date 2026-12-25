@@ -112,10 +112,12 @@ function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
         peopleNote.textContent = '';
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
-          const users = await api.listUsers();
+          // Locals plus the caller's own remote friends — a remote server's
+          // directory is never listed.
+          const people = await api.chatPeople();
           const options = [h('option', { value: '' }, 'Select a person…')];
-          for (const user of users) {
-            options.push(h('option', { value: user.id }, user.username));
+          for (const person of people) {
+            options.push(h('option', { value: person.id }, person.handle));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {
@@ -206,8 +208,8 @@ function pickPersonDialog(): Promise<{ id: string; label: string } | null> {
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
           const options = [h('option', { value: '' }, 'Select a person…')];
-          for (const user of await api.listUsers()) {
-            options.push(h('option', { value: user.id }, user.username));
+          for (const person of await api.chatPeople()) {
+            options.push(h('option', { value: person.id }, person.handle));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {

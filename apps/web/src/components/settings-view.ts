@@ -1,8 +1,8 @@
-// Per-user settings: account (password change) and space lifecycle
-// (soft delete with a recoverable grace window, restore). Blocking lives
-// in Social now.
+// Per-user settings: account (password change), space lifecycle (soft
+// delete with a recoverable grace window, restore) and the block list —
+// handles may name a local user or a federated friend.
 
-import { api, type SharedEntry, type SpaceInfo } from '../api';
+import { api, type BlockEntry, type SharedEntry, type SpaceInfo } from '../api';
 import { fingerprint } from '../chat-crypto';
 import { createChatIdentity, newChatKey } from '../chat-session';
 import { clear, h } from '../dom';
@@ -442,9 +442,76 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
         status));
   };
 
+  // Blocking severs everything at once: spaces they own drop your access,
+  // chats refuse delivery, in-flight friend requests die. Handles accept a
+  // local username or a federated user@domain.
+  const renderBlocks = (blocks: BlockEntry[]): HTMLElement => {
+    const card = h('div', { class: 'card settings-card' },
+      h('div', { class: 'admin-table-head' }, h('h2', null, 'Blocked users'),
+        h('span', { class: 'drop-hint' },
+          'Blocking removes you from their spaces and stops new shares')));
+    const bodyBox = h('div', { class: 'settings-card-body' });
+    const who = h('input', {
+      class: 'text-input', type: 'text', placeholder: 'name or user@domain',
+      list: 'block-handles',
+    }) as HTMLInputElement;
+    const datalist = h('datalist', { id: 'block-handles' });
+    const blockBtn = h('button', { class: 'btn primary' }, 'Block');
+    blockBtn.addEventListener('click', async () => {
+      const target = who.value.trim();
+      if (!target) return;
+      try {
+        await api.blockUser(target);
+        toast(`Blocked ${target}`, 'success');
+        emit('spaces-changed');
+        await render();
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    });
+    // Suggestions: local users plus my remote friends — a remote server's
+    // directory is never offered.
+    void (async () => {
+      try {
+        for (const person of await api.chatPeople()) {
+          datalist.append(h('option', { value: person.handle }));
+        }
+      } catch {
+        /* the input works without suggestions */
+      }
+    })();
+    bodyBox.append(h('div', { class: 'settings-row' },
+      h('span', { class: 'settings-row-name' },
+        h('span', null, 'Block someone'),
+        h('span', { class: 'p-muted' }, 'They cannot share with you or message you')),
+      h('span', { class: 'admin-actions' }, who, blockBtn)),
+      datalist);
+    if (blocks.length === 0) {
+      bodyBox.append(h('p', { class: 'p-muted' }, 'You have not blocked anyone.'));
+    }
+    for (const block of blocks) {
+      const row = h('div', { class: 'settings-row' },
+        h('span', { class: 'settings-row-name' }, icon('close'),
+          h('span', null, block.handle)),
+        h('button', { class: 'btn soft' }, 'Unblock'));
+      row.querySelector('button')!.addEventListener('click', async () => {
+        try {
+          await api.unblockUser(block.user_id);
+          toast(`Unblocked ${block.handle}`, 'success');
+          await render();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+      });
+      bodyBox.append(row);
+    }
+    card.append(bodyBox);
+    return card;
+  };
+
   async function render(): Promise<void> {
-    const [spaces, deleted, shared] = await Promise.all([
-      api.listSpaces(), api.deletedSpaces(), api.sharedWithMe(),
+    const [spaces, deleted, shared, blocks] = await Promise.all([
+      api.listSpaces(), api.deletedSpaces(), api.sharedWithMe(), api.listBlocks(),
     ]);
     body.replaceChildren(
       h('h1', { class: 'page-title' }, 'Settings'),
@@ -454,6 +521,7 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
       renderSpaces(spaces),
       renderShared(shared),
       renderDeleted(deleted),
+      renderBlocks(blocks),
     );
   }
 

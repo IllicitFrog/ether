@@ -15,7 +15,7 @@
 //   #/settings                       user settings (password, spaces)
 
 import './theme.css';
-import { api, clearAuth, getToken, setAuth } from './api';
+import { api, clearAuth, getToken, setAuth, setSpaceContext } from './api';
 import { clearChatSession } from './chat-session';
 import { clear, h } from './dom';
 import { appShell, type Nav } from './components/app-shell';
@@ -254,6 +254,9 @@ async function renderInner(): Promise<void> {
   };
   if (nav.spaceId) lastSpaceId = nav.spaceId;
   if (stale()) return;
+  // Non-space views leave the federation proxy without a context; the
+  // space branch below sets it for real.
+  setSpaceContext('');
   // Every route outside an audio space's file/search view drops the player
   // bar; the space path below remounts (same space = no-op, playback keeps).
   const inAudioSpace = (): string | null => {
@@ -337,6 +340,10 @@ async function renderInner(): Promise<void> {
   }
 
   watchSpace(nav.spaceId);
+  // Space-scoped requests carry the id: the federation proxy routes
+  // node/chunk calls for a REMOTE space to its origin server (local spaces
+  // ignore the header).
+  setSpaceContext(nav.spaceId);
   const main = appShell(appRoot, nav, spaces, state.user, shared);
   // Shared spaces are not in the owned list; their kind comes from the grant.
   const spaceKind = spaces.find((sp) => sp.id === nav.spaceId)?.kind
