@@ -28,6 +28,8 @@ export interface NodeMedia {
   model: string;
   width: number;
   height: number;
+  // Gallery tags; absent on servers predating them.
+  tags?: string[];
 }
 
 // Shared normalizers: uploads (transfer) and public shares read server nodes
@@ -43,6 +45,7 @@ export function nodeMedia(value: unknown): NodeMedia | null {
     model: String(o.model ?? ''),
     width: Number(o.width ?? 0),
     height: Number(o.height ?? 0),
+    tags: Array.isArray(o.tags) ? o.tags.map((t) => String(t)) : undefined,
   };
 }
 
@@ -156,6 +159,33 @@ export const nodesApi = {
     return chain;
   },
 
+  // ---- gallery tags -----------------------------------------------------------
+  // Replaces a photo's whole tag list (editors); returns the canonical list.
+  async setPhotoTags(nodeId: string, tags: string[]): Promise<string[]> {
+    const o = asObj(await req('PUT', `/api/v1/nodes/${nodeId}/photo-tags`, { tags }));
+    return Array.isArray(o.tags) ? o.tags.map((t) => String(t)) : [];
+  },
+  // Distinct tags with per-tag counts, for the grid's filter chips.
+  async listPhotoTags(spaceId: string): Promise<Array<{ tag: string; count: number }>> {
+    const o = asObj(await req('GET', `/api/v1/spaces/${spaceId}/photo-tags`));
+    return Array.isArray(o.tags)
+      ? asArr(o.tags).map((raw) => {
+          const row = asObj(raw);
+          return { tag: String(row.tag ?? ''), count: Number(row.count ?? 0) };
+        })
+      : [];
+  },
+  // Tag manager: renaming onto an existing tag merges them; delete strips
+  // the tag from every photo. Both return the affected photo count.
+  async renamePhotoTag(spaceId: string, from: string, to: string): Promise<number> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/photo-tags/rename`,
+      { from, to }));
+    return Number(o.renamed ?? 0);
+  },
+  async deletePhotoTag(spaceId: string, tag: string): Promise<number> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/photo-tags/delete`, { tag }));
+    return Number(o.deleted ?? 0);
+  },
   // ---- search -----------------------------------------------------------------
   async search(spaceId: string, query: string): Promise<NodeInfo[]> {
     const params = new URLSearchParams({ q: query });

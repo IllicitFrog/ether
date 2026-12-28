@@ -234,6 +234,11 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                                                    : json::value{};
                            m["lon"] = meta->second.lon.has_value() ? json::value{*meta->second.lon}
                                                                    : json::value{};
+                           json::array tags;
+                           for (const auto& tag : meta->second.tags) {
+                               tags.push_back(json::string{tag});
+                           }
+                           m["tags"] = std::move(tags);
                            item.as_object()["media"] = std::move(m);
                        }
                        if (const auto left = trash_left.find(node.id); left != trash_left.end()) {
@@ -395,6 +400,64 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                                    {"version_id", result.version_id},
                                                    {"conflict_copied", result.conflict_copied}});
         });
+
+    // Gallery tags: a photo's whole list replaces on PUT (editors); the
+    // distinct-with-counts list feeds the grid's filter chips (viewers).
+    routes.add(
+        http::verb::put, "/api/v1/nodes/{nid}/photo-tags",
+        [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto* tags = body.if_contains("tags");
+            std::vector<std::string> list;
+            if (tags != nullptr && tags->is_array()) {
+                for (const auto& tag : tags->as_array()) {
+                    if (!tag.is_string()) {
+                        co_return http::make_problem(http::status::bad_request, "Invalid tag",
+                                                     "tags must be strings");
+                    }
+                    list.push_back(std::string{tag.as_string()});
+                }
+            }
+            const auto stored = co_await set_photo_tags(pool, actor, p.at("nid"), std::move(list));
+            json::array out;
+            for (const auto& tag : stored) {
+                out.push_back(json::string{tag});
+            }
+            co_return http::make_json(http::status::ok, json::object{{"tags", std::move(out)}});
+        });
+
+    routes.add(http::verb::get, "/api/v1/spaces/{sid}/photo-tags",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto counts = co_await list_photo_tags(pool, actor, p.at("sid"));
+                   json::array out;
+                   for (const auto& count : counts) {
+                       out.push_back(json::object{{"tag", json::string{count.tag}},
+                                                  {"count", json::value{count.count}}});
+                   }
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"tags", std::move(out)}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/photo-tags/rename",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto affected = co_await rename_photo_tag(
+                       pool, actor, p.at("sid"), http::require_string(body, "from"),
+                       http::require_string(body, "to"));
+                   co_return http::make_json(http::status::ok, json::object{{"renamed", affected}});
+               });
+
+    routes.add(http::verb::post, "/api/v1/spaces/{sid}/photo-tags/delete",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto affected = co_await delete_photo_tag(
+                       pool, actor, p.at("sid"), http::require_string(body, "tag"));
+                   co_return http::make_json(http::status::ok, json::object{{"deleted", affected}});
+               });
 
     // Server-side photo edit: rotate in quarter-turns and/or crop, committed
     // as a new version exactly like the WOPI PutFile path. The re-encode

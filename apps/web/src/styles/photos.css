@@ -236,3 +236,93 @@
 }
 
 
+
+/* ---- gallery tags ---------------------------------------------------------------- */
+
+.tag-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.tag-filter-row:empty {
+  display: none;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-ink-soft);
+  background: var(--c-surface);
+  cursor: pointer;
+}
+
+.tag-chip:hover {
+  border-color: var(--c-orange);
+  color: var(--c-ink);
+}
+
+.tag-chip.on {
+  background: var(--c-orange);
+  border-color: var(--c-orange);
+  color: #fff;
+}
+
+.tag-chip .tag-count {
+  font-weight: 400;
+  opacity: 0.75;
+}
+
+.tag-chip.tag-clear {
+  padding: 4px 7px;
+}
+
+.tag-chip .tag-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+  display: inline-flex;
+}
+
+.lightbox-tags {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lightbox-tags:empty {
+  display: none;
+}
+
+.lightbox-tags .tag-chip {
+  cursor: default;
+}
+
+.tag-add input {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f3e4da;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 4px 8px;
+  outline: none;
+}
+
+.tag-add input:focus {
+  border-color: var(--c-orange);
+}

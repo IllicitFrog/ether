@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -343,6 +344,26 @@ net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
     co_return meta;
 }
 
+// Splits the comma-joined tag list back out; the tag charset has no commas.
+std::vector<std::string> split_csv_tags(const std::string& joined) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= joined.size()) {
+        const std::size_t comma = joined.find(',', start);
+        if (comma == std::string::npos) {
+            if (const auto part = joined.substr(start); !part.empty()) {
+                out.push_back(part);
+            }
+            break;
+        }
+        if (const auto part = joined.substr(start, comma - start); !part.empty()) {
+            out.push_back(part);
+        }
+        start = comma + 1;
+    }
+    return out;
+}
+
 net::awaitable<std::map<std::string, stored_photo_meta>>
 read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<node_info>& nodes) {
     std::map<std::string, stored_photo_meta> out;
@@ -358,9 +379,11 @@ read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<no
     }
     ids += '}';
     const std::vector<std::optional<std::string>> params{std::string{sid}, ids};
+    // tags flatten comma-joined: the charset excludes commas, like recipes.
     auto rows = co_await pool.query(
         "SELECT node_id::text, taken_at, lat::text, lon::text, make, model, width::text, "
-        "height::text FROM photo_meta WHERE space_id = $1::uuid AND node_id = ANY($2::uuid[])",
+        "height::text, array_to_string(tags, ',') FROM photo_meta "
+        "WHERE space_id = $1::uuid AND node_id = ANY($2::uuid[])",
         params);
     for (const auto& row : rows.rows) {
         const auto& c = row.cells;
@@ -376,7 +399,136 @@ read_photo_meta_batch(db::pool& pool, std::string_view sid, const std::vector<no
         meta.model = c[5].value_or("");
         meta.width = std::stoi(c[6].value_or("0"));
         meta.height = std::stoi(c[7].value_or("0"));
+        for (const auto& tag : split_csv_tags(c[8].value_or(""))) {
+            meta.tags.push_back(tag);
+        }
         out.emplace(c[0].value_or(""), std::move(meta));
+    }
+    co_return out;
+}
+
+// Gallery tags share the recipe charset and canonical spelling (lowercase,
+// single inner spaces, no edge spaces or hyphens, de-duplicated) so both tag
+// systems behave the same. Invalid tags are rejected, not stripped.
+std::vector<std::string> canonical_photo_tags(const std::vector<std::string>& tags) {
+    std::vector<std::string> out;
+    for (const auto& tag : tags) {
+        std::string cleaned;
+        bool last_space = true; // eats leading spaces too
+        for (const char c : tag) {
+            const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower == ' ') {
+                if (!last_space) {
+                    cleaned.push_back(' ');
+                    last_space = true;
+                }
+            } else {
+                cleaned.push_back(lower);
+                last_space = false;
+            }
+        }
+        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '-')) {
+            cleaned.pop_back();
+        }
+        cleaned.erase(0, cleaned.find_first_not_of('-'));
+        if (!cleaned.empty() && std::find(out.begin(), out.end(), cleaned) == out.end()) {
+            out.push_back(std::move(cleaned));
+        }
+    }
+    return out;
+}
+
+// Replaces the photo's whole tag list; the meta row is created bare when the
+// photo never produced EXIF data. Editor role on the node.
+net::awaitable<std::vector<std::string>> set_photo_tags(db::pool& pool, const auth::user& actor,
+                                                        std::string_view nid,
+                                                        std::vector<std::string> tags) {
+    const node_info node = co_await get_node(pool, actor, nid);
+    if (node.is_dir) {
+        throw http::http_error{http::status::bad_request, "Not a photo"};
+    }
+    if ((co_await role_on_node(pool, actor, node)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "editor access required"};
+    }
+    if (tags.size() > 20) {
+        throw http::http_error{http::status::bad_request, "Too many tags",
+                               "at most 20 tags per photo"};
+    }
+    const auto canonical = canonical_photo_tags(tags);
+    for (const auto& tag : canonical) {
+        if (tag.empty() || tag.size() > 30 ||
+            tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 -") != std::string::npos) {
+            throw http::http_error{
+                http::status::bad_request, "Invalid tag",
+                "tags are 1..30 characters of lowercase letters, digits, spaces and hyphens"};
+        }
+    }
+    std::string literal = "{";
+    for (std::size_t i = 0; i < canonical.size(); i++) {
+        if (i > 0) {
+            literal += ',';
+        }
+        literal += canonical[i];
+    }
+    literal += '}';
+    // Extra params are positional: p, h
+    co_await pool.query(
+        "INSERT INTO photo_meta (node_id, space_id, tags) VALUES ($1::uuid, $2::uuid, $3::text[]) "
+        "ON CONFLICT (node_id) DO UPDATE SET tags = EXCLUDED.tags, updated_at = now()",
+        {std::string{nid}, std::string{node.space_id}, literal});
+    co_return canonical;
+}
+
+// Rename merges onto an existing tag: arrays re-aggregate distinct.
+net::awaitable<std::int64_t> rename_photo_tag(db::pool& pool, const auth::user& actor,
+                                              std::string_view sid, std::string_view from,
+                                              std::string_view to) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    const auto target = canonical_photo_tags({std::string{to}});
+    if (target.empty() || target.front().size() > 30 ||
+        target.front().find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789 -") !=
+            std::string::npos) {
+        throw http::http_error{
+            http::status::bad_request, "Invalid tag",
+            "tags are 1..30 characters of lowercase letters, digits, spaces and hyphens"};
+    }
+    auto rows =
+        co_await pool.query("UPDATE photo_meta p SET tags = (SELECT array_agg(DISTINCT t) FROM "
+                            "(SELECT unnest(array_remove(p.tags, $2)) AS t UNION ALL "
+                            "SELECT $3 WHERE $2 = ANY(p.tags)) s), updated_at = now() "
+                            "WHERE p.space_id = $1::uuid AND $2 = ANY(p.tags) RETURNING 1",
+                            {std::string{sid}, std::string{from}, target.front()});
+    co_return static_cast<std::int64_t>(rows.rows.size());
+}
+
+net::awaitable<std::int64_t> delete_photo_tag(db::pool& pool, const auth::user& actor,
+                                              std::string_view sid, std::string_view tag) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::editor) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    auto rows = co_await pool.query(
+        "UPDATE photo_meta SET tags = COALESCE(array_remove(tags, $2), '{}'::text[]), "
+        "updated_at = now() WHERE space_id = $1::uuid AND $2 = ANY(tags) RETURNING 1",
+        {std::string{sid}, std::string{tag}});
+    co_return static_cast<std::int64_t>(rows.rows.size());
+}
+
+// Distinct tags with per-tag photo counts for the filter chips.
+net::awaitable<std::vector<photo_tag_count>>
+list_photo_tags(db::pool& pool, const auth::user& actor, std::string_view sid) {
+    if ((co_await role_on_space(pool, actor, sid)) < access_role::viewer) {
+        throw http::http_error{http::status::forbidden, "Forbidden", "not your space"};
+    }
+    const auto rows = co_await pool.query(
+        "SELECT tag, count(*)::bigint::text FROM photo_meta, unnest(tags) AS tag "
+        "WHERE space_id = $1::uuid GROUP BY tag ORDER BY tag",
+        {std::string{sid}});
+    std::vector<photo_tag_count> out;
+    for (const auto& row : rows.rows) {
+        out.push_back(
+            photo_tag_count{.tag = *row.cells[0], .count = std::stoll(row.cells[1].value_or("0"))});
     }
     co_return out;
 }

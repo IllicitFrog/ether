@@ -860,6 +860,7 @@ struct stored_photo_meta {
     std::string model;
     int width{0};
     int height{0};
+    std::vector<std::string> tags;
 };
 
 net::awaitable<std::optional<stored_photo_meta>> read_photo_meta(db::pool& pool,
@@ -872,6 +873,27 @@ net::awaitable<void> upsert_photo_meta(db::pool& pool, std::string_view nid, std
 // Edits re-encode without EXIF, so dims move but capture data must stay.
 net::awaitable<void> update_photo_meta_dims(db::pool& pool, std::string_view nid,
                                             std::string_view sid, int width, int height);
+
+// Distinct gallery tags with how many photos carry each.
+struct photo_tag_count {
+    std::string tag;
+    std::int64_t count{0};
+};
+
+// Paste-a-tag set/edit: replaces the photo's whole tag list (editor role).
+net::awaitable<std::vector<std::string>> set_photo_tags(db::pool& pool, const auth::user& actor,
+                                                        std::string_view nid,
+                                                        std::vector<std::string> tags);
+// Tag chips for the gallery filter row; viewers may read.
+net::awaitable<std::vector<photo_tag_count>>
+list_photo_tags(db::pool& pool, const auth::user& actor, std::string_view sid);
+// Tag manager: renaming onto an existing tag merges them; delete strips the
+// tag from every photo. Both editor-only, returning affected photo counts.
+net::awaitable<std::int64_t> rename_photo_tag(db::pool& pool, const auth::user& actor,
+                                              std::string_view sid, std::string_view from,
+                                              std::string_view to);
+net::awaitable<std::int64_t> delete_photo_tag(db::pool& pool, const auth::user& actor,
+                                              std::string_view sid, std::string_view tag);
 
 // ---- collaboration: grants, groups, shared-with-me ---------------------------
 

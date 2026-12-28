@@ -1,6 +1,7 @@
 // Gallery spaces: commit-time EXIF indexing, photo-meta serving and
 // transform-as-new-version edits.
 
+#include <algorithm>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -325,4 +326,160 @@ TEST_CASE("native spaces: transform edits a photo as a new version") {
     ether::test::run(ether::sync::enforce_retention_all(pool, s.storage));
     thumbs = ether::test::run(pool.query("SELECT count(*)::text FROM photo_thumbnails"));
     CHECK(*thumbs.rows[0].cells[0] == "0");
+}
+
+TEST_CASE("native spaces: gallery tags set, list and ride the media join") {
+    native_env env;
+    native_stack& s = env.stack;
+    std::string& token = env.token;
+    const auto created =
+        send(s.port, http::verb::post, "/api/v1/spaces", token,
+             json::serialize(json::object{{"name", "Snaps"}, {"kind", "gallery"}}));
+    REQUIRE(created.result_int() == 201);
+    const std::string sid =
+        std::string{json::parse(created.body()).as_object().at("id").as_string()};
+    const std::string a = upload_file(s.port, token, sid, "a.jpg", image_fixture::tiny_jpeg());
+    const std::string b = upload_file(s.port, token, sid, "b.jpg", image_fixture::tiny_jpeg());
+
+    // Setting replaces the whole list; messy input canonicalizes (" Beach "
+    // and "beach" unify).
+    const auto put =
+        send(s.port, http::verb::put, "/api/v1/nodes/" + a + "/photo-tags", token,
+             json::serialize(json::object{{"tags", json::array{" Beach ", "sunset", "beach"}}}));
+    REQUIRE(put.result_int() == 200);
+    const auto stored = json::parse(put.body()).as_object().at("tags").as_array();
+    REQUIRE(stored.size() == 2);
+    CHECK(stored.at(0).as_string() == "beach");
+    CHECK(stored.at(1).as_string() == "sunset");
+
+    // Tags ride the media join so the gallery can filter without refetches.
+    const auto listed =
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?include=media", token);
+    REQUIRE(listed.result_int() == 200);
+    for (const auto& node : json::parse(listed.body()).as_array()) {
+        if (node.as_object().at("id").as_string() != a) {
+            continue;
+        }
+        const auto tags = node.as_object().at("media").as_object().at("tags").as_array();
+        REQUIRE(tags.size() == 2);
+        CHECK(tags.at(0).as_string() == "beach");
+    }
+
+    // Distinct tags with counts; replacing shrinks them again.
+    const auto counts = json::parse(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/photo-tags", token).body());
+    REQUIRE(counts.as_object().at("tags").as_array().size() == 2);
+    CHECK(send(s.port, http::verb::put, "/api/v1/nodes/" + a + "/photo-tags", token,
+               json::serialize(json::object{{"tags", json::array{"sunset"}}}))
+              .result_int() == 200);
+    const auto after = json::parse(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/photo-tags", token).body());
+    const auto rows = after.as_object().at("tags").as_array();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.at(0).as_object().at("tag").as_string() == "sunset");
+    CHECK(rows.at(0).as_object().at("count").as_int64() == 1);
+
+    // Validation: too many tags and bad charset both reject cleanly.
+    json::array many;
+    for (int i = 0; i < 21; i++) {
+        many.push_back(json::string{"tag" + std::to_string(i)});
+    }
+    CHECK(send(s.port, http::verb::put, "/api/v1/nodes/" + a + "/photo-tags", token,
+               json::serialize(json::object{{"tags", std::move(many)}}))
+              .result_int() == 400);
+    CHECK(send(s.port, http::verb::put, "/api/v1/nodes/" + a + "/photo-tags", token,
+               json::serialize(json::object{{"tags", json::array{"bad,comma"}}}))
+              .result_int() == 400);
+
+    // Folders are not photos.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", token,
+                 json::serialize(json::object{{"name", "2026"}, {"kind", "dir"}}))
+                .result_int() == 201);
+    const auto dirs = json::parse(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?parent=root", token)
+            .body());
+    std::string dir_id;
+    for (const auto& node : dirs.as_array()) {
+        if (node.as_object().at("is_dir").as_bool()) {
+            dir_id = std::string{node.as_object().at("id").as_string()};
+        }
+    }
+    REQUIRE(!dir_id.empty());
+    CHECK(send(s.port, http::verb::put, "/api/v1/nodes/" + dir_id + "/photo-tags", token,
+               json::serialize(json::object{{"tags", json::array{"beach"}}}))
+              .result_int() == 400);
+
+    // Viewers read the tag list but cannot write tags or manage them.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "gil"}, {"password", "native pass 3"}}))
+                .result_int() == 201);
+    const std::string gil = login_token(s.port, "gil", "native pass 3");
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/grants", token,
+                 json::serialize(json::object{{"space_id", sid},
+                                              {"principal_type", "user"},
+                                              {"principal", "gil"},
+                                              {"role", "viewer"}}))
+                .result_int() == 201);
+    CHECK(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/photo-tags", gil).result_int() ==
+        200);
+
+    // Tag manager: rename merges onto an existing tag; delete strips.
+    REQUIRE(send(s.port, http::verb::put, "/api/v1/nodes/" + b + "/photo-tags", token,
+                 json::serialize(json::object{{"tags", json::array{"beach"}}}))
+                .result_int() == 200);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/rename", gil,
+               json::serialize(json::object{{"from", "sunset"}, {"to", "golden hour"}}))
+              .result_int() == 403);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/rename", token,
+               json::serialize(json::object{{"from", "sunset"}, {"to", "bad,comma"}}))
+              .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/rename", token,
+               json::serialize(json::object{{"from", "sunset"}, {"to", "beach"}}))
+              .result_int() == 200);
+    {
+        const auto media_all = json::parse(
+            send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/nodes?include=media", token)
+                .body());
+        for (const auto& node : media_all.as_array()) {
+            if (!node.as_object().contains("media")) {
+                continue;
+            }
+            const auto tags = node.as_object().at("media").as_object().at("tags").as_array();
+            // The merge must not duplicate "beach" inside one photo's array.
+            std::vector<std::string> seen;
+            for (const auto& tag : tags) {
+                seen.push_back(std::string{tag.as_string()});
+            }
+            CHECK(std::find(seen.begin(), seen.end(), "sunset") == seen.end());
+            CHECK(std::ranges::count(seen, "beach") <= 1);
+        }
+    }
+    const auto merged = json::parse(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/photo-tags", token).body());
+    {
+        const auto tag_rows = merged.as_object().at("tags").as_array();
+        REQUIRE(tag_rows.size() == 1);
+        CHECK(tag_rows.at(0).as_object().at("tag").as_string() == "beach");
+        CHECK(tag_rows.at(0).as_object().at("count").as_int64() == 2);
+    }
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/delete", gil,
+               json::serialize(json::object{{"tag", "beach"}}))
+              .result_int() == 403);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/delete", token,
+               json::serialize(json::object{{"tag", "beach"}}))
+              .result_int() == 200);
+    const auto empty = json::parse(
+        send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/photo-tags", token).body());
+    CHECK(empty.as_object().at("tags").as_array().size() == 0);
+
+    CHECK(send(s.port, http::verb::put, "/api/v1/nodes/" + b + "/photo-tags", gil,
+               json::serialize(json::object{{"tags", json::array{"nope"}}}))
+              .result_int() == 403);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/rename", gil,
+               json::serialize(json::object{{"from", "beach"}, {"to", "golden hour"}}))
+              .result_int() == 403);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/photo-tags/delete", gil,
+               json::serialize(json::object{{"tag", "beach"}}))
+              .result_int() == 403);
 }
