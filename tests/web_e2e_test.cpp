@@ -1075,8 +1075,7 @@ TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
             const auto people =
                 request(s.port, authorized(http::verb::get, "/api/v1/chat/people", token));
             REQUIRE(people.result_int() == 200);
-            for (const auto& person :
-                 json::parse(people.body()).as_object().at("people").as_array()) {
+            for (const auto& person : json::parse(people.body()).as_array()) {
                 handles.emplace_back(std::string{person.as_object().at("handle").as_string()});
             }
             return handles;
@@ -1097,8 +1096,6 @@ TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
         for (const auto& person :
              json::parse(
                  request(s.port, authorized(http::verb::get, "/api/v1/chat/people", carol)).body())
-                 .as_object()
-                 .at("people")
                  .as_array()) {
             const auto& entry = person.as_object();
             if (entry.at("handle").as_string() == "alice") {

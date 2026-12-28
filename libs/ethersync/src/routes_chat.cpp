@@ -238,8 +238,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                            {"handle", domain.empty() ? username : username + "@" + domain},
                            {"has_chat_key", *row.cells[3] == "1"}});
                    }
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"people", std::move(people)}});
+                   // Bare array, like every other list route — the client's
+                   // asArr() reads the body directly.
+                   co_return http::make_json(http::status::ok, std::move(people));
                });
 
     // Domains the caller can address: names only (with the trust mode), so
@@ -257,8 +258,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                                                           {"mode", friend_.mode}});
                        }
                    }
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"domains", std::move(domains)}});
+                   // Bare array, like every other list route.
+                   co_return http::make_json(http::status::ok, std::move(domains));
                });
 
     // ---- chat end-to-end encryption (blobs only, like the vault) -----------------
