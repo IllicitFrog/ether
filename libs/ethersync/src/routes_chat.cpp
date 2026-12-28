@@ -202,20 +202,24 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
-    // People the caller can address in a chat: every local user holding a
-    // chat identity, plus the caller's own accepted remote friends. A
-    // remote server's user list is NEVER disclosed — remote people appear
+    // Everyone the caller may address: all local users (keyed or not —
+    // sharing, groups and contact links never need a chat key) plus the
+    // caller's own accepted remote friends. has_chat_key lets the chat
+    // surfaces alone filter to people an E2EE conversation can wrap for.
+    // A remote server's user list is NEVER disclosed — remote people appear
     // one at a time, and only to whoever befriended them.
     routes.add(http::verb::get, "/api/v1/chat/people",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    auto rows = co_await pool.query(
-                       "SELECT u.id::text, u.username, u.domain FROM users u "
+                       "SELECT u.id::text, u.username, u.domain, "
+                       "EXISTS(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id)"
+                       "::int::text AS keyed "
+                       "FROM users u "
                        "WHERE u.domain = '' AND u.id <> $1::uuid AND NOT u.disabled "
-                       "AND u.deleted_at IS NULL AND EXISTS "
-                       "(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id) "
+                       "AND u.deleted_at IS NULL "
                        "UNION "
-                       "SELECT u.id::text, u.username, u.domain FROM friendships f "
+                       "SELECT u.id::text, u.username, u.domain, '1' FROM friendships f "
                        "JOIN users u ON u.id = CASE WHEN f.requester = $1::uuid THEN f.addressee "
                        "ELSE f.requester END "
                        "WHERE (f.requester = $1::uuid OR f.addressee = $1::uuid) "
@@ -231,7 +235,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                            {"id", *row.cells[0]},
                            {"username", username},
                            {"domain", domain},
-                           {"handle", domain.empty() ? username : username + "@" + domain}});
+                           {"handle", domain.empty() ? username : username + "@" + domain},
+                           {"has_chat_key", *row.cells[3] == "1"}});
                    }
                    co_return http::make_json(http::status::ok,
                                              json::object{{"people", std::move(people)}});

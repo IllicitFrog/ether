@@ -1090,6 +1090,23 @@ TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
         CHECK(std::find(carol_handles.begin(), carol_handles.end(), "dave@gone.example") ==
               carol_handles.end());
 
+        // Keyless locals are listed too — sharing, groups and contact links
+        // address people who never made a chat key; the flag lets the chat
+        // pickers alone filter to wrappable people.
+        bool saw_keyless_alice = false;
+        for (const auto& person :
+             json::parse(
+                 request(s.port, authorized(http::verb::get, "/api/v1/chat/people", carol)).body())
+                 .as_object()
+                 .at("people")
+                 .as_array()) {
+            const auto& entry = person.as_object();
+            if (entry.at("handle").as_string() == "alice") {
+                saw_keyless_alice = entry.at("has_chat_key").as_bool() == false;
+            }
+        }
+        CHECK(saw_keyless_alice);
+
         // Cross-server space sharing needs the admin's pairing: a grant to
         // the shadow refuses with the reason, not a silent 500.
         const auto space =

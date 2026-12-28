@@ -113,11 +113,18 @@ function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
           // Locals plus the caller's own remote friends — a remote server's
-          // directory is never listed.
-          const people = await api.chatPeople();
+          // directory is never listed. Only people with a chat key can join
+          // an E2EE conversation; the key is created when they first open
+          // their Chat page.
+          const people = (await api.chatPeople())
+            .filter((person) => person.domain !== '' || person.has_chat_key);
           const options = [h('option', { value: '' }, 'Select a person…')];
           for (const person of people) {
             options.push(h('option', { value: person.id }, person.handle));
+          }
+          if (people.length === 0) {
+            options.push(h('option', { value: '', disabled: true },
+              'No one has a chat key yet — they appear after opening Chat'));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {
@@ -208,8 +215,14 @@ function pickPersonDialog(): Promise<{ id: string; label: string } | null> {
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
           const options = [h('option', { value: '' }, 'Select a person…')];
-          for (const person of await api.chatPeople()) {
+          const people = (await api.chatPeople())
+            .filter((person) => person.domain !== '' || person.has_chat_key);
+          for (const person of people) {
             options.push(h('option', { value: person.id }, person.handle));
+          }
+          if (people.length === 0) {
+            options.push(h('option', { value: '', disabled: true },
+              'No one has a chat key yet — they appear after opening Chat'));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {

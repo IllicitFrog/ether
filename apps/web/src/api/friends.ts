@@ -29,6 +29,10 @@ export interface ChatPerson {
   username: string;
   domain: string;
   handle: string;
+  // False until the user created their chat key (vault-sealed identity).
+  // Chat surfaces need it to wrap conversation keys; sharing, groups and
+  // contact links never do.
+  has_chat_key: boolean;
 }
 
 export interface ChatDomain {
@@ -97,6 +101,7 @@ export const friendsApi = {
         username: String(o.username ?? ''),
         domain: String(o.domain ?? ''),
         handle: String(o.handle ?? ''),
+        has_chat_key: o.has_chat_key === true,
       };
     });
   },
