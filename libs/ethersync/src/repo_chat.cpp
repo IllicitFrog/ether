@@ -1,6 +1,5 @@
-// Chat domain: conversations, messages, E2EE key bags. Federated members
-// learn everything through the outbox (conversation, membership with bags,
-// message, receipt) — the apply side mirrors it onto the peer.
+// Chat domain: conversations, messages, E2EE key bags. Federated members learn everything
+// through the outbox — the apply side mirrors it onto the peer.
 #include "ether/sync/repo.hpp"
 #include "repo_shared.hpp"
 
@@ -163,9 +162,8 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
     }
     // Federated members learn the conversation through the outbox.
     if (!my_domain.empty()) {
-        // Members carry their chat public keys: the peer's applier creates
-        // shadow identities with them, so the mirror-side member list can
-        // wrap for everyone.
+        // Members carry their chat public keys: the peer's applier creates shadow identities
+        // with them, so the mirror-side member list can wrap for everyone.
         auto remote = co_await pool.query(
             "SELECT u.username, u.domain, COALESCE(i.public_key, '') FROM conversation_members "
             "m JOIN users u ON u.id = m.user_id LEFT JOIN chat_identities i ON "
@@ -319,14 +317,8 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
         throw http::http_error{http::status::bad_request, "Invalid message",
                                "blob must be 1..16384 characters with a 1..64 character iv"};
     }
-    // The message must carry the conversation's CURRENT key era — no other
-    // value decrypts for the members the era was written for. A stale session
-    // that missed a cut would otherwise keep producing ciphertext tagged a
-    // deleted era: unreadable forever, so it is rejected instead. Callers
-    // that know their era say so; one that does not (the tray) claims the
-    // current era. Era check, blocked-pair check and insert share one
-    // transaction: a concurrent era write cannot slip between them, and a
-    // blocked sender's message must not survive their 403.
+    // Sends must carry the conversation's CURRENT era — a cut era would be unreadable forever;
+    // the row lock serializes against key writes, which READ COMMITTED alone would not do.
     const std::string blob_text{blob};
     const std::string iv_text{iv};
     int era = 0;
@@ -334,6 +326,8 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     std::string created_at;
     std::vector<std::string> recipient_ids;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+        co_await tx.query("SELECT id FROM conversations WHERE id = $1::uuid FOR UPDATE",
+                          params_of(std::string{cid}));
         auto era_rows = co_await tx.query("SELECT MAX(generation) FROM conversation_keys "
                                           "WHERE conversation_id = $1::uuid",
                                           params_of(std::string{cid}));
@@ -350,10 +344,11 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
             throw http::http_error{http::status::bad_request, "Unknown key era",
                                    "key_generation must be the conversation's current era"};
         }
-        // One blocked-pair check across all other members instead of
-        // per-member round trips in the chat hot path.
+        // One blocked-pair check over all other members, shadows included;
+        // bells go to locals only — a shadow's server writes its own bell.
         auto member_rows = co_await tx.query(
-            "SELECT user_id::text FROM conversation_members WHERE conversation_id = $1::uuid",
+            "SELECT m.user_id::text, (u.domain = '')::int::text FROM conversation_members m "
+            "JOIN users u ON u.id = m.user_id WHERE m.conversation_id = $1::uuid",
             params_of(std::string{cid}));
         recipient_ids.reserve(member_rows.rows.size());
         std::string others;
@@ -365,7 +360,9 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                 others += ',';
             }
             others += *row.cells[0];
-            recipient_ids.push_back(*row.cells[0]);
+            if (*row.cells[1] == "1") {
+                recipient_ids.push_back(*row.cells[0]);
+            }
         }
         if (!others.empty()) {
             auto blocked =
@@ -449,14 +446,7 @@ net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& ac
 
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
                                         std::string_view cid, std::string_view my_domain) {
-    if (!my_domain.empty()) {
-        if (const auto convo = co_await fed_lookup(pool, cid);
-            convo.has_value() && !convo->home_domain.empty()) {
-            // The home owns membership; a mirror-side leave would desync it.
-            throw http::http_error{http::status::bad_request, "Managed elsewhere",
-                                   "membership is managed by the conversation's home server"};
-        }
-    }
+    const auto convo = !my_domain.empty() ? co_await fed_lookup(pool, cid) : std::nullopt;
     auto rows = co_await pool.query(
         "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND user_id = $2::uuid "
         "RETURNING 1",
@@ -471,24 +461,26 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
         params_of(std::string{cid}, actor.id));
     co_await pool.query("UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
                         params_of(std::string{cid}));
-    if (!my_domain.empty()) {
-        if (const auto convo = co_await fed_lookup(pool, cid); convo.has_value()) {
-            const json::object payload{
-                {"origin_uuid", convo->origin_uuid},
-                {"principal", fed_principal(actor.username, "", my_domain)},
-                {"action", "remove"},
-            };
-            for (const auto& domain : co_await fed_destinations(pool, *convo)) {
-                co_await fed::outbox_append(pool, domain, "membership", payload);
-            }
+    if (convo.has_value()) {
+        // A mirror-side leave must reach the conversation's home: it owns membership, and
+        // refusing the leave would strand the user in a group nobody could remove them from.
+        const json::object payload{
+            {"origin_uuid", convo->origin_uuid},
+            {"principal", fed_principal(actor.username, "", my_domain)},
+            {"action", "remove"},
+        };
+        for (const auto& domain : co_await fed_destinations(pool, *convo)) {
+            co_await fed::outbox_append(pool, domain, "membership", payload);
         }
     }
-    // The last member out deletes the conversation: nobody can see (or
-    // decrypt) it anymore, so the row would only linger as cruft.
-    co_await pool.query(
-        "DELETE FROM conversations c WHERE c.id = $1::uuid "
-        "AND NOT EXISTS (SELECT 1 FROM conversation_members m WHERE m.conversation_id = c.id)",
-        params_of(std::string{cid}));
+    // The last member out deletes the conversation — a mirror keeps its row,
+    // because the home still exists and owns that fact.
+    if (!convo.has_value() || convo->home_domain.empty()) {
+        co_await pool.query(
+            "DELETE FROM conversations c WHERE c.id = $1::uuid "
+            "AND NOT EXISTS (SELECT 1 FROM conversation_members m WHERE m.conversation_id = c.id)",
+            params_of(std::string{cid}));
+    }
     co_return;
 }
 
@@ -645,6 +637,10 @@ net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& acto
     int era = 0;
     try {
         co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+            // Same row lock the send path takes: an era write and a send
+            // under the outgoing era must not interleave.
+            co_await tx.query("SELECT id FROM conversations WHERE id = $1::uuid FOR UPDATE",
+                              params_of(std::string{cid}));
             auto era_rows =
                 co_await tx.query("SELECT COALESCE(MAX(generation), -1) FROM conversation_keys "
                                   "WHERE conversation_id = $1::uuid",
@@ -748,13 +744,21 @@ net::awaitable<int> put_conversation_keys(db::pool& pool, const auth::user& acto
 
 net::awaitable<std::int64_t>
 prune_federation_shadows(db::pool& pool, const std::vector<std::string>& keep_domains) {
-    // Bind the kept domains as a text array ('' = local is always kept).
+    // Bind kept domains as a text array ('' = local is always kept); quotes and backslashes
+    // are escaped because a raw brace or quote would corrupt the array parse.
     std::string kept = "{";
     for (std::size_t i = 0; i < keep_domains.size(); ++i) {
         if (i > 0) {
             kept += ',';
         }
-        kept += keep_domains[i];
+        kept += '"';
+        for (const char c : keep_domains[i]) {
+            if (c == '"' || c == '\\') {
+                kept += '\\';
+            }
+            kept += c;
+        }
+        kept += '"';
     }
     kept += "}";
     const std::string params_kept = kept;

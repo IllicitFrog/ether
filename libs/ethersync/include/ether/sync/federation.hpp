@@ -1,18 +1,7 @@
 #pragma once
 
-// Federation v1 — signed peer channel across admin-paired or TOFU-pinned
-// servers.
-//
-// Trust model: each server holds an ed25519 instance keypair in the storage
-// root; the remote PUBLIC key is pinned in the federation_peers table — by
-// an admin approving a pairing request, or TOFU on a first signed friend
-// request. Peer links ride opportunistic TLS (self-signed accepted) because
-// every request AND response is signed and the pinned key is the identity —
-// the SSH model. Requests sign method·target·body-hash·timestamp·nonce·
-// recipient·sender (±30s window, nonce cache): binding the recipient stops
-// a peer from replaying a captured request at a third server. Responses sign
-// status·body-hash·request-nonce, which closes the response-tampering hole
-// a request-only scheme leaves open.
+// Federation v1 — signed peer channel. SSH-model trust: the remote PUBLIC ed25519 key is
+// pinned (admin pair or TOFU); opp TLS works because requests AND responses are signed.
 
 #include <boost/asio/awaitable.hpp>
 #include <cstdint>
@@ -33,9 +22,8 @@ namespace ether::fed {
 
 namespace net = boost::asio;
 
-// A pinned peer, loaded from the federation_peers table (admin-approved
-// pairings and TOFU social pins) — mutable at runtime through
-// pin_peer/unpin_peer when an admin approves a pairing or revokes one.
+// A pinned peer from federation_peers (admin pairing or TOFU social pin), mutable at runtime
+// through pin_peer/unpin_peer as admins approve or revoke pairings.
 struct friend_pin {
     std::string domain;
     std::string pair;           // "client" (we dial out) | "server" (peer dials us)
@@ -48,10 +36,8 @@ struct friend_pin {
 // http server (request verification + response signing) and the client loop.
 class instance final : public http::federation_hooks {
   public:
-    // Loads (or generates) the instance keypair under the storage root and
-    // takes the peer keys as raw-key base64 pins — the DB-backed pairing
-    // path (peers were loaded from federation_peers). The tag keeps
-    // optional::emplace unambiguous against future overloads.
+    // Loads (or generates) the instance keypair under the storage root; peers arrive as
+    // raw-key base64 pins from federation_peers. The tag keeps optional::emplace unambiguous.
     struct from_pins_t {
         explicit from_pins_t() = default;
     };
@@ -83,9 +69,8 @@ class instance final : public http::federation_hooks {
     signed_headers sign_response(unsigned status, std::string_view body,
                                  std::string_view request_nonce) const;
 
-    // Returns the pinned friend on success; nullopt on any verification
-    // failure (bad headers, stale timestamp, unknown key, bad signature,
-    // replayed nonce, wrong recipient). `now` is injectable for tests.
+    // Returns the pinned friend, or nullopt on any failure (bad headers, stale timestamp,
+    // unknown key, bad signature, replayed nonce, wrong recipient). `now` is test-injectable.
     std::optional<friend_pin> verify_request(const http::request& req, std::int64_t now);
     bool verify_response(const http::response_base& res, const friend_pin& friend_,
                          std::string_view request_nonce) const;
@@ -94,10 +79,8 @@ class instance final : public http::federation_hooks {
     std::optional<std::string> verify_request(const http::request& req) override;
     void sign_response(http::response_base& res, std::string_view request_nonce) override;
 
-    // Verify a request against an explicit pin rather than the pinned list —
-    // the pre-pairing endpoints (pair/request, pair/status) are signed by a
-    // key that is not pinned yet; the pin comes from the pending request row
-    // and the admin's approve decision is the trust act on it.
+    // Verify a request against an explicit pin: pre-pairing endpoints (pair/request,
+    // pair/status) sign with a not-yet-pinned key — the admin's approve click is the trust act.
     std::optional<friend_pin> verify_request_with(const http::request& req, std::int64_t now,
                                                   const friend_pin& claimed);
 
@@ -113,32 +96,8 @@ class instance final : public http::federation_hooks {
     std::size_t seen_cursor_ = 0;
 };
 
-// ---- endpoints (wired under /federation/v1, all signed) ----------------------
-//
-// GET  /federation/v1/ping                      handshake + identity probe
-// GET  /federation/v1/directory/{username}      chat public key of one local
-//                                               user — never a listing; remote
-//                                               discovery discloses the two
-//                                               domains and the one searched
-//                                               name, nothing else
-// GET  /federation/v1/updates?after=<seq>       my outbox for the friend
-// POST /federation/v1/ingest                    friend pushes its outbox events
-// POST /federation/v1/pair/request              admin-initiated pairing (the
-//                                               signature is verified inline
-//                                               against the claimed key, not a
-//                                               pinned friend — the approve
-//                                               click is the trust act)
-// GET  /federation/v1/pair/status               pending/approved/denied for the
-//                                               requesting domain; approved
-//                                               carries our public key
-// POST /federation/v1/pair/revoke               signed revocation notice: the
-//                                               sender unpins us on its side,
-//                                               so both sides converge
-// POST /federation/v1/social/introduce          first-contact friend request
-//                                               (TOFU): inline-verified like
-//                                               pair/request; the peer pins us
-//                                               as mode='social' and stores the
-//                                               pending friendship
+// ---- endpoints (wired under /federation/v1, all signature-gated) --------------
+// ping, chat-key directory, outbox pull + ingest, pairing, TOFU introduce (inline-verified).
 void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed);
 
 // ---- replication plumbing (DB side, no crypto) -------------------------------
@@ -147,19 +106,15 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
 net::awaitable<void> outbox_append(db::pool& pool, std::string_view domain, std::string_view kind,
                                    const http::json::value& payload);
 
-// Applies a batch of the friend's outbox events locally (mirror or home
-// side — the applier is symmetric). Resolves principals by (username,
-// domain): a principal whose domain equals mine or is empty is a local
-// user; anything else is a shadow row created on demand. `emitter_domain`
-// is the friend that sent the events — mirror rows carry it as origin.
+// Applies a batch of the friend's outbox events (the applier is symmetric: mirror or home side).
+// Principals: (username, domain), mine/empty = local, else shadow on demand; emitter = origin.
 net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                   std::string_view emitter_domain, const http::json::value& events);
 
 // ---- client role -------------------------------------------------------------
 
-// The pair=client loop: push my pending outbox, pull the friend's, apply,
-// advance cursors. Backs off on failure; never throws out of the loop. The
-// caller owns `clock` — cancelling it stops the loop cleanly on shutdown.
+// The pair=client loop: push my pending outbox, pull the friend's, apply, advance cursors.
+// Backs off; never throws. The caller owns `clock` — cancelling it stops the loop on shutdown.
 net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool,
                                  std::shared_ptr<net::steady_timer> clock);
 
@@ -174,10 +129,8 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
                                        const friend_pin& friend_, std::string_view method,
                                        std::string_view target, const http::json::value& body = {});
 
-// Signed raw call with verbatim status passthrough — the cross-federation
-// space proxy forwards a user's request and relays the origin's response
-// (status, content type, body) unchanged. Unlike call(), 4xx/5xx do not
-// throw; the caller decides. Response signature is still verified.
+// Signed raw call with verbatim status passthrough for the cross-federation space proxy:
+// unlike call(), 4xx/5xx do not throw (the caller decides); the response signature is verified.
 struct federation_response {
     int status{};
     std::string content_type;
@@ -189,19 +142,15 @@ raw_call(const net::any_io_executor& ex, const instance& fed, const friend_pin& 
          const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
          std::size_t body_limit = 16 * 1024 * 1024);
 
-// Signed json call for the pre-pairing window: the peer verifies our
-// signature against the pending pair request; the response cannot be
-// signature-verified (no pinned key yet) — trust comes from the approval.
+// Signed json call for the pre-pairing window: the peer verifies our signature against the
+// pending request; the response cannot be signature-verified — trust comes from the approval.
 net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, const instance& fed,
                                             std::string_view peer_domain, std::string_view method,
                                             std::string_view target,
                                             const http::json::value& body = {});
 
-// First-contact friend request to an unpinned server (TOFU): carries our
-// instance key plus the requester's chat key (their shadow must be wrappable
-// or conversations with the new friend can never cover them). The answer is
-// the ONLY disclosure: found, the named user's chat key, the peer's instance
-// key. Throws on unreachable/unwilling peers.
+// First-contact friend request to an unpinned server (TOFU): carries our instance key plus the
+// requester's chat key so the new shadow is wrappable; the answer is the ONLY disclosure. Throws.
 struct introduce_answer {
     bool found{false};
     std::string public_key;      // the peer's instance key (raw base64)

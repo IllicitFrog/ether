@@ -1,6 +1,5 @@
-// Per-user settings: account (password change), space lifecycle (soft
-// delete with a recoverable grace window, restore) and the block list —
-// handles may name a local user or a federated friend.
+// Per-user settings: account (password change), space lifecycle (soft delete + grace window,
+// restore) and the block list — handles may name a local user or a federated friend.
 
 import { api, type BlockEntry, type SharedEntry, type SpaceInfo } from '../api';
 import { fingerprint } from '../chat-crypto';
@@ -442,9 +441,8 @@ export async function settingsView(main: HTMLElement, me: { id: string; username
         status));
   };
 
-  // Blocking severs everything at once: spaces they own drop your access,
-  // chats refuse delivery, in-flight friend requests die. Handles accept a
-  // local username or a federated user@domain.
+  // Blocking severs everything at once: their spaces drop your access, chats refuse delivery,
+  // in-flight friend requests die. Handles accept a local username or a user@domain.
   const renderBlocks = (blocks: BlockEntry[]): HTMLElement => {
     const card = h('div', { class: 'card settings-card' },
       h('div', { class: 'admin-table-head' }, h('h2', null, 'Blocked users'),

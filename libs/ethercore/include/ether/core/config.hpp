@@ -24,9 +24,8 @@ struct config {
     // [server] minimum accepted password length for new passwords
     // (8..128). Existing passwords are unaffected — only new sets.
     unsigned min_password_len{10};
-    // [server] federation identity: the domain this instance answers to in
-    // user handles (alice@domain). Empty = federation off. Server pairing is
-    // admin-page work; nothing else federation-shaped lives in the config.
+    // [server] federation identity: the domain in user handles (alice@domain); empty = off.
+    // Pairing is admin-page work; nothing else federation-shaped lives in the config.
     std::string server_domain;
 
     // [log]

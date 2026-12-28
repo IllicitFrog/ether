@@ -9,7 +9,7 @@ import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
 import Placeholder from '@tiptap/extension-placeholder';
-import { api, getToken } from '../api';
+import { api, mediaSrc } from '../api';
 import { h } from '../dom';
 import { icon, type IconName } from '../icons';
 import { on } from '../state';
@@ -186,13 +186,12 @@ export function createRichEditor(spaceId: string, placeholder: string): RichEdit
   };
 }
 
-// Appends the current viewer's token to board-embedded node images. Called on
-// rendered bodies, never on stored HTML.
+// Appends the current viewer's token and space to board-embedded node
+// images. Called on rendered bodies, never on stored HTML.
 export function authorizeBoardImages(box: HTMLElement): void {
   for (const img of Array.from(box.querySelectorAll('img'))) {
     const src = img.getAttribute('src') ?? '';
     if (!src.startsWith('/api/v1/nodes/')) continue;
-    img.setAttribute('src',
-      `${src}${src.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken())}`);
+    img.setAttribute('src', mediaSrc(src));
   }
 }

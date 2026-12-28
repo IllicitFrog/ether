@@ -436,9 +436,8 @@ bool instance::verify_response(const http::response_base& res, const friend_pin&
 
 namespace {
 
-// "bob@b.ca" seen from the b.ca side resolves to the LOCAL bob
-// (users.domain = ''); seen from anywhere else it resolves to (or creates)
-// a shadow row: no password, no email, never a login. Returns the uuid.
+// "bob@b.ca" seen from b.ca resolves to the LOCAL bob (domain = ''); from anywhere else it
+// resolves to (or creates) a shadow row: no password, no email, never a login. Returns uuid.
 net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view my_domain,
                                               std::string_view principal,
                                               std::string_view chat_public_key = {}) {
@@ -451,10 +450,8 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
     auto rows =
         co_await pool.query("SELECT id::text FROM users WHERE username = $1 AND domain = $2",
                             params_of(username, lookup_domain));
-    // A shadow may already exist keyless (it materialized through a path that
-    // had no key yet). The key arriving with a later event is the freshest
-    // fact about the remote user — store it, or conversations carrying this
-    // member wedge on the key-coverage invariant forever.
+    // A shadow may already exist keyless. The key arriving with a later event is the freshest
+    // fact about the remote user — store it, or conversations wedge on key coverage forever.
     const std::string id{rows.rows.empty() ? std::string{} : *rows.rows[0].cells[0]};
     if (!rows.rows.empty()) {
         if (local || chat_public_key.empty() || !sync::is_p256_spki(std::string{chat_public_key})) {
@@ -488,11 +485,25 @@ std::string principal_part(const json::value& value) {
     return std::string{value.as_string()};
 }
 
-// Finds the local row for a federated conversation: a mirror tagged with
-// the emitter's domain, or our own home row — whose id IS the origin uuid
-// (home rows leave origin_uuid null; the id plays that role). The flag
-// matters: home conversations are governed by THIS server, and a friend
-// may never mutate their membership or act on our local users in them.
+// Hostname-plausible domains only: the name feeds fingerprint cards, outbox addressing and
+// array-literal queries, so punctuation outside a hostname alphabet must never enter.
+bool plausible_domain(std::string_view domain) {
+    if (domain.empty() || domain.size() > 253) {
+        return false;
+    }
+    for (const char c : domain) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return domain.front() != '.' && domain.front() != '-' && domain.back() != '.' &&
+           domain.back() != '-' && domain.find("..") == std::string_view::npos;
+}
+
+// Finds the local row for a federated conversation: a mirror tagged with the emitter's domain,
+// or our home row whose id IS the origin uuid. The flag is authority: friends never mutate homes.
 struct conversation_locus {
     std::string id;
     bool home{false};
@@ -512,9 +523,8 @@ conversation_by_origin(db::pool& pool, std::string_view emitter_domain,
                                  *rows.rows[0].cells[1] == "1"};
 }
 
-// "bob" and "bob@<my domain>" name a LOCAL user. A friend may only speak
-// about its own users inside our home conversations, so require the
-// explicit @<emitter> form there.
+// "bob" and "bob@<my domain>" name a LOCAL user; a friend may only speak about its own users
+// inside our home conversations, so require the explicit @<emitter> form there.
 bool principal_on_domain(const std::string& principal, std::string_view domain) {
     const auto at = principal.rfind('@');
     return at != std::string::npos && principal.substr(at + 1) == domain;
@@ -529,11 +539,8 @@ net::awaitable<bool> is_member(db::pool& pool, const std::string& conversation_i
     co_return !rows.rows.empty();
 }
 
-// Installs (or repairs) a replicated key bag. wrapped_by is the principal
-// that actually sealed it — writing the recipient here would make the SPA
-// unwrap against the wrong public key and lock the member out. The wrapper's
-// public key is snapshotted so unwrapping survives their departure or account
-// loss. Eras ride along; an emitter that predates them lands on era 0.
+// Installs (or repairs) a replicated key bag. wrapped_by is who actually sealed it — writing
+// the recipient would mis-unwrap; the wrapper's key is snapshotted to survive their departure.
 net::awaitable<void> install_bag(db::pool& pool, const std::string& local_id,
                                  const std::string& user_id, const std::string& wrapped_by,
                                  const json::object& bag) {
@@ -588,9 +595,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 if (existing.has_value()) {
                     continue;
                 }
-                // The mirror keeps the home's uuid as its own id: the SPA salts
-                // the key wrap and message AAD with the conversation id, so a
-                // fresh local id would break every unwrap on this side.
+                // The mirror keeps the home's uuid as its own id: the SPA salts key wraps and
+                // message AAD with the conversation id — a fresh local id breaks every unwrap.
                 co_await pool.query(
                     "INSERT INTO conversations (id, kind, title, origin_domain, origin_uuid) "
                     "VALUES ($1::uuid, $2, $3, $4, $1::uuid)",
@@ -629,14 +635,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string principal = principal_part(payload.at("principal"));
                 if (locus->home) {
-                    // The home owns membership: a friend may neither remove
-                    // members nor add principals in our own conversations.
-                    if (payload.at("action") == "remove") {
-                        spdlog::warn(
-                            "federation: ignored membership remove on home conversation {}",
-                            locus->id);
-                        continue;
-                    }
+                    // The home owns membership: a friend may only speak for its own citizens —
+                    // adds or mirror-side leaves. Foreign principals/removes are ignored.
                     if (!principal_on_domain(principal, emitter_domain)) {
                         spdlog::warn(
                             "federation: ignored non-friend principal on home conversation");
@@ -650,7 +650,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         ? std::string{payload.at("public_key").as_string()}
                         : std::string{});
                 if (payload.at("action") == "remove") {
-                    // The leaver's wraps go with them, mirroring the home side.
+                    // The leaver's wraps go with them (mirroring home); the era they unwrapped
+                    // only dies on the next rotation — flag it stale like a local leave.
                     co_await pool.query(
                         "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND "
                         "user_id = $2::uuid",
@@ -659,6 +660,9 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid AND "
                         "user_id = $2::uuid",
                         params_of(locus->id, user_id));
+                    co_await pool.query(
+                        "UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
+                        params_of(locus->id));
                     continue;
                 }
                 if (locus->home && !(co_await is_member(pool, locus->id, user_id))) {
@@ -677,9 +681,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         bag.contains("generation") && bag.at("generation").is_number()
                             ? static_cast<int>(bag.at("generation").as_int64())
                             : 0;
-                    // A replace event is the home's hard cut: eras below the
-                    // new one are gone here too, or this server would keep
-                    // decrypting messages the home has already sealed away.
+                    // A replace is the home's hard cut: eras below the new one die here too, or
+                    // this server keeps decrypting messages the home already sealed away.
                     if (payload.contains("mode") && payload.at("mode").is_string() &&
                         payload.at("mode").as_string() == "replace") {
                         co_await pool.query(
@@ -719,9 +722,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                               std::string{payload.at("iv").as_string()},
                               std::string{payload.at("created_at").as_string()},
                               std::to_string(key_generation)));
-                // Unread badges for LOCAL members, only when the message was
-                // actually new: redelivery (at-least-once, crash between apply
-                // and cursor persist) must not duplicate notifications.
+                // Unread badges for LOCAL members only when the message is new: at-least-once
+                // redelivery must not duplicate notifications.
                 if (inserted.rows.empty()) {
                     continue;
                 }
@@ -782,15 +784,17 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                               std::string{payload.at("link").as_string()},
                               std::string{payload.at("created_at").as_string()}));
             } else if (kind == "notification-read") {
-                // Read on the mirror side; the home's shadow copy follows.
-                co_await pool.query("UPDATE notifications SET read_at = now() WHERE id = $1::uuid "
-                                    "AND read_at IS NULL",
-                                    params_of(principal_part(payload.at("uuid"))));
+                // Mirror-side read; the home's shadow copy follows. Pinning to the emitter's
+                // citizen keeps a peer from retiring arbitrary local bells by uuid.
+                co_await pool.query(
+                    "UPDATE notifications n SET read_at = now() FROM users u "
+                    "WHERE n.id = $1::uuid AND n.read_at IS NULL AND n.user_id = u.id "
+                    "AND u.domain = $2",
+                    params_of(principal_part(payload.at("uuid")), std::string{emitter_domain}));
             } else if (kind == "grant" || kind == "grant-revoked" || kind == "space-meta" ||
                        kind == "space-deleted") {
-                // Space access rides admin-paired channels only: a TOFU
-                // social pin carries chat and friendships, never spaces —
-                // a social peer must not be able to fabricate listings.
+                // Space access rides admin-paired channels only: a TOFU social pin carries chat
+                // and friendships, never spaces — a social peer must not fabricate listings.
                 auto paired = co_await pool.query(
                     "SELECT 1 FROM federation_peers WHERE domain = $1 AND mode = 'paired'",
                     params_of(std::string{emitter_domain}));
@@ -799,9 +803,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                  emitter_domain);
                     continue;
                 }
-                // Space grants crossing the pair: the origin enforces access
-                // live on every proxied request — this registry only feeds
-                // the grantee's Shared-with-me listing and proxy routing.
+                // Space grants crossing the pair: the origin enforces access live on every
+                // proxied request — this registry only feeds Shared-with-me and proxy routing.
                 const std::string principal{principal_part(payload.at("principal"))};
                 if (!principal_on_domain(principal, my_domain)) {
                     continue; // not our citizen
@@ -847,10 +850,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
             } else if (kind == "friend-request" || kind == "friend-response" ||
                        kind == "friend-remove") {
-                // The social graph crossing the pair. Both principals resolve
-                // here — the local one to its real account, the remote one to
-                // (or creating) its shadow — so each side stores the pair in
-                // its own orientation and the states converge.
+                // The social graph crossing the pair: both principals resolve here (local to its
+                // account, remote to/creating its shadow) so each side stores its own orientation.
                 const std::string requester{principal_part(payload.at("requester"))};
                 const std::string addressee{principal_part(payload.at("addressee"))};
                 if (!principal_on_domain(requester, my_domain) &&
@@ -886,6 +887,15 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         params_of(requester_id, addressee_id));
                 } else {
                     const std::string state{principal_part(payload.at("state"))};
+                    // States pin to their event kind: a request may only ask, a response only
+                    // answers — an accepted on a request would pair users with no consent step.
+                    const bool legal = kind == "friend-request"
+                                           ? state == "pending"
+                                           : state == "accepted" || state == "denied";
+                    if (!legal) {
+                        spdlog::warn("federation: ignored {} with state {}", kind, state);
+                        continue;
+                    }
                     // accepted outranks everything: a stale pending replay
                     // must not demote an established friendship.
                     co_await pool.query(
@@ -896,20 +906,38 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         "responded_at = CASE WHEN $3 = 'pending' THEN NULL ELSE now() END "
                         "WHERE friendships.state <> 'accepted'",
                         params_of(requester_id, addressee_id, state));
+                    auto id_rows = co_await pool.query(
+                        "SELECT id::text FROM friendships WHERE requester = $1::uuid "
+                        "AND addressee = $2::uuid",
+                        params_of(requester_id, addressee_id));
+                    const std::string friendship_id =
+                        id_rows.rows.empty() ? "" : *id_rows.rows[0].cells[0];
                     if (kind == "friend-request" && principal_on_domain(addressee, my_domain)) {
                         const auto at = requester.find('@');
-                        co_await sync::notify_user(
-                            pool, addressee_id, "friend",
-                            requester.substr(0, at) + " sent you a friend request", "", "", "");
+                        co_await sync::notify_user(pool, addressee_id, "friend",
+                                                   requester.substr(0, at) +
+                                                       " sent you a friend request",
+                                                   "", "", friendship_id);
                     } else if (kind == "friend-response" && state == "accepted" &&
                                principal_on_domain(requester, my_domain)) {
                         const auto at = addressee.find('@');
                         co_await sync::notify_user(
                             pool, requester_id, "friend",
                             addressee.substr(0, at) + " accepted your friend request", "", "", "");
+                    } else if (kind == "friend-response" && state == "denied" &&
+                               principal_on_domain(addressee, my_domain)) {
+                        // A cancelled/declined ask retires the bell: no actionable prompt for
+                        // a request that no longer exists.
+                        co_await pool.query("DELETE FROM notifications WHERE kind = 'friend' "
+                                            "AND subject_id = $1 AND user_id = $2::uuid",
+                                            params_of(friendship_id, addressee_id));
                     }
                 }
             }
+        } catch (const db::error& err) {
+            // Transient infra failure: fail the whole batch so the sender keeps and re-sends
+            // every row — skipping would prune an event never durably applied.
+            throw;
         } catch (const std::exception& err) {
             // One malformed or stale event must not halt replication for the
             // pair forever: log, skip, and let the cursor advance.
@@ -924,10 +952,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
 net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view domain);
 
 void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed) {
-    // Pairing request: signed by the REQUESTER's claimed key — there is no
-    // pin yet, so the signature is verified inline against the public key in
-    // the body. The admin's approve click is the trust act; this endpoint
-    // only proves the requester controls the key it claims.
+    // Pairing request: signed by the REQUESTER's claimed key (no pin yet) — verified inline
+    // against the public key in the body. The admin's approve click is the trust act.
     routes.add(http::verb::post, "/federation/v1/pair/request",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
@@ -939,7 +965,7 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    const std::string public_key{key_v != nullptr && key_v->is_string()
                                                     ? std::string{key_v->get_string()}
                                                     : std::string{}};
-                   if (domain.empty() || domain == fed.domain() || domain.size() > 253 ||
+                   if (domain.empty() || domain == fed.domain() || !plausible_domain(domain) ||
                        public_key.empty() || public_key.size() > 200) {
                        throw http::http_error{http::status::bad_request, "Invalid request",
                                               "bad domain or key"};
@@ -967,9 +993,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                               {"public_key", fed.public_key_b64()},
                                               {"fingerprint", fed.fingerprint()}});
                    }
-                   // The landing IS the peer asking: a fresh row is inbound, and
-                   // our own pending outbound ask flips inbound too — one ask at a
-                   // time, only the receiver approves, nothing auto-pairs.
+                   // The landing IS the peer asking: our own pending outbound ask flips inbound
+                   // too — one ask at a time, only the receiver approves, nothing auto-pairs.
                    co_await pool.query(
                        "INSERT INTO federation_pair_requests "
                        "(domain, public_key, fingerprint, state) "
@@ -981,10 +1006,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
                });
 
-    // Pairing status: the requester polls this.
-    // Signature verified inline against the pending request's stored key;
-    // the approved payload carries our public key, which is the counterpart
-    // identity the requester pins — trust anchored by the admin's approval.
+    // Pairing status, polled by the requester: signature verified inline against the pending
+    // request's stored key; the approved payload carries our public key — the identity to pin.
     routes.add(http::verb::get, "/federation/v1/pair/status",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto key_header = req["X-Ether-Key"];
@@ -1027,11 +1050,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                             {"fingerprint", fed.fingerprint()}});
                });
 
-    // Scoped session mint: a peer vouches for one of its own citizens and
-    // receives a short-lived bearer token for that user's shadow account —
-    // the home then proxies the user's space operations to this origin's
-    // real /api/v1 routes, where grants, quota and office/WOPI already work
-    // for shadow actors. The principal must be a citizen of the peer.
+    // Scoped session mint: a peer vouches for its own citizen (citizenship checked below) and
+    // gets a short-lived bearer token for that user's shadow, whose ops the home proxies here.
     routes.add(http::verb::post, "/federation/v1/space-session",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const std::string sender{req["X-Ether-Verified-Domain"]};
@@ -1060,10 +1080,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    co_return http::make_json(http::status::ok, json::object{{"token", token}});
                });
 
-    // Revocation notice from the peer itself: signed with its still-pinned
-    // key (middleware-verified), so both sides converge when either admin
-    // revokes. Without it the revoked peer would keep the pair and hammer
-    // us with rejected dials.
+    // Peer-signed revocation notice (still-pinned key, middleware-verified): both sides
+    // converge when either admin revokes; without it the revoked peer keeps dialing.
     routes.add(http::verb::post, "/federation/v1/pair/revoke",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const std::string sender{req["X-Ether-Verified-Domain"]};
@@ -1076,9 +1094,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
-    // A pending ask, withdrawn by the asking server's admin. Verified
-    // inline against the landed key; severs an existing pairing like a
-    // revoke so a cancelled ask never leaves a one-sided pairing.
+    // A pending ask withdrawn by the asking server's admin: verified inline against the landed
+    // key; severs an existing pairing like a revoke — a cancelled ask leaves no one-sided pair.
     routes.add(http::verb::post, "/federation/v1/pair/withdraw",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
@@ -1119,14 +1136,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                             {"fingerprint", fed.fingerprint()}});
                });
 
-    // First-contact friend request (TOFU introduce): signed inline against
-    // the claimed instance key in the body — no pin exists yet, and the
-    // recipient binding in the signature proves the request is for us. The
-    // disclosure is exactly one person: whether the named local user exists,
-    // and if so their chat key plus our instance key so the requester can
-    // pin us back. The sender's domain lands in federation_peers as
-    // mode='social' — its admin sees the pin (fingerprint included) and can
-    // promote it to a full pairing or revoke it.
+    // TOFU introduce: signed inline against the claimed key (no pin yet); recipient binding
+    // proves it is for us. Discloses one user + chat key; the pin lands 'social' (admin-visible).
     routes.add(
         http::verb::post, "/federation/v1/social/introduce",
         [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
@@ -1149,7 +1160,7 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
             const std::string requester_name =
                 at == std::string::npos ? std::string{} : requester.substr(0, at);
             if (requester_name.empty() || domain.empty() || domain == fed.domain() ||
-                domain.size() > 253 || target.empty() || target.size() > 64 ||
+                !plausible_domain(domain) || target.empty() || target.size() > 64 ||
                 target.find('@') != std::string::npos || public_key.empty() ||
                 public_key.size() > 200) {
                 throw http::http_error{http::status::bad_request, "Invalid request",
@@ -1177,6 +1188,15 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                     "WHERE u.username = $1 AND u.domain = '' AND NOT u.disabled "
                                     "AND u.deleted_at IS NULL AND i.public_key <> ''",
                                     params_of(target));
+            // Only the pinned key may re-introduce: accepting another would let anyone reach us
+            // replace a peer's identity — paired pins included. Rotation = admin revoke + re-pair.
+            auto pinned_rows = co_await pool.query(
+                "SELECT public_key FROM federation_peers WHERE domain = $1", params_of(domain));
+            if (!pinned_rows.rows.empty() && *pinned_rows.rows[0].cells[0] != public_key) {
+                spdlog::warn("federation: introduce for pinned {} carries a different key", domain);
+                throw http::http_error{http::status::conflict, "Pinned under another key",
+                                       "this server is already pinned under a different key"};
+            }
             if (target_rows.rows.empty()) {
                 co_return http::make_json(http::status::ok, json::object{{"found", false}});
             }
@@ -1210,11 +1230,17 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 "responded_at = NULL, created_at = now() "
                 "WHERE friendships.state <> 'accepted'",
                 params_of(requester_id, target_id));
+            // The bell carries the friendship row id: accept/deny retire it
+            // by that subject.
+            auto intro_id =
+                co_await pool.query("SELECT id::text FROM friendships WHERE requester = $1::uuid "
+                                    "AND addressee = $2::uuid",
+                                    params_of(requester_id, target_id));
             co_await sync::notify_user(pool, target_id, "friend",
-                                       requester_name + " sent you a friend request", "", "", "");
-            // TOFU pin: an existing row keeps its mode and dial role (a
-            // paired peer re-introducing is not a downgrade); only the key
-            // refreshes.
+                                       requester_name + " sent you a friend request", "", "",
+                                       intro_id.rows.empty() ? "" : *intro_id.rows[0].cells[0]);
+            // TOFU pin: a fresh domain lands 'social'; the guarded path above kept an existing
+            // row's key — mode and role are never touched here.
             co_await pool.query(
                 "INSERT INTO federation_peers (domain, public_key, pair, mode) "
                 "VALUES ($1, $2, $3, 'social') "
@@ -1247,7 +1273,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
         [&pool, &fed](const request&, const params& p) -> http::net::awaitable<response> {
             auto rows = co_await pool.query(
                 "SELECT i.public_key FROM chat_identities i JOIN users u ON u.id = i.user_id "
-                "WHERE u.username = $1 AND u.domain = ''",
+                "WHERE u.username = $1 AND u.domain = '' AND NOT u.disabled "
+                "AND u.deleted_at IS NULL",
                 params_of(std::string{p.at("username")}));
             if (rows.rows.empty() || rows.rows[0].cells[0]->empty()) {
                 throw http::http_error{http::status::not_found, "Unknown user",
@@ -1260,10 +1287,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                                          {"public_key", *rows.rows[0].cells[0]}});
         });
 
-    // The friend pulls OUR outbox for ITS domain; rows actually returned
-    // (and only those) are pruned. Filtering by the verified sender is what
-    // makes this a per-friend queue — unfiltered, a hub's spokes would read
-    // each other's events and delete rows their peers never received.
+    // The friend pulls OUR outbox for ITS domain; filtering by the verified sender makes this
+    // a per-friend queue — unfiltered, a hub's spokes would read and delete each other's rows.
     routes.add(
         http::verb::get, "/federation/v1/updates",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -1292,11 +1317,11 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 events.push_back(http::json::object{{"kind", *row.cells[1]},
                                                     {"payload", http::json::parse(*row.cells[2])}});
             }
-            // Prune through the highest sequence ACTUALLY RETURNED — a caller
-            // cannot drop rows it has not been handed.
-            if (next > after) {
+            // Prune through the ACKED cursor only: rows in a response that never lands must
+            // still be here for the next pull. Re-delivery is safe — applier writes are idempotent.
+            if (after > 0) {
                 co_await pool.query("DELETE FROM federation_outbox WHERE domain = $2 AND seq <= $1",
-                                    params_of(std::to_string(next), sender));
+                                    params_of(std::to_string(after), sender));
             }
             co_return http::make_json(
                 http::status::ok,
@@ -1308,9 +1333,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
     routes.add(http::verb::post, "/federation/v1/ingest",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
-                   // server.cpp verified the signature and stamped the
-                   // verified sender domain — a client-supplied header never
-                   // names the emitter (set() overwrites anything sent).
+                   // server.cpp verified the signature and stamped X-Ether-Verified-Domain — a
+                   // client-supplied header never names the emitter (set() overwrites).
                    const std::string domain{req["X-Ether-Verified-Domain"]};
                    const auto emitter = fed.friend_by_domain(domain);
                    if (!emitter.has_value()) {
@@ -1324,9 +1348,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
 
 // ---- signed client --------------------------------------------------------------
 
-// One HTTPS round trip. Transport only: headers are built by the callers,
-// which also decide whether the response signature is verified (a pinned
-// peer's can be; a pre-pairing counterpart's cannot).
+// One HTTPS round trip, transport only: callers build headers and decide whether the response
+// signature is verified (pinned peer's can be; pre-pairing counterpart's cannot).
 net::awaitable<beast::http::response<beast::http::string_body>>
 transport(const net::any_io_executor& ex, std::string_view dial_host, std::string_view target,
           beast::http::verb verb, const std::string& body_text,
@@ -1378,18 +1401,35 @@ transport(const net::any_io_executor& ex, std::string_view dial_host, std::strin
     co_return parser.release();
 }
 
+// Wraps transport() so DNS/connect/TLS failures surface as a mapped 502
+// problem response instead of a raw system_error 500.
+net::awaitable<beast::http::response<beast::http::string_body>>
+dialed(const net::any_io_executor& ex, std::string_view dial_host, std::string_view target,
+       beast::http::verb verb, const std::string& body_text,
+       const std::vector<std::pair<std::string, std::string>>& headers,
+       std::size_t body_limit = 16 * 1024 * 1024) {
+    try {
+        co_return co_await transport(ex, dial_host, target, verb, body_text, headers, body_limit);
+    } catch (const http::http_error&) {
+        throw;
+    } catch (const std::exception& err) {
+        throw http::http_error{http::status::bad_gateway, "Peer unreachable",
+                               std::string{dial_host} + ": " + err.what()};
+    }
+}
+
 net::awaitable<http::json::value> call(const net::any_io_executor& ex, const instance& fed,
                                        const friend_pin& friend_, std::string_view method,
                                        std::string_view target, const http::json::value& body) {
     const std::string body_text =
         body.kind() == http::json::kind::null ? "" : json::serialize(body);
     const auto headers = fed.sign_request(method, target, body_text, friend_.domain);
-    auto res = co_await transport(ex, friend_.domain, target, beast::http::string_to_verb(method),
-                                  body_text,
-                                  {{"X-Ether-Key", headers.key},
-                                   {"X-Ether-Timestamp", headers.timestamp},
-                                   {"X-Ether-Nonce", headers.nonce},
-                                   {"X-Ether-Signature", headers.signature}});
+    auto res =
+        co_await dialed(ex, friend_.domain, target, beast::http::string_to_verb(method), body_text,
+                        {{"X-Ether-Key", headers.key},
+                         {"X-Ether-Timestamp", headers.timestamp},
+                         {"X-Ether-Nonce", headers.nonce},
+                         {"X-Ether-Signature", headers.signature}});
     if (!fed.verify_response(res, friend_, headers.nonce)) {
         throw http::http_error{http::status::bad_gateway, "Friend response failed verification",
                                friend_.domain};
@@ -1404,9 +1444,8 @@ net::awaitable<http::json::value> call(const net::any_io_executor& ex, const ins
     co_return http::json::parse(res.body());
 }
 
-// Signed json call for the pre-pairing window: the peer verifies our
-// signature against the pending pair request; the response cannot be
-// signature-verified (no pinned key yet) — trust comes from the approval.
+// Signed json call for the pre-pairing window: the peer verifies our signature against the
+// pending request; the response cannot be signature-verified — trust comes from the approval.
 net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, const instance& fed,
                                             std::string_view peer_domain, std::string_view method,
                                             std::string_view target,
@@ -1415,11 +1454,11 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
         body.kind() == http::json::kind::null ? "" : json::serialize(body);
     const auto headers = fed.sign_request(method, target, body_text, peer_domain);
     auto res =
-        co_await transport(ex, peer_domain, target, beast::http::string_to_verb(method), body_text,
-                           {{"X-Ether-Key", headers.key},
-                            {"X-Ether-Timestamp", headers.timestamp},
-                            {"X-Ether-Nonce", headers.nonce},
-                            {"X-Ether-Signature", headers.signature}});
+        co_await dialed(ex, peer_domain, target, beast::http::string_to_verb(method), body_text,
+                        {{"X-Ether-Key", headers.key},
+                         {"X-Ether-Timestamp", headers.timestamp},
+                         {"X-Ether-Nonce", headers.nonce},
+                         {"X-Ether-Signature", headers.signature}});
     if (res.result_int() >= 400) {
         throw http::http_error{http::status::bad_gateway, "Peer rejected the request",
                                std::string{peer_domain}};
@@ -1453,9 +1492,8 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
     co_return out;
 }
 
-// Signed raw call: same channel as call(), but the upstream status,
-// content type and body pass through untouched — the cross-federation
-// space proxy relays them to the requesting client verbatim.
+// Signed raw call: upstream status, content type and body pass through untouched — the
+// cross-federation space proxy relays them to the requesting client verbatim.
 net::awaitable<federation_response>
 raw_call(const net::any_io_executor& ex, const instance& fed, const friend_pin& peer,
          std::string_view method, std::string_view target, std::string_view body,
@@ -1471,8 +1509,7 @@ raw_call(const net::any_io_executor& ex, const instance& fed, const friend_pin& 
         wire.push_back(header);
     }
     const beast::http::verb verb = beast::http::string_to_verb(std::string{method});
-    auto res =
-        co_await transport(ex, peer.domain, target, verb, std::string{body}, wire, body_limit);
+    auto res = co_await dialed(ex, peer.domain, target, verb, std::string{body}, wire, body_limit);
     if (!fed.verify_response(res, peer, headers.nonce)) {
         throw http::http_error{http::status::bad_gateway, "Bad gateway",
                                "peer response failed verification"};
@@ -1501,15 +1538,16 @@ std::string peer_fingerprint(const std::string& public_key_b64) {
 
 // ---- admin pairing & DR API ------------------------------------------------------
 
-// Unpin the domain, drop its peer row, deny any lingering pair-request row
-// (audit), and prune shadows/mirrors/grants of domains nothing here still
-// references — friends, group members and chat participants survive a
-// revoke so a later re-pair reconnects them untouched. Shared by the admin
-// revoke endpoint and the peer's signed revocation notice.
+// Unpin, drop the peer row, deny any lingering request row, and prune this domain's
+// shadows/mirrors/grants — friends, group members and chat participants survive for re-pair.
 net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view domain) {
     fed.unpin_peer(domain);
     co_await pool.query("DELETE FROM federation_peers WHERE domain = $1", {std::string{domain}});
     co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' WHERE domain = $1",
+                        {std::string{domain}});
+    // Space-access registry rows go with the pairing: they feed the prune keep-list, so
+    // keeping them would pin this domain's shadows forever (ghost "Shared with me" listings).
+    co_await pool.query("DELETE FROM federation_space_access WHERE origin_domain = $1",
                         {std::string{domain}});
     std::vector<std::string> keep;
     for (const auto& peer : fed.friends()) {
@@ -1539,10 +1577,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
             params_of(actor.id, actor.username, std::move(action), std::move(target)));
     };
 
-    // Outbound pairing request: stores the pending row locally and the
-    // pairing loop dials the peer until approved or denied. One ask at a
-    // time: if the peer already asked us, their prompt is the only path —
-    // answering it here would just breed a second, confusing direction.
+    // Outbound ask: stores the pending row; the pairing loop dials until approved/denied. One
+    // ask at a time — if the peer already asked us, their prompt is the only path.
     routes.add(
         http::verb::post, "/api/v1/admin/federation/request",
         [&pool, &fed, admin, audit](const request& req,
@@ -1553,7 +1589,7 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
             const std::string domain{domain_v != nullptr && domain_v->is_string()
                                          ? std::string{domain_v->get_string()}
                                          : std::string{}};
-            if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
+            if (domain.empty() || domain == fed.domain() || !plausible_domain(domain)) {
                 throw http::http_error{http::status::bad_request, "Invalid request", "bad domain"};
             }
             auto existing = co_await pool.query("SELECT outbound::int::text FROM "
@@ -1566,9 +1602,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                                            " already asked to pair — approve or deny their request "
                                            "instead of asking back"};
             }
-            // A fresh ask starts keyless: a key on the row belongs to
-            // the peer's ask, and a stale one must never look like
-            // their answer.
+            // A fresh ask starts keyless: a key on the row belongs to the peer's ask, and a
+            // stale one must never look like their answer.
             co_await pool.query("INSERT INTO federation_pair_requests "
                                 "(domain, state, outbound) VALUES ($1, 'pending', true) "
                                 "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
@@ -1644,9 +1679,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                 json::object{{"ok", true}, {"domain", domain}, {"pair", pair_role}});
         });
 
-    // Deny doubles as cancel: an outbound ask must withdraw on the peer or
-    // their card keeps an approvable request we took back; an inbound deny
-    // is answered by the requester's own status poll.
+    // Deny doubles as cancel: an outbound ask must withdraw on the peer or their card keeps an
+    // approvable request we took back; an inbound deny is answered by their status poll.
     routes.add(http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
                [&pool, &fed, admin, audit](const request& req,
                                            const params& p) -> http::net::awaitable<response> {
@@ -1701,9 +1735,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                                                    {"peers", std::move(out)}});
         });
 
-    // Promote a TOFU social pin to a full pairing: the admin's trust act for
-    // a server a user already befriended across. Space sharing rides both
-    // sides' paired rows, so the peer's admin promotes on their end too.
+    // Promote a TOFU pin to a pairing — the admin's trust act for a server a user already
+    // befriended across; space sharing rides both sides, so the peer's admin promotes too.
     routes.add(http::verb::post, "/api/v1/admin/federation/peers/{domain}/pair",
                [&pool, &fed, admin, audit](const request& req,
                                            const params& p) -> http::net::awaitable<response> {
@@ -1728,10 +1761,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                                              json::object{{"ok", true}, {"domain", domain}});
                });
 
-    // Revoke: unpin, drop the row, and prune the domain's shadows, mirrors
-    // and grants — the boot-time unfriend rule applied to one domain. The
-    // peer gets a signed revocation notice first (best-effort: if it is
-    // unreachable it stays paired and its admin revokes manually).
+    // Revoke: unpin, drop the row, prune the domain's shadows/mirrors/grants. The peer gets a
+    // signed notice first (best-effort: unreachable peers stay paired until their admin revokes).
     routes.add(http::verb::delete_, "/api/v1/admin/federation/peers/{domain}",
                [&pool, &fed, admin, audit](const request& req,
                                            const params& p) -> http::net::awaitable<response> {
@@ -1754,11 +1785,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
 
 // ---- pairing loop (requester side) ----------------------------------------------
 
-// Polls each pending outbound pair request until the peer approves. The
-// approved payload carries the peer's public key; the peer is pinned and
-// the local records flip to approved. Polls every 15 seconds — approvals
-// are human, but a slow poll makes the approving side look stuck. Never
-// throws out of the loop.
+// Polls each pending outbound pair request until approved: pins the peer from the payload's
+// public key. 15 s cadence — approvals are human, but a slow poll looks stuck. Never throws.
 net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& pool,
                                   std::shared_ptr<net::steady_timer> clock) {
     for (;;) {
@@ -1801,17 +1829,14 @@ net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& 
                 const std::string pair_role = fed.domain() < domain ? "client" : "server";
                 co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
                                     "VALUES ($1, $2, $3, 'paired') "
-                                    // The peer may already be pinned with the tie-broken
-                                    // role — keep it, only refresh the key. Approval
-                                    // promotes a TOFU social pin to a full pairing.
+                                    // The peer may already be pinned with the tie-broken role:
+                                    // keep it; approval promotes a TOFU pin to a full pairing.
                                     "ON CONFLICT (domain) DO UPDATE SET public_key = $2, "
                                     "pair = federation_peers.pair, mode = 'paired', "
                                     "updated_at = now()",
                                     {domain, peer_key, pair_role});
-                // The running instance must trust the peer NOW, not after the
-                // next restart: without this pin the poll-approved side
-                // rejects every signed request from the peer (pulls, revokes)
-                // until the process restarts.
+                // The running instance must trust the peer NOW: without this pin the
+                // poll-approved side rejects every signed peer request until restart.
                 fed.pin_peer(friend_pin{.domain = domain,
                                         .pair = pair_role,
                                         .mode = "paired",
@@ -1897,9 +1922,8 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
                     params_of(friend_.domain, std::to_string(next_cursor),
                               std::to_string(push_cursor)));
             } catch (const std::exception& err) {
-                // Friend down or wire flaky: back off, log it, and keep the
-                // remaining friends ticking — one dead pair must not starve
-                // every other pair in silence.
+                // Friend down or wire flaky: back off and keep the other
+                // pairs ticking — one dead pair must not starve the rest.
                 ok = false;
                 spdlog::warn("federation: {} failed: {}", friend_.domain, err.what());
                 continue;

@@ -1,6 +1,5 @@
-// Sharing & groups page: whole-space grants per owned space, re-sharing of
-// spaces shared with you (groups only), group management, and friends —
-// remote people (user@domain) with a pending/accepted request flow.
+// Sharing & groups page: whole-space grants per owned space, re-sharing (groups only), group
+// management, and friends — remote people (user@domain) with a pending/accepted request flow.
 
 import { api, type GrantInfo, type GroupInfo, type SharedEntry } from '../api';
 import { clear, h } from '../dom';
@@ -142,8 +141,14 @@ export async function sharingView(root: HTMLElement): Promise<void> {
               class: 'btn ghost',
               onClick: async () => {
                 try {
-                  await api.denyFriendRequest(request.id);
-                  toast(`Cancelled the request to ${request.handle}`);
+                  // A pending row withdraws through the deny endpoint (deny doubles as cancel);
+                  // a declined row is plain deletion, which unfriend handles.
+                  if (waiting) {
+                    await api.denyFriendRequest(request.id);
+                    toast(`Cancelled the request to ${request.handle}`);
+                  } else {
+                    await api.unfriend(request.user_id);
+                  }
                   await renderFriends();
                 } catch (err) {
                   toast((err as Error).message, 'error');

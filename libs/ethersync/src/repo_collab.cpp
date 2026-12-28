@@ -68,9 +68,8 @@ net::awaitable<void> require_space_access(db::pool& pool, const auth::user& acto
     co_return;
 }
 
-// Space grants for federated principals ride the outbox: the grantee's home
-// learns the space and lists it under Shared with me. Emits one event per
-// federated principal (group grants fan out per member).
+// Space grants for federated principals ride the outbox: the grantee's home learns the space
+// and lists it under Shared with me. One event per federated principal (groups fan out).
 net::awaitable<void> emit_grant_events(db::pool& pool, std::string_view kind, std::string_view sid,
                                        std::string_view space_name, std::string_view space_kind,
                                        std::string_view owner, std::string_view role,
@@ -135,10 +134,8 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
                                         std::string_view space_id, std::string_view principal_type,
                                         std::string_view principal_id,
                                         std::string_view principal_name, std::string_view role) {
-    // Cross-server space sharing rides admin-paired peers only: a TOFU social
-    // pin (some user befriended across) carries chat and friendships, never
-    // spaces. The gate covers user grants and group grants alike — a group
-    // fans its grant out to every federated member's home.
+    // Cross-server space sharing rides admin-paired peers only: a TOFU social pin carries
+    // chat and friendships, never spaces. The gate covers user and group grants alike.
     if (std::string_view{principal_type} == "user") {
         auto fed_user =
             co_await pool.query("SELECT domain FROM users WHERE id = $1::uuid AND domain <> ''",
@@ -227,9 +224,8 @@ net::awaitable<grant_info> insert_grant(db::pool& pool, const auth::user& actor,
                                   actor.username + " shared " + space_name + " with your group",
                                   "role: " + std::string{role}, link, grant.space_id);
         }
-        // Grants for federated principals ride the outbox: the grantee's
-        // home lists the space under Shared with me and proxies access to
-        // this origin, which enforces the grant live.
+        // Grants for federated principals ride the outbox: the grantee's home lists the space
+        // and proxies access to this origin, which enforces the grant live.
         co_await emit_grant_events(pool, "grant", space_id, space_name, space_kind, space_owner,
                                    role,
                                    grant.principal_type == "group" ? grant.principal_name : "");

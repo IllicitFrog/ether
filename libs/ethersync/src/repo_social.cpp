@@ -1,7 +1,5 @@
-// Social graph: friend requests and friendships (local users and federation
-// shadows alike — shadows are ordinary users rows), plus the block list that
-// moved here from the vault routes. Cross-domain requests and responses ride
-// the federation outbox, so offline peers catch up on their next poll.
+// Social graph: friend requests and friendships (local users and federation shadows alike),
+// plus the block list. Cross-domain requests ride the outbox, so offline peers catch up.
 #include "ether/sync/repo.hpp"
 #include "repo_shared.hpp"
 
@@ -13,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -190,6 +189,22 @@ net::awaitable<std::string> pending_request_requester(db::pool& pool, const auth
     co_return *rows.rows[0].cells[0];
 }
 
+// Deny doubles as cancel, so either party may act on a pending request: the
+// addressee declines it, the requester withdraws it.
+net::awaitable<std::tuple<std::string, std::string, std::string>>
+pending_request_party(db::pool& pool, const auth::user& actor, std::string_view request_id) {
+    auto rows =
+        co_await pool.query("SELECT id::text, requester::text, addressee::text FROM friendships "
+                            "WHERE id = $1::uuid AND state = 'pending' "
+                            "AND (addressee = $2::uuid OR requester = $2::uuid)",
+                            params_of(std::string{request_id}, actor.id));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Request not found",
+                               "no pending friend request with that id"};
+    }
+    co_return std::tuple{*rows.rows[0].cells[0], *rows.rows[0].cells[1], *rows.rows[0].cells[2]};
+}
+
 net::awaitable<std::pair<std::string, std::string>> user_principal_parts(db::pool& pool,
                                                                          std::string_view user_id) {
     auto rows =
@@ -227,22 +242,27 @@ net::awaitable<void> accept_friend_request(db::pool& pool, const auth::user& act
 }
 
 net::awaitable<void> deny_friend_request(db::pool& pool, const auth::user& actor,
-                                         std::string_view request_id, std::string_view my_domain) {
-    const std::string requester = co_await pending_request_requester(pool, actor, request_id);
+                                         std::string_view request_id) {
+    const auto [row_id, requester, addressee] =
+        co_await pending_request_party(pool, actor, request_id);
     co_await pool.query("UPDATE friendships SET state = 'denied', responded_at = now() "
                         "WHERE id = $1::uuid",
-                        params_of(std::string{request_id}));
-    co_await pool.query("DELETE FROM notifications WHERE kind = 'friend' AND subject_id = $1 "
-                        "AND user_id = $2::uuid",
-                        params_of(std::string{request_id}, actor.id));
-    // Denials are silent locally; a federated requester's own card reads the
-    // state flip from this response event.
-    const auto [username, domain] = co_await user_principal_parts(pool, requester);
-    if (!domain.empty()) {
-        co_await fed::outbox_append(pool, domain, "friend-response",
-                                    friend_payload(username + "@" + domain,
-                                                   actor.username + "@" + std::string{my_domain},
-                                                   "denied", std::string{}));
+                        params_of(row_id));
+    // The bell belongs to the addressee and carries this row's id in both
+    // orientations, so one delete retires it whoever acted.
+    co_await pool.query("DELETE FROM notifications WHERE kind = 'friend' AND subject_id = $1",
+                        params_of(row_id));
+    // Denials are silent locally; the federated side reads the state flip from this response
+    // event. The payload rides the ROW's orientation — a cancel emits what a deny would.
+    const auto [req_user, req_domain] = co_await user_principal_parts(pool, requester);
+    const auto [addr_user, addr_domain] = co_await user_principal_parts(pool, addressee);
+    const bool requester_remote = !req_domain.empty();
+    const bool addressee_remote = !addr_domain.empty();
+    if (requester_remote != addressee_remote) {
+        co_await fed::outbox_append(
+            pool, requester_remote ? req_domain : addr_domain, "friend-response",
+            friend_payload(handle_of(req_user, req_domain), handle_of(addr_user, addr_domain),
+                           "denied", std::string{}));
     }
 }
 

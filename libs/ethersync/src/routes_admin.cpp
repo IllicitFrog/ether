@@ -60,10 +60,8 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                                                           {"storage_bytes", std::stoll(*c[4])}});
                });
 
-    // Directory of active LOCAL accounts (for pickers). Federated friends
-    // never appear here — a shadow is visible only to whoever befriended it,
-    // through the friends and chat-people lists. Email addresses stay
-    // admin-visible: pickers need id and name, not contact data.
+    // Directory of active LOCAL accounts (for pickers). Federated friends never appear —
+    // a shadow is visible only to whoever befriended it; pickers need id and name, not email.
     routes.add(
         http::verb::get, "/api/v1/users",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {

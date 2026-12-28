@@ -36,9 +36,8 @@ export function asObj(value: unknown): Record<string, unknown> {
 }
 export const asArr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 
-// Active-space context for the federation space proxy: requests while a
-// space is open carry its id, so node/chunk routes can be routed to a
-// federated origin (the gate ignores the header for local spaces).
+// Requests while a space is open carry its id, so node/chunk routes for a federated space
+// route to its origin (the gate ignores the header for local spaces).
 let spaceContext = '';
 export function setSpaceContext(spaceId: string): void {
   spaceContext = spaceId;
@@ -87,9 +86,8 @@ export async function req(
   return type.includes('json') ? res.json() : res.blob();
 }
 
-// Internal /api/ media paths carry the token in the query (<img> tags
-// cannot send headers), and the open space's id so the federation proxy can
-// route them; external links pass through untouched.
+// Internal /api/ media paths carry the token in the query (<img> tags cannot send headers) and
+// the open space's id for the federation proxy; external links pass through untouched.
 export function mediaSrc(url: string): string {
   if (!url) return '';
   if (!url.startsWith('/api/')) return url;

@@ -1,6 +1,5 @@
-// Person dropdown for the sharing and chat surfaces: every local user plus
-// the caller's own remote friends (handle-labeled). A remote server's user
-// list is never offered — remote people appear here only once befriended.
+// Person dropdown for sharing and chat: every local user plus the caller's own remote friends.
+// A remote server's user list is never offered — remote people appear only once befriended.
 
 import { api } from '../api';
 import { h } from '../dom';
@@ -33,10 +32,8 @@ export function personPicker(opts: { forSharing?: boolean; localOnly?: boolean }
     peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
     try {
       const options = [h('option', { value: '' }, '— pick a person —')];
-      // Sharing needs the trust modes: cross-server space grants ride
-      // admin-paired servers only, so friends on TOFU-pinned domains are
-      // offered but visibly locked. localOnly keeps groups local — only
-      // direct person shares cross servers.
+      // Cross-server space grants ride admin-paired servers only, so friends on TOFU-pinned
+      // domains are offered but visibly locked; localOnly keeps groups local.
       const pairedDomains = opts.forSharing
         ? new Set((await api.chatDomains()).filter((d) => d.mode === 'paired').map((d) => d.domain))
         : null;

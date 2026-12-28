@@ -1,9 +1,7 @@
 #pragma once
 
-// Federation verification hooks, implemented by ether::fed::instance and
-// injected into the http server. Kept as an abstract interface here so the
-// http library does not depend on the federation module (the dependency
-// runs the other way — same pattern as body_source).
+// Federation verification hooks (ether::fed::instance implements them): an abstract interface
+// so the http library never depends on the federation module — the dependency runs the other way.
 
 #include <optional>
 #include <string>
@@ -16,9 +14,8 @@ class federation_hooks {
   public:
     virtual ~federation_hooks() = default;
 
-    // Verifies the signed-request headers on a /federation/v1 request.
-    // Returns the pinned sender's domain, or nullopt on any failure
-    // (bad headers, stale timestamp, unknown key, bad signature, replay).
+    // Verifies signed-request headers on a /federation/v1 request; returns the pinned sender's
+    // domain, or nullopt on any failure (bad headers, stale ts, unknown key, bad sig, replay).
     virtual std::optional<std::string> verify_request(const request& req) = 0;
 
     // Signs the response body and status with the instance key, bound to

@@ -1,7 +1,5 @@
-// Friends: remote-server friendships (pending/accepted) plus the merged
-// people list — every local user and the caller's own remote friends. A
-// remote server's directory is never listed; remote people appear one at a
-// time and only to whoever befriended them.
+// Friends: remote-server friendships plus the merged people list — every local user and the
+// caller's own remote friends; a remote server's directory is never listed.
 
 import { asArr, asObj, req } from './core';
 
@@ -21,7 +19,6 @@ export interface FriendRequestEntry {
   handle: string;
   state: string;
   direction: 'incoming' | 'outgoing';
-  created_at: string;
 }
 
 export interface ChatPerson {
@@ -29,15 +26,13 @@ export interface ChatPerson {
   username: string;
   domain: string;
   handle: string;
-  // False until the user created their chat key (vault-sealed identity).
-  // Chat surfaces need it to wrap conversation keys; sharing, groups and
-  // contact links never do.
+  // False until the user created their chat key (vault-sealed identity); chat surfaces need
+  // it to wrap conversation keys — sharing, groups and contact links never do.
   has_chat_key: boolean;
 }
 
 export interface ChatDomain {
   domain: string;
-  label: string;
   mode: '' | 'social' | 'paired';
 }
 
@@ -65,7 +60,6 @@ export const friendsApi = {
         handle: String(o.handle ?? ''),
         state: String(o.state ?? 'pending'),
         direction: o.direction === 'outgoing' ? 'outgoing' : 'incoming',
-        created_at: String(o.created_at ?? ''),
       };
     });
   },
@@ -81,7 +75,6 @@ export const friendsApi = {
       handle: String(o.handle ?? ''),
       state: String(o.state ?? 'pending'),
       direction: 'outgoing',
-      created_at: '',
     };
   },
   async acceptFriendRequest(id: string): Promise<void> {
@@ -112,7 +105,6 @@ export const friendsApi = {
       const mode = o.mode === 'paired' ? 'paired' : o.mode === 'social' ? 'social' : '';
       return {
         domain: String(o.domain ?? ''),
-        label: String(o.label ?? ''),
         mode,
       };
     });

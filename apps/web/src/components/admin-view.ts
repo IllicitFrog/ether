@@ -690,10 +690,8 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     return wrap;
   }
 
-  // Federation: server-to-server pairing. An admin asks another server to
-  // pair; theirs approves and both instances pin each other's key. A user
-  // befriending across an unpaired server TOFU-pins it as 'social' here —
-  // promote it (their admin too) to enable cross-server space sharing.
+  // Federation: server-to-server pairing — both instances pin each other's key. A user
+  // befriending across an unpaired server TOFU-pins it as 'social'; promote it for sharing.
   interface FedPeer {
     domain: string;
     pair: string;
@@ -720,9 +718,6 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     try {
       info = await api.adminGet<{ domain: string; fingerprint: string; peers: FedPeer[] }>(
         '/api/v1/admin/federation/peers');
-      const req = await api.adminGet<{ requests: FedRequest[] }>(
-        '/api/v1/admin/federation/requests');
-      requests = req.requests ?? [];
     } catch {
       // No server.domain configured: the federation routes are not wired.
       wrap.append(h('div', { class: 'settings-row' },
@@ -730,6 +725,15 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           'Federation is off — set server.domain in ether.toml and restart to ',
           'pair with other servers and let users friend across.')));
       return wrap;
+    }
+    try {
+      const req = await api.adminGet<{ requests: FedRequest[] }>(
+        '/api/v1/admin/federation/requests');
+      requests = req.requests ?? [];
+    } catch (err) {
+      // The pairing card still works — only the request list is degraded.
+      wrap.append(h('div', { class: 'settings-row' },
+        h('span', { class: 'p-muted' }, `Pairing requests unavailable: ${(err as Error).message}`)));
     }
 
     wrap.append(h('div', { class: 'settings-row' },
@@ -773,9 +777,8 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
             h('span', { class: 'p-muted' }, request.outbound
               ? 'their admin sees the request on their Federation card'
               : `key ${request.fingerprint}`)));
-        // Only the receiver ever approves: an inbound row carries the
-        // peer's key, an outbound row is our own ask and can only be
-        // cancelled (which withdraws it on their side too).
+        // Only the receiver ever approves: an inbound row carries the peer's key; an outbound
+        // row is our own ask and can only be cancelled (withdrawing it on their side too).
         row.append(h('span', { class: 'admin-actions' },
           !request.outbound
             ? h('button', {

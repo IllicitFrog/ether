@@ -556,9 +556,8 @@ net::awaitable<std::int64_t> delete_recipe_tag(db::pool& pool, const auth::user&
 
 // ---- contacts spaces ------------------------------------------------------------
 
-// The account a contact is linked to: a local user (domain empty, handle is
-// the bare username) or a befriended remote user's shadow (handle is
-// user@domain, visible only to whoever befriended it).
+// The account a contact links to: a local user (domain empty, bare-username handle) or a
+// befriended remote shadow (handle user@domain, visible only to whoever befriended it).
 struct linked_account {
     std::string id;
     std::string username;
@@ -791,9 +790,8 @@ struct friend_request_row {
 
 net::awaitable<std::vector<friend_entry>> list_friends(db::pool& pool, const auth::user& actor);
 
-// target_id/username/domain arrive resolved by the route (local user or an
-// upserted federation shadow). my_domain is needed to address the peer on
-// the wire for federated addressees.
+// target_id/username/domain arrive resolved by the route (local user or upserted shadow);
+// my_domain addresses the peer on the wire for federated addressees.
 net::awaitable<friend_request_row>
 send_friend_request(db::pool& pool, const auth::user& actor, std::string_view target_id,
                     std::string_view target_username, std::string_view target_domain,
@@ -803,30 +801,24 @@ net::awaitable<std::vector<friend_request_row>> list_friend_requests(db::pool& p
 net::awaitable<void> accept_friend_request(db::pool& pool, const auth::user& actor,
                                            std::string_view request_id, std::string_view my_domain);
 net::awaitable<void> deny_friend_request(db::pool& pool, const auth::user& actor,
-                                         std::string_view request_id, std::string_view my_domain);
+                                         std::string_view request_id);
 net::awaitable<void> unfriend(db::pool& pool, const auth::user& actor, std::string_view other_id,
                               std::string_view my_domain);
 
 // Symmetric accepted friendship between two user ids.
 net::awaitable<bool> are_friends(db::pool& pool, std::string_view a, std::string_view b);
 
-// The federated principals (user@domain) holding any grant on a space —
-// direct user grants and group members alike — with their domains. The
-// addressing list for space-grant outbox events.
+// The federated principals (user@domain) holding any grant on a space — direct grants and
+// group members alike; the addressing list for space-grant outbox events.
 net::awaitable<std::vector<std::pair<std::string, std::string>>>
 space_grant_federated_principals(db::pool& pool, std::string_view sid);
 
-// Domains the federation keep-list must preserve on a revoke: friends and
-// group members (any state), plus the chat-footprint domains the prune below
-// already keeps. Friends and groups therefore survive a federation
-// delete/return cycle.
+// Domains the keep-list must preserve on a revoke: friends, group members (any state) and the
+// chat-footprint domains — so friends and groups survive a federation delete/return cycle.
 net::awaitable<std::vector<std::string>> federation_keep_domains(db::pool& pool);
 
-// Removes federation shadow principals (users with a non-empty domain) whose
-// domain is no longer pinned, keeping every domain in `keep_domains`
-// (called at boot). Grants and mirrored conversations referencing removed
-// domains go with them; local users are never touched. Returns how many
-// shadows were pruned.
+// Prunes shadow principals whose domain is no longer pinned, keeping every domain in
+// `keep_domains` (boot only). Their grants and mirrored conversations go too; locals untouched.
 net::awaitable<std::int64_t> prune_federation_shadows(db::pool& pool,
                                                       const std::vector<std::string>& keep_domains);
 

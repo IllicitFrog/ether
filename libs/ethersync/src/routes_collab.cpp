@@ -21,10 +21,8 @@ namespace ether::sync {
 
 namespace {
 
-// Both chunk probes answer for content the caller can read: some live
-// version of a viewable node references the chunk (owner, user or group
-// grant, node-scoped or space-wide) — an unscoped answer would be a
-// server-wide "who holds this file" oracle.
+// Both chunk probes answer for content the caller can read: some live version of a viewable
+// node references the chunk — an unscoped answer would be a server-wide "who holds this" oracle.
 net::awaitable<bool> readable_chunk(db::pool& pool, const std::string& actor_id,
                                     const std::string& hash_hex) {
     auto known = co_await pool.query(
@@ -277,9 +275,8 @@ void wire_collab_routes(http::router& routes, db::pool& pool, store::store& stor
                    co_return res;
                });
 
-    // Byte re-serve behind the same gate: the cross-federation relay walks the
-    // origin's viewer-gated node hash list and pulls chunks one at a time, so
-    // a multi-gigabyte file never buffers whole on either side.
+    // Byte re-serve behind the same gate: the cross-federation relay pulls chunks one at a
+    // time off the viewer-gated hash list, so a huge file never buffers whole on either side.
     routes.add(
         http::verb::get, "/api/v1/chunks/{hash}",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {

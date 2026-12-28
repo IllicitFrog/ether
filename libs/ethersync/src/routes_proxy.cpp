@@ -1,10 +1,5 @@
-// Cross-federation space proxy: one router gate intercepts requests for
-// spaces whose origin is a federation peer and forwards them to that origin
-// over the signed channel, using a scoped session minted for the acting
-// user's shadow account. Access is enforced by the origin on every request
-// (its own role_on_space against the shadow's grants) — this side only
-// decides WHERE to forward. Registration order matters: the gate runs after
-// the must-change-password guard on the composed api router.
+// Cross-federation space proxy: peer-origin space requests forward over the signed channel
+// as the user's shadow session; the origin enforces access (gate runs after password guard).
 #include "repo_shared.hpp"
 #include "routes_detail.hpp"
 
@@ -27,10 +22,8 @@ namespace fed = ether::fed;
 
 namespace {
 
-// Cached shadow sessions per (acting user, origin domain) — a per-domain
-// key alone would hand one user's session to another. Tokens are server-held
-// (never seen by the SPA), expire at the origin after an hour; the entry is
-// refreshed at half-life and re-minted on a 401 with one retry.
+// Cached shadow sessions per (acting user, origin domain) — a per-domain key alone would hand
+// one user's session to another. Server-held tokens; refreshed at half-life, re-minted on 401.
 std::mutex session_mu;
 std::map<std::pair<std::string, std::string>,
          std::pair<std::string, std::chrono::steady_clock::time_point>>
@@ -56,15 +49,13 @@ net::awaitable<std::string> origin_session(net::any_io_executor ex, fed::instanc
     {
         const std::lock_guard lock{session_mu};
         // Refresh at half-life: the origin's TTL is one hour.
-        session_cache[key] = {token,
-                              std::chrono::steady_clock::now() + std::chrono::minutes{30}};
+        session_cache[key] = {token, std::chrono::steady_clock::now() + std::chrono::minutes{30}};
     }
     co_return token;
 }
 
-// Which space a request operates on: the {sid} segment, or the
-// X-Ether-Space header / ?space= query for node-scoped routes. A client
-// hint only — the origin's grants do the authorizing.
+// Which space a request operates on: the {sid} segment, or the X-Ether-Space header / ?space=
+// query for node-scoped routes. A client hint only — the origin's grants do the authorizing.
 std::optional<std::string> space_of(const request& req) {
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {
@@ -89,9 +80,8 @@ std::optional<std::string> space_of(const request& req) {
     // Segment layout: [0]=api [1]=v1 [2]=spaces|nodes|chunks|office [3]=id...
     const bool api_v1 = segments.size() >= 3 && segments[0] == "api" && segments[1] == "v1";
     if (api_v1 && segments[2] == "spaces") {
-        // /api/v1/spaces (the list) and /spaces/order never proxy (owner-
-        // side); every {sid}-scoped path does — a remote space is never
-        // owned locally.
+        // /api/v1/spaces (the list) and /spaces/order never proxy (owner-side); every
+        // {sid}-scoped path does — a remote space is never owned locally.
         if (segments.size() == 4 && segments[3] == "order") {
             return std::nullopt;
         }
@@ -126,9 +116,8 @@ http::response passthrough(const fed::federation_response& upstream) {
     return res;
 }
 
-// Streams a remote file to the SPA: the origin hands over the current
-// version's chunk hashes and the relay pulls them one at a time (each well
-// under the body limits), so a multi-gigabyte file never buffers whole.
+// Streams a remote file to the SPA: the origin hands over the current version's chunk hashes
+// and the relay pulls them one at a time, so a multi-gigabyte file never buffers whole.
 struct remote_chunk_source : http::body_source {
     net::any_io_executor ex;
     fed::instance* fed = nullptr;
@@ -182,8 +171,12 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
             target.starts_with("/api/v1/auth")) {
             co_return std::nullopt;
         }
-        // Bearer header first (the SPA's normal auth); ?token= as the media
-        // fallback.
+        // Bearer header first (the SPA's normal auth); ?token= as the media fallback. The
+        // space hint comes first: no hint = local-space request, no session resolve.
+        const auto sid = space_of(req);
+        if (!sid.has_value()) {
+            co_return std::nullopt;
+        }
         const auto token =
             auth::bearer_token(req).has_value() ? auth::bearer_token(req) : auth::query_token(req);
         if (!token.has_value()) {
@@ -191,10 +184,6 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         }
         const auto actor = co_await auth::resolve_session(*pool, *token);
         if (!actor.has_value()) {
-            co_return std::nullopt;
-        }
-        const auto sid = space_of(req);
-        if (!sid.has_value()) {
             co_return std::nullopt;
         }
         auto rows = co_await pool->query("SELECT origin_domain, role FROM federation_space_access "
@@ -220,13 +209,11 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         const std::vector<std::pair<std::string, std::string>> auth_header{
             {"Authorization", "Bearer " + session}};
 
-        // Download relay: chunk-list first, then per-chunk streaming. Matched
-        // on the PATH — media URLs carry ?token/&space= query, and a verbatim
-        // forward of the origin's streamed response would fail the channel's
-        // body-hash signature (streamed bodies sign empty).
+        // Download relay: chunk-list first, then per-chunk streaming. Matched on the PATH —
+        // streamed bodies sign empty, so a verbatim forward would fail the body-hash signature.
         const std::string target_path = target.substr(0, target.find('?'));
-        if (req.method() == boost::beast::http::verb::get &&
-            target_path.size() > 8 && target_path.ends_with("/content")) {
+        if (req.method() == boost::beast::http::verb::get && target_path.size() > 8 &&
+            target_path.ends_with("/content")) {
             const std::string hashes_target =
                 target_path.substr(0, target_path.size() - std::string{"/content"}.size()) +
                 "/hashes";

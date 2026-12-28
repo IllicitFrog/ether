@@ -72,11 +72,8 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                                        "on other servers"};
             }
             if (!fed->friend_by_domain(domain).has_value()) {
-                // First contact with an unpinned server: the TOFU
-                // introduce carries our identity; the peer pins us,
-                // stores the pending row on their side, and answers
-                // with the one person we asked about — plus their
-                // instance key so we pin them back.
+                // First contact with an unpinned server: the introduce carries our identity;
+                // the peer pins us, stores the pending row, answers with that person + key.
                 const auto ex = co_await net::this_coro::executor;
                 // The requester's chat key rides the introduce so the peer
                 // can wrap for their shadow from the first conversation.
@@ -103,9 +100,8 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                                     .mode = "social",
                                     .public_key_b64 = answer.public_key,
                                     .fingerprint = fed::peer_fingerprint(answer.public_key)});
-                // The shadow for the befriendee, with the chat key the
-                // introduce carried — they behave like a local user
-                // from here on, but only for this requester.
+                // The shadow for the befriendee, with the chat key the introduce carried —
+                // they behave like a local user from here on, but only for this requester.
                 auto shadow = co_await pool.query(
                     "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, "
                     "'!fed-shadow') ON CONFLICT (username, domain) DO UPDATE SET "
@@ -131,11 +127,8 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
             // Pinned peer: the ordinary flow — resolve against the
             // peer's single-user directory and ride the outbox.
             const json::object resolved = co_await resolve_handle_principal(pool, fed, handle);
-            // Materialize the strings: string_views into json
-            // temporaries (and a fed->domain() ternary temporary)
-            // dangle across a co_await — coroutine arguments are
-            // copied into the frame after the call expression's
-            // temporaries are gone.
+            // Materialize the strings: string_views into json temporaries (and a fed->domain()
+            // ternary temporary) dangle across a co_await — args copy after the temporaries die.
             const std::string target_id{resolved.at("id").as_string()};
             const std::string target_username{resolved.at("username").as_string()};
             const std::string target_domain{resolved.at("domain").as_string()};
@@ -159,10 +152,9 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                });
 
     routes.add(http::verb::post, "/api/v1/friends/requests/{id}/deny",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
-                   const std::string my_domain = fed != nullptr ? fed->domain() : std::string{};
-                   co_await deny_friend_request(pool, actor, p.at("id"), my_domain);
+                   co_await deny_friend_request(pool, actor, p.at("id"));
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
@@ -205,8 +197,8 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                    }
                    const json::object resolved =
                        co_await resolve_handle_principal(pool, fed, handle);
-                   const block_entry entry = co_await block_user_by_id(
-                       pool, actor, json::value{resolved.at("id")}.as_string().c_str());
+                   const std::string target_id{resolved.at("id").as_string()};
+                   const block_entry entry = co_await block_user_by_id(pool, actor, target_id);
                    co_return http::make_json(http::status::created,
                                              json::object{{"user_id", entry.user_id},
                                                           {"username", entry.username},

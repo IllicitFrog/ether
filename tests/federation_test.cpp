@@ -1,6 +1,5 @@
-// Federation v1: instance-key crypto, the signed-request middleware on a
-// live server (ping handshake + replay rejection), and the applier's
-// shadow-principal resolution.
+// Federation v1: instance-key crypto, the signed-request middleware on a live server (ping
+// handshake + replay rejection), and the applier's shadow-principal resolution.
 
 #include <boost/asio.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -121,9 +120,8 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
             req.set("X-Ether-Timestamp", std::to_string(now - 300));
             CHECK(pinned.verify_request(req, now).has_value() == false);
         }
-        // A signature made for a DIFFERENT recipient must not verify here:
-        // without the recipient binding, a friend could replay a captured
-        // request at a third server.
+        // A signature made for a DIFFERENT recipient must not verify here — without recipient
+        // binding, a friend could replay a captured request at a third server.
         {
             const auto wrong = pinned.sign_request("GET", "/federation/v1/ping", "", "other.ca");
             http::request<http::string_body> req{http::verb::get, "/federation/v1/ping", 11};
@@ -203,10 +201,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(b.verify_response(parsed, *a_pin, ""));
     }
 
-    // The gate and the router must agree on what "the federation prefix"
-    // means. The router matches the percent-decoded path with empty segments
-    // collapsed, so each of these spellings serves the same route — none of
-    // them may reach a handler without a verified signature.
+    // The router matches the percent-decoded path with empty segments collapsed, so each of
+    // these spellings serves the same route — none may reach a handler without a signature.
     SECTION("non-canonical path spellings cannot skip the signature gate") {
         for (const std::string& target :
              {std::string{"//federation/v1/ping"}, std::string{"/federation/v1%2Fping"},
@@ -233,39 +229,53 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(again.result_int() == 401);
     }
 
-    // The outbox is a PER-FRIEND queue: a signed pull returns only the
-    // caller domain's rows and prunes only rows actually handed over, or a
-    // hub's spokes would read each other's events and delete rows their
-    // peers never received.
-    SECTION("/updates serves only the verified sender's rows") {
+    // The outbox is a PER-FRIEND queue: a pull returns only the caller's rows and prunes only
+    // rows actually handed over — else a hub's spokes read and delete each other's events.
+    SECTION("/updates serves only the verified sender's rows and prunes on ack") {
         ether::test::run(pool.query(
             "INSERT INTO federation_outbox (domain, kind, payload) VALUES "
             "('b.ca', 'message', '{}'), ('b.ca', 'message', '{}'), ('c.ca', 'message', '{}')"));
         // Sign the target the request will actually carry.
-        const auto headers = b.sign_request("GET", "/federation/v1/updates?after=0", "", "a.ca");
-        http::request<http::string_body> req{http::verb::get, "/federation/v1/updates?after=0", 11};
-        req.set("X-Ether-Key", headers.key);
-        req.set("X-Ether-Timestamp", headers.timestamp);
-        req.set("X-Ether-Nonce", headers.nonce);
-        req.set("X-Ether-Signature", headers.signature);
-        req.set(http::field::host, "127.0.0.1");
-        const auto res = fetch(port, req);
+        const auto pull = [&](const std::string& target) {
+            const auto headers = b.sign_request("GET", target, "", "a.ca");
+            http::request<http::string_body> req{http::verb::get, target, 11};
+            req.set("X-Ether-Key", headers.key);
+            req.set("X-Ether-Timestamp", headers.timestamp);
+            req.set("X-Ether-Nonce", headers.nonce);
+            req.set("X-Ether-Signature", headers.signature);
+            req.set(http::field::host, "127.0.0.1");
+            return fetch(port, req);
+        };
+        const auto res = pull("/federation/v1/updates?after=0");
         REQUIRE(res.result_int() == 200);
         const auto body = boost::json::parse(res.body()).as_object();
         const auto& events = body.at("events").as_array();
         REQUIRE(events.size() == 2);
+        const std::string acked_through{body.at("next_cursor").as_string()};
+        // Nothing is pruned on handover: the cursor is the ack, and a
+        // response that never landed must leave every row pullable again.
         const auto left =
             ether::test::run(pool.query("SELECT domain, count(*)::int::text FROM federation_outbox "
                                         "GROUP BY domain ORDER BY domain"));
-        REQUIRE(left.rows.size() == 1);
-        CHECK(*left.rows[0].cells[0] == "c.ca");
-        CHECK(*left.rows[0].cells[1] == "1");
+        REQUIRE(left.rows.size() == 2);
+        CHECK(*left.rows[0].cells[0] == "b.ca");
+        CHECK(*left.rows[0].cells[1] == "2");
+        CHECK(*left.rows[1].cells[0] == "c.ca");
+        const auto redelivered = pull("/federation/v1/updates?after=0");
+        REQUIRE(boost::json::parse(redelivered.body()).as_object().at("events").as_array().size() ==
+                2);
+        // Acking through the returned cursor retires exactly those rows — the sequence moves
+        // between runs, so only the response's own cursor is the honest ack value.
+        const auto acked = pull("/federation/v1/updates?after=" + acked_through);
+        REQUIRE(boost::json::parse(acked.body()).as_object().at("events").as_array().size() == 0);
+        const auto after_ack = ether::test::run(pool.query("SELECT count(*) FROM federation_outbox "
+                                                           "WHERE domain = 'b.ca'"));
+        CHECK(std::stoi(*after_ack.rows[0].cells[0]) == 0);
         ether::test::run(pool.exec("DELETE FROM federation_outbox"));
     }
 
-    // First contact with a server we have no pin for: the pair request is
-    // verified inline against the claimed key and lands for the admin. The
-    // status poll flips once the (simulated) approve pins the peer.
+    // First contact with a server we have no pin for: the pair request is verified inline
+    // against the claimed key and lands for the admin; the poll flips once approve pins it.
     SECTION("pairing handshake: request lands, status reflects approval") {
         ether::test::temp_dir c_keys{"ether-fed-c-srv-"};
         ether::fed::instance c = make_instance(c_keys.path, "c.ca");
@@ -280,10 +290,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         req.set(http::field::host, "127.0.0.1");
         req.body() = body;
         req.prepare_payload();
-        // We asked c.ca first (our own outbound row); their ask lands on top
-        // of it. The row must flip to inbound — one ask at a time, only the
-        // receiver ever approves, and the old code's silent auto-pair on two
-        // asks would have answered "approved" here.
+        // We asked c.ca first (our own outbound row); their ask lands on top of it and must
+        // flip inbound — one ask at a time, only the receiver approves, nothing auto-pairs.
         ether::test::run(pool.query("INSERT INTO federation_pair_requests (domain, state, "
                                     "outbound) VALUES ('c.ca', 'pending', true)"));
         const auto res = fetch(port, req);
@@ -298,10 +306,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(*row.rows[0].cells[1] == "0"); // flipped inbound by their landing
         CHECK(*row.rows[0].cells[2] == "1"); // the requester's key arrived
 
-        // The status poll reads the same pending state (signed against the
-        // row's stored key), then flips once a peers row exists — the
-        // admin's approve click writes exactly that row. Each poll signs
-        // FRESH: the nonce cache would rightly reject a replayed request.
+        // The status poll signs FRESH against the row's stored key (the nonce cache would
+        // rightly reject a replay) and flips once a peers row — the approve click — exists.
         const auto signed_status = [&] {
             const auto sig = c.sign_request("GET", "/federation/v1/pair/status", "", "a.ca");
             http::request<http::string_body> out{http::verb::get, "/federation/v1/pair/status", 11};
@@ -334,10 +340,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(answer.at("state").as_string() == "approved");
         CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
 
-        // A withdrawn ask: the peer's admin cancels after we already
-        // approved. The signed withdraw — verified against the key their
-        // request landed with — retires the row AND severs the pairing, so a
-        // cancelled request never leaves a one-sided pairing behind.
+        // A withdrawn ask: the peer's admin cancels after we approved. The signed withdraw —
+        // verified against the landed key — retires the row AND severs the pairing.
         const std::string withdraw_body = R"({"domain":"c.ca"})";
         const auto wsig =
             c.sign_request("POST", "/federation/v1/pair/withdraw", withdraw_body, "a.ca");
@@ -379,10 +383,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(fetch(port, req).result_int() == 404);
     }
 
-    // TOFU: a friend request from a server we have no pin for. The introduce
-    // is verified inline, pins the sender as 'social', stores the pending
-    // friendship and answers with the ONE person asked about — a probe for
-    // anyone else answers found:false and leaves no shadow behind.
+    // TOFU: a friend request from an unpinned server. The introduce is verified inline, pins
+    // the sender 'social', stores the pending friendship and answers with the ONE person asked.
     SECTION("social introduce pins the sender and discloses one person") {
         ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) "
                                     "VALUES ('alice', '', 'x')"));
@@ -390,9 +392,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
             "INSERT INTO chat_identities (user_id, public_key) "
             "SELECT id, 'alice-ecdh-public' FROM users WHERE username = 'alice' AND domain = ''"));
 
-        // The requester's chat key rides the introduce: the shadow must be
-        // wrappable for from the moment the friendship lands, or every
-        // conversation with the new friend wedges on key coverage.
+        // The requester's chat key rides the introduce: the shadow must be wrappable from the
+        // moment the friendship lands, or every conversation wedges on key coverage.
         const std::string body = R"({"requester":"bob@b.ca","target":"alice","public_key":")" +
                                  b.public_key_b64() + R"(","chat_key":")" +
                                  std::string{ether::test::kSpkiA} + R"("})";
@@ -425,6 +426,31 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                                                 "WHERE domain = 'b.ca'"));
         REQUIRE(peer.rows.size() == 1);
         CHECK(*peer.rows[0].cells[0] == "social");
+
+        // A different key may not re-introduce over a pin it does not hold — claiming a victim
+        // domain once overwrote the pin (paired peers included) and inherited its channel.
+        ether::test::temp_dir e_keys{"ether-fed-e-"};
+        ether::fed::instance attacker = make_instance(e_keys.path, "e.ca");
+        const std::string hijack_body =
+            R"({"requester":"bob@b.ca","target":"alice","public_key":")" +
+            attacker.public_key_b64() + R"("})";
+        const auto hijack_headers =
+            attacker.sign_request("POST", "/federation/v1/social/introduce", hijack_body, "a.ca");
+        http::request<http::string_body> hijack{http::verb::post, "/federation/v1/social/introduce",
+                                                11};
+        hijack.set("X-Ether-Key", hijack_headers.key);
+        hijack.set("X-Ether-Timestamp", hijack_headers.timestamp);
+        hijack.set("X-Ether-Nonce", hijack_headers.nonce);
+        hijack.set("X-Ether-Signature", hijack_headers.signature);
+        hijack.set(http::field::host, "127.0.0.1");
+        hijack.body() = hijack_body;
+        hijack.prepare_payload();
+        CHECK(fetch(port, hijack).result_int() == 409);
+        auto pin_key = ether::test::run(pool.query("SELECT public_key FROM federation_peers "
+                                                   "WHERE domain = 'b.ca'"));
+        REQUIRE(pin_key.rows.size() == 1);
+        CHECK(*pin_key.rows[0].cells[0] == b.public_key_b64());
+
         // The pending row in the receiver's orientation, plus the pull.
         auto rows = ether::test::run(
             pool.query("SELECT f.state, (SELECT domain FROM users WHERE id = f.requester), "
@@ -438,9 +464,8 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         REQUIRE(notes.rows.size() == 1);
         CHECK(*notes.rows[0].cells[0] == "bob sent you a friend request");
 
-        // Asking for somebody who is not there answers found:false — and
-        // must not litter a shadow for the PROBE's sender either (bob's
-        // shadow exists already, so count shadows of a fresh probe domain).
+        // Asking for somebody absent answers found:false — and must not litter a shadow for
+        // the PROBE's sender either (count shadows of a fresh probe domain).
         const std::string nobody_body =
             R"({"requester":"mallory@d.ca","target":"nobody","public_key":")" + b.public_key_b64() +
             R"("})";
@@ -511,9 +536,8 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
                    "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id "
                    "WHERE c.origin_domain = 'a.ca'"));
     REQUIRE(convo.rows.size() == 2); // alice shadow + local bob
-    // The mirror's local id IS the origin uuid: the SPA salts the ECDH key
-    // wrap and the message AAD with the conversation id, so a diverging
-    // mirror id locks every member on this side out of the conversation.
+    // The mirror's local id IS the origin uuid: the SPA salts key wraps and message AAD with
+    // the conversation id — a diverging mirror id locks every member here out.
     CHECK(*convo.rows[0].cells[0] == "11111111-1111-4111-8111-111111111111");
     CHECK(*convo.rows[0].cells[1] == "11111111-1111-4111-8111-111111111111");
 
@@ -540,9 +564,8 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
     auto notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
     CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
 
-    // A replace membership event is the home's hard cut: eras below the
-    // carried one are purged on this side too, or the mirror would keep
-    // decrypting messages the home has already sealed away.
+    // A replace membership event is the home's hard cut: eras below the carried one purge here
+    // too, or the mirror keeps decrypting messages the home already sealed away.
     ether::test::run(
         pool.query("INSERT INTO conversation_keys (conversation_id, user_id, wrapped_by, blob, iv, "
                    "generation) "
@@ -623,6 +646,50 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     REQUIRE(notes.rows.size() == 1);
     CHECK(*notes.rows[0].cells[0] == "from friend");
     // The poison event did not halt the batch: everything above was applied.
+
+    // A read notice may only retire bells of the emitter's own citizens:
+    // this bell belongs to our LOCAL carol, so it must survive.
+    const auto note_id =
+        *ether::test::run(pool.query("SELECT id::text FROM notifications")).rows[0].cells[0];
+    const auto read = boost::json::parse(R"([{"kind": "notification-read","payload":{"uuid":")" +
+                                         note_id + R"("}}])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", read));
+    auto unread =
+        ether::test::run(pool.query("SELECT count(*) FROM notifications WHERE read_at IS NULL"));
+    CHECK(std::stoi(*unread.rows[0].cells[0]) == 1);
+
+    // A citizen leaving on the mirror side IS the one remove the home
+    // accepts: the emitter speaks for its own user only.
+    ether::test::run(
+        pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                   "SELECT $1::uuid, id FROM users WHERE username = 'rita' AND domain = 'a.ca'",
+                   {home_id}));
+    ether::test::run(pool.query("INSERT INTO conversation_keys (conversation_id, user_id, "
+                                "wrapped_by, blob, iv, generation) "
+                                "SELECT $1::uuid, id, id, 'rita-era', 'iv', 2 FROM users "
+                                "WHERE username = 'rita' AND domain = 'a.ca'",
+                                {home_id}));
+    const auto leaving = boost::json::parse(R"([
+      {"kind": "membership",
+       "payload": {"origin_uuid": "33333333-3333-4333-8333-333333333333",
+                   "principal": "rita@a.ca", "action": "remove"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", leaving));
+    auto rita_members = ether::test::run(pool.query(
+        "SELECT count(*) FROM conversation_members WHERE conversation_id = $1::uuid AND user_id = "
+        "(SELECT id FROM users WHERE username = 'rita' AND domain = 'a.ca')",
+        {home_id}));
+    CHECK(std::stoi(*rita_members.rows[0].cells[0]) == 0);
+    auto rita_bags = ether::test::run(pool.query(
+        "SELECT count(*) FROM conversation_keys WHERE conversation_id = $1::uuid", {home_id}));
+    CHECK(std::stoi(*rita_bags.rows[0].cells[0]) == 0);
+    auto stale = ether::test::run(pool.query(
+        "SELECT keys_stale::int::text FROM conversations WHERE id = $1::uuid", {home_id}));
+    CHECK(*stale.rows[0].cells[0] == "1");
+    // Carol herself stayed (her remove event above was refused).
+    members = ether::test::run(pool.query(
+        "SELECT count(*) FROM conversation_members WHERE conversation_id = $1::uuid", {home_id}));
+    CHECK(std::stoi(*members.rows[0].cells[0]) == 1);
 }
 
 TEST_CASE("federation applier applies friend events and keeps the social graph", "[fed]") {
@@ -652,9 +719,13 @@ TEST_CASE("federation applier applies friend events and keeps the social graph",
     CHECK(std::stoi(*row.rows[0].cells[1]) == 1);
     CHECK(*row.rows[0].cells[2] == "t");
     auto notes =
-        ether::test::run(pool.query("SELECT title FROM notifications WHERE kind = 'friend'"));
+        ether::test::run(pool.query("SELECT title, subject_id = (SELECT id::text FROM friendships) "
+                                    "FROM notifications WHERE kind = 'friend'"));
     REQUIRE(notes.rows.size() == 1);
     CHECK(*notes.rows[0].cells[0] == "alice sent you a friend request");
+    // The bell carries the friendship row id: accept/deny retire it by that
+    // subject, which an empty subject never could.
+    CHECK(*notes.rows[0].cells[1] == "t");
 
     // Acceptance flips the row; the acceptance notification goes to the
     // requester on THEIR side, not here.
@@ -678,15 +749,44 @@ TEST_CASE("federation applier applies friend events and keeps the social graph",
     auto count = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
     CHECK(std::stoi(*count.rows[0].cells[0]) == 0);
 
+    // States are pinned to their event kind: a request may only ask (an accepted one would
+    // pair the two users with no consent step here) and only a response answers.
+    const auto forged = boost::json::parse(R"([
+      {"kind": "friend-request",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca", "state": "accepted"}},
+      {"kind": "friend-response",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca", "state": "pending"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", forged));
+    count = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
+    CHECK(std::stoi(*count.rows[0].cells[0]) == 0);
+
+    // A denied response retires the addressee's bell with the ask. The stale
+    // bell from the accepted flow above is cleared so the count isolates it.
+    ether::test::run(pool.exec("DELETE FROM notifications"));
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", request_events));
+    const auto denied = boost::json::parse(R"([
+      {"kind": "friend-response",
+       "payload": {"requester": "alice@a.ca", "addressee": "bob@b.ca", "state": "denied"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", denied));
+    auto state = ether::test::run(pool.query("SELECT state, count(*) FROM friendships "
+                                             "GROUP BY state"));
+    REQUIRE(state.rows.size() == 1);
+    CHECK(*state.rows[0].cells[0] == "denied");
+    notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
+    CHECK(std::stoi(*notes.rows[0].cells[0]) == 0);
+
     // A block always outranks the graph: a re-request after a block is
-    // skipped, not stored.
+    // skipped, so the denied row cannot come back to pending either.
     ether::test::run(pool.query("INSERT INTO user_blocks (blocker, blocked) "
                                 "SELECT u1.id, u2.id FROM users u1, users u2 "
                                 "WHERE (u1.username, u1.domain) = ('bob', '') "
                                 "AND (u2.username, u2.domain) = ('alice', 'a.ca')"));
     ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", request_events));
-    count = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
-    CHECK(std::stoi(*count.rows[0].cells[0]) == 0);
+    state = ether::test::run(pool.query("SELECT state FROM friendships"));
+    REQUIRE(state.rows.size() == 1);
+    CHECK(*state.rows[0].cells[0] == "denied");
 }
 
 TEST_CASE("federation keep-list preserves friend and group domains", "[fed]") {

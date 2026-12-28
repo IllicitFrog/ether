@@ -22,6 +22,10 @@ admin-page work.
   but only for whoever befriended them: the users directory stays
   local-only, and remote people enter the merged chat-people list solely
   through the befriender's friendships.
+- An introduce may never replace an existing pin's key: a re-introduce must
+  carry the pinned key, and a different one answers 409 — otherwise anyone
+  who could reach the server could claim a victim domain and inherit its
+  channel. Key loss is the admin's revoke and re-pair.
 - Space sharing across a server needs `mode='paired'` on both sides: grants
   to federated principals (direct or via a group with remote members) are
   refused until the admins pair, space events from a social-only emitter

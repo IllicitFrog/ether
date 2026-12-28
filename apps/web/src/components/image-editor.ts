@@ -3,7 +3,7 @@
 // a new version; the client only previews what the server will compute —
 // rotate, then crop in the final image's coordinates.
 
-import { api, getToken, type NodeInfo } from '../api';
+import { api, mediaSrc, type NodeInfo } from '../api';
 import { h } from '../dom';
 import { icon } from '../icons';
 import { toast } from './toast';
@@ -271,7 +271,7 @@ export function openImageEditor(
 
   stage.append(h('span', { class: 'p-muted' }, 'Loading…'));
   document.body.append(overlay);
-  fetch(`/api/v1/nodes/${node.id}/content?token=${encodeURIComponent(getToken())}`)
+  fetch(mediaSrc(`/api/v1/nodes/${node.id}/content`))
     .then((res) => {
       if (!res.ok) throw new Error('Could not load the photo');
       return res.blob();

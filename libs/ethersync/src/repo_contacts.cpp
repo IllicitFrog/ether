@@ -146,10 +146,8 @@ const contact_input& validate_contact(const contact_input& input) {
     return input;
 }
 
-// The linked account must exist and be active on this server. Local
-// accounts are linkable by anyone (they are available by default); a
-// federated shadow (users row with a non-empty domain) must be one of the
-// editor's accepted friends.
+// The linked account must exist and be active here: local accounts are linkable by anyone,
+// but a federated shadow (non-empty domain) must be one of the editor's accepted friends.
 net::awaitable<void> validate_linked_user(db::pool& pool, const auth::user& actor,
                                           const std::string& user_id) {
     // Shape-check before the uuid cast: a malformed id would surface as an

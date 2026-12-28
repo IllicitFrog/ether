@@ -340,9 +340,8 @@ async function renderInner(): Promise<void> {
   }
 
   watchSpace(nav.spaceId);
-  // Space-scoped requests carry the id: the federation proxy routes
-  // node/chunk calls for a REMOTE space to its origin server (local spaces
-  // ignore the header).
+  // The federation proxy routes node/chunk calls for a REMOTE space to its origin server
+  // (local spaces ignore the header).
   setSpaceContext(nav.spaceId);
   const main = appShell(appRoot, nav, spaces, state.user, shared);
   // Shared spaces are not in the owned list; their kind comes from the grant.

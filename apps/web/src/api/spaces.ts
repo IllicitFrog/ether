@@ -66,10 +66,8 @@ export const spacesApi = {
       };
     });
   },
-  // `version` rides along as a cache-buster: thumbs serve with a 24h
-  // Cache-Control, so a new version must change the URL to be seen at once.
-  // mediaSrc adds the token AND the open space's id, so thumbs on a federated
-  // space route through the proxy like every other media request.
+  // `version` is a cache-buster (thumbs serve a 24h Cache-Control) and mediaSrc adds the token
+  // plus the open space's id, so federated thumbs route through the proxy like other media.
   thumbUrl(nodeId: string, size: 256 | 1024 = 256, version?: string | null): string {
     const base = mediaSrc(`/api/v1/nodes/${nodeId}/thumb?size=${size}`);
     return version ? `${base}&v=${encodeURIComponent(version)}` : base;

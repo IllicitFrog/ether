@@ -173,9 +173,8 @@ std::expected<config, config_error> parse_config(const std::string_view toml_sou
         return std::unexpected(v.error());
     } else if (v->has_value()) {
         cfg.server_domain = **v;
-        // Handles are user@domain on the wire: control characters, spaces
-        // and an '@' inside the domain would corrupt every address built
-        // from it.
+        // Handles are user@domain on the wire: control characters, spaces or an '@' inside the
+        // domain would corrupt every address built from it.
         if (cfg.server_domain.find_first_of(" \t\r\n@") != std::string::npos) {
             return std::unexpected(config_error{"server.domain must be a bare domain"});
         }

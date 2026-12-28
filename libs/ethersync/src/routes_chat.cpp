@@ -152,10 +152,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
-    // Everyone the caller may address: all local users (keyed or not) plus
-    // their own accepted remote friends — has_chat_key lets the chat pickers
-    // alone filter to wrappable people. Remote users appear one at a time,
-    // only to whoever befriended them.
+    // Everyone the caller may address: all local users (keyed or not) plus their own accepted
+    // remote friends; remote users appear one at a time, only to whoever befriended them.
     routes.add(http::verb::get, "/api/v1/chat/people",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
@@ -167,7 +165,9 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                        "WHERE u.domain = '' AND u.id <> $1::uuid AND NOT u.disabled "
                        "AND u.deleted_at IS NULL "
                        "UNION "
-                       "SELECT u.id::text, u.username, u.domain, '1' FROM friendships f "
+                       "SELECT u.id::text, u.username, u.domain, "
+                       "EXISTS(SELECT 1 FROM chat_identities i WHERE i.user_id = u.id)"
+                       "::int::text FROM friendships f "
                        "JOIN users u ON u.id = CASE WHEN f.requester = $1::uuid THEN f.addressee "
                        "ELSE f.requester END "
                        "WHERE (f.requester = $1::uuid OR f.addressee = $1::uuid) "
@@ -191,9 +191,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, std::move(people));
                });
 
-    // Domains the caller can address: names only (with the trust mode), so
-    // the Add-friend field can hint at known servers. No user of any domain
-    // is listed here.
+    // Domains the caller can address: names only (with the trust mode), so the Add-friend
+    // field can hint at known servers. No user of any domain is listed here.
     routes.add(http::verb::get, "/api/v1/chat/domains",
                [&pool, fed](const request& req, const params&) -> http::net::awaitable<response> {
                    (void)co_await auth::require_user(pool, req);
@@ -282,9 +281,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, out);
                });
 
-    // Writes the bags as a new era (the server numbers it above the current
-    // highest). replace (default) is the hard cut on a chat-key change;
-    // extend appends without touching prior eras — membership additions.
+    // Writes the bags as a new era (numbered above the current highest). replace (default) is
+    // the hard cut on a chat-key change; extend appends — membership additions.
     routes.add(http::verb::put, "/api/v1/conversations/{cid}/keys",
                [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

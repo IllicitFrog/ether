@@ -27,7 +27,6 @@ namespace json = boost::json;
 namespace ether::sync {
 
 namespace auth = ether::auth;
-namespace json = boost::json;
 namespace db = ether::db;
 namespace http = ether::http;
 

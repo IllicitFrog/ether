@@ -188,9 +188,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                             etherd::auth_limits{.min_password_len = cfg.min_password_len,
                                                 .open_registration = cfg.open_registration},
                             ws_tickets);
-    // Federation identity: only when a domain is configured. Peers live in
-    // the database (admin request/approve) — nothing federation-shaped in
-    // the config beyond this identity domain.
+    // Peers live in the database (admin request/approve) — nothing federation-shaped in the
+    // config beyond this identity domain.
     std::optional<ether::fed::instance> fed;
     if (!cfg.server_domain.empty()) {
         auto peers =
@@ -283,11 +282,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     ether::http::ws_config events_ws = ether::sync::make_ws_config(
         pool, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
                   const std::string& ticket) { return tickets->consume(ticket); });
-    // Unfriend at boot: shadows of domains no longer pinned are gone, along
-    // with the mirrors and grants that came with them — unless the social
-    // graph or a conversation still references them. Only the instance that
-    // owns this database's federation identity prunes; a plain viewer
-    // sharing the DB must not wipe shadows.
+    // Boot prune: shadows of unpinned domains go (mirrors and grants with them) unless the
+    // social graph or a conversation still references them; only the identity owner prunes.
     if (!cfg.server_domain.empty() && fed.has_value()) {
         std::vector<std::string> keep_domains;
         keep_domains.reserve(fed->friends().size() + 8);
@@ -343,9 +339,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     std::shared_ptr<asio::steady_timer> federation_clock;
     std::shared_ptr<asio::steady_timer> pairing_clock;
     if (fed.has_value()) {
-        // The loop owns this clock: cancelling it on shutdown stops
-        // the loop, so io.run() can drain instead of hanging until
-        // systemd's SIGKILL.
+        // The loop owns this clock: cancelling it on shutdown stops the loop, so io.run() can
+        // drain instead of hanging until systemd's SIGKILL.
         federation_clock = std::make_shared<asio::steady_timer>(io);
         asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool, federation_clock),
                        asio::detached);

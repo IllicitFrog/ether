@@ -48,9 +48,7 @@ void wire_backup_routes(http::router& routes, db::pool& pool, store::store& stor
 void wire_admin_routes(http::router& routes, db::pool& pool, store::store& storage);
 
 // ---- shared helpers (routes_detail.cpp) --------------------------------------
-// Resolves "username" (a local account) or "user@domain" (a federation
-// shadow, upserted through the peer's directory — requires a pinned peer)
-// to {id, username, domain}. Throws http_error on bad input.
+// Resolves "username" (local) or "user@domain" (federation shadow upserted via a pinned peer).
 http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed::instance* fed,
                                                             const std::string& handle);
 std::optional<std::string> query_param(const request& req, std::string_view key);

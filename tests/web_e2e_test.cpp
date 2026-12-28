@@ -987,9 +987,8 @@ TEST_CASE("grants let groups and friends share spaces") {
     }
 }
 
-// Friendships are the remote-user mechanism: local users are available
-// directly (no request step), a remote shadow is visible only to whoever
-// befriended it, and cross-server space grants refuse unpinned servers.
+// Friendships are the remote-user mechanism: local users are available directly (no request
+// step), a remote shadow is visible only to whoever befriended it, unpinned grants refuse.
 TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
     auto pool = ether::test::make_pool_or_skip();
     ether::test::run(pool.migrate(db::embedded_migrations()));
@@ -1089,9 +1088,8 @@ TEST_CASE("friends are remote-only; shadows stay private", "[fed]") {
         CHECK(std::find(carol_handles.begin(), carol_handles.end(), "dave@gone.example") ==
               carol_handles.end());
 
-        // Keyless locals are listed too — sharing, groups and contact links
-        // address people who never made a chat key; the flag lets the chat
-        // pickers alone filter to wrappable people.
+        // Keyless locals are listed too — sharing, groups and contact links address people
+        // who never made a chat key; the flag lets chat pickers alone filter to wrappable.
         bool saw_keyless_alice = false;
         for (const auto& person :
              json::parse(

@@ -112,10 +112,8 @@ function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
         peopleNote.textContent = '';
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
-          // Locals plus the caller's own remote friends — a remote server's
-          // directory is never listed. Only people with a chat key can join
-          // an E2EE conversation; keyless users stay VISIBLE but disabled so
-          // the list never claims people do not exist.
+          // Locals plus the caller's own remote friends — a remote server's directory is
+          // never listed. Keyless users stay VISIBLE but disabled; E2EE needs a chat key.
           const options = [h('option', { value: '' }, 'Select a person…')];
           const people = await api.chatPeople();
           for (const person of people) {

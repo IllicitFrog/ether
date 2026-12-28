@@ -51,9 +51,8 @@ http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed:
         throw http::http_error{http::status::not_found, "Unknown user",
                                "no account with that username exists on this instance"};
     }
-    // Federated handle: resolve against the peer's directory and upsert the
-    // shadow principal locally (with the remote ECDH public key) so the
-    // normal flows work on its uuid unchanged.
+    // Federated handle: resolve against the peer's directory and upsert the shadow principal
+    // locally (with the remote ECDH public key) so the normal flows work on its uuid unchanged.
     if (fed == nullptr || fed->domain().empty()) {
         throw http::http_error{http::status::service_unavailable, "Federation is off",
                                "set server.domain in ether.toml"};
@@ -62,6 +61,17 @@ http::net::awaitable<json::object> resolve_handle_principal(db::pool& pool, fed:
     if (!friend_.has_value()) {
         throw http::http_error{http::status::forbidden, "Not a friend",
                                "no pinned federation peer for " + domain};
+    }
+    // The username is interpolated into the signed request path: an unvalidated handle could
+    // traverse to another endpoint on the peer (..%2Fstyle), acting as this server.
+    const bool dial_safe =
+        !username.empty() && username.size() <= 64 &&
+        username.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456"
+                                   "789._-") == std::string::npos;
+    if (!dial_safe) {
+        throw http::http_error{http::status::bad_request, "Invalid handle",
+                               "expected a plain username (letters, digits, dot, dash, "
+                               "underscore) before the @"};
     }
     auto executor = co_await net::this_coro::executor;
     const auto entry =

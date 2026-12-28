@@ -192,17 +192,12 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
                 }
             }
 
-            // Federation endpoints authenticate by pinned-key signature, not
-            // by session; unsigned or failed requests get a signed 401. The
-            // gate matches on the normalized path — the raw target can spell
-            // the same route as "//federation/v1/x" or "/federation%2Fv1%2Fx",
-            // which the router would still serve.
+            // Federation endpoints authenticate by pinned-key signature, not session (failures
+            // get a signed 401); the gate matches the NORMALIZED path, not the raw target.
             bool federated = false;
             const auto normalized = router::normalized_path(req);
-            // The pairing bootstrap endpoints carry their own proof (inline
-            // signature against the claimed key) and run their checks in the
-            // route handler — same for the TOFU friend introduce and the
-            // withdraw that cancels an ask before any pin exists.
+            // The bootstrap endpoints carry their own proof — inline signature against the
+            // claimed key, checked in the route handler (pairing + TOFU introduce + withdraw).
             const bool bootstrap = normalized == "/federation/v1/pair/request" ||
                                    normalized == "/federation/v1/pair/status" ||
                                    normalized == "/federation/v1/pair/withdraw" ||
@@ -305,11 +300,8 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             }
             res.keep_alive(req.keep_alive());
             res.prepare_payload();
-            // Federation responses are signed — both the /federation/v1
-            // channel and the cross-federation space proxy, whose requests
-            // carry the same X-Ether-Nonce header on their way to /api/v1
-            // routes (the nonce is peer-generated per request, so this is
-            // not a signature oracle for forged responses).
+            // Federation responses are signed: both the /federation/v1 channel and the space
+            // proxy (X-Ether-Nonce is peer-generated per request — not a signature oracle).
             if (ctx.fed != nullptr && (!req["X-Ether-Nonce"].empty() || federated)) {
                 ctx.fed->sign_response(res.plain(), req["X-Ether-Nonce"]);
             }
@@ -317,10 +309,8 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // bound the response too, or long transfers get cut mid-stream.
             set_idle_timeout(stream);
             if (res.streamed()) {
-                // Head first, then chunked frames pulled from the source:
-                // a large download costs one chunk of memory, not its size.
-                // beast's prepare_payload insists on a Content-Length for
-                // string bodies; chunked framing is declared by hand.
+                // Head first, then chunked frames from the source: memory cost is one chunk,
+                // not its size — prepare_payload wants Content-Length; declare chunking by hand.
                 res.plain().set(http::field::transfer_encoding, "chunked");
                 res.plain().erase(http::field::content_length);
                 http::serializer<false, http::string_body, http::fields> head_sr{res.plain()};
