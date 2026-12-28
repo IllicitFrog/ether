@@ -712,6 +712,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
   const renderFederation = async (): Promise<HTMLElement> => {
     const wrap = h('div', { class: 'card' });
     wrap.append(h('div', { class: 'admin-table-head' }, h('h2', null, 'Federation')));
+    const body = h('div', { class: 'settings-card-body' });
 
     let info: { domain: string; fingerprint: string; peers: FedPeer[] };
     let requests: FedRequest[] = [];
@@ -720,10 +721,11 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         '/api/v1/admin/federation/peers');
     } catch {
       // No server.domain configured: the federation routes are not wired.
-      wrap.append(h('div', { class: 'settings-row' },
+      body.append(h('div', { class: 'settings-row' },
         h('span', { class: 'p-muted' },
           'Federation is off — set server.domain in ether.toml and restart to ',
           'pair with other servers and let users friend across.')));
+      wrap.append(body);
       return wrap;
     }
     try {
@@ -732,11 +734,11 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
       requests = req.requests ?? [];
     } catch (err) {
       // The pairing card still works — only the request list is degraded.
-      wrap.append(h('div', { class: 'settings-row' },
+      body.append(h('div', { class: 'settings-row' },
         h('span', { class: 'p-muted' }, `Pairing requests unavailable: ${(err as Error).message}`)));
     }
 
-    wrap.append(h('div', { class: 'settings-row' },
+    body.append(h('div', { class: 'settings-row' },
       h('span', { class: 'settings-row-name' },
         h('span', null, `This server answers as ${info.domain}`),
         h('span', { class: 'p-muted' }, `instance key ${info.fingerprint}`)),
@@ -760,7 +762,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
         toast((err as Error).message, 'error');
       }
     });
-    wrap.append(h('div', { class: 'settings-row' },
+    body.append(h('div', { class: 'settings-row' },
       h('span', { class: 'settings-row-name' },
         h('span', null, 'Pair with a server'),
         h('span', { class: 'p-muted' }, 'their admin sees the request and approves')),
@@ -807,12 +809,12 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
               }
             },
           }, request.outbound ? 'Cancel' : 'Deny')));
-        wrap.append(row);
+        body.append(row);
       }
     }
 
     if (info.peers.length === 0) {
-      wrap.append(h('div', { class: 'settings-row' },
+      body.append(h('div', { class: 'settings-row' },
         h('span', { class: 'p-muted' }, 'No servers paired yet.')));
     }
     for (const peer of info.peers) {
@@ -849,7 +851,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
           }
         },
       }, 'Revoke'));
-      wrap.append(h('div', { class: 'settings-row' },
+      body.append(h('div', { class: 'settings-row' },
         h('span', { class: 'settings-row-name' },
           h('span', null, peer.domain, ' ',
             h('span', { class: peer.mode === 'paired' ? 'badge' : 'badge soft' },
@@ -858,6 +860,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
             `key ${peer.fingerprint} · ${peer.pair === 'client' ? 'we dial' : 'they dial'}`)),
         h('span', { class: 'admin-actions' }, ...actions)));
     }
+    wrap.append(body);
     return wrap;
   };
 
