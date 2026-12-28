@@ -114,17 +114,17 @@ function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
         try {
           // Locals plus the caller's own remote friends — a remote server's
           // directory is never listed. Only people with a chat key can join
-          // an E2EE conversation; the key is created when they first open
-          // their Chat page.
-          const people = (await api.chatPeople())
-            .filter((person) => person.domain !== '' || person.has_chat_key);
+          // an E2EE conversation; keyless users stay VISIBLE but disabled so
+          // the list never claims people do not exist.
           const options = [h('option', { value: '' }, 'Select a person…')];
+          const people = await api.chatPeople();
           for (const person of people) {
-            options.push(h('option', { value: person.id }, person.handle));
+            const chatReady = person.domain !== '' || person.has_chat_key;
+            options.push(h('option', { value: person.id, disabled: !chatReady },
+              chatReady ? person.handle : `${person.handle} — no chat key yet`));
           }
           if (people.length === 0) {
-            options.push(h('option', { value: '', disabled: true },
-              'No one has a chat key yet — they appear after opening Chat'));
+            options.push(h('option', { value: '', disabled: true }, 'No one to chat with yet'));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {
@@ -215,14 +215,14 @@ function pickPersonDialog(): Promise<{ id: string; label: string } | null> {
         peopleSelect.replaceChildren(h('option', { value: '' }, 'Loading…'));
         try {
           const options = [h('option', { value: '' }, 'Select a person…')];
-          const people = (await api.chatPeople())
-            .filter((person) => person.domain !== '' || person.has_chat_key);
+          const people = await api.chatPeople();
           for (const person of people) {
-            options.push(h('option', { value: person.id }, person.handle));
+            const chatReady = person.domain !== '' || person.has_chat_key;
+            options.push(h('option', { value: person.id, disabled: !chatReady },
+              chatReady ? person.handle : `${person.handle} — no chat key yet`));
           }
           if (people.length === 0) {
-            options.push(h('option', { value: '', disabled: true },
-              'No one has a chat key yet — they appear after opening Chat'));
+            options.push(h('option', { value: '', disabled: true }, 'No one to chat with yet'));
           }
           peopleSelect.replaceChildren(...options);
         } catch (err) {
