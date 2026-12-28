@@ -119,7 +119,7 @@ function newConversationDialog(): Promise<{ memberIds: string[] } | null> {
           const options = [h('option', { value: '' }, 'Select a person…')];
           const people = await api.chatPeople();
           for (const person of people) {
-            const chatReady = person.domain !== '' || person.has_chat_key;
+            const chatReady = person.has_chat_key;
             options.push(h('option', { value: person.id, disabled: !chatReady },
               chatReady ? person.handle : `${person.handle} — no chat key yet`));
           }
@@ -217,7 +217,7 @@ function pickPersonDialog(): Promise<{ id: string; label: string } | null> {
           const options = [h('option', { value: '' }, 'Select a person…')];
           const people = await api.chatPeople();
           for (const person of people) {
-            const chatReady = person.domain !== '' || person.has_chat_key;
+            const chatReady = person.has_chat_key;
             options.push(h('option', { value: person.id, disabled: !chatReady },
               chatReady ? person.handle : `${person.handle} — no chat key yet`));
           }

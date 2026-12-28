@@ -491,4 +491,54 @@ net::awaitable<response> streamed_content_ranged(db::pool& pool, store::store& s
     co_return co_await streamed_node_content(pool, storage, node, mime, &req, download_name);
 }
 
+namespace {
+
+std::optional<std::vector<unsigned char>> base64_decode(std::string_view in) {
+    const auto value_of = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        if (c == '+')
+            return 62;
+        if (c == '/')
+            return 63;
+        return -1;
+    };
+    while (!in.empty() && in.back() == '=') {
+        in.remove_suffix(1);
+    }
+    std::vector<unsigned char> out;
+    int buffer = 0;
+    int bits = 0;
+    for (const char c : in) {
+        const int v = value_of(c);
+        if (v < 0) {
+            return std::nullopt;
+        }
+        buffer = (buffer << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<unsigned char>((buffer >> bits) & 0xff));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// A bare ECDH P-256 SPKI is fixed except for the point: 26 DER header
+// bytes, then 0x04 + 64 coordinate bytes. Junk would fail at peers anyway.
+bool is_p256_spki(const std::string& text) {
+    static constexpr std::array<unsigned char, 26> kPrefix = {
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00};
+    const auto der = base64_decode(text);
+    return der.has_value() && der->size() == 91 &&
+           std::equal(kPrefix.begin(), kPrefix.end(), der->begin()) && (*der)[26] == 0x04;
+}
+
 } // namespace ether::sync

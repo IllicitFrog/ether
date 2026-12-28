@@ -78,8 +78,14 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                 // with the one person we asked about — plus their
                 // instance key so we pin them back.
                 const auto ex = co_await net::this_coro::executor;
+                // The requester's chat key rides the introduce so the peer
+                // can wrap for their shadow from the first conversation.
+                const auto key_rows = co_await pool.query(
+                    "SELECT public_key FROM chat_identities WHERE user_id = $1::uuid", {actor.id});
+                const std::string chat_key{
+                    key_rows.rows.empty() ? std::string{} : key_rows.rows[0].cells[0].value_or("")};
                 const auto answer = co_await fed::introduce_call(
-                    ex, *fed, domain, actor.username + "@" + my_domain, username);
+                    ex, *fed, domain, actor.username + "@" + my_domain, username, chat_key);
                 if (!answer.found) {
                     throw http::http_error{http::status::not_found, "Unknown user",
                                            "nobody called " + username + " is reachable on " +

@@ -198,10 +198,12 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
                                             const http::json::value& body = {});
 
 // First-contact friend request to a server we have no pin for (TOFU): the
-// introduce carries our instance key, so the peer pins us on sight over
-// its TLS and answers with the ONLY disclosure — whether the one named
-// user exists, their chat key, and the peer's own instance key so we can
-// pin it back. Throws on unreachable/unwilling peers.
+// introduce carries our instance key plus the requesting user's chat key,
+// so the peer pins us on sight over its TLS and answers with the ONLY
+// disclosure — whether the one named user exists, their chat key, and the
+// peer's own instance key so we can pin it back. The requester's chat key
+// lands with their shadow, or conversations with the new friend could never
+// wrap for them. Throws on unreachable/unwilling peers.
 struct introduce_answer {
     bool found{false};
     std::string public_key;      // the peer's instance key (raw base64)
@@ -210,7 +212,8 @@ struct introduce_answer {
 net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
                                                 std::string_view peer_domain,
                                                 std::string_view requester_handle,
-                                                std::string_view target_username);
+                                                std::string_view target_username,
+                                                std::string_view requester_chat_key);
 
 // Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
 std::string peer_fingerprint(const std::string& public_key_b64);

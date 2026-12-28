@@ -451,8 +451,20 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
     auto rows =
         co_await pool.query("SELECT id::text FROM users WHERE username = $1 AND domain = $2",
                             params_of(username, lookup_domain));
+    // A shadow may already exist keyless (it materialized through a path that
+    // had no key yet). The key arriving with a later event is the freshest
+    // fact about the remote user — store it, or conversations carrying this
+    // member wedge on the key-coverage invariant forever.
+    const std::string id{rows.rows.empty() ? std::string{} : *rows.rows[0].cells[0]};
     if (!rows.rows.empty()) {
-        co_return *rows.rows[0].cells[0];
+        if (local || chat_public_key.empty() || !sync::is_p256_spki(std::string{chat_public_key})) {
+            co_return id;
+        }
+        co_await pool.query(
+            "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
+            "ON CONFLICT (user_id) DO UPDATE SET public_key = EXCLUDED.public_key",
+            params_of(id, std::string{chat_public_key}));
+        co_return id;
     }
     if (local) {
         throw http::http_error{http::status::not_found, "Unknown principal",
@@ -462,14 +474,14 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
         "INSERT INTO users (username, domain, pass_hash) VALUES ($1, $2, '!fed-shadow') "
         "RETURNING id::text",
         params_of(username, domain));
-    const std::string id{*created.rows[0].cells[0]};
-    if (!chat_public_key.empty()) {
+    const std::string fresh{*created.rows[0].cells[0]};
+    if (!chat_public_key.empty() && sync::is_p256_spki(std::string{chat_public_key})) {
         co_await pool.query(
             "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
             "ON CONFLICT (user_id) DO NOTHING",
-            params_of(id, std::string{chat_public_key}));
+            params_of(fresh, std::string{chat_public_key}));
     }
-    co_return id;
+    co_return fresh;
 }
 
 std::string principal_part(const json::value& value) {
@@ -631,7 +643,13 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         continue;
                     }
                 }
-                const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
+                // Membership events carry the principal's chat key — without
+                // it a mirror-side newcomer could never be wrapped for.
+                const std::string user_id = co_await resolve_principal(
+                    pool, my_domain, principal,
+                    payload.contains("public_key") && payload.at("public_key").is_string()
+                        ? std::string{payload.at("public_key").as_string()}
+                        : std::string{});
                 if (payload.at("action") == "remove") {
                     // The leaver's wraps go with them, mirroring the home side.
                     co_await pool.query(
@@ -847,6 +865,23 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 if (co_await sync::is_blocked(pool, requester_id, addressee_id)) {
                     // A block always outranks the graph: skip the event.
                     continue;
+                }
+                // The event may carry the REMOTE party's chat key — the
+                // shadow must be wrappable for from the moment the graph
+                // lands, or every conversation with that friend wedges on the
+                // key-coverage invariant. Absent (older peer) or junk keys
+                // are skipped, never stored.
+                if (const auto* key = payload.if_contains("chat_key");
+                    key != nullptr && key->is_string()) {
+                    const std::string chat_key{key->as_string()};
+                    const bool requester_remote = !principal_on_domain(requester, my_domain);
+                    if (!chat_key.empty() && sync::is_p256_spki(chat_key)) {
+                        co_await pool.query(
+                            "INSERT INTO chat_identities (user_id, public_key) "
+                            "VALUES ($1::uuid, $2) ON CONFLICT (user_id) DO UPDATE SET "
+                            "public_key = EXCLUDED.public_key",
+                            params_of(requester_remote ? requester_id : addressee_id, chat_key));
+                    }
                 }
                 if (kind == "friend-remove") {
                     co_await pool.query(
@@ -1165,6 +1200,20 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 // nothing about why.
                 co_return http::make_json(http::status::ok, json::object{{"found", false}});
             }
+            // Their chat key rides the same request: without it the shadow
+            // lands keyless and every conversation with the new friend
+            // wedges on the key-coverage invariant. Absent or junk keys
+            // are simply not stored — the friend shows as "no chat key
+            // yet" to the addressee.
+            if (const auto* ck = body.if_contains("chat_key"); ck != nullptr && ck->is_string()) {
+                const std::string chat_key{ck->as_string()};
+                if (!chat_key.empty() && sync::is_p256_spki(chat_key)) {
+                    co_await pool.query("INSERT INTO chat_identities (user_id, public_key) "
+                                        "VALUES ($1::uuid, $2) ON CONFLICT (user_id) DO UPDATE SET "
+                                        "public_key = EXCLUDED.public_key",
+                                        params_of(requester_id, chat_key));
+                }
+            }
             // Pending row in the receiver's orientation, same rules as the
             // outbox applier: an accepted friendship is never demoted.
             co_await pool.query(
@@ -1394,13 +1443,21 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
 net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
                                                 std::string_view peer_domain,
                                                 std::string_view requester_handle,
-                                                std::string_view target_username) {
+                                                std::string_view target_username,
+                                                std::string_view requester_chat_key) {
+    // Named, not an inline temporary: gcc's dangling-pointer analysis cannot
+    // see that pair_call consumes the body before its first suspension.
+    const http::json::value body{http::json::object{
+        {"requester", std::string{requester_handle}},
+        {"target", std::string{target_username}},
+        {"public_key", fed.public_key_b64()},
+        {"chat_key", std::string{requester_chat_key}},
+    }};
     const auto answer =
-        co_await pair_call(ex, fed, peer_domain, "POST", "/federation/v1/social/introduce",
-                           http::json::object{{"requester", std::string{requester_handle}},
-                                              {"target", std::string{target_username}},
-                                              {"public_key", fed.public_key_b64()}});
-    const auto& obj = answer.as_object();
+        co_await pair_call(ex, fed, peer_domain, "POST", "/federation/v1/social/introduce", body);
+    // By value: gcc's dangling-pointer analysis distrusts references into
+    // coroutine locals here, and the copy is a handful of small strings.
+    const http::json::object obj = answer.as_object();
     introduce_answer out;
     out.found = obj.contains("found") && obj.at("found").is_bool() && obj.at("found").as_bool();
     if (out.found) {

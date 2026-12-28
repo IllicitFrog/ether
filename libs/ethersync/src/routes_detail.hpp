@@ -72,5 +72,8 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
 http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storage,
                                             const auth::user& actor, const std::string& space_id,
                                             const node_info& node);
+// A bare ECDH P-256 SPKI check: chat keys ride federation events (introduce,
+// friend payloads), and junk must not land in chat_identities.
+bool is_p256_spki(const std::string& text);
 
 } // namespace ether::sync

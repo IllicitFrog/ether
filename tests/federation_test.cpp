@@ -12,6 +12,7 @@
 #include <ether/sync/federation.hpp>
 #include <ether/sync/repo.hpp>
 
+#include "native_support.hpp"
 #include "support.hpp"
 
 namespace {
@@ -389,8 +390,12 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
             "INSERT INTO chat_identities (user_id, public_key) "
             "SELECT id, 'alice-ecdh-public' FROM users WHERE username = 'alice' AND domain = ''"));
 
+        // The requester's chat key rides the introduce: the shadow must be
+        // wrappable for from the moment the friendship lands, or every
+        // conversation with the new friend wedges on key coverage.
         const std::string body = R"({"requester":"bob@b.ca","target":"alice","public_key":")" +
-                                 b.public_key_b64() + R"("})";
+                                 b.public_key_b64() + R"(","chat_key":")" +
+                                 std::string{ether::test::kSpkiA} + R"("})";
         const auto headers =
             b.sign_request("POST", "/federation/v1/social/introduce", body, "a.ca");
         http::request<http::string_body> req{http::verb::post, "/federation/v1/social/introduce",
@@ -409,6 +414,11 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         CHECK(answer.at("domain").as_string() == "a.ca");
         CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
         CHECK(answer.at("target_chat_key").as_string() == "alice-ecdh-public");
+        auto bob_key = ether::test::run(
+            pool.query("SELECT i.public_key FROM chat_identities i JOIN users u ON u.id = "
+                       "i.user_id WHERE u.username = 'bob' AND u.domain = 'b.ca'"));
+        REQUIRE(bob_key.rows.size() == 1);
+        CHECK(*bob_key.rows[0].cells[0] == ether::test::kSpkiA);
 
         // The sender's domain is TOFU-pinned as a social contact.
         auto peer = ether::test::run(pool.query("SELECT mode FROM federation_peers "

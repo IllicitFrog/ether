@@ -54,12 +54,26 @@ friend_request_row request_row(const db::row& row) {
 }
 
 json::object friend_payload(std::string_view requester, std::string_view addressee,
-                            std::string_view state) {
+                            std::string_view state, std::string_view chat_key) {
     json::object out{{"requester", std::string{requester}}, {"addressee", std::string{addressee}}};
     if (!state.empty()) {
         out["state"] = std::string{state};
     }
+    // The REMOTE party's chat key, when this event is crossing servers: the
+    // receiving side materializes that party's shadow and must be able to
+    // wrap conversation keys for them from the moment the graph lands.
+    if (!chat_key.empty()) {
+        out["chat_key"] = std::string{chat_key};
+    }
     return out;
+}
+
+// The user's registered chat public key, empty when they never made one.
+net::awaitable<std::string> chat_key_of(db::pool& pool, std::string_view user_id) {
+    auto rows = co_await pool.query("SELECT public_key FROM chat_identities WHERE user_id = "
+                                    "$1::uuid",
+                                    params_of(std::string{user_id}));
+    co_return rows.rows.empty() ? std::string{} : rows.rows[0].cells[0].value_or("");
 }
 
 } // namespace
@@ -128,9 +142,10 @@ send_friend_request(db::pool& pool, const auth::user& actor, std::string_view ta
         co_await notify_user(pool, out.user_id, "friend",
                              actor.username + " sent you a friend request", "", "", out.id);
     } else if (!remote_already_delivered) {
-        co_await fed::outbox_append(
-            pool, out.domain, "friend-request",
-            friend_payload(actor.username + "@" + std::string{my_domain}, out.handle, "pending"));
+        co_await fed::outbox_append(pool, out.domain, "friend-request",
+                                    friend_payload(actor.username + "@" + std::string{my_domain},
+                                                   out.handle, "pending",
+                                                   co_await chat_key_of(pool, actor.id)));
     }
     co_return out;
 }
@@ -209,7 +224,7 @@ net::awaitable<void> accept_friend_request(db::pool& pool, const auth::user& act
     co_await fed::outbox_append(pool, domain, "friend-response",
                                 friend_payload(username + "@" + domain,
                                                actor.username + "@" + std::string{my_domain},
-                                               "accepted"));
+                                               "accepted", co_await chat_key_of(pool, actor.id)));
 }
 
 net::awaitable<void> deny_friend_request(db::pool& pool, const auth::user& actor,
@@ -228,7 +243,7 @@ net::awaitable<void> deny_friend_request(db::pool& pool, const auth::user& actor
         co_await fed::outbox_append(pool, domain, "friend-response",
                                     friend_payload(username + "@" + domain,
                                                    actor.username + "@" + std::string{my_domain},
-                                                   "denied"));
+                                                   "denied", std::string{}));
     }
 }
 
@@ -245,7 +260,7 @@ net::awaitable<void> unfriend(db::pool& pool, const auth::user& actor, std::stri
     if (!domain.empty()) {
         co_await fed::outbox_append(pool, domain, "friend-remove",
                                     friend_payload(actor.username + "@" + std::string{my_domain},
-                                                   username + "@" + domain, ""));
+                                                   username + "@" + domain, "", std::string{}));
     }
 }
 
