@@ -686,8 +686,8 @@ export async function sharingView(root: HTMLElement): Promise<void> {
         h('span', { class: 'drop-hint' },
           'Public links are read-only; share with people or groups for edit access')),
       spacesBox,
-      friendsBox,
-      groupsBox),
+      groupsBox,
+      friendsBox),
   );
   await renderSpaces();
   await renderFriends();
