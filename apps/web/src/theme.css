@@ -16,7 +16,8 @@
 @import './styles/photos.css';
 @import './styles/contacts.css';
 @import './styles/board.css';
-@import './styles/browser.css';
+@import './styles/files-browser.css';
+@import './styles/sharing.css';
 @import './styles/calendar.css';
 @import './styles/recipes.css';
 @import './styles/messages.css';
