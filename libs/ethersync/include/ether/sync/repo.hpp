@@ -3,6 +3,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -537,6 +538,24 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
                                                  const auth::user& actor, std::string_view sid,
                                                  std::string_view mime,
                                                  std::span<const std::byte> bytes);
+
+// A downloaded picture for paste-a-link (binary-safe bytes plus content type).
+struct fetched_recipe_image {
+    std::string mime;
+    std::string bytes;
+};
+
+// Injectable so tests never touch the network; empty means the scraper's
+// public-host-guarded fetch (the same one the scrape flow uses).
+using recipe_image_fetcher =
+    std::function<net::awaitable<std::optional<fetched_recipe_image>>(const std::string& url)>;
+
+// Paste-a-link: download through the scraper's public-host guard, validate a
+// real decodable image, store like an upload — hotlinks rot, recipes don't.
+net::awaitable<recipe_image> fetch_recipe_image_to_space(db::pool& pool, store::store& storage,
+                                                         const auth::user& actor,
+                                                         std::string_view sid, std::string_view url,
+                                                         const recipe_image_fetcher& fetch = {});
 net::awaitable<recipe_image_data> recipe_image_content(db::pool& pool, store::store& storage,
                                                        const auth::user& actor,
                                                        std::string_view sid, std::string_view iid);

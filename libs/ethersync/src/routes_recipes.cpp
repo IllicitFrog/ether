@@ -241,6 +241,25 @@ void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& sto
                                          "/recipe-images/" + image.id}});
         });
 
+    // Paste-an-image-link: download remote bytes first, then store like an
+    // upload — hotlinks rot, a stored recipe must not.
+    routes.add(
+        http::verb::post, "/api/v1/spaces/{sid}/recipe-images/fetch",
+        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            const auto url = http::require_string(body, "url");
+            const auto image =
+                co_await fetch_recipe_image_to_space(pool, storage, actor, p.at("sid"), url);
+            co_return http::make_json(
+                http::status::created,
+                json::object{{"id", image.id},
+                             {"mime", image.mime},
+                             {"size", image.size},
+                             {"url", "/api/v1/spaces/" + std::string{p.at("sid")} +
+                                         "/recipe-images/" + image.id}});
+        });
+
     routes.add(
         http::verb::get, "/api/v1/spaces/{sid}/recipe-images/{iid}",
         [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {

@@ -4,6 +4,9 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <ether/http/problem.hpp>
+#include <ether/sync/repo.hpp>
+
 #include "image_fixture.hpp"
 #include "native_support.hpp"
 
@@ -207,6 +210,18 @@ TEST_CASE("native spaces: books, tags, search and scrape validation") {
     CHECK(std::string{served.at(http::field::content_type)} == "image/png");
     CHECK(send(s.port, http::verb::get, img_url).result_int() == 401);
 
+    // Validation fires offline: scheme checks precede any fetch, and the
+    // SSRF guard refuses loopback — clean errors, no stored hotlink.
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images/fetch", token,
+               json::serialize(json::object{{"url", "file:///etc/passwd"}}))
+              .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images/fetch", token,
+               json::serialize(json::object{}))
+              .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipe-images/fetch", token,
+               json::serialize(json::object{{"url", "http://127.0.0.1:9/photo.png"}}))
+              .result_int() == 502);
+
     // Recipes accept internal urls as their slideshow; first is the thumbnail.
     const auto pictured =
         send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/recipes", token,
@@ -393,4 +408,79 @@ TEST_CASE("native spaces: tag canonicalization and management") {
               send(s.port, http::verb::get, "/api/v1/spaces/" + sid + "/recipe-tags", token).body())
               .as_array()
               .size() == 1);
+}
+
+TEST_CASE("native spaces: paste-a-link stores recipe images server-side") {
+    native_env env;
+    auto& pool = env.pool;
+    auto& storage = env.stack.storage;
+    native_stack& s = env.stack;
+    std::string& token = env.token;
+    const auto created =
+        send(s.port, http::verb::post, "/api/v1/spaces", token,
+             json::serialize(json::object{{"name", "Kitchen"}, {"kind", "recipe"}}));
+    REQUIRE(created.result_int() == 201);
+    const std::string sid =
+        std::string{json::parse(created.body()).as_object().at("id").as_string()};
+    const auto owner_rows = ether::test::run(
+        pool.query("SELECT id::text, username FROM users WHERE username = 'ana'", {}));
+    REQUIRE(owner_rows.rows.size() == 1);
+    const ether::auth::user ana{.id = *owner_rows.rows[0].cells[0],
+                                .username = *owner_rows.rows[0].cells[1]};
+
+    // A real decodable photo: usable_recipe_image decodes for real, so a
+    // magic-bytes fake would rightly bounce.
+    const auto jpeg_bytes = image_fixture::rect_jpeg(800, 600);
+    const std::string photo{reinterpret_cast<const char*>(jpeg_bytes.data()), jpeg_bytes.size()};
+    int calls = 0;
+    const ether::sync::recipe_image_fetcher fetch = [&calls, &photo](const std::string& url)
+        -> net::awaitable<std::optional<ether::sync::fetched_recipe_image>> {
+        calls += 1;
+        if (url == "https://cdn.example/photo.jpg") {
+            co_return ether::sync::fetched_recipe_image{.mime = "image/jpeg", .bytes = photo};
+        }
+        if (url == "https://cdn.example/pic.bmp") {
+            co_return ether::sync::fetched_recipe_image{.mime = "image/bmp", .bytes = photo};
+        }
+        co_return std::nullopt;
+    };
+    const auto status_of = [&](auto&& call) -> unsigned {
+        try {
+            call();
+        } catch (const ether::http::http_error& err) {
+            return static_cast<unsigned>(err.status_code());
+        }
+        return 0;
+    };
+
+    // Scheme validation fires before the fetcher runs: no request at all.
+    CHECK(status_of([&] {
+              ether::test::run(ether::sync::fetch_recipe_image_to_space(
+                  pool, storage, ana, sid, "file:///etc/passwd", fetch));
+          }) == 400);
+    CHECK(calls == 0);
+
+    // Success: downloaded, validated, stored like an upload — and served back.
+    const auto stored = ether::test::run(ether::sync::fetch_recipe_image_to_space(
+        pool, storage, ana, sid, "https://cdn.example/photo.jpg", fetch));
+    CHECK(stored.mime == "image/jpeg");
+    CHECK(stored.size == static_cast<long long>(photo.size()));
+    const auto served =
+        send(s.port, http::verb::get,
+             "/api/v1/spaces/" + sid + "/recipe-images/" + stored.id + "?token=" + token);
+    REQUIRE(served.result_int() == 200);
+    CHECK(served.body() == photo);
+    CHECK(std::string{served.at(http::field::content_type)} == "image/jpeg");
+
+    // Dead link: a clean gateway error instead of a hotlink on the recipe.
+    CHECK(status_of([&] {
+              ether::test::run(ether::sync::fetch_recipe_image_to_space(
+                  pool, storage, ana, sid, "https://cdn.example/missing.png", fetch));
+          }) == 502);
+
+    // Downloaded but unsupported: the upload mime allowlist rejects.
+    CHECK(status_of([&] {
+              ether::test::run(ether::sync::fetch_recipe_image_to_space(
+                  pool, storage, ana, sid, "https://cdn.example/pic.bmp", fetch));
+          }) == 400);
 }

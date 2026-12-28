@@ -826,16 +826,17 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         fileInput.value = '';
       }
     });
-    const addFromLink = () => {
+    const addFromLink = async () => {
       const value = link.value.trim();
       if (!value) return;
       if (imageUrls.length >= 8) {
         toast('At most 8 pictures per recipe', 'error');
         return;
       }
-      // Uploaded server paths ride along as-is; anything else must be a
-      // plain http(s) image link — the CSP serves remote <img> sources.
-      if (!value.startsWith('/api/') && !/^https?:\/\/\S+$/i.test(value)) {
+      // A stored-recipe URL can be re-pasted to share a picture between
+      // recipes; anything else must be a remote http(s) link to download.
+      const internal = value.startsWith(`/api/v1/spaces/${spaceId}/recipe-images/`);
+      if (!internal && !/^https?:\/\/\S+$/i.test(value)) {
         toast('Paste an http(s) image link', 'error');
         return;
       }
@@ -843,29 +844,30 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         toast('That picture is already on the recipe', 'error');
         return;
       }
-      // Probe the link before taking it: a dead or non-image URL would
-      // otherwise join as a silent empty tile. Image() needs no CORS to
-      // display, so the probe matches what the recipe page will show.
       addLink.setAttribute('disabled', 'true');
-      const probe = new Image();
-      probe.onload = () => {
-        addLink.removeAttribute('disabled');
-        imageUrls.push(value);
+      try {
+        // The server downloads through its public-host guard and stores the
+        // bytes like an upload; the paste never becomes a hotlink.
+        const stored = internal ? value : await api.fetchRecipeImage(spaceId, value);
+        if (imageUrls.includes(stored)) {
+          toast('That picture is already on the recipe', 'error');
+          return;
+        }
+        imageUrls.push(stored);
         link.value = '';
         syncThumbs();
         toast('Picture added', 'success');
-      };
-      probe.onerror = () => {
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      } finally {
         addLink.removeAttribute('disabled');
-        toast("That link didn't load an image", 'error');
-      };
-      probe.src = value;
+      }
     };
-    addLink.addEventListener('click', addFromLink);
+    addLink.addEventListener('click', () => void addFromLink());
     link.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') {
         ev.preventDefault(); // add the link, don't submit the whole form
-        addFromLink();
+        void addFromLink();
       }
     });
 

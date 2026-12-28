@@ -137,6 +137,12 @@ export const recipesApi = {
       { raw: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } }));
     return String(o.url ?? '');
   },
+  // Downloads a pasted image link server-side (public hosts only) and stores
+  // it like an upload — hotlinks rot into broken pictures on stored recipes.
+  async fetchRecipeImage(spaceId: string, url: string): Promise<string> {
+    const o = asObj(await req('POST', `/api/v1/spaces/${spaceId}/recipe-images/fetch`, { url }));
+    return String(o.url ?? '');
+  },
   // Whole-space recipe bundles: export streams an ether-recipes zip;
   // import accepts ether, Recipya, Mealie and Tandoor exports.
   async exportRecipes(spaceId: string): Promise<Response> {

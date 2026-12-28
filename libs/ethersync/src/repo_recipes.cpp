@@ -1,7 +1,9 @@
 // Recipe book domain: recipes, books, tags and images for recipe spaces.
 #include "ether/sync/repo.hpp"
+#include "ether/sync/scraper.hpp"
 #include "repo_shared.hpp"
 
+#include <ether/content/hash.hpp>
 #include <ether/http/problem.hpp>
 #include <ether/image/image.hpp>
 
@@ -794,6 +796,36 @@ net::awaitable<recipe_image_data> recipe_image_thumb(db::pool& pool, store::stor
                         "ON CONFLICT (image_id, size) DO NOTHING",
                         {std::string{iid}, std::to_string(thumb_size), hex});
     co_return recipe_image_data{.mime = "image/jpeg", .bytes = std::move(*thumb)};
+}
+
+// Same proven pieces the scrape flow runs; the route is a thin wrapper.
+net::awaitable<recipe_image> fetch_recipe_image_to_space(db::pool& pool, store::store& storage,
+                                                         const auth::user& actor,
+                                                         std::string_view sid, std::string_view url,
+                                                         const recipe_image_fetcher& fetch) {
+    // Reachability is the scraper guard's call; a non-http link is never a
+    // fetch at all.
+    if (!url.starts_with("http://") && !url.starts_with("https://")) {
+        throw http::http_error{http::status::bad_request, "Paste an http(s) image link"};
+    }
+    const std::string target{url};
+    std::optional<fetched_recipe_image> fetched;
+    if (fetch != nullptr) {
+        fetched = co_await fetch(target);
+    } else if (const auto real = co_await fetch_recipe_image(target); real.has_value()) {
+        fetched =
+            fetched_recipe_image{.mime = std::move(real->mime), .bytes = std::move(real->bytes)};
+    }
+    if (!fetched.has_value()) {
+        throw http::http_error{http::status::bad_gateway, "Could not download the image",
+                               "the link did not answer with an image"};
+    }
+    if (!usable_recipe_image(fetched->mime, store::as_bytes(std::string_view{fetched->bytes}))) {
+        throw http::http_error{http::status::unprocessable_entity, "Not a usable image",
+                               "the download is not a jpeg, png, webp, gif or avif"};
+    }
+    co_return co_await upload_recipe_image(pool, storage, actor, sid, fetched->mime,
+                                           store::as_bytes(std::string_view{fetched->bytes}));
 }
 
 } // namespace ether::sync
