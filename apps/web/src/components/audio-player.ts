@@ -41,6 +41,12 @@ let state_: AudioPlayerState | null = null;
 // The room's queue, fetched when the transport's playlist_id changes; items
 // carry their stored positions (gaps survive hard-deleted tracks).
 let queue: { id: string; items: QueueEntry[] } | null = null;
+// Latched by an explicit shuffle start, walked by prev/next and the ended
+// auto-advance while the transport is free (no playlist): the shared clock
+// only follows track ids, so the room hears the same sequence without a
+// server concept of shuffle. Any other play start clears it.
+let shuffleOrder: string[] | null = null;
+const freeOrder = (): string[] => shuffleOrder ?? tracks.map((t) => t.id);
 let detachedRepeat: AudioPlayerState['repeat_mode'] = 'off';
 let serverOffsetMs = 0; // server_now - local_now at the last application
 let scrubbing = false;
@@ -248,16 +254,26 @@ function step(delta: number): void {
     if (state_?.playlist_id != null) {
       return; // queue in flight — a name-order step would clear the context
     }
-    const index = currentIndex();
-    const nextIndex = index < 0 ? (delta > 0 ? 0 : tracks.length - 1)
-      : Math.min(tracks.length - 1, Math.max(0, index + delta));
-    const next = tracks[nextIndex];
+    const order = freeOrder();
+    if (order.length === 0) return;
+    const index = state_?.node_id == null ? -1 : order.indexOf(state_.node_id);
+    const nextIndex = index < 0 ? (delta > 0 ? 0 : order.length - 1)
+      : Math.min(order.length - 1, Math.max(0, index + delta));
+    const next = tracks.find((t) => t.id === order[nextIndex]);
     if (next == null) return;
     void pushControl(next.id, 0, state_?.playing ?? false);
   } else if (!following && audio) {
     const nowId = audio.dataset.nodeId ?? '';
     const queued = queueStep(nowId, delta, detachedRepeat);
-    const next = queued?.track ?? tracks[tracks.findIndex((t) => t.id === nowId) + delta] ?? null;
+    if (queued != null) {
+      playLocal(queued.track);
+      return;
+    }
+    const order = freeOrder();
+    const index = order.indexOf(nowId);
+    const nextId = index < 0 ? (delta > 0 ? order[0] : order[order.length - 1])
+      : order[index + delta];
+    const next = nextId != null ? tracks.find((t) => t.id === nextId) : null;
     if (next != null) playLocal(next);
   }
 }
@@ -578,15 +594,49 @@ function buildBar(): void {
   });
   audio.addEventListener('pause', () => renderBar());
   audio.addEventListener('ended', () => {
-    // Synced rooms advance server-side; a local player walks its list (queue
-    // first, name order when the transport had no queue).
+    // Synced rooms advance server-side — in name order, which would undo a
+    // latched shuffle. The controlling editor therefore races that advance
+    // with the next shuffled id (typically 1.5s ahead of the server's grace
+    // tick; the version guard absorbs the loser). Detached players walk
+    // their list locally: queue first, then the free order.
     if (!following && audio) {
       const nowId = audio.dataset.nodeId ?? '';
       const queued = queueStep(nowId, 1, detachedRepeat);
-      const next = queued?.track
-        ?? tracks[tracks.findIndex((t) => t.id === nowId) + 1]
-        ?? null;
-      if (next != null) playLocal(next);
+      if (queued != null) {
+        playLocal(queued.track);
+      } else if (queue == null) {
+        const order = freeOrder();
+        const index = order.indexOf(nowId);
+        const nextId = index >= 0 ? order[index + 1] : order[0];
+        const next = nextId != null ? tracks.find((t) => t.id === nextId) : null;
+        if (next != null) playLocal(next);
+      }
+    } else if (following && canControl() && shuffleOrder != null && audio) {
+      if (state_?.repeat_mode === 'one') {
+        renderBar(); // the server restarts the track in place
+        return;
+      }
+      const order = shuffleOrder;
+      const index = order.indexOf(audio.dataset.nodeId ?? '');
+      let nextId: string | undefined;
+      if (index < 0) {
+        nextId = order[0];
+      } else if (index + 1 < order.length) {
+        nextId = order[index + 1];
+      } else if (state_?.repeat_mode === 'all') {
+        nextId = order[0];
+      }
+      if (nextId != null) {
+        const next = tracks.find((t) => t.id === nextId);
+        if (next != null) {
+          void pushControl(next.id, 0, true);
+          renderBar();
+          return;
+        }
+      }
+      // Exhausted without repeat: stop the room here — the server's own
+      // advance would roll into name order and resurrect the shuffle.
+      void pushControl(null, 0, false);
     }
     renderBar();
   });
@@ -687,21 +737,27 @@ function unmountAudioBar(): void {
   mountedFor = null;
   state_ = null;
   queue = null;
+  shuffleOrder = null;
   detachedRepeat = 'off';
   keepOnExit = false;
   awayTicks = 0;
 }
 
 // Grid row click: editors move the shared clock, detached players load
-// locally, and a play in another space takes the player over first.
+// locally, and a play in another space takes the player over first. A plain
+// pick resumes name order — any latched shuffle gives way.
 export function audioBarPlay(nodeId: string, spaceId?: string, canEdit = false): void {
+  const begin = (): void => {
+    shuffleOrder = null;
+    startManual(nodeId);
+  };
   if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
     dismissed = false; // an explicit play re-opens the player
     mountAudioBar(spaceId, canEdit);
-    void ready.then(() => startManual(nodeId));
+    void ready.then(begin);
     return;
   }
-  startManual(nodeId);
+  begin();
 }
 
 function startManual(nodeId: string): void {
@@ -736,6 +792,7 @@ export function audioBarPlayQueue(
 
 function startQueued(playlistId: string, entry: QueueEntry): void {
   if (mountedFor == null) return;
+  shuffleOrder = null; // joining a queue leaves the free order behind
   queue = { id: playlistId, items: [entry] };
   void fetchQueue();
   if (canControl()) {
@@ -748,6 +805,42 @@ function startQueued(playlistId: string, entry: QueueEntry): void {
   } else {
     toast('Only editors control the synced player');
   }
+}
+
+// Fisher-Yates over the ids; playback order only, so Math.random is plenty.
+function shuffledIds(list: AudioTrack[]): string[] {
+  const ids = list.map((t) => t.id);
+  for (let i = ids.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = ids[i]!;
+    ids[i] = ids[j]!;
+    ids[j] = tmp;
+  }
+  return ids;
+}
+
+// Shuffle-start from any track listing: plays the given tracks in a random
+// order through the free transport — editors drive the room (everyone hears
+// the same sequence), detached players walk it locally, and a following
+// viewer gets the same toast as a row click would give.
+export function audioBarPlayShuffled(
+  list: AudioTrack[],
+  spaceId?: string,
+  canEdit = false,
+): void {
+  const ids = shuffledIds(list);
+  if (ids.length === 0) return;
+  const begin = (): void => {
+    startManual(ids[0]);
+    shuffleOrder = ids; // startManual only moved the clock; the order stands
+  };
+  if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
+    dismissed = false;
+    mountAudioBar(spaceId, canEdit);
+    void ready.then(begin);
+    return;
+  }
+  begin();
 }
 
 // What the shared transport is on right now ('' when nothing is queued) —

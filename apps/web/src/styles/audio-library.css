@@ -260,6 +260,11 @@
   gap: 4px;
 }
 
+.playlist-pick-create .input {
+  flex: 1;
+  min-width: 0;
+}
+
 .playlist-pick-row {
   display: flex;
   align-items: center;
