@@ -42,4 +42,23 @@ std::string open_chat_message(const std::vector<std::byte>& conversation_key,
 chat_sealed seal_chat_message(const std::vector<std::byte>& conversation_key,
                               std::string_view conversation_id, std::string_view text);
 
+// Attachments ride the same sealing as bodies, arbitrary bytes instead of
+// text — identical to the web's sealAttachment/openAttachment.
+std::vector<std::byte> open_chat_bytes(const std::vector<std::byte>& conversation_key,
+                                       std::string_view conversation_id, std::string_view blob_b64,
+                                       std::string_view iv_b64);
+chat_sealed seal_chat_bytes(const std::vector<std::byte>& conversation_key,
+                            std::string_view conversation_id,
+                            const std::vector<std::byte>& plaintext);
+
+// Call signaling seals under its own AAD ("ether-call:<cid>") so a message
+// body can never be replayed as a signal — identical to the web's
+// sealCallSignal/openCallSignal.
+std::vector<std::byte> open_call_bytes(const std::vector<std::byte>& conversation_key,
+                                       std::string_view conversation_id, std::string_view blob_b64,
+                                       std::string_view iv_b64);
+chat_sealed seal_call_bytes(const std::vector<std::byte>& conversation_key,
+                            std::string_view conversation_id,
+                            const std::vector<std::byte>& plaintext);
+
 } // namespace ether::client

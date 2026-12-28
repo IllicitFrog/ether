@@ -1,0 +1,1034 @@
+#include "call_manager.hpp"
+
+#include <QAudioDevice>
+#include <QAudioSink>
+#include <QAudioSource>
+#include <QCamera>
+#include <QDateTime>
+#include <QDebug>
+#include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMediaCaptureSession>
+#include <QMediaDevices>
+#include <QMessageBox>
+#include <QScreen>
+#include <QTimer>
+#include <QVideoFrame>
+#include <QVideoSink>
+
+#include <rtc/configuration.hpp>
+#include <rtc/peerconnection.hpp>
+#include <rtc/rtcpreceivingsession.hpp>
+#include <rtc/rtpdepacketizer.hpp>
+#include <rtc/rtppacketizationconfig.hpp>
+#include <rtc/rtppacketizer.hpp>
+#include <rtc/track.hpp>
+
+#include <ether/client/chat_crypto.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+
+#include "audio_codec.hpp"
+#include "call_window.hpp"
+#include "chat_dialog.hpp"
+#include "video_codec.hpp"
+#include "vp8_rtp.hpp"
+
+namespace {
+
+QUuid signal_id() {
+    return QUuid::createUuid();
+}
+
+} // namespace
+
+CallManager::CallManager(std::unique_ptr<ether::client::api_client> api, QObject* parent)
+    : QObject{parent}, api_{std::move(api)} {
+    try {
+        me_id_ = api_->me_id();
+    } catch (const std::exception&) {
+        me_id_.clear(); // the server may be down; sends will fail loudly
+    }
+    // Timers are wired once for the manager's lifetime: per-call re-connects
+    // would stack duplicate slots (Qt never dedupes identical connections).
+    connect(&ring_timer_, &QTimer::timeout, this, [this] {
+        if (state_ == State::RingingOut) {
+            send_signal({{"t", "cancel"}}, others(cid_), cid_, call_id_);
+            teardown();
+        } else if (state_ == State::RingingIn) {
+            dismiss_ring();
+            state_ = State::Idle;
+            caller_.clear();
+        }
+    });
+    connect(&audio_timer_, &QTimer::timeout, this, &CallManager::send_audio_frame);
+    connect(&camera_timer_, &QTimer::timeout, this, &CallManager::encode_camera_frame);
+    connect(&screen_timer_, &QTimer::timeout, this, &CallManager::send_screen_frame);
+}
+
+CallManager::~CallManager() {
+    for (auto& [id, peer] : peers_) {
+        peer.pc->resetCallbacks();
+        peer.pc->close();
+    }
+    peers_.clear();
+}
+
+void CallManager::set_dialog(ChatDialog* dialog) {
+    dialog_ = dialog;
+}
+
+std::uint32_t CallManager::next_ssrc() {
+    return ssrc_ += 0x9e3779b9U;
+}
+
+// ---- signaling ----------------------------------------------------------------
+
+void CallManager::decrypt(const std::string& cid, const std::string& blob, const std::string& iv,
+                          std::function<void(std::optional<std::string>)> done) {
+    if (dialog_ == nullptr) {
+        done(std::nullopt);
+        return;
+    }
+    dialog_->fetch_keys_for(cid, [this, cid, blob, iv, done = std::move(done)](
+                                     const std::map<int, std::vector<std::byte>>& eras) {
+        for (auto era = eras.rbegin(); era != eras.rend(); ++era) {
+            try {
+                const auto plain = ether::client::open_call_bytes(era->second, cid, blob, iv);
+                done(std::string{reinterpret_cast<const char*>(plain.data()), plain.size()});
+                return;
+            } catch (const std::exception&) {
+            }
+        }
+        done(std::nullopt); // no held era opens it: locked chat or corrupt
+    });
+}
+
+void CallManager::send_signal(const QJsonObject& fields, const std::vector<std::string>& to,
+                              const std::string& cid, const std::string& call_id) {
+    if (dialog_ == nullptr || to.empty() || cid.empty()) {
+        return;
+    }
+    if (me_id_.empty()) {
+        try {
+            me_id_ = api_->me_id(); // first boot raced the server: retry once
+        } catch (const std::exception&) {
+            return;
+        }
+    }
+    QJsonObject payload{{"v", 1},
+                        {"sid", signal_id().toString(QUuid::WithoutBraces)},
+                        {"call", QString::fromStdString(call_id)},
+                        {"from", QString::fromStdString(me_id_)},
+                        {"n", static_cast<int>(++seq_)}};
+    for (auto it = fields.begin(); it != fields.end(); it += 1) {
+        payload.insert(it.key(), it.value());
+    }
+    const QByteArray text = QJsonDocument{payload}.toJson(QJsonDocument::Compact);
+    // The key fetch outlives the caller's state: the captured cid is what the
+    // envelope seals under and posts to, never whatever cid_ holds later.
+    dialog_->fetch_keys_for(
+        cid, [this, cid, text, to](const std::map<int, std::vector<std::byte>>& eras) {
+            if (eras.empty()) {
+                return;
+            }
+            try {
+                const auto* plain = reinterpret_cast<const std::byte*>(text.constData());
+                const auto sealed = ether::client::seal_call_bytes(
+                    eras.rbegin()->second, cid,
+                    std::vector<std::byte>{plain, plain + static_cast<std::size_t>(text.size())});
+                api_->post_call_signal(cid, to, sealed.blob, sealed.iv);
+            } catch (const std::exception&) {
+            }
+        });
+}
+
+std::vector<std::string> CallManager::others(const std::string& cid) const {
+    std::vector<std::string> out;
+    if (dialog_ != nullptr) {
+        for (const auto& id : dialog_->conversation_members(cid)) {
+            if (id != me_id_) {
+                out.push_back(id);
+            }
+        }
+    }
+    return out;
+}
+
+// ---- envelope entry -------------------------------------------------------------
+
+void CallManager::advance_epoch() {
+    epoch_ += 1;
+}
+
+void CallManager::on_frame(const QJsonObject& envelope) {
+    const auto cid = envelope["cid"].toString().toStdString();
+    const auto from = envelope["from"].toString().toStdString();
+    const auto blob = envelope["blob"].toString().toStdString();
+    const auto iv = envelope["iv"].toString().toStdString();
+    if (cid.empty() || blob.empty()) {
+        return;
+    }
+    const auto epoch = epoch_;
+    decrypt(cid, blob, iv, [this, cid, from, epoch](std::optional<std::string> plain) {
+        if (epoch_ != epoch || !plain.has_value() || dialog_ == nullptr) {
+            return; // stale generation, locked chat, or unreadable: drop
+        }
+        const auto signal =
+            QJsonDocument::fromJson(QByteArray::fromStdString(plain.value())).object();
+        // The server stamps the envelope's from with the authenticated sender;
+        // a sealed body naming someone else is forged and dropped.
+        if (signal.isEmpty() || signal["from"].toString().toStdString() != from) {
+            return;
+        }
+        handle_signal(signal, cid);
+    });
+}
+
+void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_cid) {
+    const QString sid = s["sid"].toString();
+    if (seen_.contains(sid)) {
+        return; // fed redelivery duplicates frames; handlers stay idempotent
+    }
+    seen_.insert(sid);
+    if (seen_.size() > 500) {
+        seen_.clear();
+    }
+    // Freshness: the sealed body carries its issuing second. Replaying an old
+    // envelope (the relay can, members trivially can) stops mattering when a
+    // minute-old ring or SDP is refused outright.
+    const qint64 iat = s["iat"].toInteger(-1);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (iat <= 0 || now - iat > 60 || iat - now > 5) {
+        return;
+    }
+    const QString type = s["t"].toString();
+    const QString call = s["call"].toString();
+    const auto from = s["from"].toString().toStdString();
+
+    if (call != QString::fromStdString(call_id_) || state_ == State::Idle) {
+        // A ring starts a session only from idle; a ring for someone else's
+        // call still deserves a busy so the caller never rings a busy peer
+        // out for the full 45 seconds.
+        if (type == "ring") {
+            if (state_ == State::Idle) {
+                advance_epoch();
+                cid_ = signal_cid;
+                call_id_ = call.toStdString();
+                caller_ = from;
+                media_ = s["media"].toString(QStringLiteral("audio"));
+                state_ = State::RingingIn;
+                const QString name =
+                    dialog_ != nullptr
+                        ? dialog_->conversation_name(cid_).value_or(QString::fromStdString(cid_))
+                        : QString::fromStdString(cid_);
+                show_ring(name);
+                ring_timer_.start(45000);
+            } else {
+                send_signal({{"t", "busy"}}, {from}, signal_cid, call.toStdString());
+            }
+        }
+        return;
+    }
+
+    if (type == "ring") {
+        if (state_ != State::Idle) {
+            send_signal({{"t", "busy"}}, {from}, cid_, call_id_);
+        }
+    } else if (type == "cancel") {
+        if (state_ == State::RingingIn) {
+            dismiss_ring();
+            state_ = State::Idle;
+            caller_.clear();
+        } else if (state_ == State::RingingOut) {
+            teardown();
+        }
+    } else if (type == "busy") {
+        if (state_ == State::RingingOut) {
+            // One busy callee does not end a group ring; only when every
+            // target has declined does the caller stand down.
+            busy_peers_.insert(from);
+            if (others(cid_).size() > busy_peers_.size()) {
+                return;
+            }
+            ring_timer_.stop();
+            const QString name =
+                dialog_ != nullptr
+                    ? dialog_->conversation_name(cid_).value_or(QString::fromStdString(cid_))
+                    : QString{};
+            teardown();
+            QMessageBox::information(nullptr, tr("Ether call"), tr("%1 is busy.").arg(name));
+        }
+    } else if (type == "join") {
+        // The ringing-out caller goes active on the first accept; everyone
+        // already active (that caller included) then offers to the newcomer.
+        if (state_ == State::RingingOut) {
+            ring_timer_.stop();
+            busy_peers_.clear();
+            state_ = State::Active;
+            if (window_ != nullptr) {
+                window_->set_status(tr("Connected"));
+                window_->start_duration();
+            }
+        }
+        if (state_ == State::Active) {
+            offer_to(from);
+        }
+    } else if (type == "offer") {
+        if (state_ != State::Active) {
+            return;
+        }
+        // A failed negotiation — glare from two simultaneous accepts, or a
+        // broken peer — sheds this connection instead of the whole process.
+        try {
+            Peer& peer = peers_.contains(from) ? peers_.at(from) : make_peer(from, false);
+            peer.pc->setRemoteDescription(
+                rtc::Description(s["sdp"].toString().toStdString(), "offer"));
+            peer.remote_ready = true;
+            for (const auto& candidate : peer.pending_ice) {
+                peer.pc->addRemoteCandidate(rtc::Candidate(candidate, "0"));
+            }
+            peer.pending_ice.clear();
+            peer.pc->setLocalDescription(rtc::Description::Type::Answer);
+        } catch (const std::exception& e) {
+            qWarning() << "call: answering" << QString::fromStdString(from)
+                       << "failed:" << e.what();
+            drop_peer(from);
+        }
+    } else if (type == "answer") {
+        if (state_ != State::Active || !peers_.contains(from)) {
+            return;
+        }
+        try {
+            Peer& peer = peers_.at(from);
+            peer.pc->setRemoteDescription(
+                rtc::Description(s["sdp"].toString().toStdString(), "answer"));
+            peer.remote_ready = true;
+            for (const auto& candidate : peer.pending_ice) {
+                peer.pc->addRemoteCandidate(rtc::Candidate(candidate, "0"));
+            }
+            peer.pending_ice.clear();
+        } catch (const std::exception& e) {
+            qWarning() << "call: applying answer from" << QString::fromStdString(from)
+                       << "failed:" << e.what();
+            drop_peer(from);
+        }
+    } else if (type == "ice") {
+        if (state_ != State::Active) {
+            return;
+        }
+        const auto cand = s["cand"].toObject();
+        const std::string candidate = cand["candidate"].toString().toStdString();
+        if (candidate.empty()) {
+            return;
+        }
+        if (const auto peer = peers_.find(from); peer != peers_.end()) {
+            if (peer->second.remote_ready) {
+                try {
+                    peer->second.pc->addRemoteCandidate(rtc::Candidate(candidate, "0"));
+                } catch (const std::exception& e) {
+                    // One bad candidate must not kill the peer's media.
+                    qWarning() << "call: candidate from" << QString::fromStdString(from)
+                               << "rejected:" << e.what();
+                }
+            } else {
+                peer->second.pending_ice.push_back(candidate);
+            }
+        }
+    } else if (type == "leave") {
+        if (state_ == State::Active) {
+            drop_peer(from);
+        } else if (state_ == State::RingingIn) {
+            dismiss_ring();
+            state_ = State::Idle;
+            caller_.clear();
+        }
+    }
+}
+
+// ---- lifecycle ------------------------------------------------------------------
+
+void CallManager::start(const std::string& cid, const QString& media) {
+    if (state_ != State::Idle || dialog_ == nullptr) {
+        return;
+    }
+    auto targets = others(cid);
+    if (targets.empty()) {
+        // Say why instead of swallowing the click like the guards above.
+        QMessageBox::information(dialog_, tr("Ether call"), tr("No one to call yet"));
+        return;
+    }
+    cid_ = cid;
+    call_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    media_ = media;
+    advance_epoch();
+    busy_peers_.clear();
+    acquire_media(media == QStringLiteral("video"));
+    state_ = State::RingingOut;
+    show_ring(dialog_->conversation_name(cid).value_or(QString::fromStdString(cid)));
+    send_signal({{"t", "ring"}, {"media", media_}}, targets, cid_, call_id_);
+    ring_timer_.start(45000);
+}
+
+// Accepting goes active immediately and announces with join: existing members
+// answer with offers, so the joiner never renegotiates.
+void CallManager::accept_call() {
+    if (state_ != State::RingingIn) {
+        return;
+    }
+    ring_timer_.stop();
+    advance_epoch();
+    busy_peers_.clear();
+    acquire_media(media_ == QStringLiteral("video"));
+    state_ = State::Active;
+    caller_.clear();
+    if (window_ != nullptr) {
+        window_->show_incoming(false);
+        window_->set_status(tr("Connected"));
+        window_->start_duration();
+    }
+    send_signal({{"t", "join"}}, others(cid_), cid_, call_id_);
+}
+
+void CallManager::show_ring(const QString& name) {
+    if (window_ == nullptr) {
+        window_ = new CallWindow;
+        connect(window_, &CallWindow::hangup_requested, this, [this] {
+            if (state_ == State::Active || state_ == State::RingingOut) {
+                send_signal({{"t", "leave"}}, others(cid_), cid_, call_id_);
+            } else if (state_ == State::RingingIn) {
+                // Declining tells the caller right away instead of ringing
+                // them out.
+                send_signal({{"t", "busy"}}, {caller_}, cid_, call_id_);
+            }
+            if (state_ == State::RingingIn) {
+                dismiss_ring();
+                state_ = State::Idle;
+                caller_.clear();
+                return;
+            }
+            teardown();
+        });
+        connect(window_, &CallWindow::accept_requested, this, &CallManager::accept_call);
+        connect(window_, &QObject::destroyed, this, [this] { window_ = nullptr; });
+        window_->mic_toggled = [this](bool on) { mic_muted_ = on; };
+        window_->camera_toggled = [this](bool on) { camera_off_ = on; };
+        window_->screen_toggled = [this](bool on) {
+            screen_sharing_ = on;
+            if (on) {
+                screen_timer_.start(125);
+            } else {
+                screen_timer_.stop();
+                screen_encoder_.reset();
+                camera_encoder_.reset(); // the camera resumes on a fresh keyframe
+            }
+        };
+    }
+    const QString kind = media_ == QStringLiteral("video") ? tr("video") : tr("voice");
+    window_->set_info(tr("%1 · %2 call · E2E encrypted").arg(name, kind));
+    window_->set_status(state_ == State::RingingOut ? tr("Calling…") : tr("Incoming call"));
+    window_->show_incoming(state_ == State::RingingIn);
+    window_->set_video_enabled(media_ == QStringLiteral("video"));
+    window_->show();
+    window_->raise();
+    window_->activateWindow();
+}
+
+void CallManager::dismiss_ring() {
+    ring_timer_.stop();
+    if (window_ != nullptr) {
+        window_->deleteLater();
+        window_ = nullptr;
+    }
+}
+
+void CallManager::teardown() {
+    ring_timer_.stop();
+    screen_timer_.stop();
+    audio_timer_.stop();
+    camera_timer_.stop();
+    for (auto& [id, peer] : peers_) {
+        peer.pc->resetCallbacks();
+        peer.pc->close();
+    }
+    peers_.clear();
+    release_media();
+    if (window_ != nullptr) {
+        window_->deleteLater();
+        window_ = nullptr;
+    }
+    state_ = State::Idle;
+    cid_.clear();
+    call_id_.clear();
+    caller_.clear();
+    busy_peers_.clear();
+    // seen_ survives the call: a replayed sealed envelope from the last ring
+    // must stay a duplicate until its sid ages out of the 500-deep window.
+    seq_ = 0;
+}
+
+// ---- peer connections -------------------------------------------------------------
+
+CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offerer) {
+    rtc::Configuration config; // host candidates only: a LAN call stays direct
+    // Signaling is driven by hand (join -> offer -> answer): libdatachannel's
+    // default auto-negotiation would offer on addTrack and answer behind our
+    // back, leaving our explicit setLocalDescription calls to throw off state.
+    config.disableAutoNegotiation = true;
+    auto pc = std::make_shared<rtc::PeerConnection>(config);
+    Peer peer;
+    peer.pc = pc;
+
+    // Local SDP and ICE trickle out as signals the moment they exist. The
+    // call id is captured, not re-read: a queued callback from a torn-down
+    // call must never send under the next call's ids.
+    const auto call_id = call_id_;
+    pc->onLocalDescription([this, peer_id, call_id](const rtc::Description& description) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, peer_id, call_id, type = QString::fromStdString(description.typeString()),
+             sdp = QString::fromStdString(std::string(description))] {
+                if (call_id_ != call_id || state_ == State::Idle || cid_.empty()) {
+                    return;
+                }
+                send_signal({{"t", type}, {"sdp", sdp}}, {peer_id}, cid_, call_id_);
+            },
+            Qt::QueuedConnection);
+    });
+    pc->onLocalCandidate([this, peer_id, call_id](const rtc::Candidate& candidate) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, peer_id, call_id, text = QString::fromStdString(std::string(candidate))] {
+                if (call_id_ != call_id || state_ == State::Idle || cid_.empty()) {
+                    return;
+                }
+                QJsonObject cand{{"candidate", text}, {"sdpMid", "0"}, {"sdpMLineIndex", 0}};
+                send_signal({{"t", "ice"}, {"cand", cand}}, {peer_id}, cid_, call_id_);
+            },
+            Qt::QueuedConnection);
+    });
+    pc->onStateChange([this, peer_id](rtc::PeerConnection::State state) {
+        if (state == rtc::PeerConnection::State::Connected) {
+            qWarning() << "call: peer" << QString::fromStdString(peer_id) << "connected";
+        } else if (state == rtc::PeerConnection::State::Failed ||
+                   state == rtc::PeerConnection::State::Closed) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, peer_id, state] {
+                    qWarning() << "call: peer" << QString::fromStdString(peer_id)
+                               << (state == rtc::PeerConnection::State::Failed ? "failed"
+                                                                               : "closed");
+                    drop_peer(peer_id);
+                },
+                Qt::QueuedConnection);
+        }
+    });
+    pc->onTrack([this, peer_id, call_id](std::shared_ptr<rtc::Track> track) {
+        // Runs on the rtc thread during setRemoteDescription — strictly
+        // before our answer. reciprocate() strips SSRCs from the negotiated
+        // track, and undeclared SSRCs are dropped by multi-m-line dispatch,
+        // so declare ours right here: the answer description is composed
+        // from the track description.
+        auto desc = track->description();
+        const auto ssrc = next_ssrc();
+        desc.addSSRC(ssrc, "ether");
+        track->setDescription(std::move(desc));
+        QMetaObject::invokeMethod(
+            this,
+            [this, peer_id, call_id, track, ssrc] {
+                if (call_id_ != call_id || state_ == State::Idle) {
+                    return; // a ghost track from a torn-down call wires nothing
+                }
+                wire_track(peer_id, track, ssrc);
+            },
+            Qt::QueuedConnection);
+    });
+
+    if (offerer) {
+        rtc::Description::Audio audio_desc("audio", rtc::Description::Direction::SendRecv);
+        audio_desc.addOpusCodec(111);
+        // The SSRC must be declared in the SDP: with more than one m-line,
+        // libdatachannel routes incoming RTP strictly by declared SSRC, and
+        // undeclared packets are dropped silently.
+        const auto audio_ssrc = next_ssrc();
+        audio_desc.addSSRC(audio_ssrc, "ether");
+        peer.audio_track = pc->addTrack(audio_desc);
+        peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(audio_ssrc, "ether", 111,
+                                                                          ether_call::kSampleRate);
+        auto audio_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
+        // Incoming runs deepest-first: the receiving session swallows the
+        // peer's RTCP, then the depacketizer strips RTP headers so onMessage
+        // sees bare opus frames. The packetizer itself only touches outgoing.
+        auto audio_depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
+        audio_packetizer->addToChain(audio_depacketizer);
+        audio_depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+        peer.audio_track->setMediaHandler(audio_packetizer);
+        peer.audio_track->onMessage(
+            [this, peer_id](rtc::message_variant data) {
+                if (std::holds_alternative<rtc::binary>(data)) {
+                    auto payload = std::move(std::get<rtc::binary>(data));
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, peer_id, payload = std::move(payload)] {
+                            on_remote_audio(peer_id, payload);
+                        },
+                        Qt::QueuedConnection);
+                }
+            },
+            nullptr);
+        if (media_ == QStringLiteral("video")) {
+            rtc::Description::Video video_desc("video", rtc::Description::Direction::SendRecv);
+            video_desc.addVP8Codec(96);
+            const auto video_ssrc = next_ssrc();
+            video_desc.addSSRC(video_ssrc, "ether");
+            peer.video_track = pc->addTrack(video_desc);
+            peer.video_config =
+                std::make_shared<rtc::RtpPacketizationConfig>(video_ssrc, "ether", 96, 90000);
+            peer.video_track->setMediaHandler(
+                std::make_shared<ether_call::Vp8RtpHandler>(peer.video_config));
+            peer.video_track->onMessage(
+                [this, peer_id](rtc::message_variant data) {
+                    if (std::holds_alternative<rtc::binary>(data)) {
+                        auto frame = std::move(std::get<rtc::binary>(data));
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, peer_id, frame = std::move(frame)] {
+                                on_remote_video(peer_id, "video", frame);
+                            },
+                            Qt::QueuedConnection);
+                    }
+                },
+                nullptr);
+        }
+    }
+    peers_.emplace(peer_id, std::move(peer));
+    return peers_.at(peer_id);
+}
+
+// Answerer-side tracks arrive inside the offer: wire decode on the way in;
+// the negotiated track carries our outgoing media too, under the SSRC the
+// onTrack callback declared in the answer.
+void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<rtc::Track>& track,
+                             std::uint32_t ssrc) {
+    Peer& peer = peers_.contains(peer_id) ? peers_.at(peer_id) : make_peer(peer_id, false);
+    const std::string kind = track->description().type();
+    if (kind == "audio") {
+        peer.audio_track = track;
+        peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "ether", 111,
+                                                                          ether_call::kSampleRate);
+        auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
+        auto depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
+        packetizer->addToChain(depacketizer);
+        depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+        track->setMediaHandler(packetizer);
+        track->onMessage(
+            [this, peer_id](rtc::message_variant data) {
+                if (std::holds_alternative<rtc::binary>(data)) {
+                    auto payload = std::move(std::get<rtc::binary>(data));
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, peer_id, payload = std::move(payload)] {
+                            on_remote_audio(peer_id, payload);
+                        },
+                        Qt::QueuedConnection);
+                }
+            },
+            nullptr);
+    } else if (kind == "video") {
+        // The first video m-line carries our outgoing stream; later ones (a
+        // web screen-share renegotiation) are decode-only, each with its own
+        // decoder so the two streams never interleave.
+        const auto mid = track->description().mid();
+        const bool primary = peer.video_track == nullptr;
+        peer.video_decoders[mid] = std::make_unique<ether_call::Vp8Decoder>();
+        auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "ether", 96, 90000);
+        track->setMediaHandler(std::make_shared<ether_call::Vp8RtpHandler>(config));
+        track->onMessage(
+            [this, peer_id, mid](rtc::message_variant data) {
+                if (std::holds_alternative<rtc::binary>(data)) {
+                    auto frame = std::move(std::get<rtc::binary>(data));
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, peer_id, mid, frame = std::move(frame)] {
+                            on_remote_video(peer_id, mid, frame);
+                        },
+                        Qt::QueuedConnection);
+                }
+            },
+            nullptr);
+        if (primary) {
+            peer.video_track = track;
+            peer.video_config = std::move(config);
+        }
+    }
+}
+
+void CallManager::offer_to(const std::string& peer_id) {
+    Peer& peer = peers_.contains(peer_id) ? peers_.at(peer_id) : make_peer(peer_id, true);
+    // Video rides the track negotiated at call setup — camera and screen share
+    // alike — so there is never anything to renegotiate.
+    if (peer.video_track == nullptr && media_ == QStringLiteral("video")) {
+        rtc::Description::Video video_desc("video", rtc::Description::Direction::SendRecv);
+        video_desc.addVP8Codec(96);
+        const auto video_ssrc = next_ssrc();
+        video_desc.addSSRC(video_ssrc, "ether");
+        peer.video_track = peer.pc->addTrack(video_desc);
+        peer.video_config =
+            std::make_shared<rtc::RtpPacketizationConfig>(video_ssrc, "ether", 96, 90000);
+        peer.video_track->setMediaHandler(
+            std::make_shared<ether_call::Vp8RtpHandler>(peer.video_config));
+        peer.video_track->onMessage(
+            [this, peer_id](rtc::message_variant data) {
+                if (std::holds_alternative<rtc::binary>(data)) {
+                    auto frame = std::move(std::get<rtc::binary>(data));
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, peer_id, frame = std::move(frame)] {
+                            on_remote_video(peer_id, "video", frame);
+                        },
+                        Qt::QueuedConnection);
+                }
+            },
+            nullptr);
+    }
+    try {
+        peer.pc->setLocalDescription(rtc::Description::Type::Offer);
+    } catch (const std::exception& e) {
+        qWarning() << "call: offering to" << QString::fromStdString(peer_id)
+                   << "failed:" << e.what();
+        drop_peer(peer_id); // failed negotiation: shed the peer, not the process
+    }
+}
+
+void CallManager::drop_peer(const std::string& peer_id) {
+    const auto peer = peers_.find(peer_id);
+    if (peer == peers_.end()) {
+        return;
+    }
+    peer->second.pc->resetCallbacks();
+    peer->second.pc->close();
+    peers_.erase(peer);
+    if (window_ != nullptr) {
+        // A peer can own several tiles (camera mid plus a renegotiated screen
+        // share mid): drop by prefix, not exact id.
+        window_->drop_tiles_prefix(QString::fromStdString(peer_id) + QLatin1Char(':'));
+    }
+    if (peers_.empty() && state_ == State::Active) {
+        // Everyone left: the call ends by itself.
+        teardown();
+    }
+}
+
+// ---- media ------------------------------------------------------------------------
+
+void CallManager::acquire_media(bool camera) {
+    QAudioFormat format;
+    format.setSampleRate(ether_call::kSampleRate);
+    format.setChannelCount(1);
+    format.setSampleFormat(QAudioFormat::Int16);
+    audio_source_ = new QAudioSource(QMediaDevices::defaultAudioInput(), format, this);
+    audio_io_ = audio_source_->start();
+    audio_sink_ = new QAudioSink(QMediaDevices::defaultAudioOutput(), format, this);
+    audio_play_io_ = audio_sink_->start();
+    audio_codec_ = std::make_unique<ether_call::OpusCodec>();
+    video_clock_.start();
+    audio_timer_.start(ether_call::kFrameMs);
+    if (camera) {
+        ensure_camera();
+    }
+}
+
+void CallManager::ensure_camera() {
+    const QCameraDevice device = QMediaDevices::defaultVideoInput();
+    if (device.isNull()) {
+        camera_off_ = true; // audio-only call on a machine without a camera
+        return;
+    }
+    camera_ = new QCamera(device, this);
+    session_ = new QMediaCaptureSession(this);
+    video_sink_ = new QVideoSink(this);
+    session_->setCamera(camera_);
+    session_->setVideoSink(video_sink_);
+    connect(video_sink_, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame& frame) {
+        if (frame.isValid()) {
+            const QImage image = frame.toImage();
+            if (!image.isNull()) {
+                camera_frame_ = image.convertToFormat(QImage::Format_RGBA8888);
+            }
+        }
+    });
+    camera_timer_.start(33); // ~30 fps of encoded video
+    camera_->start();
+}
+
+void CallManager::send_audio_frame() {
+    if (audio_io_ == nullptr || audio_codec_ == nullptr) {
+        return;
+    }
+    // Carry partial frames across ticks instead of dropping them: every lost
+    // remainder drifts the stream and reads as a rhythmic tick on the far end.
+    mic_carry_ += audio_io_->readAll();
+    if (mic_muted_) {
+        mic_carry_.clear(); // fresh audio on unmute, no stale burst
+    }
+    const auto* pcm = reinterpret_cast<const int16_t*>(mic_carry_.constData());
+    const std::size_t samples = static_cast<std::size_t>(mic_carry_.size()) / 2;
+    int16_t tick_peak = 0;
+    for (std::size_t i = 0; i < samples; i += 1) {
+        tick_peak = std::max(tick_peak, static_cast<int16_t>(std::abs(pcm[i])));
+    }
+    frame_peak_ = std::max(frame_peak_, static_cast<int>(tick_peak));
+    // Capture health, once per call: digital silence encodes to tiny frames
+    // that arrive on the wire as perfect, inaudible audio.
+    if (!logged_mic_ && samples >= ether_call::kFrameSamples) {
+        if (tick_peak > 0) {
+            logged_mic_ = true;
+            qWarning() << "call: mic capture active, peak" << tick_peak;
+        } else if (mic_silent_reads_ += 1, mic_silent_reads_ >= 150) { // ~3 s of silence
+            logged_mic_ = true;
+            qWarning() << "call: mic capture silent after 3s — check OS mic mute/permissions";
+        }
+    }
+    std::size_t offset = 0;
+    for (; offset + ether_call::kFrameSamples <= samples; offset += ether_call::kFrameSamples) {
+        const auto frame = audio_codec_->encode(pcm + offset);
+        if (frame.empty()) {
+            continue;
+        }
+        for (auto& [id, peer] : peers_) {
+            if (peer.audio_track == nullptr || peer.audio_config == nullptr ||
+                !peer.audio_track->isOpen()) {
+                continue; // still negotiating, or already gone
+            }
+            peer.audio_config->timestamp += ether_call::kFrameSamples;
+            try {
+                peer.audio_track->send(reinterpret_cast<const std::byte*>(frame.data()),
+                                       frame.size());
+                audio_frames_sent_ += 1;
+                if (!logged_audio_send_) {
+                    logged_audio_send_ = true;
+                    qWarning() << "call: first audio frame sent," << frame.size() << "bytes";
+                } else if (audio_frames_sent_ % 250 == 0) {
+                    qWarning() << "call: audio frames sent so far:" << audio_frames_sent_
+                               << "capture peak this window:" << frame_peak_;
+                    frame_peak_ = 0;
+                }
+            } catch (const std::exception&) {
+                // The open flag lives on libdatachannel threads and can flip
+                // between the check and the send when the peer drops.
+            }
+        }
+    }
+    if (offset > 0) {
+        mic_carry_.remove(0, static_cast<qint64>(offset * 2));
+    }
+    if (mic_carry_.size() > ether_call::kFrameSamples * 2 * 10) {
+        mic_carry_.clear(); // hopelessly behind: skip rather than burst stale audio
+    }
+
+    // Playback: one mixed frame per tick, summed from every peer's jitter
+    // buffer with clamping — the whole mixer. The small per-peer prebuffer
+    // decouples network jitter from sink pacing, so starvation stops ticking.
+    if (audio_play_io_ != nullptr) {
+        const qint64 frame_bytes = ether_call::kFrameSamples * 2;
+        if (!play_started_) {
+            bool buffered = false;
+            for (const auto& [id, peer] : peers_) {
+                if (peer.jitter.size() >= frame_bytes * 3) {
+                    buffered = true;
+                }
+            }
+            if (!buffered) {
+                return; // ~60 ms of at least one peer before the first write
+            }
+            play_started_ = true;
+        }
+        std::vector<std::int32_t> mix(ether_call::kFrameSamples, 0);
+        bool audible = false;
+        for (auto& [id, peer] : peers_) {
+            if (peer.jitter.size() >= frame_bytes) {
+                const auto* in = reinterpret_cast<const int16_t*>(peer.jitter.constData());
+                for (std::size_t i = 0; i < ether_call::kFrameSamples; i += 1) {
+                    mix[i] += in[i];
+                }
+                peer.jitter.remove(0, frame_bytes);
+                audible = true;
+            }
+            // Bound per-peer latency: a runaway buffer means clock drift.
+            if (peer.jitter.size() > frame_bytes * 8) {
+                peer.jitter.remove(0, peer.jitter.size() - frame_bytes * 4);
+            }
+        }
+        if (!audible) {
+            return; // every peer starved this tick; the sink rides its buffer
+        }
+        std::vector<int16_t> out(ether_call::kFrameSamples);
+        for (std::size_t i = 0; i < ether_call::kFrameSamples; i += 1) {
+            out[i] = static_cast<int16_t>(std::clamp(mix[i], -32768, 32767));
+        }
+        audio_play_io_->write(reinterpret_cast<const char*>(out.data()), frame_bytes);
+    }
+}
+
+void CallManager::encode_camera_frame() {
+    if (camera_off_ || screen_sharing_ || camera_frame_.isNull()) {
+        return;
+    }
+    const QImage image = camera_frame_;
+    if (camera_encoder_ == nullptr || camera_encoder_width_ != image.width() ||
+        camera_encoder_height_ != image.height()) {
+        camera_encoder_ =
+            std::make_unique<ether_call::Vp8Encoder>(image.width(), image.height(), 500);
+        camera_encoder_width_ = image.width();
+        camera_encoder_height_ = image.height();
+    }
+    const auto i420 = ether_call::rgba_to_i420(image.constBits(), image.width(), image.height());
+    const auto vp8 = camera_encoder_->encode(i420, false);
+    if (vp8.empty()) {
+        return;
+    }
+    push_video_frame(vp8);
+    // Self preview every few frames keeps the paint cost trivial.
+    if (window_ != nullptr && preview_counter_++ % 5 == 0) {
+        window_->set_tile(QStringLiteral("self"), tr("you"), image);
+    }
+}
+
+void CallManager::send_screen_frame() {
+    if (!screen_sharing_) {
+        return;
+    }
+    QScreen* screen = QGuiApplication::primaryScreen();
+    if (screen == nullptr) {
+        return;
+    }
+    QImage image = screen->grabWindow(0).toImage().convertToFormat(QImage::Format_RGBA8888);
+    if (image.width() > 1280) {
+        image = image.scaledToWidth(1280, Qt::SmoothTransformation);
+    }
+    if (screen_encoder_ == nullptr || screen_encoder_width_ != image.width() ||
+        screen_encoder_height_ != image.height()) {
+        screen_encoder_ =
+            std::make_unique<ether_call::Vp8Encoder>(image.width(), image.height(), 1200);
+        screen_encoder_width_ = image.width();
+        screen_encoder_height_ = image.height();
+    }
+    const auto i420 = ether_call::rgba_to_i420(image.constBits(), image.width(), image.height());
+    const auto vp8 = screen_encoder_->encode(i420, false);
+    if (vp8.empty()) {
+        return;
+    }
+    push_video_frame(vp8);
+    if (window_ != nullptr && preview_counter_++ % 5 == 0) {
+        window_->set_tile(QStringLiteral("self"), tr("sharing"), image);
+    }
+}
+
+// One video track per peer carries camera and screen share alike; the
+// timestamp rides the wall clock so content switches stay paced.
+void CallManager::push_video_frame(const std::vector<uint8_t>& vp8) {
+    const auto timestamp = static_cast<std::uint32_t>(video_clock_.elapsed() * 90); // 90 kHz clock
+    for (auto& [id, peer] : peers_) {
+        if (peer.video_track == nullptr || peer.video_config == nullptr ||
+            !peer.video_track->isOpen()) {
+            continue; // still negotiating, or already gone
+        }
+        peer.video_config->timestamp = peer.video_config->startTimestamp + timestamp;
+        try {
+            peer.video_track->send(reinterpret_cast<const std::byte*>(vp8.data()), vp8.size());
+        } catch (const std::exception&) {
+            // Same race as audio: the flag can flip while the peer drops.
+        }
+    }
+}
+
+// Both arrive queued on the GUI thread from the track callbacks.
+void CallManager::on_remote_audio(const std::string& peer_id, const rtc::binary& packet) {
+    if (audio_codec_ == nullptr) {
+        return;
+    }
+    if (!logged_audio_recv_) {
+        logged_audio_recv_ = true;
+        qWarning() << "call: first audio frame received," << packet.size() << "bytes";
+    }
+    const auto pcm =
+        audio_codec_->decode(reinterpret_cast<const uint8_t*>(packet.data()), packet.size());
+    const auto peer = peers_.find(peer_id);
+    if (peer == peers_.end()) {
+        return;
+    }
+    peer->second.jitter.append(reinterpret_cast<const char*>(pcm.data()),
+                               static_cast<qint64>(pcm.size() * 2));
+}
+
+void CallManager::on_remote_video(const std::string& peer_id, const std::string& mid,
+                                  const rtc::binary& frame) {
+    const auto peer = peers_.find(peer_id);
+    if (peer == peers_.end() || window_ == nullptr) {
+        return;
+    }
+    auto decoder = peer->second.video_decoders.find(mid);
+    if (decoder == peer->second.video_decoders.end()) {
+        decoder =
+            peer->second.video_decoders.emplace(mid, std::make_unique<ether_call::Vp8Decoder>())
+                .first;
+    }
+    const QImage image =
+        decoder->second->decode(reinterpret_cast<const uint8_t*>(frame.data()), frame.size());
+    if (image.isNull()) {
+        return;
+    }
+    const qint64 now = video_clock_.elapsed();
+    if (now - peer->second.tile_shown_ms < 66) {
+        return; // ~15 fps repaints; decoding stays continuous
+    }
+    peer->second.tile_shown_ms = now;
+    const QString label =
+        dialog_ != nullptr ? dialog_->member_name(cid_, peer_id) : QString::fromStdString(peer_id);
+    window_->set_tile(QString::fromStdString(peer_id + ":" + mid), label, image);
+}
+
+void CallManager::release_media() {
+    audio_timer_.stop();
+    camera_timer_.stop();
+    screen_timer_.stop();
+    if (audio_source_ != nullptr) {
+        audio_source_->stop();
+        delete audio_source_;
+        audio_source_ = nullptr;
+        audio_io_ = nullptr;
+    }
+    if (audio_sink_ != nullptr) {
+        audio_sink_->stop();
+        delete audio_sink_;
+        audio_sink_ = nullptr;
+        audio_play_io_ = nullptr;
+    }
+    if (camera_ != nullptr) {
+        camera_->stop();
+        delete session_;
+        delete camera_;
+        delete video_sink_; // parented to the manager, so it dies here, per call
+        session_ = nullptr;
+        camera_ = nullptr;
+        video_sink_ = nullptr;
+    }
+    audio_codec_.reset();
+    camera_encoder_.reset();
+    screen_encoder_.reset();
+    camera_frame_ = QImage();
+    preview_counter_ = 0;
+    logged_audio_send_ = false;
+    logged_audio_recv_ = false;
+    logged_mic_ = false;
+    mic_silent_reads_ = 0;
+    audio_frames_sent_ = 0;
+    mic_carry_.clear();
+    play_started_ = false;
+    frame_peak_ = 0;
+    mic_muted_ = false;
+    camera_off_ = false;
+    screen_sharing_ = false;
+}

@@ -153,7 +153,16 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
         for (;;) {
             set_idle_timeout(stream);
             http::request_parser<http::string_body> parser;
-            parser.body_limit(ctx.max_body_bytes);
+            // Beast fails the header read when Content-Length exceeds the
+            // parser's limit — before a per-target override could widen it.
+            // So the header read runs at the largest configured cap, the
+            // target then picks its cap, and non-matching targets tighten
+            // back to the default.
+            std::size_t body_limit = ctx.max_body_bytes;
+            for (const auto& [suffix, cap] : *ctx.body_limit_overrides) {
+                body_limit = std::max(body_limit, cap);
+            }
+            parser.body_limit(body_limit);
             // Pass the parser itself: async_read(stream, buf, parser.get())
             // would resolve to the message overload, whose internal parser
             // enforces Beast's 1 MiB default request body limit.
@@ -161,15 +170,16 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             // absolute deadline over both would cut any transfer that needs
             // more than 30 seconds total.
             co_await http::async_read_header(stream, buffer, parser);
-            // Per-path cap overrides: the header names the target, so a
-            // bigger limit (recipe import bundles) applies only to the
-            // configured suffixes, never the API at large.
+            bool widened = false;
             for (const auto& [suffix, cap] : *ctx.body_limit_overrides) {
-                const std::string_view target = parser.get().target();
-                if (target.size() >= suffix.size() && target.ends_with(suffix)) {
+                if (parser.get().target().ends_with(suffix)) {
                     parser.body_limit(cap);
+                    widened = cap > ctx.max_body_bytes;
                     break;
                 }
+            }
+            if (!widened && body_limit != ctx.max_body_bytes) {
+                parser.body_limit(ctx.max_body_bytes);
             }
             set_body_timeout(stream);
             co_await http::async_read(stream, buffer, parser);

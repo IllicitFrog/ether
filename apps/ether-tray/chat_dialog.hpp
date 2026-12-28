@@ -1,12 +1,14 @@
 #pragma once
 
 // Native chat window: conversations on the left, decrypted messages as chat
-// bubbles on the right (mine right, theirs left, like the web), emoji picker
-// and send at the bottom, and a New chat flow (domain → people → create).
-// End-to-end encrypted like the web — the chat identity is loaded by
+// bubbles on the right (mine right, theirs left, like the web), emoji picker,
+// attachments and send at the bottom, and a New chat flow (domain → people →
+// create). End-to-end encrypted like the web — the chat identity is loaded by
 // unlocking the vault with the master password (the identity's private key is
 // sealed under the vault key server-side).
 
+#include <QByteArray>
+#include <QString>
 #include <QTimer>
 #include <QWidget>
 
@@ -21,10 +23,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+class CallManager;
 class QLineEdit;
 class QListWidget;
 class QPushButton;
@@ -46,9 +50,25 @@ class ChatDialog : public QWidget {
     // Whether the events socket is connected: live push means the fallback
     // poll can idle at 30s; without it the poll stays the liveness path.
     void set_push_live(bool live);
+    // Contacts hands a linked account over: open (or dedupe to) the DM and
+    // land inside it. Shows the unlock prompt when the chat is locked.
+    void open_dm_with(const std::string& user_id);
+    // Call support: the call manager needs eras, rosters and names for
+    // conversations this dialog may never have opened.
+    void fetch_keys_for(
+        const std::string& cid,
+        const std::function<void(const std::map<int, std::vector<std::byte>>& eras)>& done);
+    std::optional<QString> conversation_name(const std::string& cid) const;
+    std::vector<std::string> conversation_members(const std::string& cid) const;
+    // A member's username within one conversation (video tile labels).
+    QString member_name(const std::string& cid, const std::string& user_id) const;
+    void set_call_manager(CallManager* manager);
 
   protected:
     void showEvent(QShowEvent* event) override;
+    // Paste on the message input: a clipboard image or copied file becomes
+    // the pending attachment instead of text.
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
   private:
     // Identity loading: the chat private key is sealed under the vault key.
@@ -73,11 +93,15 @@ class ChatDialog : public QWidget {
         std::vector<ether::client::chat_member_key> members;
         bool messages_ok = false;
         std::vector<ether::client::chat_message> messages;
+        // Attachment ciphertext for messages the cache has not decrypted yet;
+        // decryption happens on the GUI thread where the era keys live.
+        std::map<std::string, ether::client::chat_attachment_data> attachments;
     };
     void apply_refresh(const RefreshResult& result);
     void apply_key_material(const std::string& cid, const RefreshResult& result);
-    void apply_messages(const std::string& cid,
-                        const std::vector<ether::client::chat_message>& rows);
+    void
+    apply_messages(const std::string& cid, const std::vector<ether::client::chat_message>& rows,
+                   const std::map<std::string, ether::client::chat_attachment_data>& attachments);
     void bg_run();
     void bg_post(std::function<void()> job);
     void arm_poll();
@@ -86,6 +110,25 @@ class ChatDialog : public QWidget {
     // New chat: domain → people → (resolve handles) → create → wrap a fresh
     // conversation key for every member.
     void create_chat();
+    // Seeds era 0 for a bare conversation (shared by the picker and DM opens).
+    void ensure_seeded_era(const ether::client::chat_conversation& convo);
+    CallManager* call_manager_{nullptr};
+    // The composer's pending attachment: picked via the attach button or a
+    // clipboard paste; sealed and uploaded at send time.
+    struct pending_attachment {
+        QString name;
+        QString mime;
+        QByteArray bytes;
+    };
+    bool grab_clipboard_attachment();
+    void set_pending_file(const QString& path);
+    void set_pending(const QString& name, const QString& mime, const QByteArray& bytes);
+    void render_pending();
+    // One attachment inside a bubble: images inline, other files a download
+    // chip, sealed or corrupt ones a locked name (mirrors the web).
+    QWidget* attachment_row(const ether::client::chat_message& message);
+    // Aids that need no fetch: cached, failed, or sealed with no era held.
+    std::set<std::string> settled_attachment_ids() const;
 
     // Owned here so the background thread (joined in the destructor) cannot
     // outlive the clients it uses.
@@ -101,6 +144,12 @@ class ChatDialog : public QWidget {
     std::vector<ether::client::chat_conversation> conversations_;
     std::string open_convo_;
     std::vector<ether::client::chat_message> message_rows_;
+    // The composer's pending attachment, cleared when the send lands.
+    std::optional<pending_attachment> pending_att_;
+    // Decrypted attachment bytes by attachment id; aids that failed to
+    // decrypt are remembered so a steady-state poll stops refetching them.
+    std::map<std::string, QByteArray> attachment_bytes_;
+    std::set<std::string> attachment_failed_;
     // Unwrapped conversation keys, per conversation id and key era. A member
     // holds every era wrapped for them; sends go out under the newest.
     std::map<std::string, std::map<int, std::vector<std::byte>>> conversation_keys_;
@@ -130,6 +179,14 @@ class ChatDialog : public QWidget {
     QVBoxLayout* messages_layout_{nullptr};
     QLineEdit* input_{nullptr};
     QToolButton* emoji_btn_{nullptr};
+    QToolButton* attach_btn_{nullptr};
     QPushButton* send_btn_{nullptr};
+    QToolButton* jump_btn_{nullptr};
     QLabel* header_{nullptr};
+    QWidget* pending_row_{nullptr};
+    QLabel* pending_label_{nullptr};
+    bool jump_lit_{false};
+
+    bool at_bottom() const;
+    void update_jump_btn();
 };

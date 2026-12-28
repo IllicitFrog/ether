@@ -659,6 +659,14 @@ struct message_row {
     std::string iv;
     std::string created_at;
     int key_generation{0}; // key era the body is sealed under
+    // Attached file, when the message carries one. data/iv stay server-side;
+    // readers fetch and decrypt with the message's era key.
+    std::string attachment_id;
+    std::string attachment_name;
+    std::string attachment_mime;
+    std::int64_t attachment_size{0};
+    std::string attachment_iv;
+    bool has_attachment() const { return !attachment_id.empty(); }
 };
 
 // End-to-end-encrypted chat: one ECDH identity per user, conversation keys
@@ -717,11 +725,26 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
                                                          std::string_view my_domain = "");
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid);
-net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
-                                         std::string_view cid, std::string_view blob,
-                                         std::string_view iv,
-                                         std::optional<int> key_generation = std::nullopt,
-                                         std::string_view my_domain = "");
+net::awaitable<message_row>
+send_message(db::pool& pool, const auth::user& actor, std::string_view cid, std::string_view blob,
+             std::string_view iv, std::optional<int> key_generation = std::nullopt,
+             std::string_view my_domain = "", std::string_view attachment_id = "");
+
+// Chat attachments: client-encrypted blobs stored opaquely (base64), one per
+// message. Upload happens before the send; the send claims the row.
+net::awaitable<std::string> send_chat_attachment(db::pool& pool, const auth::user& actor,
+                                                 std::string_view cid, std::string_view name,
+                                                 std::string_view mime, std::string_view iv,
+                                                 std::string_view data);
+struct chat_attachment_data {
+    std::string conversation_id;
+    std::string name;
+    std::string mime;
+    std::string iv;
+    std::string data;
+};
+net::awaitable<chat_attachment_data> get_chat_attachment(db::pool& pool, const auth::user& actor,
+                                                         std::string_view aid);
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
                                             std::string_view cid, std::string_view my_domain = "");
 net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
@@ -729,6 +752,14 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,
                                              std::string_view cid, std::string_view user_id,
                                              std::string_view my_domain = "");
+// WebRTC call signaling: relays one opaque sealed envelope (blob/iv under the
+// conversation's era, AAD ether-call:<cid>) to the named member targets —
+// pg_notify to local personal channels, the fed outbox for remote ones. True
+// when anything went out federated (the caller should kick the outbox loop).
+net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
+                                       std::string_view cid, std::string_view blob,
+                                       std::string_view iv, const std::vector<std::string>& targets,
+                                       std::string_view my_domain = "");
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);

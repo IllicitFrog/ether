@@ -5,11 +5,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <fstream>
+#include <thread>
 
 #include <boost/json.hpp>
 #include <ether/auth/sessions.hpp>
 #include <ether/http/server.hpp>
 #include <ether/sync/federation.hpp>
+#include <ether/sync/notifier.hpp>
 #include <ether/sync/repo.hpp>
 
 #include "native_support.hpp"
@@ -656,6 +658,75 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
         "(SELECT id FROM conversations WHERE origin_domain = 'a.ca') ORDER BY generation"));
     REQUIRE(eras.rows.size() == 1);
     CHECK(std::stoi(*eras.rows[0].cells[0]) == 3);
+
+    // A fed call-signal reaches its named LOCAL member's personal channel as
+    // one data frame — the mirror resolves the conversation, the sender's
+    // shadow, and the to-principals, then blind-relays.
+    ether::http::ws_hub hub;
+    ether::sync::notifier journal{pool.dsn(), hub};
+    journal.start();
+    struct stop_journal {
+        ether::sync::notifier& notifier;
+        ~stop_journal() { notifier.stop(); }
+    } stopper{journal};
+    const auto bob_row = ether::test::run(
+        pool.query("SELECT id::text FROM users WHERE username = 'bob' AND domain = ''"));
+    REQUIRE(bob_row.rows.size() == 1);
+    const std::string bob_user_id{*bob_row.rows[0].cells[0]};
+    net::io_context io;
+    auto chan = hub.subscribe(net::make_strand(io), {"user:" + bob_user_id});
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+
+    const auto signal = boost::json::parse(R"([
+      {"kind": "call-signal",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "sender": "alice@a.ca", "blob": "c2Fk", "iv": "aXY=",
+                   "to": ["bob@b.ca"]}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", signal));
+
+    std::string frame;
+    for (int i = 0; i < 40 && frame.empty(); i += 1) {
+        chan->try_receive([&](boost::system::error_code ec, std::string message) {
+            if (!ec) {
+                frame = message;
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    }
+    REQUIRE(!frame.empty());
+    const auto delivered = boost::json::parse(frame).as_object().at("call").as_object();
+    CHECK(delivered.at("cid").as_string() == "11111111-1111-4111-8111-111111111111");
+    CHECK(delivered.at("blob").as_string() == "c2Fk");
+    // The envelope's sender is the local shadow id the mirror's members know.
+    const auto alice_shadow = ether::test::run(
+        pool.query("SELECT id::text FROM users WHERE username = 'alice' AND domain = 'a.ca'"));
+    CHECK(delivered.at("from").as_string() == *alice_shadow.rows[0].cells[0]);
+
+    // A signal naming no local member delivers nothing (the channel stays
+    // empty apart from the one frame above).
+    const auto stray = boost::json::parse(R"([
+      {"kind": "call-signal",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "sender": "alice@a.ca", "blob": "cg==", "iv": "aXY=",
+                   "to": ["nobody@b.ca"]}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", stray));
+    std::string extra;
+    for (int i = 0; i < 10 && extra.empty(); i += 1) {
+        chan->try_receive([&](boost::system::error_code ec, std::string message) {
+            if (!ec) {
+                extra = message;
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    CHECK(extra.empty());
+    // The notifier may still be inside publish when `chan` dies at scope end
+    // (production unsubscribes via run_ws before the socket channel dies) —
+    // stop the pump and drop the subscription explicitly first.
+    journal.stop();
+    hub.unsubscribe(chan);
 }
 
 TEST_CASE("federation applier guards home conversations and skips poison events", "[fed]") {

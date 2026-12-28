@@ -3,10 +3,13 @@
 // Federation v1 — signed peer channel. SSH-model trust: the remote PUBLIC ed25519 key is
 // pinned (admin pair or TOFU); opp TLS works because requests AND responses are signed.
 
+#include <atomic>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -59,6 +62,14 @@ class instance final : public http::federation_hooks {
     void pin_peer(const friend_pin& pin);
     void unpin_peer(std::string_view domain);
 
+    // The replication loop's clock, attached at boot. kick() wakes the loop
+    // so a freshly appended outbox row (call signaling) ships without waiting
+    // out the poll; shutdown() marks the next wake as final.
+    void attach_clock(const std::shared_ptr<net::steady_timer>& clock);
+    void kick();
+    void shutdown();
+    [[nodiscard]] bool stopping() const { return stopping_.load(); }
+
     // Request headers (Key/Timestamp/Nonce/Signature) for an outgoing call.
     struct signed_headers {
         std::string key;
@@ -97,6 +108,8 @@ class instance final : public http::federation_hooks {
     // peer — one shared ring would let a peer flood its own valid nonces to evict another
     // peer's entries and replay its traffic.
     std::map<std::string, std::deque<std::string>> seen_;
+    std::weak_ptr<net::steady_timer> clock_;
+    std::atomic<bool> stopping_{false};
 };
 
 // ---- endpoints (wired under /federation/v1, all signature-gated) --------------

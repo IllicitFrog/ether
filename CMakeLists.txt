@@ -120,6 +120,70 @@ else()
   endif()
 endif()
 
+# ---- Tray media deps ----------------------------------------------------------
+# Native WebRTC calls in the tray need libdatachannel (transport) plus libopus
+# and libvpx (libdatachannel packetizes but does not encode). Same three-tier
+# pattern as libwebp: distro config → pkg-config → upstream source.
+
+find_package(LibDataChannel CONFIG QUIET)
+if(TARGET LibDataChannel::LibDataChannel)
+  set(ETHER_RTC_TARGET LibDataChannel::LibDataChannel)
+else()
+  message(STATUS "libdatachannel not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG main)
+  set(NO_TESTS ON CACHE BOOL "" FORCE)
+  set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(libdatachannel)
+  set(ETHER_RTC_TARGET LibDataChannel::LibDataChannel)
+endif()
+
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(OPUS_PC QUIET IMPORTED_TARGET opus)
+  pkg_check_modules(VPX_PC QUIET IMPORTED_TARGET vpx)
+endif()
+if(NOT TARGET PkgConfig::OPUS_PC)
+  message(STATUS "libopus not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    opus
+    GIT_REPOSITORY https://github.com/xiph/opus.git
+    GIT_TAG main)
+  set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+  set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+  set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(opus)
+  if(NOT TARGET Opus::opus)
+    add_library(Opus::opus ALIAS opus)
+  endif()
+  set(ETHER_OPUS_TARGET Opus::opus)
+else()
+  set(ETHER_OPUS_TARGET PkgConfig::OPUS_PC)
+endif()
+if(NOT TARGET PkgConfig::VPX_PC)
+  message(STATUS "libvpx not found on system — fetching it")
+  include(FetchContent)
+  FetchContent_Declare(
+    libvpx
+    GIT_REPOSITORY https://github.com/webmproject/libvpx.git
+    GIT_TAG main)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(ENABLE_TOOLS OFF CACHE BOOL "" FORCE)
+  set(ENABLE_DOCS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(libvpx)
+  if(NOT TARGET vpx)
+    add_library(vpx INTERFACE)
+  endif()
+  set(ETHER_VPX_TARGET vpx)
+else()
+  set(ETHER_VPX_TARGET PkgConfig::VPX_PC)
+endif()
+
 # ---- Vendored (submodules) ---------------------------------------------------
 
 add_subdirectory(external/blake3/c blake3-build EXCLUDE_FROM_ALL)
@@ -151,7 +215,7 @@ option(ETHER_ENABLE_FUZZING "Build the libFuzzer target (requires clang)" OFF)
 
 find_package(
   Qt6
-  COMPONENTS Widgets WebEngineWidgets WebSockets
+  COMPONENTS Widgets WebEngineWidgets WebSockets Multimedia
   QUIET)
 if(Qt6_FOUND)
   message(STATUS "Qt6 found — building the tray client")

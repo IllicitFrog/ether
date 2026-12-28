@@ -1,13 +1,24 @@
 qt_add_executable(ether_tray
+  audio_codec.hpp
+  call_manager.cpp
+  call_manager.hpp
+  call_window.cpp
+  call_window.hpp
   chat_dialog.cpp
   chat_dialog.hpp
+  contacts_dialog.cpp
+  contacts_dialog.hpp
   main.cpp
   mainwindow.cpp
   mainwindow.hpp
+  notes_dialog.cpp
+  notes_dialog.hpp
   sync_dialog.cpp
   sync_dialog.hpp
   vault_dialog.cpp
   vault_dialog.hpp
+  video_codec.hpp
+  vp8_rtp.hpp
   worker.cpp
   worker.hpp)
 set_target_properties(ether_tray PROPERTIES AUTOMOC ON)
@@ -38,5 +49,7 @@ if(WIN32)
   target_link_libraries(ether_tray PRIVATE dbghelp) # crash minidumps
 endif()
 target_link_libraries(ether_tray PRIVATE ether::client Qt6::Widgets Qt6::WebEngineWidgets
-                                            Qt6::WebSockets)
+                                         Qt6::WebSockets Qt6::Multimedia
+                                         ${ETHER_RTC_TARGET} ${ETHER_OPUS_TARGET}
+                                         ${ETHER_VPX_TARGET})
 ether_enable_warnings(ether_tray)

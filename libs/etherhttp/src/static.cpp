@@ -49,7 +49,7 @@ void apply_security_headers(response& res, const std::string& frame_origin, bool
             "default-src 'self'; script-src 'self'; style-src 'self'" +
                 std::string{style_inline ? " 'unsafe-inline'" : ""} +
                 "; "
-                "img-src 'self' data: https: http:; "
+                "img-src 'self' data: blob: https: http:; "
                 "font-src 'self'; connect-src 'self' ws: wss:; frame-ancestors " +
                 std::string{frameable ? "'self'" : "'none'"} +
                 "; "
@@ -58,7 +58,10 @@ void apply_security_headers(response& res, const std::string& frame_origin, bool
     res.set(http::field::x_content_type_options, "nosniff");
     res.set(http::field::x_frame_options, frameable ? "SAMEORIGIN" : "DENY");
     res.set(http::field::referrer_policy, "no-referrer");
-    res.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    // Calls capture mic/cam/screen from the app's own origin; geolocation
+    // stays off entirely.
+    res.set("Permissions-Policy",
+            "camera=(self), microphone=(self), display-capture=(self), geolocation=()");
 }
 
 std::optional<std::vector<std::byte>> read_file(const std::filesystem::path& path) {

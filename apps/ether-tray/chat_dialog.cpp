@@ -1,23 +1,40 @@
 #include "chat_dialog.hpp"
 
+#include <QApplication>
+
+#include "call_manager.hpp"
+#include <QBuffer>
+#include <QClipboard>
 #include <QDate>
 #include <QDialog>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QImage>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QMimeDatabase>
+#include <QMimeType>
+#include <QPixmap>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSplitter>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
+
+#include <algorithm>
 
 #include <ether/client/vault_crypto.hpp>
 
@@ -31,8 +48,13 @@ namespace {
 constexpr auto kPushPollMs = 30000;
 constexpr auto kNoPushPollMs = 5000;
 
+// Attachments ride the same cap on both ends (server: 8 MiB of ciphertext).
+constexpr qint64 kMaxAttachmentBytes = 8 * 1024 * 1024;
+
 // The picker's emoji set: everyday faces, gestures, hearts and a few scene
-// props. Plain unicode — the bubble QLabels render them natively.
+// props. Plain unicode — the bubble QLabels render them natively. Same set
+// as the web's picker (apps/web/src/components/messages-view.ts): keep in
+// sync.
 const char* const kEmoji[] = {
     "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉", "😊", "😍", "🥰", "😘", "🤔", "🤨",
     "😐", "😴", "🤤", "😪", "🤯", "🥳", "😎", "🤓", "😭", "😢", "😤", "😡", "👀", "👋", "🤙", "👌",
@@ -50,6 +72,23 @@ QString short_time(const std::string& created_at) {
     }
     const QStringList yearless = date.split('-').mid(1);
     return QStringLiteral("%1 %2").arg(yearless.join('-'), time);
+}
+
+// The web's fmtBytes: B, then KiB/MiB/GiB/TiB with one decimal below 10.
+QString byte_label(qint64 bytes) {
+    if (bytes < 1024) {
+        return QStringLiteral("%1 B").arg(bytes);
+    }
+    double value = static_cast<double>(bytes);
+    int unit = -1;
+    const char* const units[] = {"KiB", "MiB", "GiB", "TiB"};
+    do {
+        value /= 1024;
+        unit += 1;
+    } while (value >= 1024 && unit < 3);
+    return QStringLiteral("%1 %2").arg(value >= 10 ? QString::number(value, 'f', 0)
+                                                   : QString::number(value, 'f', 1),
+                                       QString::fromLatin1(units[unit]));
 }
 
 // 32 random bytes for a brand-new conversation key.
@@ -274,25 +313,100 @@ void ChatDialog::render_chat() {
         messages_scroll_->setWidgetResizable(true);
         input_ = new QLineEdit;
         input_->setPlaceholderText(tr("Type a message…"));
+        input_->installEventFilter(this);
         emoji_btn_ = new QToolButton;
         emoji_btn_->setText(QStringLiteral("😀"));
         emoji_btn_->setToolTip(tr("Emoji"));
         emoji_btn_->setAutoRaise(true);
+        attach_btn_ = new QToolButton;
+        attach_btn_->setText(QStringLiteral("📎"));
+        attach_btn_->setToolTip(tr("Attach a file"));
+        attach_btn_->setAutoRaise(true);
+        connect(attach_btn_, &QToolButton::clicked, this, [this] {
+            const QString path = QFileDialog::getOpenFileName(this, tr("Attach a file"));
+            if (!path.isEmpty()) {
+                set_pending_file(path);
+            }
+        });
         send_btn_ = new QPushButton{tr("Send")};
         send_btn_->setProperty("variant", "primary");
         const auto input_row = new QHBoxLayout;
         input_row->addWidget(emoji_btn_);
+        input_row->addWidget(attach_btn_);
         input_row->addWidget(input_, 1);
         input_row->addWidget(send_btn_);
         right_box->addWidget(messages_scroll_, 1);
+        // Jump-to-latest row: appears when the reader scrolled up, lights
+        // when a message lands while they are away (matches the web).
+        jump_btn_ = new QToolButton;
+        jump_btn_->setText(tr("\u2193 jump to latest"));
+        jump_btn_->setToolTip(tr("Go to the latest message"));
+        jump_btn_->setProperty("role", "jump");
+        jump_btn_->hide();
+        auto* jump_row = new QHBoxLayout;
+        jump_row->setContentsMargins(0, 0, 0, 0);
+        jump_row->addStretch(1);
+        jump_row->addWidget(jump_btn_);
+        right_box->addLayout(jump_row);
+        // The pending attachment chip sits above the input row; hidden while
+        // empty, like the web's dm-att-pending.
+        pending_row_ = new QWidget;
+        auto* pending_layout = new QHBoxLayout{pending_row_};
+        pending_layout->setContentsMargins(0, 4, 0, 0);
+        pending_label_ = new QLabel;
+        pending_label_->setProperty("role", "muted");
+        auto* pending_remove = new QToolButton;
+        pending_remove->setText(QStringLiteral("✕"));
+        pending_remove->setToolTip(tr("Remove attachment"));
+        pending_remove->setAutoRaise(true);
+        connect(pending_remove, &QToolButton::clicked, this, [this] {
+            pending_att_.reset();
+            render_pending();
+        });
+        pending_layout->addStretch(1);
+        pending_layout->addWidget(pending_label_);
+        pending_layout->addWidget(pending_remove);
+        pending_row_->hide();
+        right_box->addWidget(pending_row_);
         right_box->addLayout(input_row);
+        connect(jump_btn_, &QToolButton::clicked, this, [this] {
+            auto* bar = messages_scroll_->verticalScrollBar();
+            bar->setValue(bar->maximum());
+            jump_lit_ = false;
+            update_jump_btn();
+        });
+        connect(messages_scroll_->verticalScrollBar(), &QScrollBar::valueChanged, this,
+                [this](int) { update_jump_btn(); });
 
         split->addWidget(left);
         split->addWidget(right);
         split->setStretchFactor(0, 0);
         split->setStretchFactor(1, 1);
         split->setSizes({260, 600});
-        box->addWidget(header_);
+        const auto header_row = new QHBoxLayout;
+        header_row->addWidget(header_, 1);
+        // Calls turn the open conversation into a live E2E voice/video mesh.
+        auto* phone_btn = new QToolButton;
+        phone_btn->setText(QStringLiteral("\U0001F4DE"));
+        phone_btn->setToolTip(tr("Start a voice call"));
+        phone_btn->setAutoRaise(true);
+        connect(phone_btn, &QToolButton::clicked, this, [this] {
+            if (call_manager_ != nullptr && !open_convo_.empty()) {
+                call_manager_->start(open_convo_, QStringLiteral("audio"));
+            }
+        });
+        auto* video_btn = new QToolButton;
+        video_btn->setText(QStringLiteral("\U0001F3A5"));
+        video_btn->setToolTip(tr("Start a video call"));
+        video_btn->setAutoRaise(true);
+        connect(video_btn, &QToolButton::clicked, this, [this] {
+            if (call_manager_ != nullptr && !open_convo_.empty()) {
+                call_manager_->start(open_convo_, QStringLiteral("video"));
+            }
+        });
+        header_row->addWidget(phone_btn);
+        header_row->addWidget(video_btn);
+        box->addLayout(header_row);
         box->addWidget(split, 1);
 
         // Emoji popup: a grid of buttons in a menu; picking inserts at the
@@ -470,7 +584,11 @@ void ChatDialog::refresh() {
     const std::string cid = open_convo_;
     const bool need_key =
         !cid.empty() && !conversation_keys_.contains(cid) && !key_failed_.contains(cid);
-    bg_post([this, cid, need_key] {
+    // Attachment ciphertext the job should fetch: everything the message
+    // list will carry minus what this cache has settled (decrypted, failed,
+    // or sealed with no era held — those retry only when a key arrives).
+    const std::set<std::string> settled = settled_attachment_ids();
+    bg_post([this, cid, need_key, settled] {
         RefreshResult result;
         result.cid = cid;
         try {
@@ -492,6 +610,16 @@ void ChatDialog::refresh() {
                 result.messages = bg_->conversation_messages(cid);
                 result.messages_ok = true;
                 (void)bg_->mark_conversation_read(cid);
+                for (const auto& message : result.messages) {
+                    if (!message.has_attachment() || settled.contains(message.attachment_id)) {
+                        continue;
+                    }
+                    try {
+                        result.attachments.emplace(message.attachment_id,
+                                                   bg_->get_chat_attachment(message.attachment_id));
+                    } catch (const std::exception&) {
+                    }
+                }
             } catch (const std::exception&) {
             }
         }
@@ -537,7 +665,7 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
     // Bubbles only for the conversation still open; a switched selection
     // already spawned its own job.
     if (result.cid == open_convo_ && result.messages_ok) {
-        apply_messages(result.cid, result.messages);
+        apply_messages(result.cid, result.messages, result.attachments);
     }
     if (pending_refresh_.exchange(false)) {
         refresh();
@@ -547,10 +675,42 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
 // One bubble row: mine right-aligned, theirs left, colors per the web theme.
 // The sender line only appears for other people in group conversations, like
 // the web's dm-pane.
-void ChatDialog::apply_messages(const std::string& cid,
-                                const std::vector<ether::client::chat_message>& rows) {
+void ChatDialog::apply_messages(
+    const std::string& cid, const std::vector<ether::client::chat_message>& rows,
+    const std::map<std::string, ether::client::chat_attachment_data>& attachments) {
+    const bool was_at_bottom = at_bottom();
+    const bool grew = rows.size() > message_rows_.size();
     message_rows_ = rows;
     const auto era_keys = conversation_keys_.find(cid);
+    const auto era_of = [&era_keys, this](int generation) -> const std::vector<std::byte>* {
+        if (era_keys == conversation_keys_.end()) {
+            return nullptr;
+        }
+        const auto found = era_keys->second.find(generation);
+        return found == era_keys->second.end() ? nullptr : &found->second;
+    };
+    // Fetched attachments decrypt here, where the era keys live; the cache
+    // sizes ride the signature below so a late arrival repaints its bubble.
+    for (const auto& [aid, payload] : attachments) {
+        const auto found = std::find_if(message_rows_.begin(), message_rows_.end(),
+                                        [&aid](const ether::client::chat_message& message) {
+                                            return message.attachment_id == aid;
+                                        });
+        if (found == message_rows_.end()) {
+            continue;
+        }
+        const std::vector<std::byte>* key = era_of(found->key_generation);
+        if (key == nullptr) {
+            continue; // sealed: a later wrap unlocks it, then the poll retries
+        }
+        try {
+            const auto plain = ether::client::open_chat_bytes(*key, cid, payload.data, payload.iv);
+            attachment_bytes_.emplace(aid, QByteArray(reinterpret_cast<const char*>(plain.data()),
+                                                      static_cast<qsizetype>(plain.size())));
+        } catch (const std::exception&) {
+            attachment_failed_.insert(aid); // corrupt: refetching cannot help
+        }
+    }
     const std::size_t eras = era_keys == conversation_keys_.end() ? 0 : era_keys->second.size();
     QString render_key;
     for (const auto& message : message_rows_) {
@@ -559,6 +719,9 @@ void ChatDialog::apply_messages(const std::string& cid,
     // The held-era count rides the signature: adopting a new era must
     // re-render bubbles that were sealed placeholders before.
     render_key += QStringLiteral("|eras:%1").arg(static_cast<qulonglong>(eras));
+    render_key += QStringLiteral("|att:%1:%2")
+                      .arg(static_cast<qulonglong>(attachment_bytes_.size()))
+                      .arg(static_cast<qulonglong>(attachment_failed_.size()));
     if (render_key == rendered_key_) {
         return; // nothing new: keep scroll position and text selection
     }
@@ -582,17 +745,12 @@ void ChatDialog::apply_messages(const std::string& cid,
     }
     for (const auto& message : message_rows_) {
         const bool mine = message.sender_id == me_id_;
+        const std::vector<std::byte>* key = era_of(message.key_generation);
         QString body;
-        const std::map<int, std::vector<std::byte>>::const_iterator era_key =
-            era_keys == conversation_keys_.end()
-                ? std::map<int, std::vector<std::byte>>::const_iterator{}
-                : era_keys->second.find(message.key_generation);
-        const bool readable =
-            era_keys != conversation_keys_.end() && era_key != era_keys->second.end();
-        if (readable) {
+        if (key != nullptr) {
             try {
-                body = QString::fromStdString(ether::client::open_chat_message(
-                    era_key->second, cid, message.body, message.iv));
+                body = QString::fromStdString(
+                    ether::client::open_chat_message(*key, cid, message.body, message.iv));
             } catch (const std::exception&) {
                 body = tr("🔒 sealed — this key cannot read it");
             }
@@ -608,16 +766,23 @@ void ChatDialog::apply_messages(const std::string& cid,
         bubble->setMaximumWidth(480);
         auto* bubble_layout = new QVBoxLayout{bubble};
         bubble_layout->setContentsMargins(11, 7, 11, 6);
-        bubble_layout->setSpacing(1);
+        bubble_layout->setSpacing(4);
         if (!mine && is_group) {
             auto* sender = new QLabel{QString::fromStdString(message.sender_username)};
             sender->setProperty("role", "sender");
             bubble_layout->addWidget(sender);
         }
-        auto* text = new QLabel{body};
-        text->setWordWrap(true);
-        text->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        bubble_layout->addWidget(text);
+        QWidget* attachment = message.has_attachment() ? attachment_row(message) : nullptr;
+        if (attachment != nullptr) {
+            bubble_layout->addWidget(attachment);
+        }
+        // An attachment-only message carries no text line.
+        if (!(body.isEmpty() && attachment != nullptr)) {
+            auto* text = new QLabel{body};
+            text->setWordWrap(true);
+            text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            bubble_layout->addWidget(text);
+        }
         auto* time = new QLabel{short_time(message.created_at)};
         time->setProperty("role", "time");
         time->setAlignment(Qt::AlignRight);
@@ -632,25 +797,230 @@ void ChatDialog::apply_messages(const std::string& cid,
         messages_layout_->addWidget(row);
     }
     messages_layout_->addStretch(1);
-    // Land on the newest message once the new rows have their final heights.
-    QTimer::singleShot(0, this, [this]() {
-        auto* bar = messages_scroll_->verticalScrollBar();
-        bar->setValue(bar->maximum());
+    // Follow the bottom only when the reader is already there; an arrival
+    // while they are scrolled up lights the jump button instead.
+    QTimer::singleShot(0, this, [this, was_at_bottom, grew]() {
+        auto* scroll_bar = messages_scroll_->verticalScrollBar();
+        if (was_at_bottom) {
+            scroll_bar->setValue(scroll_bar->maximum());
+        } else if (grew) {
+            jump_lit_ = true;
+        }
+        update_jump_btn();
     });
+}
+
+bool ChatDialog::at_bottom() const {
+    auto* bar = messages_scroll_->verticalScrollBar();
+    return bar->maximum() - bar->value() < 80;
+}
+
+void ChatDialog::update_jump_btn() {
+    if (messages_scroll_ == nullptr || jump_btn_ == nullptr) {
+        return;
+    }
+    const bool bottom = at_bottom();
+    if (bottom) {
+        jump_lit_ = false;
+    }
+    jump_btn_->setVisible(!bottom);
+    jump_btn_->setText(jump_lit_ ? tr("\u2193 new messages") : tr("\u2193 jump to latest"));
+    jump_btn_->setProperty("lit", jump_lit_);
+    if (auto* style = jump_btn_->style()) {
+        style->unpolish(jump_btn_);
+        style->polish(jump_btn_);
+    }
+}
+
+// Clipboard paste on the input: an image (screenshots) or a copied file
+// becomes the pending attachment; text falls through to the normal paste.
+// QLineEdit has no paste hook, so Ctrl+V is intercepted on the way in.
+bool ChatDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == input_ && event->type() == QEvent::KeyPress) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (key->key() == Qt::Key_V &&
+            (key->modifiers() & (Qt::ControlModifier | Qt::MetaModifier)) != 0 &&
+            grab_clipboard_attachment()) {
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+bool ChatDialog::grab_clipboard_attachment() {
+    const QMimeData* mime = QApplication::clipboard()->mimeData();
+    if (mime == nullptr) {
+        return false;
+    }
+    if (mime->hasImage()) {
+        const QImage image = qvariant_cast<QImage>(mime->imageData());
+        if (image.isNull()) {
+            return false;
+        }
+        QByteArray png;
+        QBuffer buffer{&png};
+        buffer.open(QIODevice::WriteOnly);
+        image.save(&buffer, "PNG");
+        set_pending(tr("pasted image"), QStringLiteral("image/png"), png);
+        return true;
+    }
+    if (mime->hasUrls()) {
+        const QString path = mime->urls().value(0).toLocalFile();
+        if (path.isEmpty()) {
+            return false;
+        }
+        set_pending_file(path);
+        return true;
+    }
+    return false;
+}
+
+void ChatDialog::set_pending_file(const QString& path) {
+    QFileInfo info{path};
+    if (info.size() > kMaxAttachmentBytes) {
+        QMessageBox::warning(this, tr("Ether chat"), tr("Attachments hold up to 8 MiB."));
+        return;
+    }
+    QFile file{path};
+    if (!file.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QMimeType type = QMimeDatabase().mimeTypeForFile(path);
+    set_pending(info.fileName(), type.name(), file.readAll());
+}
+
+void ChatDialog::set_pending(const QString& name, const QString& mime, const QByteArray& bytes) {
+    if (static_cast<qint64>(bytes.size()) > kMaxAttachmentBytes) {
+        QMessageBox::warning(this, tr("Ether chat"), tr("Attachments hold up to 8 MiB."));
+        return;
+    }
+    if (bytes.isEmpty()) {
+        QMessageBox::warning(this, tr("Ether chat"), tr("Empty files cannot be attached."));
+        return;
+    }
+    pending_att_ = pending_attachment{.name = name, .mime = mime, .bytes = bytes};
+    render_pending();
+    input_->setFocus();
+}
+
+void ChatDialog::render_pending() {
+    if (pending_att_.has_value()) {
+        pending_label_->setText(
+            tr("📎 %1 · %2").arg(pending_att_->name, byte_label(pending_att_->bytes.size())));
+        pending_row_->show();
+    } else {
+        pending_row_->hide();
+    }
+}
+
+std::set<std::string> ChatDialog::settled_attachment_ids() const {
+    std::set<std::string> ids(attachment_failed_.begin(), attachment_failed_.end());
+    for (const auto& [aid, bytes] : attachment_bytes_) {
+        ids.insert(aid);
+    }
+    // Sealed attachments: without the message's era key there is nothing to
+    // decrypt yet, so fetching would burn the link every poll for nothing.
+    const auto era_keys = conversation_keys_.find(open_convo_);
+    for (const auto& message : message_rows_) {
+        if (!message.has_attachment() || (era_keys != conversation_keys_.end() &&
+                                          era_keys->second.contains(message.key_generation))) {
+            continue;
+        }
+        ids.insert(message.attachment_id);
+    }
+    return ids;
+}
+
+// One attachment inside a bubble: decrypted images render inline, other
+// files collapse to a download chip, sealed or corrupt ones a locked name —
+// mirroring the web's dm-att rows.
+QWidget* ChatDialog::attachment_row(const ether::client::chat_message& message) {
+    const auto cached = attachment_bytes_.find(message.attachment_id);
+    const bool image = QString::fromStdString(message.attachment_mime)
+                           .startsWith(QStringLiteral("image/"), Qt::CaseInsensitive);
+    if (cached != attachment_bytes_.end() && image) {
+        QPixmap pixmap;
+        if (pixmap.loadFromData(cached->second) && !pixmap.isNull()) {
+            if (pixmap.width() > 240 || pixmap.height() > 180) {
+                pixmap = pixmap.scaled(240, 180, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            auto* label = new QLabel;
+            label->setPixmap(pixmap);
+            return label;
+        }
+    }
+    auto* chip = new QFrame;
+    chip->setProperty("role", "fileChip");
+    auto* chip_layout = new QHBoxLayout{chip};
+    chip_layout->setContentsMargins(8, 5, 8, 5);
+    chip_layout->setSpacing(6);
+    auto* icon_label =
+        new QLabel{cached == attachment_bytes_.end() ? QStringLiteral("🔒") : QStringLiteral("📄")};
+    const QString name = QString::fromStdString(message.attachment_name);
+    auto* name_label = new QLabel{name.isEmpty() ? tr("attachment") : name};
+    name_label->setWordWrap(false);
+    chip_layout->addWidget(icon_label);
+    chip_layout->addWidget(name_label);
+    if (cached != attachment_bytes_.end()) {
+        auto* size_label = new QLabel{byte_label(message.attachment_size)};
+        size_label->setProperty("role", "muted");
+        auto* save_btn = new QToolButton;
+        save_btn->setText(QStringLiteral("⬇"));
+        save_btn->setToolTip(tr("Save attachment"));
+        save_btn->setAutoRaise(true);
+        const std::string aid = message.attachment_id;
+        connect(save_btn, &QToolButton::clicked, chip, [this, aid, name] {
+            const auto bytes = attachment_bytes_.find(aid);
+            if (bytes == attachment_bytes_.end()) {
+                return;
+            }
+            const QString target = QFileDialog::getSaveFileName(this, tr("Save attachment"), name);
+            if (target.isEmpty()) {
+                return;
+            }
+            QFile out{target};
+            if (!out.open(QIODevice::WriteOnly)) {
+                QMessageBox::warning(this, tr("Ether chat"), tr("Could not write %1.").arg(target));
+                return;
+            }
+            out.write(bytes->second);
+        });
+        chip_layout->addWidget(size_label);
+        chip_layout->addWidget(save_btn);
+    }
+    return chip;
 }
 
 void ChatDialog::send() {
     const QString text = input_->text();
-    if (text.isEmpty() || open_convo_.empty() || !conversation_keys_.contains(open_convo_)) {
+    if ((text.isEmpty() && !pending_att_.has_value()) || open_convo_.empty() ||
+        !conversation_keys_.contains(open_convo_)) {
         return;
     }
     try {
         // Sends go out under the newest era this session holds; the era rides
-        // with the message so readers decrypt with the right key.
+        // with the message so readers decrypt with the right key. The pending
+        // attachment seals under the same key and uploads first; the send
+        // then claims it.
         const int era = conversation_keys_.at(open_convo_).rbegin()->first;
-        const auto sealed = ether::client::seal_chat_message(
-            conversation_keys_.at(open_convo_).at(era), open_convo_, text.toStdString());
-        api_->send_chat_message(open_convo_, sealed.blob, sealed.iv, era);
+        const auto& key = conversation_keys_.at(open_convo_).at(era);
+        std::string attachment_id;
+        if (pending_att_.has_value()) {
+            const QByteArray& bytes = pending_att_->bytes;
+            const std::vector<std::byte> plain(
+                reinterpret_cast<const std::byte*>(bytes.constData()),
+                reinterpret_cast<const std::byte*>(bytes.constData()) + bytes.size());
+            const auto sealed_att = ether::client::seal_chat_bytes(key, open_convo_, plain);
+            attachment_id = api_->send_chat_attachment(
+                open_convo_, pending_att_->name.toStdString(), pending_att_->mime.toStdString(),
+                sealed_att.iv, sealed_att.blob);
+        }
+        const auto sealed = ether::client::seal_chat_message(key, open_convo_, text.toStdString());
+        api_->send_chat_message(open_convo_, sealed.blob, sealed.iv, era, attachment_id);
+        if (pending_att_.has_value()) {
+            pending_att_.reset();
+            render_pending();
+        }
         input_->clear();
         refresh();
     } catch (const ether::client::client_error& err) {
@@ -708,10 +1078,15 @@ void ChatDialog::create_chat() {
         people->clear();
         error->hide();
         try {
-            // Local users arrive with their member ids already attached.
-            for (const auto& person : api_->list_chat_users()) {
+            // The merged directory: locals plus this account's own friends.
+            // Keyless people stay visible but disabled — E2EE needs their key.
+            for (const auto& person : api_->chat_people()) {
                 auto* item = new QListWidgetItem(QString::fromStdString(person.handle), people);
                 item->setData(Qt::UserRole, QString::fromStdString(person.id));
+                if (!person.has_chat_key) {
+                    item->setText(tr("%1 — no chat key yet").arg(item->text()));
+                    item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+                }
             }
         } catch (const std::exception& err) {
             error->setText(QString::fromUtf8(err.what()));
@@ -731,26 +1106,7 @@ void ChatDialog::create_chat() {
         try {
             const ether::client::chat_conversation convo =
                 api_->create_conversation({member_id}, "");
-            // Seed an era only for a bare conversation: the create dedupes to
-            // an existing DM whose eras stand, and a replace here would cut
-            // its whole history.
-            if (!conversation_keys_.contains(convo.id) &&
-                api_->conversation_key_bags(convo.id).empty()) {
-                const auto fresh = random_conversation_key();
-                std::vector<ether::client::chat_key_bag> bags;
-                for (const auto& member : api_->conversation_member_keys(convo.id)) {
-                    const auto sealed_bag = ether::client::wrap_conversation_key(
-                        identity_key_, member.public_key, fresh, convo.id);
-                    bags.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
-                                                               .wrapped_by = me_id_,
-                                                               .wrapped_by_key = "",
-                                                               .blob = sealed_bag.blob,
-                                                               .iv = sealed_bag.iv});
-                }
-                // Cache under the era the server assigned — not an assumption.
-                const int era = api_->put_conversation_key_bags(convo.id, bags);
-                conversation_keys_[convo.id][era] = fresh;
-            }
+            ensure_seeded_era(convo);
             open_convo_ = convo.id;
             rendered_key_.clear();
             dialog.accept();
@@ -762,6 +1118,127 @@ void ChatDialog::create_chat() {
         }
     });
     dialog.exec();
+}
+
+// Seeds era 0 for a bare conversation: the create dedupes to an existing DM
+// whose eras stand, and a replace here would cut its whole history.
+void ChatDialog::ensure_seeded_era(const ether::client::chat_conversation& convo) {
+    if (conversation_keys_.contains(convo.id) || !api_->conversation_key_bags(convo.id).empty()) {
+        return;
+    }
+    const auto fresh = random_conversation_key();
+    std::vector<ether::client::chat_key_bag> bags;
+    for (const auto& member : api_->conversation_member_keys(convo.id)) {
+        const auto sealed_bag =
+            ether::client::wrap_conversation_key(identity_key_, member.public_key, fresh, convo.id);
+        bags.push_back(ether::client::chat_key_bag{.user_id = member.user_id,
+                                                   .wrapped_by = me_id_,
+                                                   .wrapped_by_key = "",
+                                                   .blob = sealed_bag.blob,
+                                                   .iv = sealed_bag.iv});
+    }
+    // Cache under the era the server assigned — not an assumption.
+    const int era = api_->put_conversation_key_bags(convo.id, bags);
+    conversation_keys_[convo.id][era] = fresh;
+}
+
+// Contacts hands a linked account over here: create (or dedupe to) the DM,
+// seed its era if bare, and land the reader inside it.
+void ChatDialog::open_dm_with(const std::string& user_id) {
+    show();
+    raise();
+    activateWindow();
+    if (!identity_loaded_ || user_id.empty()) {
+        return; // locked chat: the unlock prompt is showing, lists follow
+    }
+    try {
+        const ether::client::chat_conversation convo = api_->create_conversation({user_id}, "");
+        ensure_seeded_era(convo);
+        open_convo_ = convo.id;
+        rendered_key_.clear();
+        refresh();
+    } catch (const std::exception& err) {
+        show_send_error(err.what());
+    }
+}
+
+// Call support: era keys for an arbitrary conversation. A cached set answers
+// immediately; otherwise one background fetch unwraps on the GUI thread and
+// the callback fires there too (empty map = nothing held).
+void ChatDialog::fetch_keys_for(
+    const std::string& cid,
+    const std::function<void(const std::map<int, std::vector<std::byte>>& eras)>& done) {
+    const auto cached = conversation_keys_.find(cid);
+    if (cached != conversation_keys_.end() && !cached->second.empty()) {
+        done(cached->second);
+        return;
+    }
+    if (!identity_loaded_ || key_failed_.contains(cid)) {
+        done({});
+        return;
+    }
+    bg_post([this, cid, done] {
+        try {
+            RefreshResult result;
+            result.cid = cid;
+            result.bags = bg_->conversation_key_bags(cid);
+            result.members = bg_->conversation_member_keys(cid);
+            result.have_key_material = true;
+            QMetaObject::invokeMethod(
+                this,
+                [this, cid, result, done] {
+                    apply_key_material(cid, result);
+                    const auto eras = conversation_keys_.find(cid);
+                    done(eras != conversation_keys_.end()
+                             ? eras->second
+                             : std::map<int, std::vector<std::byte>>{});
+                },
+                Qt::QueuedConnection);
+        } catch (const std::exception&) {
+            QMetaObject::invokeMethod(this, [done] { done({}); }, Qt::QueuedConnection);
+        }
+    });
+}
+
+std::optional<QString> ChatDialog::conversation_name(const std::string& cid) const {
+    for (const auto& convo : conversations_) {
+        if (convo.id == cid) {
+            return convo_name(convo);
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> ChatDialog::conversation_members(const std::string& cid) const {
+    for (const auto& convo : conversations_) {
+        if (convo.id == cid) {
+            std::vector<std::string> ids;
+            ids.reserve(convo.members.size());
+            for (const auto& member : convo.members) {
+                ids.push_back(member.id);
+            }
+            return ids;
+        }
+    }
+    return {};
+}
+
+QString ChatDialog::member_name(const std::string& cid, const std::string& user_id) const {
+    for (const auto& convo : conversations_) {
+        if (convo.id != cid) {
+            continue;
+        }
+        for (const auto& member : convo.members) {
+            if (member.id == user_id) {
+                return QString::fromStdString(member.username);
+            }
+        }
+    }
+    return QString::fromStdString(user_id);
+}
+
+void ChatDialog::set_call_manager(CallManager* manager) {
+    call_manager_ = manager;
 }
 
 void ChatDialog::show_send_error(const std::string& what) {

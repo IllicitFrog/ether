@@ -11,6 +11,7 @@ add_executable(ether_tests
   chat_keys_e2e_test.cpp
   chunker_test.cpp
   client_crypto_test.cpp
+  client_spaces_test.cpp
   ctl_config_test.cpp
   compress_test.cpp
   config_test.cpp

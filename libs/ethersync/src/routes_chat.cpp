@@ -88,41 +88,88 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    const auto actor = co_await auth::require_user(pool, req);
                    json::array out;
                    for (const auto& message : co_await list_messages(pool, actor, p.at("cid"))) {
-                       out.push_back(json::object{{"id", message.id},
-                                                  {"sender_id", message.sender_id},
-                                                  {"sender_username", message.sender_username},
-                                                  {"body", message.body},
-                                                  {"iv", message.iv},
-                                                  {"key_generation", message.key_generation},
-                                                  {"created_at", message.created_at}});
+                       json::object item{{"id", message.id},
+                                         {"sender_id", message.sender_id},
+                                         {"sender_username", message.sender_username},
+                                         {"body", message.body},
+                                         {"iv", message.iv},
+                                         {"key_generation", message.key_generation},
+                                         {"created_at", message.created_at}};
+                       if (message.has_attachment()) {
+                           item["attachment"] =
+                               json::object{{"id", message.attachment_id},
+                                            {"name", message.attachment_name},
+                                            {"mime", message.attachment_mime},
+                                            {"size", json::value{message.attachment_size}},
+                                            {"iv", message.attachment_iv}};
+                       }
+                       out.push_back(std::move(item));
                    }
                    co_return http::make_json(http::status::ok, out);
                });
 
-    routes.add(
-        http::verb::post, "/api/v1/messages/{cid}",
-        [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
-            const auto actor = co_await auth::require_user(pool, req);
-            const auto body = http::require_object(req);
-            // Omitted key_generation (the tray) lands on the current era.
-            std::optional<int> key_generation;
-            if (const auto* value = body.if_contains("key_generation");
-                value != nullptr && value->is_number()) {
-                key_generation = static_cast<int>(value->as_int64());
-            }
-            const auto message =
-                co_await send_message(pool, actor, p.at("cid"), http::require_string(body, "body"),
-                                      http::require_string(body, "iv"), key_generation,
-                                      fed != nullptr ? fed->domain() : std::string{});
-            co_return http::make_json(http::status::created,
-                                      json::object{{"id", message.id},
-                                                   {"sender_id", message.sender_id},
-                                                   {"sender_username", message.sender_username},
-                                                   {"body", message.body},
-                                                   {"iv", message.iv},
-                                                   {"key_generation", message.key_generation},
-                                                   {"created_at", message.created_at}});
-        });
+    routes.add(http::verb::post, "/api/v1/messages/{cid}",
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   // Omitted key_generation (the tray) lands on the current era.
+                   std::optional<int> key_generation;
+                   if (const auto* value = body.if_contains("key_generation");
+                       value != nullptr && value->is_number()) {
+                       key_generation = static_cast<int>(value->as_int64());
+                   }
+                   // Omitted attachment_id: a plain text message.
+                   std::string attachment_id;
+                   if (const auto* value = body.if_contains("attachment_id");
+                       value != nullptr && value->is_string()) {
+                       attachment_id = std::string{value->get_string()};
+                   }
+                   const auto message = co_await send_message(
+                       pool, actor, p.at("cid"), http::require_string(body, "body"),
+                       http::require_string(body, "iv"), key_generation,
+                       fed != nullptr ? fed->domain() : std::string{}, attachment_id);
+                   json::object out{{"id", message.id},
+                                    {"sender_id", message.sender_id},
+                                    {"sender_username", message.sender_username},
+                                    {"body", message.body},
+                                    {"iv", message.iv},
+                                    {"key_generation", message.key_generation},
+                                    {"created_at", message.created_at}};
+                   if (message.has_attachment()) {
+                       out["attachment"] =
+                           json::object{{"id", message.attachment_id},
+                                        {"name", message.attachment_name},
+                                        {"mime", message.attachment_mime},
+                                        {"size", json::value{message.attachment_size}},
+                                        {"iv", message.attachment_iv}};
+                   }
+                   co_return http::make_json(http::status::created, std::move(out));
+               });
+
+    // Chat attachments: the client uploads opaque ciphertext before sending
+    // the message that claims it; download re-checks membership.
+    routes.add(http::verb::post, "/api/v1/chat/{cid}/attachments",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   const auto id = co_await send_chat_attachment(
+                       pool, actor, p.at("cid"), http::require_string(body, "name"),
+                       http::require_string(body, "mime"), http::require_string(body, "iv"),
+                       http::require_string(body, "data"));
+                   co_return http::make_json(http::status::created, json::object{{"id", id}});
+               });
+
+    routes.add(http::verb::get, "/api/v1/chat/attachments/{aid}",
+               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto data = co_await get_chat_attachment(pool, actor, p.at("aid"));
+                   co_return http::make_json(http::status::ok,
+                                             json::object{{"conversation_id", data.conversation_id},
+                                                          {"name", data.name},
+                                                          {"mime", data.mime},
+                                                          {"iv", data.iv},
+                                                          {"data", data.data}});
+               });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}/read",
                [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
@@ -130,6 +177,35 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_await mark_conversation_read(pool, actor, p.at("cid"),
                                                    fed != nullptr ? fed->domain() : std::string{});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // WebRTC call signaling: the body is a sealed envelope this server only
+    // relays — membership gates who can ring whom, the payload stays opaque.
+    routes.add(http::verb::post, "/api/v1/conversations/{cid}/call-signal",
+               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+                   const auto actor = co_await auth::require_user(pool, req);
+                   const auto body = http::require_object(req);
+                   std::vector<std::string> to;
+                   if (const auto* value = body.if_contains("to");
+                       value != nullptr && value->is_array()) {
+                       for (const auto& item : value->as_array()) {
+                           if (!item.is_string()) {
+                               throw http::http_error{http::status::bad_request, "Invalid targets",
+                                                      "to must be an array of user ids"};
+                           }
+                           to.push_back(std::string{item.as_string()});
+                       }
+                   }
+                   const bool remote = co_await relay_call_signal(
+                       pool, actor, p.at("cid"), http::require_string(body, "blob"),
+                       http::require_string(body, "iv"), to,
+                       fed != nullptr ? fed->domain() : std::string{});
+                   if (remote && fed != nullptr) {
+                       fed->kick(); // ship the outbox rows now, not on the next poll
+                   }
+                   response res{http::status::no_content, 11};
+                   res.prepare_payload();
+                   co_return res;
                });
 
     routes.add(http::verb::delete_, "/api/v1/messages/{cid}",

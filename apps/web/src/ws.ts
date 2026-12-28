@@ -81,6 +81,7 @@ async function connect(): Promise<void> {
         notif?: boolean;
         player?: unknown;
         playlists?: unknown;
+        call?: unknown;
       };
       if (message.chat) emit('chat');
       if (message.notif) emit('notif');
@@ -94,6 +95,10 @@ async function connect(): Promise<void> {
       // Playlist edits ping the space: open library tabs refetch their lists.
       if (message.playlists != null) {
         emit('playlists');
+      }
+      // Call signaling envelopes ride the personal channel as sealed blobs.
+      if (message.call != null) {
+        emit('call', message.call);
       }
     } catch {
       /* ignore malformed frames */

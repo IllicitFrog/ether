@@ -8,24 +8,33 @@
 // is wrapped only for the fresh era (no history), a departed member's key
 // dies at the next holder's rotation.
 
-import { api, ApiError, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
+import { api, ApiError, saveAs, type ChatMessage, type Conversation, type KeyBagRow } from '../api';
 import {
-  fingerprint, makeConversationKey, openMessage, sealMessage, unwrapConversationKey,
-  wrapConversationKey,
+  fingerprint, makeConversationKey, openAttachment, openMessage, sealAttachment,
+  sealMessage, unwrapConversationKey, wrapConversationKey,
 } from '../chat-crypto';
 import type { ChatIdentity } from '../chat-crypto';
 import { createChatIdentity, getChatSession } from '../chat-session';
 import { clear, h } from '../dom';
+import { fmtBytes } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { watchUser } from '../ws';
+import { createCallManager, type CallManager } from './call';
 import { presenceDot } from './presence';
 import { toast } from './toast';
 
+// Same set the tray's picker shows (kEmoji in apps/ether-tray/chat_dialog.cpp)
+// — keep the two in sync.
 const EMOJIS = [
-  '😀', '😂', '😊', '😍', '🤔', '😎', '😢', '😡',
-  '👍', '👎', '❤️', '🎉', '🙏', '🔥', '✨', '💯',
-  '😅', '🤝', '😴', '🤤', '👀', '🤗', '😇', '🥳',
+  '😀', '😃', '😄', '😁', '😆', '😅', '🤣', '😂',
+  '🙂', '😉', '😊', '😍', '🥰', '😘', '🤔', '🤨',
+  '😐', '😴', '🤤', '😪', '🤯', '🥳', '😎', '🤓',
+  '😭', '😢', '😤', '😡', '👀', '👋', '🤙', '👌',
+  '✌️', '🤞', '🤟', '🤘', '👍', '👎', '👏', '🙌',
+  '🙏', '💪', '❤️', '🧡', '💛', '💚', '💙', '💜',
+  '🔥', '✨', '🎉', '🎊', '💯', '✅', '❌', '⚡',
+  '🍕', '🍺', '☕', '🎂', '🎁', '🐱', '🐶', '🚀',
 ];
 
 const SNIPPETS_KEY = 'ether-chat-snippets';
@@ -265,6 +274,43 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let active: string | null = null;
   let messages: ChatMessage[] = [];
   let texts = new Map<string, string>(); // message id -> decrypted plaintext
+  // Decrypted attachments: object URLs for <img>, plus blobs for downloads.
+  // Sealed eras leave their attachment as a locked chip, like bodies do.
+  const attUrls = new Map<string, string>();
+  const attBlobs = new Map<string, { blob: Blob; name: string; mime: string }>();
+  // Jump-to-latest: the arrow shows when the reader scrolled up, and lights
+  // when a message lands while they are away. Following the bottom only
+  // happens when they are already there.
+  let jumpLit = false;
+  let paintedCount = 0;
+  const atBottomNow = (): boolean =>
+    scrollEl == null || scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80;
+  const updateJump = (): void => {
+    if (scrollEl == null) return;
+    const bottom = atBottomNow();
+    if (bottom) jumpLit = false;
+    jumpBtn.classList.toggle('show', !bottom);
+    jumpBtn.classList.toggle('lit', jumpLit);
+  };
+  // The composer's pending attachment; sealed and uploaded at send time.
+  let pendingAtt: File | null = null;
+  const pendingChip = h('div', { class: 'dm-att-pending' });
+
+  const renderPending = (): void => {
+    clear(pendingChip);
+    if (pendingAtt == null) return;
+    const remove = h('button', {
+      class: 'icon-btn', type: 'button', title: 'Remove attachment',
+      'aria-label': 'Remove attachment',
+    }, icon('close'));
+    remove.addEventListener('click', () => {
+      pendingAtt = null;
+      renderPending();
+    });
+    pendingChip.append(h('span', { class: 'dm-att-file' }, icon('file'),
+      h('span', { class: 'dm-att-name' }, pendingAtt.name),
+      h('span', { class: 'p-muted' }, fmtBytes(pendingAtt.size)), remove));
+  };
   let focusedFor: string | null = null; // conversation the input last focused on
   let identity: ChatIdentity | null = null;
   let needsKey = false; // the account has no chat key yet
@@ -384,13 +430,34 @@ export async function messagesView(main: HTMLElement): Promise<void> {
 
   // ---- view ----------------------------------------------------------------------
 
+  // Calls: the manager needs the era keys and rosters this view owns.
+  const calls: CallManager = createCallManager({
+    me,
+    eraKey: async (cid) => {
+      await ensureConversationKey(cid);
+      const eras = eraKeys.get(cid);
+      return eras != null && eras.size > 0 ? eras.get(Math.max(...eras.keys())) ?? null : null;
+    },
+    memberIds: (cid) => conversations.find((c) => c.id === cid)?.members.map((m) => m.id) ?? [],
+    memberName: (id) =>
+      conversations.flatMap((c) => c.members).find((m) => m.id === id)?.username ?? id,
+  });
+
   const input = h('input', {
     type: 'text', placeholder: 'Type a message…',
   }) as HTMLInputElement;
+  const jumpBtn = h('button', {
+    class: 'dm-jump', type: 'button', title: 'Go to the latest message',
+    'aria-label': 'Go to the latest message',
+  }, icon('chevron'));
+  jumpBtn.addEventListener('click', () => {
+    if (scrollEl != null) scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+  });
   const send = (): void => {
     const text = input.value.trim();
     const cid = active;
-    if (!cid || text === '' || text.length > 8192) return;
+    if (!cid || text.length > 8192) return;
+    if (text === '' && pendingAtt == null) return;
     const eras = eraKeys.get(cid);
     if (eras == null || eras.size === 0) return;
     const era = Math.max(...eras.keys());
@@ -401,8 +468,23 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     void (async () => {
       const land = async (key: CryptoKey, gen: number): Promise<boolean> => {
         try {
+          let attachmentId: string | undefined;
+          if (pendingAtt != null) {
+            const bytes = new Uint8Array(await pendingAtt.arrayBuffer());
+            const sealedAtt = await sealAttachment(key, cid, bytes);
+            attachmentId = await api.uploadChatAttachment(cid, {
+              name: pendingAtt.name,
+              mime: pendingAtt.type || 'application/octet-stream',
+              iv: sealedAtt.iv,
+              data: sealedAtt.blob,
+            });
+          }
           const sealed = await sealMessage(key, cid, text);
-          await api.sendMessage(cid, sealed.blob, sealed.iv, gen);
+          await api.sendMessage(cid, sealed.blob, sealed.iv, gen, attachmentId);
+          if (attachmentId != null) {
+            pendingAtt = null;
+            renderPending();
+          }
           return true;
         } catch (err) {
           if (!(err instanceof ApiError && err.status === 400)) throw err;
@@ -439,10 +521,27 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       send();
     }
   });
+  // Pasted images (screenshots) become the pending attachment directly.
+  input.addEventListener('paste', (ev) => {
+    for (const item of ev.clipboardData?.items ?? []) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file == null) continue;
+      ev.preventDefault();
+      if (file.size > 8 * 1024 * 1024) {
+        toast('Attachments hold up to 8 MiB', 'error');
+        return;
+      }
+      pendingAtt = file;
+      renderPending();
+      input.focus();
+      return;
+    }
+  });
   const sendBtn = h('button', { class: 'btn primary dm-send', title: 'Send' }, icon('send'));
   sendBtn.addEventListener('click', send);
 
-  const emojiBtn = h('button', { class: 'btn ghost dm-emoji-btn', type: 'button', title: 'Emoji' }, '☺');
+  const emojiBtn = h('button', { class: 'btn ghost dm-emoji-btn', type: 'button', title: 'Emoji' }, '😀');
   let emojiOpen = false;
   const emojiPicker = h('div', { class: 'dm-emoji-picker' },
     ...EMOJIS.map((emoji) => h('button', {
@@ -457,6 +556,15 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     emojiOpen = !emojiOpen;
     emojiPicker.classList.toggle('open', emojiOpen);
   });
+  // A click anywhere outside the picker (or its button) closes it.
+  const awayClick = (ev: MouseEvent): void => {
+    if (!emojiOpen) return;
+    const target = ev.target as Node;
+    if (emojiPicker.contains(target) || emojiBtn.contains(target)) return;
+    emojiOpen = false;
+    emojiPicker.classList.remove('open');
+  };
+  document.addEventListener('click', awayClick);
 
   // The pane skeleton (head + composer) persists across poll refreshes;
   // only the .dm-scroll region is repainted, so the composer never detaches
@@ -471,11 +579,23 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let paneEras = -1;
   let scrollEl: HTMLElement | null = null;
 
+  let paintedSig = '';
+
   const paintMessages = () => {
     if (scrollEl == null) return;
     const convo = conversations.find((c) => c.id === active);
     if (convo == null) return;
     const isGroup = convo.kind === 'group';
+    // A quiet poll repaints nothing: tearing down the rows would kill text
+    // selection and yank the scroll while the reader is mid-click.
+    const lastMsg = messages[messages.length - 1];
+    const sig = `${active}:${messages.length}:${lastMsg?.id ?? ''}:${texts.size}:${attUrls.size}:${convo.members.map((m) => m.read_at).join()}`;
+    if (sig === paintedSig) return;
+    paintedSig = sig;
+    const grew = messages.length > paintedCount;
+    paintedCount = messages.length;
+    const away = !atBottomNow();
+    if (grew && away) jumpLit = true;
     // Seen: every other member read at or after the message's creation.
     const seen = (createdAt: string): boolean => {
       const at = Date.parse(createdAt);
@@ -498,10 +618,39 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }
     const messageRow = (message: ChatMessage) => {
       const text = texts.get(message.id);
+      const att = message.attachment;
+      let attEl: HTMLElement | null = null;
+      if (att != null) {
+        const url = attUrls.get(att.id);
+        if (url != null && att.mime.startsWith('image/')) {
+          attEl = h('img', { class: 'dm-att-img', src: url, alt: att.name });
+        } else if (url != null) {
+          const dl = h('button', {
+            class: 'icon-btn dm-att-dl', type: 'button', title: 'Download',
+            'aria-label': `Download ${att.name}`,
+          }, icon('download'));
+          dl.addEventListener('click', () => {
+            const entry = attBlobs.get(att.id);
+            if (entry != null) {
+              void saveAs(entry.name || att.name,
+                async () => new Response(entry.blob, {
+                  headers: { 'Content-Type': entry.mime },
+                }));
+            }
+          });
+          attEl = h('span', { class: 'dm-att-file' }, icon('file'),
+            h('span', { class: 'dm-att-name' }, att.name),
+            h('span', { class: 'p-muted' }, fmtBytes(att.size)), dl);
+        } else {
+          attEl = h('span', { class: 'dm-att-file dm-sealed' }, icon('lock'),
+            h('span', { class: 'dm-att-name' }, att.name));
+        }
+      }
       const bubble = h('div', { class: 'dm-bubble' },
         isGroup && message.sender_id !== me
           ? h('span', { class: 'dm-sender' }, message.sender_username ?? '')
           : null,
+        attEl,
         text != null
           ? h('span', { class: 'dm-text' }, text)
           : h('span', { class: 'dm-text dm-sealed' }, icon('lock'), ' Sealed'),
@@ -533,6 +682,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     }
     scrollEl.replaceChildren(...rows);
     if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
+    updateJump();
   };
 
   // Per-member key fingerprints for out-of-band comparison — the one check
@@ -587,7 +737,28 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         toast((err as Error).message, 'error');
       }
     });
-    const composer = h('div', { class: 'dm-input-row' }, emojiPicker, emojiBtn, input, sendBtn);
+    // The attach button rides the composer; pendingChip + renderPending are
+    // view-scope so the send path can clear the chip.
+    const fileInput = h('input', { type: 'file', class: 'hidden' }) as HTMLInputElement;
+    const attachBtn = h('button', {
+      class: 'btn ghost dm-attach-btn', type: 'button', title: 'Attach a file',
+      'aria-label': 'Attach a file',
+    }, icon('paperclip'));
+    attachBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = '';
+      if (file == null) return;
+      if (file.size > 8 * 1024 * 1024) {
+        toast('Attachments hold up to 8 MiB', 'error');
+        return;
+      }
+      pendingAtt = file;
+      renderPending();
+      input.focus();
+    });
+    const composer = h('div', { class: 'dm-input-row' },
+      emojiPicker, emojiBtn, attachBtn, input, sendBtn);
     scrollEl = h('div', { class: 'dm-scroll' });
     paneFor = convo.id;
     const eras = eraKeys.get(convo.id);
@@ -611,6 +782,20 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         }
       });
     }
+    // Calls ride every conversation head: voice and video both turn the
+    // existing chat into a live mesh call.
+    const callBtn = h('button', {
+      class: 'icon-btn', title: 'Start a voice call', 'aria-label': 'Start a voice call',
+    }, icon('phone'));
+    callBtn.addEventListener('click', () => {
+      void calls.start(convo.id, 'audio');
+    });
+    const videoCallBtn = h('button', {
+      class: 'icon-btn', title: 'Start a video call', 'aria-label': 'Start a video call',
+    }, icon('video'));
+    videoCallBtn.addEventListener('click', () => {
+      void calls.start(convo.id, 'video');
+    });
     // Key verification rides every conversation: fingerprints for out-of-band
     // comparison are how the E2EE stays honest against a swapping server.
     const verifyBtn = h('button', {
@@ -629,11 +814,16 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             // A DM's dot belongs to the other person; a group speaks as a whole.
             presenceDot(otherMember(convo, me)?.presence ?? '')),
           isGroup ? membersLabel(convo, me) : ''),
+        callBtn,
+        videoCallBtn,
         verifyBtn,
         ...(addBtn != null ? [addBtn] : []),
         leave),
       scrollEl,
-      composer);
+      pendingChip,
+      composer,
+      jumpBtn);
+    renderPending();
     paintMessages();
     return pane;
   };
@@ -796,6 +986,17 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       } catch {
         texts.delete(message.id);
       }
+      const att = message.attachment;
+      if (att == null || attUrls.has(att.id)) continue;
+      try {
+        const raw = await api.getChatAttachment(att.id);
+        const bytes = await openAttachment(ck, cid, { blob: raw.data, iv: raw.iv });
+        const blob = new Blob([bytes], { type: att.mime || raw.mime || 'application/octet-stream' });
+        attUrls.set(att.id, URL.createObjectURL(blob));
+        attBlobs.set(att.id, { blob, name: att.name || raw.name, mime: blob.type });
+      } catch {
+        // Sealed or corrupt: the row stays a locked chip like the body does.
+      }
     }
     return missingEra;
   }
@@ -872,9 +1073,18 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     // next poll or push retries.
     if (document.body.contains(body)) void refresh(true).catch(() => {});
   });
+  // Call signaling envelopes: the manager opens rings and drives live calls.
+  const offCall = on('call', (payload) => {
+    if (document.body.contains(body)) void calls.onEnvelope(payload);
+  });
   const offNav = on('nav-away', () => {
     offChat();
+    offCall();
     offNav();
+    document.removeEventListener('click', awayClick);
+    // The overlay is body-level and its signals live in this view: leaving
+    // Messages hangs up rather than stranding a call nobody can see.
+    calls.hangupForNav();
   });
   // Poll for new messages only AFTER the view is attached: starting the
   // interval before the long identity setup let its first tick (2s, slow

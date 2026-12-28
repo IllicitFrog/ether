@@ -96,18 +96,42 @@ QFrame[role="bubbleMine"] {
   background: #fdeee6;
   border-radius: 14px 14px 4px 14px;
 }
-QScrollArea { border: none; background: transparent; }
-QScrollArea > QWidget > QWidget { background: transparent; }
-/* The chat message card (id beats the transparency rule above). */
-QWidget#msgsCard {
+/* Attachment chip inside a bubble: white like the web's dm-att-file. */
+QFrame[role="fileChip"] {
   background: #ffffff;
   border: 1px solid #f0e2d6;
   border-radius: 10px;
 }
-/* Bubble rows are direct children of the card: clear their inherited cream
-   background so the card stays continuous behind the bubbles. */
-QWidget#msgsCard > QWidget {
+QScrollArea { border: none; background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+/* The chat message card and the notes/contacts detail card (ids beat the
+   transparency rule above). */
+QWidget#msgsCard,
+QWidget#paneCard {
+  background: #ffffff;
+  border: 1px solid #f0e2d6;
+  border-radius: 10px;
+}
+/* Bubble rows and pane children are direct children of a card: clear their
+   inherited cream background so the card stays continuous behind them. */
+QWidget#msgsCard > QWidget,
+QWidget#paneCard > QWidget {
   background: transparent;
+}
+/* Contact rows ride the list's item widgets: keep the white list (and its
+   selection highlight) visible behind them. */
+QListWidget > QWidget > QWidget {
+  background: transparent;
+}
+QWidget#noteLineRow {
+  background: transparent;
+}
+QLabel[role="cardTitle"] {
+  font-size: 16px;
+  font-weight: 600;
+}
+QLabel[role="rowName"] {
+  font-weight: 600;
 }
 QScrollBar:vertical {
   background: transparent;
@@ -137,6 +161,23 @@ QToolTip {
   color: #f3e4da;
   border: none;
   padding: 4px 8px;
+}
+QToolButton[role="jump"] {
+  background: #ffffff;
+  border: 1px solid #f0e2d6;
+  border-radius: 999px;
+  padding: 4px 12px;
+  color: #8a7365;
+  font-weight: 600;
+}
+QToolButton[role="jump"]:hover {
+  border-color: #ff8340;
+  color: #2d1c15;
+}
+QToolButton[role="jump"][lit="true"] {
+  background: #ff8340;
+  border-color: #ff8340;
+  color: #ffffff;
 }
 )QSS";
 }

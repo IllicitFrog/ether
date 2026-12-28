@@ -182,4 +182,24 @@ TEST_CASE("chat crypto matches the web implementation") {
             ether::client::unwrap_conversation_key(my_key, sender_spki, bag.blob, bag.iv, cid);
         CHECK(to_hex(unwrapped) == to_hex(ck));
     }
+
+    SECTION("call signals seal under their own AAD") {
+        // Node vector: same conversation key, AAD "ether-call:<conversation id>".
+        const auto ck =
+            from_hex("02814839ebcb6a4306b7c74f59044549ae01bb3b057e34321b963e5e349c992e");
+        const std::vector<std::byte> expected = {std::byte{'c'}, std::byte{'a'}, std::byte{'l'},
+                                                 std::byte{'l'}, std::byte{' '}, std::byte{'p'},
+                                                 std::byte{'i'}, std::byte{'n'}, std::byte{'g'}};
+        CHECK(ether::client::open_call_bytes(
+                  ck, cid, "o0V/HCaYqZRBFnyPMnzGZHAYMpWhTkw8oQ==", "AQIDBAUGBwgJCgsM") == expected);
+        const auto resealed_bytes = std::vector<std::byte>{std::byte{'r'}, std::byte{'t'}};
+        const auto resealed = ether::client::seal_call_bytes(ck, cid, resealed_bytes);
+        CHECK(ether::client::open_call_bytes(ck, cid, resealed.blob, resealed.iv) ==
+              resealed_bytes);
+        // A message body cannot be replayed as a signal (or vice versa): the
+        // AADs differ, so each refuses the other's ciphertext.
+        CHECK_THROWS(ether::client::open_call_bytes(
+            ck, cid, "pwv1OyCW6iWTkJkCaSddcKBAPyWBatLybDzZ+DZil+gK+1hqvcTBC7KQ",
+            "ISIjJCUmJygpKiss"));
+    }
 }

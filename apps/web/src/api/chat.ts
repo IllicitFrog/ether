@@ -21,6 +21,14 @@ export interface Conversation {
   members: ConversationMember[];
 }
 
+export interface ChatAttachmentMeta {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  iv: string; // the attachment's own AES-GCM iv (data is opaque ciphertext)
+}
+
 export interface ChatMessage {
   id: string;
   sender_id: string;
@@ -29,6 +37,7 @@ export interface ChatMessage {
   iv: string;
   created_at: string;
   key_generation: number; // key era the body is sealed under
+  attachment?: ChatAttachmentMeta | null;
 }
 
 export interface ChatIdentityRow {
@@ -98,6 +107,7 @@ export const chatApi = {
   async listMessages(convoId: string): Promise<ChatMessage[]> {
     return asArr(await req('GET', `/api/v1/messages/${convoId}`)).map((v) => {
       const o = asObj(v);
+      const attachment = asObj(o.attachment ?? {});
       return {
         id: String(o.id ?? ''),
         sender_id: String(o.sender_id ?? ''),
@@ -106,13 +116,20 @@ export const chatApi = {
         iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
         key_generation: Number(o.key_generation ?? 0),
+        attachment: o.attachment != null
+          ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
+              mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
+              iv: String(attachment.iv ?? '') }
+          : null,
       };
     });
   },
-  async sendMessage(convoId: string, blob: string, iv: string, keyGeneration: number):
-    Promise<ChatMessage> {
+  async sendMessage(convoId: string, blob: string, iv: string, keyGeneration: number,
+    attachmentId?: string): Promise<ChatMessage> {
     const o = asObj(await req('POST', `/api/v1/messages/${convoId}`,
-      { body: blob, iv, key_generation: keyGeneration }));
+      { body: blob, iv, key_generation: keyGeneration,
+        ...(attachmentId != null ? { attachment_id: attachmentId } : {}) }));
+    const attachment = asObj(o.attachment ?? {});
     return {
       id: String(o.id ?? ''),
       sender_id: String(o.sender_id ?? ''),
@@ -121,10 +138,42 @@ export const chatApi = {
       iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
       key_generation: Number(o.key_generation ?? keyGeneration),
+      attachment: o.attachment != null
+        ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
+            mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
+            iv: String(attachment.iv ?? '') }
+        : null,
+    };
+  },
+  // Uploads client-encrypted attachment bytes; the returned id rides the
+  // message that claims it.
+  async uploadChatAttachment(convoId: string, body: {
+    name: string; mime: string; iv: string; data: string;
+  }): Promise<string> {
+    const o = asObj(await req('POST', `/api/v1/chat/${convoId}/attachments`, body));
+    return String(o.id ?? '');
+  },
+  // Fetches the opaque ciphertext; the caller decrypts with the message's
+  // era key.
+  async getChatAttachment(aid: string): Promise<{
+    conversation_id: string; name: string; mime: string; iv: string; data: string;
+  }> {
+    const o = asObj(await req('GET', `/api/v1/chat/attachments/${aid}`));
+    return {
+      conversation_id: String(o.conversation_id ?? ''),
+      name: String(o.name ?? ''),
+      mime: String(o.mime ?? ''),
+      iv: String(o.iv ?? ''),
+      data: String(o.data ?? ''),
     };
   },
   async markConvoRead(convoId: string): Promise<void> {
     await req('POST', `/api/v1/messages/${convoId}/read`, {});
+  },
+  // Relays one sealed call-signal envelope to the named members. The server
+  // is a blind transport: membership gates it, the body stays opaque.
+  async postCallSignal(convoId: string, to: string[], blob: string, iv: string): Promise<void> {
+    await req('POST', `/api/v1/conversations/${convoId}/call-signal`, { to, blob, iv });
   },
   async addConversationMember(convoId: string, userId: string): Promise<void> {
     await req('POST', `/api/v1/messages/${convoId}/members`, { user_id: userId });

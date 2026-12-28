@@ -53,7 +53,7 @@ jobs:
           # WebEngineWidgets needs webchannel and positioning listed
           # explicitly. QML/Quick are NOT addons — they ship in the base
           # install, and asking for 'qtdeclarative' fails the aqt install.
-          modules: qtwebengine qtwebchannel qtpositioning qtwebsockets
+          modules: qtwebengine qtwebchannel qtpositioning qtwebsockets qtmultimedia
       - name: Read the project version
         run: |
           $version = (Select-String -Path CMakeLists.txt -Pattern 'VERSION\s+(\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
@@ -71,7 +71,7 @@ jobs:
           Set-Content -Path "$probe\CMakeLists.txt" -Value @(
             'cmake_minimum_required(VERSION 3.28)',
             'project(qtprobe LANGUAGES CXX)',
-            'find_package(Qt6 COMPONENTS Widgets WebEngineWidgets WebSockets)',
+            'find_package(Qt6 COMPONENTS Widgets WebEngineWidgets WebSockets Multimedia)',
             'message(STATUS "PROBE-RESULT: Qt6 FOUND at ${Qt6_DIR}")'
           )
           cmake -S $probe -B "$probe\build" -G Ninja "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"

@@ -14,8 +14,10 @@ namespace {
 // "<space-uuid>:<seq>" pings a space channel; "user:<uuid>:<kind>" pings a
 // client's personal channel ("chat" or "notif"); "player:<uuid>:<json>" and
 // "playlists:<uuid>:<json>" are data-carrying audio updates published to the
-// space channel verbatim. Either way the payload becomes a JSON text frame on
-// the matching hub channel.
+// space channel verbatim; "call:<uuid>:<json>" is a data-carrying call
+// signaling envelope published to one user's personal channel verbatim.
+// Either way the payload becomes a JSON text frame on the matching hub
+// channel.
 void dispatch(http::ws_hub& hub, const char* payload) {
     if (payload == nullptr) {
         return;
@@ -33,6 +35,18 @@ void dispatch(http::ws_hub& hub, const char* payload) {
             return;
         }
         hub.publish("user:" + std::string{user}, "{\"" + std::string{kind} + "\":true}");
+        return;
+    }
+    if (text.starts_with("call:")) {
+        // Call signaling rides one user's personal channel as a full JSON
+        // frame (the body is sealed ciphertext; this is a blind relay).
+        const auto rest = text.substr(5);
+        const auto colon = rest.find(':');
+        if (colon == std::string_view::npos) {
+            return;
+        }
+        hub.publish("user:" + std::string{rest.substr(0, colon)},
+                    std::string{rest.substr(colon + 1)});
         return;
     }
     if (text.starts_with("player:")) {

@@ -280,9 +280,36 @@ int main(int argc, char** argv) {
     // WebEngine hard requirement: shared GL contexts must be set up before
     // the application object exists.
     QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
-    QApplication app{argc, argv};
     QApplication::setApplicationName("ether-tray");
     QApplication::setOrganizationName("ether");
+    // Calls inside the hosted web UI need a secure context for mic/cam;
+    // Chromium locks these flags once the application object exists, so every
+    // plain-HTTP server the user has signed into is marked secure up front
+    // (the https servers need no help). The native call window never needed
+    // this.
+    {
+        const QSettings settings;
+        QStringList origins;
+        const QStringList servers = settings.value("servers").toStringList();
+        for (const QString& entry : servers) {
+            const QUrl url = normalize_server(entry);
+            if (url.scheme() == "http" && !url.host().isEmpty()) {
+                origins << QStringLiteral("http://%1:%2")
+                               .arg(url.host(), QString::number(url.port(80)));
+            }
+        }
+        if (!origins.isEmpty()) {
+            // Append rather than clobber: other Chromium flags may already be
+            // set for this process (deployed wrapper scripts, debugging).
+            const QByteArray flags =
+                qgetenv("QTWEBENGINE_CHROMIUM_FLAGS") +
+                QStringLiteral(" --unsafely-treat-insecure-origin-as-secure=%1")
+                    .arg(origins.join(u','))
+                    .toUtf8();
+            qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags);
+        }
+    }
+    QApplication app{argc, argv};
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setWindowIcon(tray_icon(false));
     app.setStyleSheet(kPalette);
@@ -474,6 +501,11 @@ int main(int argc, char** argv) {
 
     auto* chat_action = menu.addAction(QApplication::tr("Chat"));
     QObject::connect(chat_action, &QAction::triggered, [&]() { window.open_chat_dialog(); });
+    auto* notes_action = menu.addAction(QApplication::tr("Notes"));
+    QObject::connect(notes_action, &QAction::triggered, [&]() { window.open_notes_dialog(); });
+    auto* contacts_action = menu.addAction(QApplication::tr("Contacts…"));
+    QObject::connect(contacts_action, &QAction::triggered,
+                     [&]() { window.open_contacts_dialog(); });
     auto* vault_action = menu.addAction(QApplication::tr("Vault…"));
     QObject::connect(vault_action, &QAction::triggered, [&]() { window.open_vault_dialog(); });
 

@@ -309,6 +309,23 @@ void instance::unpin_peer(std::string_view domain) {
     std::erase_if(friends_, [&](const friend_pin& pin) { return pin.domain == domain; });
 }
 
+void instance::attach_clock(const std::shared_ptr<net::steady_timer>& clock) {
+    clock_ = clock;
+}
+
+void instance::kick() {
+    // Cancelling the pending wait wakes the loop early; the loop checks
+    // stopping() to tell a kick apart from a shutdown cancel.
+    if (const auto clock = clock_.lock()) {
+        clock->cancel();
+    }
+}
+
+void instance::shutdown() {
+    stopping_.store(true);
+    kick();
+}
+
 instance::signed_headers instance::sign_request(std::string_view method, std::string_view target,
                                                 std::string_view body,
                                                 std::string_view recipient_domain) const {
@@ -761,6 +778,61 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         "WHERE EXISTS (SELECT 1 FROM users WHERE id = $1::uuid AND chat_notify)",
                         params_of(*row.cells[0], std::string{payload.at("title").as_string()},
                                   std::string{payload.at("preview").as_string()}));
+                }
+            } else if (kind == "call-signal") {
+                // Blind call signaling for federated conversations: relay the
+                // sealed envelope to the local members the sender named.
+                // Nothing persists and no notification fires — the recipient's
+                // device must be online for a call to exist at all.
+                const std::string origin{principal_part(payload.at("origin_uuid"))};
+                const auto locus = co_await conversation_by_origin(pool, emitter_domain, origin);
+                if (!locus.has_value()) {
+                    continue;
+                }
+                const std::string sender_principal = principal_part(payload.at("sender"));
+                if (locus->home && !principal_on_domain(sender_principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored call signal from non-friend sender on home "
+                                 "conversation");
+                    continue;
+                }
+                const std::string sender =
+                    co_await resolve_principal(pool, my_domain, sender_principal);
+                // Canonical principals of this server's citizens in the call.
+                const auto members =
+                    co_await pool.query("SELECT u.id::text, u.username, u.domain "
+                                        "FROM conversation_members m JOIN users u "
+                                        "ON u.id = m.user_id "
+                                        "WHERE m.conversation_id = $1::uuid "
+                                        "AND (u.domain = '' OR u.domain = $2)",
+                                        params_of(locus->id, std::string{my_domain}));
+                const auto& to = payload.at("to").as_array();
+                // Mirror the local relay's caps: the frame rides pg_notify,
+                // whose payloads die at 8000 bytes, so an oversized blob from
+                // a paired peer would silently drop the signal.
+                const auto& blob = payload.at("blob").as_string();
+                const auto& iv = payload.at("iv").as_string();
+                if (blob.empty() || blob.size() > 6 * 1024 || iv.empty() || iv.size() > 64) {
+                    spdlog::warn("federation: dropped oversized call signal from {}",
+                                 emitter_domain);
+                    continue;
+                }
+                const json::object envelope{{"call", json::object{{"cid", locus->id},
+                                                                  {"from", sender},
+                                                                  {"blob", std::string{blob}},
+                                                                  {"iv", std::string{iv}}}}};
+                const std::string frame = json::serialize(envelope);
+                for (const auto& row : members.rows) {
+                    const std::string domain = row.cells[2].value_or("");
+                    const std::string principal =
+                        std::string{*row.cells[1]} + "@" +
+                        (domain.empty() ? std::string{my_domain} : domain);
+                    const bool named = std::any_of(to.begin(), to.end(), [&](const auto& item) {
+                        return item.is_string() && std::string{item.as_string()} == principal;
+                    });
+                    if (named) {
+                        co_await pool.query("SELECT pg_notify('ether_journal', $1)",
+                                            {"call:" + *row.cells[0] + ":" + frame});
+                    }
                 }
             } else if (kind == "receipt") {
                 const std::string origin{principal_part(payload.at("origin_uuid"))};
@@ -1898,7 +1970,14 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
         boost::system::error_code wait_ec;
         co_await clock->async_wait(net::redirect_error(net::use_awaitable, wait_ec));
         if (wait_ec == net::error::operation_aborted) {
-            co_return; // shutdown: the caller cancelled the clock
+            // Shutdown cancels the clock through fed.shutdown(); a plain
+            // cancel is kick() waking the loop so fresh outbox rows (call
+            // signaling) ship without waiting out the poll.
+            if (fed.stopping()) {
+                co_return;
+            }
+            backoff = std::chrono::seconds{3};
+            continue;
         }
         bool ok = true;
         for (const auto& friend_ : fed.friends()) {

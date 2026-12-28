@@ -1,0 +1,170 @@
+#pragma once
+
+// Native WebRTC calls: a mesh of libdatachannel peer connections, Opus voice
+// and VP8 video over Qt Multimedia capture, and signaling sealed under the
+// conversation's era (ether-call AAD) relayed blind by the server. All Qt
+// media, UI and RTP decode run on the GUI thread; every libdatachannel
+// callback marshals in through queued invocations. Calls are ephemeral —
+// nothing persists.
+
+#include <QElapsedTimer>
+#include <QImage>
+#include <QJsonObject>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QTimer>
+
+#include <ether/client/api.hpp>
+#include <rtc/common.hpp>
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+class CallWindow;
+class ChatDialog;
+class QAudioSink;
+class QAudioSource;
+class QCamera;
+class QIODevice;
+class QMediaCaptureSession;
+class QVideoSink;
+
+namespace rtc {
+class Track;
+class RtpPacketizationConfig;
+class PeerConnection;
+} // namespace rtc
+
+namespace ether_call {
+class OpusCodec;
+class Vp8Decoder;
+class Vp8Encoder;
+} // namespace ether_call
+
+class CallManager : public QObject {
+    Q_OBJECT
+
+  public:
+    explicit CallManager(std::unique_ptr<ether::client::api_client> api, QObject* parent = nullptr);
+    ~CallManager() override;
+
+    // Era keys and rosters live in the chat dialog (created lazily).
+    void set_dialog(ChatDialog* dialog);
+    // One events-socket call envelope: {"call": {cid, from, blob, iv}}.
+    void on_frame(const QJsonObject& envelope);
+    // The chat dialog's header buttons.
+    void start(const std::string& cid, const QString& media);
+
+  private:
+    enum class State { Idle, RingingOut, RingingIn, Active };
+
+    struct Peer {
+        std::shared_ptr<rtc::PeerConnection> pc;
+        std::shared_ptr<rtc::Track> audio_track; // bidirectional send+receive
+        std::shared_ptr<rtc::Track> video_track; // primary video (sends)
+        std::shared_ptr<rtc::RtpPacketizationConfig> audio_config;
+        std::shared_ptr<rtc::RtpPacketizationConfig> video_config;
+        // Per-mid decode state: a renegotiated screen share arrives as a
+        // second video m-line whose frames must not interleave with the
+        // camera's in one decoder.
+        std::map<std::string, std::unique_ptr<ether_call::Vp8Decoder>> video_decoders;
+        QByteArray jitter;                    // decoded PCM awaiting the mixer
+        qint64 tile_shown_ms{-1000};          // decode stays continuous; repaints cap
+        std::vector<std::string> pending_ice; // before the remote sdp lands
+        bool remote_ready{false};
+    };
+
+    void handle_signal(const QJsonObject& signal, const std::string& signal_cid);
+    // cid and call_id are passed explicitly, not read from the members: the
+    // async key fetch completes long after the caller's state may have moved.
+    void send_signal(const QJsonObject& fields, const std::vector<std::string>& to,
+                     const std::string& cid, const std::string& call_id);
+    // Opens a sealed envelope with any held era of that conversation (the
+    // result arrives on the GUI thread; nullopt = locked or corrupt).
+    void decrypt(const std::string& cid, const std::string& blob, const std::string& iv,
+                 std::function<void(std::optional<std::string>)> done);
+    Peer& make_peer(const std::string& peer_id, bool offerer);
+    void wire_track(const std::string& peer_id, const std::shared_ptr<rtc::Track>& track,
+                    std::uint32_t ssrc);
+    void offer_to(const std::string& peer_id);
+    void drop_peer(const std::string& peer_id);
+    std::vector<std::string> others(const std::string& cid) const;
+    std::uint32_t next_ssrc();
+    void show_ring(const QString& name);
+    void dismiss_ring();
+    // Incoming ring accepted: go active, announce with join; existing members
+    // answer with offers.
+    void accept_call();
+    // A new call generation: async work from any earlier one is discarded.
+    void advance_epoch();
+
+    void acquire_media(bool camera);
+    void release_media();
+    void ensure_camera();
+    void send_audio_frame();
+    void encode_camera_frame();
+    void send_screen_frame();
+    void push_video_frame(const std::vector<uint8_t>& vp8);
+    // RTP decode and playback, on the GUI thread (queued from the tracks).
+    void on_remote_audio(const std::string& peer_id, const rtc::binary& packet);
+    void on_remote_video(const std::string& peer_id, const std::string& mid,
+                         const rtc::binary& frame);
+    void teardown();
+
+    std::unique_ptr<ether::client::api_client> api_;
+    ChatDialog* dialog_{nullptr};
+    std::string me_id_;
+
+    State state_{State::Idle};
+    std::uint64_t epoch_{0}; // bumped on every call start; async results compare
+    std::string cid_;
+    std::string call_id_;
+    std::string caller_;           // who an incoming ring came from (declines answer them)
+    QSet<std::string> busy_peers_; // ring-out: callees that answered busy
+    QString media_{QStringLiteral("audio")};
+    QSet<QString> seen_;
+    long seq_{0};
+    std::map<std::string, Peer> peers_;
+    std::atomic<std::uint32_t> ssrc_{0x45544843}; // onTrack runs off the GUI thread
+    QTimer ring_timer_;
+
+    CallWindow* window_{nullptr};
+    QTimer audio_timer_;
+    QTimer camera_timer_;
+    QTimer screen_timer_;
+    QElapsedTimer video_clock_; // one wall-clock RTP timeline per call
+    QAudioSource* audio_source_{nullptr};
+    QIODevice* audio_io_{nullptr};
+    QAudioSink* audio_sink_{nullptr};
+    QIODevice* audio_play_io_{nullptr};
+    QByteArray mic_carry_; // partial capture frames awaiting their rest
+    QByteArray play_fifo_; // decoded remote frames awaiting paced playback
+    bool play_started_{false};
+    int frame_peak_{0};
+    QCamera* camera_{nullptr};
+    QMediaCaptureSession* session_{nullptr};
+    QVideoSink* video_sink_{nullptr};
+    QImage camera_frame_;
+    int preview_counter_{0};
+    bool logged_audio_send_{false}; // one stderr line per call, per direction
+    bool logged_audio_recv_{false};
+    bool logged_mic_{false};
+    int mic_silent_reads_{0};
+    int audio_frames_sent_{0};
+    bool mic_muted_{false};
+    bool camera_off_{false};
+    std::unique_ptr<ether_call::OpusCodec> audio_codec_;
+    std::unique_ptr<ether_call::Vp8Encoder> camera_encoder_;
+    std::unique_ptr<ether_call::Vp8Encoder> screen_encoder_;
+    int camera_encoder_width_{0};
+    int camera_encoder_height_{0};
+    int screen_encoder_width_{0};
+    int screen_encoder_height_{0};
+    bool screen_sharing_{false};
+};

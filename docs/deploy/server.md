@@ -216,3 +216,16 @@ data costs nothing.
 
 A server that has any spaces refuses the restore write side outright — the
 flow can never clobber live data.
+
+## Chat calls (voice, video, screen share)
+
+Calls are peer-to-peer WebRTC: media flows directly between clients over
+DTLS-SRTP and the server only relays sealed signaling envelopes it cannot
+read. Group calls are a mesh — fine to roughly eight participants.
+
+**Browsers require a secure context for microphone and camera access.** Over
+plain HTTP on a LAN IP, a normal browser will block capture, so calls need
+`https` (the self-signed setup plus the tray's pin flow works). The tray's
+native call window has no such restriction, and the tray marks its own
+HTTP origin secure for the embedded web UI. Web and tray interoperate
+directly; calls inside federated conversations ride the pairing link.

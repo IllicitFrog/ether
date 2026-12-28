@@ -24,6 +24,37 @@
 
 namespace ether::sync {
 
+namespace {
+
+// Every share route that can reach the argon2 password check — the GETs
+// included — must pass the limiter first, or the check is an unauthenticated
+// CPU burner and an unlimited guessing oracle.
+void throttle_share(http::rate_limiter& limiter, const request& req, const params& p,
+                    const char* kind) {
+    const std::string remote =
+        req["X-Ether-Remote-Addr"].empty() ? "-" : std::string{req["X-Ether-Remote-Addr"]};
+    if (!limiter.allow(std::string{kind} + "-ip:" + remote, 60, std::chrono::seconds{60}) ||
+        !limiter.allow(std::string{kind} + "-token:" + std::string{p.at("token")}, 60,
+                       std::chrono::seconds{60})) {
+        throw http::http_error{http::status::too_many_requests, "Too many attempts",
+                               "share throttled; retry in a minute"};
+    }
+}
+
+std::optional<std::string> share_password_header(const request& req) {
+    const auto header = req["X-Share-Password"];
+    if (header.empty()) {
+        return std::nullopt;
+    }
+    if (header.size() > 1024) {
+        throw http::http_error{http::status::bad_request, "Invalid password",
+                               "password exceeds the length limit"};
+    }
+    return std::string{header};
+}
+
+} // namespace
+
 void wire_files_routes(http::router& routes, db::pool& pool, store::store& storage) {
     // Share-password guesses cost a full argon2 verify; cap them per source
     // address and per link — this path is unauthenticated.
@@ -696,7 +727,11 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                 }
                 const std::uint32_t clen = read_u32_le(pos);
                 pos += 4;
-                if (clen == 0 || raw.size() - pos < 32 + clen) {
+                // Math in 64 bits: 32 + clen would wrap in uint32, so a tiny
+                // body with a huge clen could pass this check and then build
+                // a multi-gigabyte vector from an out-of-bounds pointer.
+                const std::uint64_t need = 32ull + clen;
+                if (clen == 0 || raw.size() - pos < need) {
                     throw http::http_error{http::status::bad_request, "truncated chunk batch"};
                 }
                 const auto hash_bytes_ptr = reinterpret_cast<const std::byte*>(raw.data() + pos);
@@ -785,11 +820,10 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                });
 
     routes.add(http::verb::get, "/api/v1/share/{token}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
-                   std::optional<std::string> password;
-                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
-                       password = std::string{header};
-                   }
+               [&pool, share_limiter](const request& req,
+                                      const params& p) -> http::net::awaitable<response> {
+                   throttle_share(*share_limiter, req, p, "share-view");
+                   const auto password = share_password_header(req);
                    const auto view = co_await resolve_share(pool, p.at("token"), password);
                    co_return http::make_json(
                        http::status::ok,
@@ -827,17 +861,16 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
         });
 
     routes.add(http::verb::get, "/api/v1/share/{token}/nodes",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, share_limiter](const request& req,
+                                      const params& p) -> http::net::awaitable<response> {
+                   throttle_share(*share_limiter, req, p, "share-view");
                    std::optional<std::string> parent;
                    if (const auto value = query_param(req, "parent_id")) {
                        if (*value != "root") {
                            parent = *value;
                        }
                    }
-                   std::optional<std::string> password;
-                   if (const auto header = req["X-Share-Password"]; !header.empty()) {
-                       password = std::string{header};
-                   }
+                   const auto password = share_password_header(req);
                    json::array children;
                    for (const auto& node :
                         co_await share_children(pool, p.at("token"), parent, password)) {
@@ -846,18 +879,17 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                    co_return http::make_json(http::status::ok, children);
                });
 
-    routes.add(
-        http::verb::get, "/api/v1/share/{token}/nodes/{nid}/content",
-        [&pool, &storage](const request& req, const params& p) -> http::net::awaitable<response> {
-            std::optional<std::string> password;
-            if (const auto header = req["X-Share-Password"]; !header.empty()) {
-                password = std::string{header};
-            }
-            const node_info node = co_await share_node(pool, p.at("token"), p.at("nid"), password);
-            const bool forced = query_param(req, "download").value_or("") == "1";
-            co_return co_await streamed_content_ranged(pool, storage, node, content_mime(node.name),
-                                                       req, forced ? node.name : "");
-        });
+    routes.add(http::verb::get, "/api/v1/share/{token}/nodes/{nid}/content",
+               [&pool, &storage, share_limiter](const request& req,
+                                                const params& p) -> http::net::awaitable<response> {
+                   throttle_share(*share_limiter, req, p, "share-view");
+                   const auto password = share_password_header(req);
+                   const node_info node =
+                       co_await share_node(pool, p.at("token"), p.at("nid"), password);
+                   const bool forced = query_param(req, "download").value_or("") == "1";
+                   co_return co_await streamed_content_ranged(
+                       pool, storage, node, content_mime(node.name), req, forced ? node.name : "");
+               });
 
     routes.add(http::verb::get, "/api/v1/spaces/{sid}/search",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {

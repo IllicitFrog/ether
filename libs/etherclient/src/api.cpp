@@ -49,6 +49,131 @@ std::string opt_string(const json::object& obj, std::string_view key) {
     return value.is_string() ? std::string{value.as_string()} : std::string{};
 }
 
+// Attachment metadata rides messages as a nullable object.
+void read_attachment(const json::object& obj, chat_message& message) {
+    const auto* att = obj.if_contains("attachment");
+    if (att == nullptr || !att->is_object()) {
+        return;
+    }
+    const auto& a = att->as_object();
+    message.attachment_id = opt_string(a, "id");
+    message.attachment_name = opt_string(a, "name");
+    message.attachment_mime = opt_string(a, "mime");
+    message.attachment_iv = opt_string(a, "iv");
+    if (const auto* size = a.if_contains("size"); size != nullptr && size->is_number()) {
+        message.attachment_size = size->as_int64();
+    }
+}
+
+std::vector<std::string> string_list(const json::object& obj, std::string_view key) {
+    std::vector<std::string> out;
+    const auto* value = obj.if_contains(key);
+    if (value == nullptr || !value->is_array()) {
+        return out;
+    }
+    for (const auto& item : value->as_array()) {
+        if (item.is_string()) {
+            out.push_back(std::string{item.as_string()});
+        }
+    }
+    return out;
+}
+
+std::optional<linked_account> parse_linked(const json::object& obj) {
+    const auto* linked = obj.if_contains("linked");
+    if (linked == nullptr || !linked->is_object()) {
+        return std::nullopt;
+    }
+    const auto& l = linked->as_object();
+    return linked_account{.id = opt_string(l, "id"),
+                          .username = opt_string(l, "username"),
+                          .domain = opt_string(l, "domain"),
+                          .handle = opt_string(l, "handle"),
+                          .presence = opt_string(l, "presence")};
+}
+
+note parse_note(const json::value& value) {
+    const auto obj = value.as_object();
+    note out;
+    out.id = opt_string(obj, "id");
+    out.author = opt_string(obj, "author");
+    out.title = opt_string(obj, "title");
+    out.created_at = opt_string(obj, "created_at");
+    out.updated_at = opt_string(obj, "updated_at");
+    out.pinned = field(obj, "pinned").is_bool() && field(obj, "pinned").as_bool();
+    out.can_edit = field(obj, "can_edit").is_bool() && field(obj, "can_edit").as_bool();
+    out.can_delete = field(obj, "can_delete").is_bool() && field(obj, "can_delete").as_bool();
+    out.can_pin = field(obj, "can_pin").is_bool() && field(obj, "can_pin").as_bool();
+    if (const auto& edited = field(obj, "edited_by"); edited.is_string()) {
+        out.edited_by = std::string{edited.as_string()};
+    }
+    if (const auto* lines = obj.if_contains("lines"); lines != nullptr && lines->is_array()) {
+        for (const auto& item : lines->as_array()) {
+            const auto line = item.as_object();
+            out.lines.push_back(
+                note_line{.text = opt_string(line, "t"), .author = opt_string(line, "a")});
+        }
+    }
+    return out;
+}
+
+contact_entry parse_contact(const json::value& value) {
+    const auto obj = value.as_object();
+    contact_entry out;
+    out.id = opt_string(obj, "id");
+    out.name = opt_string(obj, "name");
+    out.organization = opt_string(obj, "organization");
+    out.emails = string_list(obj, "emails");
+    out.phones = string_list(obj, "phones");
+    out.address = opt_string(obj, "address");
+    out.birthday = opt_string(obj, "birthday");
+    out.notes = opt_string(obj, "notes");
+    out.linked = parse_linked(obj);
+    out.author = opt_string(obj, "author");
+    out.created_at = opt_string(obj, "created_at");
+    out.can_edit = field(obj, "can_edit").is_bool() && field(obj, "can_edit").as_bool();
+    out.can_delete = field(obj, "can_delete").is_bool() && field(obj, "can_delete").as_bool();
+    return out;
+}
+
+// The contact create/update body; omitted linked_user_id means unlink.
+json::object contact_body(const contact_input& input) {
+    json::array emails;
+    for (const auto& email : input.emails) {
+        emails.push_back(json::string(email));
+    }
+    json::array phones;
+    for (const auto& phone : input.phones) {
+        phones.push_back(json::string(phone));
+    }
+    json::object body{{"name", input.name},          {"organization", input.organization},
+                      {"emails", std::move(emails)}, {"phones", std::move(phones)},
+                      {"address", input.address},    {"birthday", input.birthday},
+                      {"notes", input.notes}};
+    if (input.linked_user_id.has_value()) {
+        body["linked_user_id"] = *input.linked_user_id;
+    }
+    return body;
+}
+
+// Percent-encoding for a query value (unreserved characters kept literal).
+std::string url_encode(std::string_view text) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char c : text) {
+        const auto ch = static_cast<unsigned char>(c);
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            out += static_cast<char>(ch);
+        } else {
+            out += '%';
+            out += kHex[ch >> 4];
+            out += kHex[ch & 0x0f];
+        }
+    }
+    return out;
+}
+
 remote_node parse_node(const json::object& obj) {
     remote_node node;
     node.id = opt_string(obj, "id");
@@ -84,9 +209,14 @@ api_client api_client::sibling() const {
 }
 
 http_response api_client::send_json(std::string_view target, std::string_view body_text) {
+    return send_json("POST", target, body_text);
+}
+
+http_response api_client::send_json(std::string_view method, std::string_view target,
+                                    std::string_view body_text) {
     const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(body_text.data()),
                                            body_text.size()};
-    return send("POST", target, bytes, "application/json");
+    return send(method, target, bytes, "application/json");
 }
 
 http_response api_client::send(std::string_view method, std::string_view target,
@@ -729,6 +859,7 @@ std::vector<chat_message> api_client::conversation_messages(std::string_view cid
             gen != nullptr && gen->is_number()) {
             message.key_generation = static_cast<int>(gen->as_int64());
         }
+        read_attachment(obj, message);
         out.push_back(std::move(message));
     }
     return out;
@@ -793,10 +924,14 @@ int api_client::put_conversation_key_bags(std::string_view cid,
 
 chat_message api_client::send_chat_message(std::string_view cid, std::string_view blob,
                                            std::string_view iv,
-                                           const std::optional<int>& key_generation) {
+                                           const std::optional<int>& key_generation,
+                                           std::string_view attachment_id) {
     json::object body{{"body", std::string{blob}}, {"iv", std::string{iv}}};
     if (key_generation.has_value()) {
         body["key_generation"] = *key_generation;
+    }
+    if (!attachment_id.empty()) {
+        body["attachment_id"] = std::string{attachment_id};
     }
     const auto res = send_json("/api/v1/messages/" + std::string{cid}, json::serialize(body));
     check(res);
@@ -811,7 +946,32 @@ chat_message api_client::send_chat_message(std::string_view cid, std::string_vie
     if (const auto* gen = obj.if_contains("key_generation"); gen != nullptr && gen->is_number()) {
         message.key_generation = static_cast<int>(gen->as_int64());
     }
+    read_attachment(obj, message);
     return message;
+}
+
+std::string api_client::send_chat_attachment(std::string_view cid, std::string_view name,
+                                             std::string_view mime, std::string_view iv,
+                                             std::string_view data) {
+    const json::object body{{"name", std::string{name}},
+                            {"mime", std::string{mime}},
+                            {"iv", std::string{iv}},
+                            {"data", std::string{data}}};
+    const auto res =
+        send_json("/api/v1/chat/" + std::string{cid} + "/attachments", json::serialize(body));
+    check(res);
+    return opt_string(json::parse(res.body).as_object(), "id");
+}
+
+chat_attachment_data api_client::get_chat_attachment(std::string_view aid) {
+    const auto res = send("GET", "/api/v1/chat/attachments/" + std::string{aid}, {}, "");
+    check(res);
+    const auto obj = json::parse(res.body).as_object();
+    return chat_attachment_data{.conversation_id = opt_string(obj, "conversation_id"),
+                                .name = opt_string(obj, "name"),
+                                .mime = opt_string(obj, "mime"),
+                                .iv = opt_string(obj, "iv"),
+                                .data = opt_string(obj, "data")};
 }
 
 void api_client::mark_conversation_read(std::string_view cid) {
@@ -821,14 +981,18 @@ void api_client::mark_conversation_read(std::string_view cid) {
     check(res);
 }
 
-std::vector<chat_person> api_client::list_chat_users() {
-    const auto res = send("GET", "/api/v1/users?domain=", {}, "");
+std::vector<chat_person_info> api_client::chat_people() {
+    const auto res = send("GET", "/api/v1/chat/people", {}, "");
     check(res);
-    std::vector<chat_person> out;
+    std::vector<chat_person_info> out;
     for (const auto& item : json::parse(res.body).as_array()) {
         const auto obj = item.as_object();
-        out.push_back(
-            chat_person{.id = opt_string(obj, "id"), .handle = opt_string(obj, "username")});
+        out.push_back(chat_person_info{.id = opt_string(obj, "id"),
+                                       .username = opt_string(obj, "username"),
+                                       .domain = opt_string(obj, "domain"),
+                                       .handle = opt_string(obj, "handle"),
+                                       .has_chat_key = field(obj, "has_chat_key").is_bool() &&
+                                                       field(obj, "has_chat_key").as_bool()});
     }
     return out;
 }
@@ -855,6 +1019,104 @@ chat_conversation api_client::create_conversation(const std::vector<std::string>
         }
     }
     return convo;
+}
+
+std::vector<note> api_client::list_notes(std::string_view sid) {
+    const auto res = send("GET", "/api/v1/spaces/" + std::string{sid} + "/notes", {}, "");
+    check(res);
+    std::vector<note> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        out.push_back(parse_note(item));
+    }
+    return out;
+}
+
+note api_client::update_note(std::string_view sid, std::string_view nid, std::string_view title,
+                             std::string_view body) {
+    const json::object req_body{{"title", std::string{title}}, {"body", std::string{body}}};
+    const auto res =
+        send_json("PATCH", "/api/v1/spaces/" + std::string{sid} + "/notes/" + std::string{nid},
+                  json::serialize(req_body));
+    check(res);
+    return parse_note(json::parse(res.body));
+}
+
+std::vector<contact_entry> api_client::list_contacts(std::string_view sid, std::string_view query) {
+    std::string target = "/api/v1/spaces/" + std::string{sid} + "/contacts";
+    if (!query.empty()) {
+        target += "?q=" + url_encode(query);
+    }
+    const auto res = send("GET", target, {}, "");
+    check(res);
+    std::vector<contact_entry> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        out.push_back(parse_contact(item));
+    }
+    return out;
+}
+
+contact_entry api_client::create_contact(std::string_view sid, const contact_input& input) {
+    const auto res = send_json("/api/v1/spaces/" + std::string{sid} + "/contacts",
+                               json::serialize(contact_body(input)));
+    check(res);
+    return parse_contact(json::parse(res.body));
+}
+
+contact_entry api_client::update_contact(std::string_view sid, std::string_view cid,
+                                         const contact_input& input) {
+    const auto res =
+        send_json("PUT", "/api/v1/spaces/" + std::string{sid} + "/contacts/" + std::string{cid},
+                  json::serialize(contact_body(input)));
+    check(res);
+    return parse_contact(json::parse(res.body));
+}
+
+void api_client::delete_contact(std::string_view sid, std::string_view cid) {
+    const auto res = send(
+        "DELETE", "/api/v1/spaces/" + std::string{sid} + "/contacts/" + std::string{cid}, {}, "");
+    check(res);
+}
+
+void api_client::post_call_signal(std::string_view cid, const std::vector<std::string>& to,
+                                  std::string_view blob, std::string_view iv) {
+    json::array targets;
+    for (const auto& id : to) {
+        targets.push_back(json::string(id));
+    }
+    const json::object body{
+        {"to", std::move(targets)}, {"blob", std::string{blob}}, {"iv", std::string{iv}}};
+    const auto res = send_json("POST", "/api/v1/conversations/" + std::string{cid} + "/call-signal",
+                               json::serialize(body));
+    check(res);
+}
+
+std::vector<shared_entry> api_client::shared_with_me() {
+    const auto res = send("GET", "/api/v1/shared-with-me", {}, "");
+    check(res);
+    std::vector<shared_entry> out;
+    for (const auto& item : json::parse(res.body).as_array()) {
+        const auto obj = item.as_object();
+        shared_entry entry;
+        entry.grant_id = opt_string(obj, "grant_id");
+        entry.space_id = opt_string(obj, "space_id");
+        entry.space_name = opt_string(obj, "space_name");
+        entry.space_kind = opt_string(obj, "space_kind");
+        entry.node_name = opt_string(obj, "node_name");
+        entry.is_dir = field(obj, "is_dir").is_bool() && field(obj, "is_dir").as_bool();
+        if (const auto& size = field(obj, "size"); size.is_number()) {
+            entry.size = size.as_int64();
+        }
+        entry.role = opt_string(obj, "role");
+        entry.owner_username = opt_string(obj, "owner_username");
+        if (const auto& group = field(obj, "group_name"); group.is_string()) {
+            entry.group_name = std::string{group.as_string()};
+        }
+        if (const auto& node = field(obj, "node_id"); node.is_string()) {
+            entry.node_id = std::string{node.as_string()};
+        }
+        out.push_back(std::move(entry));
+    }
+    return out;
 }
 
 } // namespace ether::client

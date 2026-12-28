@@ -121,6 +121,23 @@ struct chat_message {
     std::string iv;   // '' marks a legacy plaintext row
     std::string created_at;
     int key_generation{0}; // key era the body is sealed under
+    // Attached file, when the message carries one. The bytes stay
+    // server-side; readers fetch them and decrypt with the message's era key.
+    std::string attachment_id;
+    std::string attachment_name;
+    std::string attachment_mime;
+    std::int64_t attachment_size{0}; // plaintext byte count
+    std::string attachment_iv;
+    bool has_attachment() const { return !attachment_id.empty(); }
+};
+
+// An attachment's opaque ciphertext (base64), fetched for decryption.
+struct chat_attachment_data {
+    std::string conversation_id;
+    std::string name;
+    std::string mime;
+    std::string iv;
+    std::string data;
 };
 
 struct chat_identity_row {
@@ -129,10 +146,92 @@ struct chat_identity_row {
     std::string iv;
 };
 
-// One entry of the new-chat picker: a local user, id and username together.
-struct chat_person {
+// One entry of the merged people directory (GET /api/v1/chat/people): local
+// users plus the caller's own accepted friends — a remote server's directory
+// is never listed.
+struct chat_person_info {
     std::string id;
+    std::string username;
+    std::string domain;
     std::string handle;
+    bool has_chat_key{false};
+};
+
+struct note_line {
+    std::string text;
+    std::string author; // lines keep whoever wrote them
+};
+
+// A note card of a notes space: a title plus lines with per-line authorship.
+// Bodies are plain text server-side (the server diffs lines by author), so no
+// crypto rides this surface.
+struct note {
+    std::string id;
+    std::string author; // who created the card — never changes
+    std::string title;
+    std::vector<note_line> lines;
+    std::string created_at;
+    std::string updated_at;
+    std::optional<std::string> edited_by; // last hand on the card, when any
+    bool pinned{false};
+    bool can_edit{false};
+    bool can_delete{false};
+    bool can_pin{false};
+};
+
+// An account a contact card is linked to, with its live presence.
+struct linked_account {
+    std::string id;
+    std::string username;
+    std::string domain;
+    std::string handle;
+    std::string presence; // '' | online | away
+};
+
+struct contact_entry {
+    std::string id;
+    std::string name;
+    std::string organization;
+    std::vector<std::string> emails;
+    std::vector<std::string> phones;
+    std::string address;
+    std::string birthday;
+    std::string notes;
+    std::optional<linked_account> linked;
+    std::string author;
+    std::string created_at;
+    bool can_edit{false};
+    bool can_delete{false};
+};
+
+// Write payload for contact create/update; linked_user_id nullopt = unlink.
+struct contact_input {
+    std::string name;
+    std::string organization;
+    std::vector<std::string> emails;
+    std::vector<std::string> phones;
+    std::string address;
+    std::string birthday;
+    std::string notes;
+    std::optional<std::string> linked_user_id;
+};
+
+// One entry of GET /api/v1/shared-with-me: a space someone else grants the
+// caller access to (node_id set marks a files-space node share). Federated
+// registry rows (grant_id empty) name origin-side spaces the local routes
+// cannot serve directly.
+struct shared_entry {
+    std::string grant_id;
+    std::string space_id;
+    std::string space_name;
+    std::string space_kind;
+    std::optional<std::string> node_id;
+    std::string node_name;
+    bool is_dir{false};
+    std::int64_t size{0};
+    std::string role; // viewer | editor
+    std::string owner_username;
+    std::optional<std::string> group_name;
 };
 
 // Typed wrapper over the etherd REST API. All calls throw client_error on
@@ -282,17 +381,45 @@ class api_client {
     // conversation with no prior bags lands on era 0).
     int put_conversation_key_bags(std::string_view cid, const std::vector<chat_key_bag>& bags);
     // key_generation omitted (the tray's default) lands the message on the
-    // conversation's current era.
+    // conversation's current era; attachment_id (from send_chat_attachment)
+    // claims a previously uploaded file.
     chat_message send_chat_message(std::string_view cid, std::string_view blob, std::string_view iv,
-                                   const std::optional<int>& key_generation = std::nullopt);
+                                   const std::optional<int>& key_generation = std::nullopt,
+                                   std::string_view attachment_id = "");
+    // Uploads an attachment's sealed bytes (base64) and returns its id; the
+    // send_chat_message call that carries the id claims it.
+    std::string send_chat_attachment(std::string_view cid, std::string_view name,
+                                     std::string_view mime, std::string_view iv,
+                                     std::string_view data);
+    chat_attachment_data get_chat_attachment(std::string_view aid);
     void mark_conversation_read(std::string_view cid);
 
-    // New-chat picker: the local user directory and creation (member ids,
-    // optional group title). Creating a DM that already exists returns it
-    // (200) instead of duplicating.
-    std::vector<chat_person> list_chat_users();
+    // The merged people directory (locals + the caller's own friends), the
+    // source for the new-chat picker and contact-account linking.
+    std::vector<chat_person_info> chat_people();
     chat_conversation create_conversation(const std::vector<std::string>& member_ids,
                                           std::string_view title);
+
+    // Notes spaces: card browsing and line appends — the tray reads and
+    // quick-adds; card create/delete/pin stay in the web app.
+    std::vector<note> list_notes(std::string_view sid);
+    note update_note(std::string_view sid, std::string_view nid, std::string_view title,
+                     std::string_view body);
+
+    // Contacts spaces: the address book.
+    std::vector<contact_entry> list_contacts(std::string_view sid, std::string_view query);
+    contact_entry create_contact(std::string_view sid, const contact_input& input);
+    contact_entry update_contact(std::string_view sid, std::string_view cid,
+                                 const contact_input& input);
+    void delete_contact(std::string_view sid, std::string_view cid);
+
+    // Spaces others share with the caller; list_spaces() is owned-only.
+    std::vector<shared_entry> shared_with_me();
+
+    // Relays one sealed call-signal envelope to the named members; the
+    // server gates on membership and relays blind.
+    void post_call_signal(std::string_view cid, const std::vector<std::string>& to,
+                          std::string_view blob, std::string_view iv);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 
@@ -302,6 +429,8 @@ class api_client {
                             std::span<const std::byte> body, std::string_view content_type,
                             std::chrono::seconds budget = kDefaultBudget);
     http_response send_json(std::string_view target, std::string_view body_text);
+    http_response send_json(std::string_view method, std::string_view target,
+                            std::string_view body_text);
     http_response send(std::string_view method, std::string_view target,
                        std::span<const std::byte> body, std::string_view content_type);
 

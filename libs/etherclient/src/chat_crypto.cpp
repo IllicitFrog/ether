@@ -205,6 +205,24 @@ EVP_PKEY* import_public_spki(const std::vector<std::byte>& der) {
 
 namespace {
 
+// "<prefix>:<conversation id>" as bytes — the conversation-bound AAD shape.
+std::vector<std::byte> aad_prefix(std::string_view prefix, std::string_view conversation_id) {
+    const std::string aad = std::string{prefix} + std::string{conversation_id};
+    return std::vector<std::byte>(reinterpret_cast<const std::byte*>(aad.data()),
+                                  reinterpret_cast<const std::byte*>(aad.data()) + aad.size());
+}
+
+// The conversation-bound AAD bodies and attachments seal under.
+std::vector<std::byte> chat_aad(std::string_view conversation_id) {
+    return aad_prefix("ether-chat:", conversation_id);
+}
+
+// Call signaling seals under a sibling prefix: a message body can never be
+// replayed as a signal, or the other way around.
+std::vector<std::byte> call_aad(std::string_view conversation_id) {
+    return aad_prefix("ether-call:", conversation_id);
+}
+
 // ECDH(my private key, peer public key) shared secret, 32 bytes.
 std::vector<std::byte> ecdh_shared(const std::vector<std::byte>& my_private_pkcs8,
                                    std::string_view peer_spki_b64) {
@@ -298,26 +316,42 @@ chat_sealed wrap_conversation_key(const std::vector<std::byte>& my_private_pkcs8
 std::string open_chat_message(const std::vector<std::byte>& conversation_key,
                               std::string_view conversation_id, std::string_view blob_b64,
                               std::string_view iv_b64) {
-    const std::string aad = "ether-chat:" + std::string{conversation_id};
-    const std::vector<std::byte> aad_bytes(reinterpret_cast<const std::byte*>(aad.data()),
-                                           reinterpret_cast<const std::byte*>(aad.data()) +
-                                               aad.size());
-    const auto blob = b64_bytes(blob_b64);
-    const auto iv = b64_bytes(iv_b64);
-    const auto plain = gcm_open(conversation_key, blob, iv, aad_bytes);
+    const auto plain = open_chat_bytes(conversation_key, conversation_id, blob_b64, iv_b64);
     return std::string{reinterpret_cast<const char*>(plain.data()), plain.size()};
 }
 
 chat_sealed seal_chat_message(const std::vector<std::byte>& conversation_key,
                               std::string_view conversation_id, std::string_view text) {
-    const std::string aad = "ether-chat:" + std::string{conversation_id};
-    const std::vector<std::byte> aad_bytes(reinterpret_cast<const std::byte*>(aad.data()),
-                                           reinterpret_cast<const std::byte*>(aad.data()) +
-                                               aad.size());
     const std::vector<std::byte> plain(reinterpret_cast<const std::byte*>(text.data()),
                                        reinterpret_cast<const std::byte*>(text.data()) +
                                            text.size());
-    return gcm_seal(conversation_key, plain, aad_bytes);
+    return seal_chat_bytes(conversation_key, conversation_id, plain);
+}
+
+std::vector<std::byte> open_chat_bytes(const std::vector<std::byte>& conversation_key,
+                                       std::string_view conversation_id, std::string_view blob_b64,
+                                       std::string_view iv_b64) {
+    return gcm_open(conversation_key, b64_bytes(blob_b64), b64_bytes(iv_b64),
+                    chat_aad(conversation_id));
+}
+
+chat_sealed seal_chat_bytes(const std::vector<std::byte>& conversation_key,
+                            std::string_view conversation_id,
+                            const std::vector<std::byte>& plaintext) {
+    return gcm_seal(conversation_key, plaintext, chat_aad(conversation_id));
+}
+
+std::vector<std::byte> open_call_bytes(const std::vector<std::byte>& conversation_key,
+                                       std::string_view conversation_id, std::string_view blob_b64,
+                                       std::string_view iv_b64) {
+    return gcm_open(conversation_key, b64_bytes(blob_b64), b64_bytes(iv_b64),
+                    call_aad(conversation_id));
+}
+
+chat_sealed seal_call_bytes(const std::vector<std::byte>& conversation_key,
+                            std::string_view conversation_id,
+                            const std::vector<std::byte>& plaintext) {
+    return gcm_seal(conversation_key, plaintext, call_aad(conversation_id));
 }
 
 } // namespace ether::client

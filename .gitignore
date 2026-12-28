@@ -9,6 +9,7 @@ node_modules/
 dist/
 run/
 .zcode/
+Testing/
 
 # draw.io editor webapp pulled by scripts/sync-drawio.sh
 external/drawio/

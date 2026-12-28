@@ -107,7 +107,15 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
         if (purged_spaces > 0 || purged_users > 0 || purged_trash > 0) {
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
-            co_await phase("chunk gc", [&]() -> asio::awaitable<void> { co_await storage.gc(); });
+        }
+        // Chunk gc runs every pass, purge or no: uploads that never committed
+        // sit at refcount 0 and would otherwise pile up until a purge happened
+        // to run (the one-day TTL already protects in-flight uploads).
+        std::uint64_t collected = 0;
+        co_await phase("chunk gc",
+                       [&]() -> asio::awaitable<void> { collected = co_await storage.gc(); });
+        if (collected > 0) {
+            spdlog::info("retention: collected {} orphaned chunks", collected);
         }
         timer->expires_after(std::chrono::hours{1});
         boost::system::error_code ec;
@@ -316,19 +324,21 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
 
     // Chunk uploads carry one compressed chunk (<= max chunk + envelope slack).
-    // Recipe import bundles ride the same listener with a bigger body cap:
-    // the override applies only to the import suffix, not the API at large.
-    ether::http::server api_server{io,
-                                   {cfg.host, cfg.port},
-                                   api_routes,
-                                   metrics,
-                                   tls,
-                                   &hub,
-                                   &events_ws,
-                                   (cfg.chunk_max_kib + 1024u) * 1024u,
-                                   office_proxy.has_value() ? &*office_proxy : nullptr,
-                                   {{"/recipes/import", 256u * 1024u * 1024u}},
-                                   fed.has_value() ? &*fed : nullptr};
+    // Recipe import bundles and chat attachment uploads ride the same listener
+    // with bigger body caps: the override applies only to its suffix, not the
+    // API at large.
+    ether::http::server api_server{
+        io,
+        {cfg.host, cfg.port},
+        api_routes,
+        metrics,
+        tls,
+        &hub,
+        &events_ws,
+        (cfg.chunk_max_kib + 1024u) * 1024u,
+        office_proxy.has_value() ? &*office_proxy : nullptr,
+        {{"/recipes/import", 256u * 1024u * 1024u}, {"/attachments", 16u * 1024u * 1024u}},
+        fed.has_value() ? &*fed : nullptr};
     ether::http::server ops_server{io, {"127.0.0.1", cfg.health_port}, ops_routes, metrics};
     api_server.start();
     if (cfg.health_port != 0) {
@@ -342,6 +352,7 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         // The loop owns this clock: cancelling it on shutdown stops the loop, so io.run() can
         // drain instead of hanging until systemd's SIGKILL.
         federation_clock = std::make_shared<asio::steady_timer>(io);
+        fed->attach_clock(federation_clock);
         asio::co_spawn(io, ether::fed::client_loop(io, *fed, pool, federation_clock),
                        asio::detached);
         // Outbound pairing requests poll for approval on their own clock:
@@ -362,6 +373,9 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     retention_timer->cancel();
     if (pairing_clock != nullptr) {
         pairing_clock->cancel();
+    }
+    if (fed.has_value()) {
+        fed->shutdown(); // marks the abort below as the loop's exit
     }
     if (federation_clock != nullptr) {
         federation_clock->cancel();

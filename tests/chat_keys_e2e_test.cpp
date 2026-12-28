@@ -1,8 +1,11 @@
 // Messages spaces: chat end-to-end encryption — identities and
 // conversation key eras.
 
+#include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <iostream>
 
 #include "native_support.hpp"
 
@@ -324,4 +327,221 @@ TEST_CASE("native spaces: chat e2ee: identities and key eras") {
     REQUIRE(send(s.port, http::verb::delete_, "/api/v1/messages/" + cid, alice).result_int() ==
             204);
     CHECK(send(s.port, http::verb::get, "/api/v1/messages/" + cid, alice).result_int() == 404);
+}
+
+TEST_CASE("native spaces: chat attachments upload, claim and serve") {
+    native_env env;
+    native_stack& s = env.stack;
+    for (const auto& [user, password] :
+         std::array{std::pair{"att-a", "attach pass 1"}, std::pair{"att-b", "attach pass 2"}}) {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(json::object{{"username", user}, {"password", password}}))
+                    .result_int() == 201);
+    }
+    const std::string alice = login_token(s.port, "att-a", "attach pass 1");
+    const std::string bob = login_token(s.port, "att-b", "attach pass 2");
+    const auto me_id = [&](const std::string& who) {
+        return std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", who).body())
+                               .as_object()
+                               .at("id")
+                               .as_string()};
+    };
+    const std::string alice_id = me_id(alice);
+    const std::string bob_id = me_id(bob);
+
+    // Both sides need chat identities before the conversation can exist.
+    REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiA)}, {"blob", "QQ=="}, {"iv", "MQ=="}}))
+                .result_int() == 200);
+    REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                 json::serialize(json::object{
+                     {"public_key", json::string(kSpkiB)}, {"blob", "Qg=="}, {"iv", "Mg=="}}))
+                .result_int() == 200);
+    const std::string cid = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/messages", alice,
+                         json::serialize(json::object{{"member_ids", json::array{bob_id}}}))
+                        .body())
+            .as_object()
+            .at("id")
+            .as_string()};
+    // Sends need a key era to land on.
+    REQUIRE(send(s.port, http::verb::put, "/api/v1/conversations/" + cid + "/keys", alice,
+                 json::serialize(json::object{
+                     {"bags",
+                      json::array{
+                          json::object{{"user_id", alice_id}, {"blob", "QQ=="}, {"iv", "MQ=="}},
+                          json::object{{"user_id", bob_id}, {"blob", "Qg=="}, {"iv", "Mg=="}}}}}))
+                .result_int() == 200);
+
+    // Realistic fake ciphertext: 10 payload bytes + 16 tag = 26 decoded bytes.
+    const std::string data = "Y2lwaGVydGV4dEFBQUFBQUFBQUFBQUFBQUE=";
+    const auto upload = [&](const std::string& who, const std::string& name,
+                            const std::string& data_body) {
+        return send(
+            s.port, http::verb::post, "/api/v1/chat/" + cid + "/attachments", who,
+            json::serialize(json::object{
+                {"name", name}, {"mime", "text/plain"}, {"iv", "aXYx"}, {"data", data_body}}));
+    };
+
+    const auto up = upload(alice, "notes.txt", data);
+    REQUIRE(up.result_int() == 201);
+    const std::string aid = std::string{json::parse(up.body()).as_object().at("id").as_string()};
+
+    // The send claims the upload and echoes its metadata back.
+    const auto sent = send(
+        s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+        json::serialize(json::object{
+            {"body", "Qm9keQ=="}, {"iv", "aXYy"}, {"key_generation", 0}, {"attachment_id", aid}}));
+    REQUIRE(sent.result_int() == 201);
+    const auto sent_obj = json::parse(sent.body()).as_object();
+    const auto sent_att = sent_obj.at("attachment").as_object();
+    CHECK(sent_att.at("id").as_string() == aid);
+    CHECK(sent_att.at("name").as_string() == "notes.txt");
+    // The size column reports plaintext bytes: decoded length minus the tag.
+    CHECK(sent_att.at("size").as_int64() == 10);
+
+    // Members fetch the opaque ciphertext to decrypt with the era key.
+    const auto served = send(s.port, http::verb::get, "/api/v1/chat/attachments/" + aid, bob);
+    REQUIRE(served.result_int() == 200);
+    const auto served_obj = json::parse(served.body()).as_object();
+    CHECK(served_obj.at("data").as_string() == data);
+    CHECK(served_obj.at("conversation_id").as_string() == cid);
+
+    // Listing carries the attachment for every member.
+    const auto listed =
+        json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + cid, bob).body());
+    REQUIRE(listed.as_array().size() == 1);
+    CHECK(listed.as_array().at(0).as_object().at("attachment").as_object().at("id").as_string() ==
+          aid);
+
+    // Non-members are blind to the whole thing.
+    REQUIRE(
+        send(s.port, http::verb::post, "/api/v1/auth/register", "",
+             json::serialize(json::object{{"username", "att-c"}, {"password", "attach pass 3"}}))
+            .result_int() == 201);
+    const std::string carol = login_token(s.port, "att-c", "attach pass 3");
+    CHECK(send(s.port, http::verb::get, "/api/v1/chat/attachments/" + aid, carol).result_int() ==
+          404);
+
+    // Claims are pinned: wrong sender, wrong conversation, unknown id, and a
+    // second claim of the same row all refuse.
+    const auto up_bob = upload(bob, "mine.txt", data);
+    REQUIRE(up_bob.result_int() == 201);
+    const std::string aid_bob =
+        std::string{json::parse(up_bob.body()).as_object().at("id").as_string()};
+    CHECK(
+        send(s.port, http::verb::post, "/api/v1/messages/" + cid, bob,
+             json::serialize(json::object{
+                 {"body", "Qg=="}, {"iv", "aXYy"}, {"key_generation", 0}, {"attachment_id", aid}}))
+            .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+               json::serialize(json::object{{"body", "Qg=="},
+                                            {"iv", "aXYy"},
+                                            {"key_generation", 0},
+                                            {"attachment_id", aid_bob}}))
+              .result_int() == 400);
+    CHECK(send(s.port, http::verb::post, "/api/v1/messages/" + cid, alice,
+               json::serialize(
+                   json::object{{"body", "Qg=="},
+                                {"iv", "aXYy"},
+                                {"key_generation", 0},
+                                {"attachment_id", "11111111-2222-3333-4444-555555555555"}}))
+              .result_int() == 400);
+
+    // The server caps the encrypted payload (8 MiB plaintext ≈ 12 MiB b64).
+    const std::string big(12 * 1024 * 1024 + 16, 'A');
+    CHECK(upload(alice, "big.bin", big).result_int() == 413);
+}
+
+// The call-signal relay: one sealed envelope, membership-gated, delivered to
+// local targets' personal ws channels. The body is opaque to the server.
+TEST_CASE("native spaces: call-signal relay rings local members only") {
+    native_env env;
+    native_stack& s = env.stack;
+    for (const auto& [user, password] :
+         std::array{std::pair{"csignal-a", "ring pass 1"}, std::pair{"csignal-b", "ring pass 2"},
+                    std::pair{"csignal-c", "ring pass 3"}}) {
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(json::object{{"username", user}, {"password", password}}))
+                    .result_int() == 201);
+    }
+    const auto me_id = [&](const std::string& who) {
+        return std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", who).body())
+                               .as_object()
+                               .at("id")
+                               .as_string()};
+    };
+    const std::string alice = login_token(s.port, "csignal-a", "ring pass 1");
+    const std::string bob = login_token(s.port, "csignal-b", "ring pass 2");
+    const std::string alice_id = me_id(alice);
+    const std::string bob_id = me_id(bob);
+    const std::string carol_id = me_id(login_token(s.port, "csignal-c", "ring pass 3"));
+
+    // Conversation rows go in directly: the relay gates on membership, not on
+    // chat identities.
+    const auto convo = ether::test::run(env.pool.query(
+        "WITH c AS (INSERT INTO conversations (created_by) VALUES ($1::uuid) RETURNING id) "
+        "INSERT INTO conversation_members (conversation_id, user_id) "
+        "SELECT c.id, m FROM c, unnest(ARRAY[$1::uuid, $2::uuid]) m RETURNING conversation_id",
+        {alice_id, bob_id}));
+    REQUIRE(convo.rows.size() >= 1);
+    const std::string cid{*convo.rows[0].cells[0]};
+
+    // Bob watches his personal channel; alice's signal lands as one data
+    // frame. The "ready" write guards the subscribe race (see the ws push
+    // test in sync_e2e_test.cpp). The stream times out so a missing frame
+    // fails the test instead of hanging it.
+    std::string call_frame;
+    net::io_context ws_io;
+    std::thread watcher([&] {
+        try {
+            net::ip::tcp::resolver resolver{ws_io};
+            beast::tcp_stream stream{ws_io};
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds{5});
+            beast::get_lowest_layer(stream).connect(resolver.resolve("127.0.0.1", s.port));
+            beast::websocket::stream<beast::tcp_stream> ws{std::move(stream)};
+            ws.handshake("127.0.0.1:" + s.port, "/api/v1/events?token=" + bob);
+            ws.write(net::buffer(std::string{"ready"}));
+            beast::flat_buffer buffer;
+            ws.read(buffer);
+            call_frame = beast::buffers_to_string(buffer.data());
+        } catch (const std::exception&) {
+            call_frame = "error";
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+                 json::serialize(json::object{
+                     {"blob", "c2lnbmFs"}, {"iv", "aXY="}, {"to", json::array{bob_id}}}))
+                .result_int() == 204);
+    watcher.join();
+    REQUIRE(call_frame != "error");
+    const auto frame = json::parse(call_frame).as_object().at("call").as_object();
+    CHECK(frame.at("cid").as_string() == cid);
+    CHECK(frame.at("from").as_string() == alice_id);
+    CHECK(frame.at("blob").as_string() == "c2lnbmFs");
+    CHECK(frame.at("iv").as_string() == "aXY=");
+
+    // Non-members cannot ring anyone through a cid they merely know.
+    CHECK(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal",
+               login_token(s.port, "csignal-c", "ring pass 3"),
+               json::serialize(
+                   json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{bob_id}}}))
+              .result_int() == 404);
+    // A member cannot ring a non-member either: targets are membership-gated.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+                 json::serialize(
+                     json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{carol_id}}}))
+                .result_int() == 204);
+    CHECK(
+        send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+             json::serialize(json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{}}}))
+            .result_int() == 400);
+    const std::string big(6 * 1024 + 16, 'A');
+    CHECK(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+               json::serialize(
+                   json::object{{"blob", big}, {"iv", "aXY="}, {"to", json::array{bob_id}}}))
+              .result_int() == 400);
 }

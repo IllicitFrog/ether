@@ -109,6 +109,8 @@
   border-radius: 12px;
   height: calc(100vh - 140px);
   min-height: 420px;
+  /* Anchors the floating jump-to-latest button. */
+  position: relative;
 }
 
 .dm-pane.empty {
@@ -353,3 +355,166 @@
   color: #c74126;
 }
 
+/* Attachments: images render inline; other files collapse to a download
+   chip. Sealed ones (no held era) stay a locked name. */
+.dm-att-img {
+  max-width: 240px;
+  max-height: 180px;
+  border-radius: 10px;
+  display: block;
+}
+
+.dm-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid rgba(240, 226, 214, 0.6);
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 13px;
+  max-width: 280px;
+}
+
+.dm-att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dm-att-dl {
+  flex: none;
+}
+
+.dm-att-pending {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 12px 6px;
+}
+
+.dm-att-pending:empty {
+  display: none;
+}
+
+/* Jump-to-latest: floats over the pane while the reader is scrolled up and
+   lights when a message lands while they are away. */
+.dm-jump {
+  display: none;
+  position: absolute;
+  right: 18px;
+  bottom: 74px;
+  z-index: 30;
+  align-items: center;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  background: #fffdfb;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+  padding: 8px;
+  box-shadow: 0 4px 14px rgba(43, 31, 26, 0.14);
+}
+
+.dm-jump.show {
+  display: inline-flex;
+}
+
+.dm-jump:hover {
+  border-color: var(--c-orange);
+  color: var(--c-ink);
+}
+
+.dm-jump.lit {
+  background: var(--c-orange);
+  border-color: var(--c-orange);
+  color: #ffffff;
+}
+
+/* Calls: a body-level bar plus video tiles, immune to pane rebuilds. The
+   ringing dialog reuses the modal styles. */
+.call-overlay {
+  position: fixed;
+  inset: auto 16px 16px auto;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.call-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #fffdfb;
+  border: 1px solid var(--c-line);
+  border-radius: 999px;
+  padding: 8px 12px;
+  box-shadow: 0 6px 24px rgba(43, 31, 26, 0.18);
+}
+
+.call-status {
+  font-size: 13.5px;
+  color: var(--c-ink-soft);
+  margin-right: 6px;
+}
+
+.call-ctl.off {
+  color: #c74126;
+  border-color: #e8b99a;
+}
+
+.call-ctl.danger {
+  background: #e35336;
+  border-color: #e35336;
+  color: #ffffff;
+}
+
+.call-ctl.danger:hover {
+  background: #c74126;
+}
+
+.call-tiles {
+  display: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 70vw;
+  justify-content: flex-end;
+}
+
+.call-tiles.show {
+  display: flex;
+}
+
+.call-tile-box {
+  position: relative;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--c-line);
+  background: #2d1c15;
+}
+
+.call-tile {
+  display: block;
+  width: 240px;
+  height: 180px;
+  object-fit: cover;
+}
+
+.call-tile-name {
+  position: absolute;
+  left: 8px;
+  bottom: 6px;
+  font-size: 12px;
+  color: #fffdfb;
+  background: rgba(43, 31, 26, 0.55);
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
+/* Outgoing ring: the status pulses so "calling…" reads as live. */
+.call-overlay.ringing .call-status::after {
+  content: '…';
+}
+
+.call-ring-box {
+  min-width: 300px;
+}

@@ -7,6 +7,7 @@
 #include <ether/sync/federation.hpp>
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -286,14 +287,18 @@ net::awaitable<void> require_member(db::pool& pool, const auth::user& actor, std
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
                                                        std::string_view cid) {
     co_await require_member(pool, actor, cid);
-    auto rows =
-        co_await pool.query("SELECT m.id::text, m.sender_id::text, "
-                            "CASE WHEN u.domain = '' THEN u.username::text ELSE "
-                            "(u.username || '@' || u.domain)::text END AS shown, "
-                            "m.body, m.iv, m.created_at::text, m.key_generation "
-                            "FROM messages m JOIN users u ON u.id = m.sender_id "
-                            "WHERE m.conversation_id = $1::uuid ORDER BY m.created_at LIMIT 500",
-                            params_of(std::string{cid}));
+    auto rows = co_await pool.query("SELECT m.id::text, m.sender_id::text, "
+                                    "CASE WHEN u.domain = '' THEN u.username::text ELSE "
+                                    "(u.username || '@' || u.domain)::text END AS shown, "
+                                    "m.body, m.iv, m.created_at::text, m.key_generation, "
+                                    "COALESCE(a.id::text, ''), COALESCE(a.name, ''), "
+                                    "COALESCE(a.mime, ''), COALESCE(a.size::text, '0'), "
+                                    "COALESCE(a.iv, '') "
+                                    "FROM messages m JOIN users u ON u.id = m.sender_id "
+                                    "LEFT JOIN chat_attachments a ON a.id = m.attachment_id "
+                                    "WHERE m.conversation_id = $1::uuid "
+                                    "ORDER BY m.created_at LIMIT 500",
+                                    params_of(std::string{cid}));
     std::vector<message_row> out;
     for (const auto& row : rows.rows) {
         out.push_back(message_row{.id = *row.cells[0],
@@ -302,15 +307,79 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                   .body = *row.cells[3],
                                   .iv = *row.cells[4],
                                   .created_at = *row.cells[5],
-                                  .key_generation = std::stoi(*row.cells[6])});
+                                  .key_generation = std::stoi(*row.cells[6]),
+                                  .attachment_id = *row.cells[7],
+                                  .attachment_name = *row.cells[8],
+                                  .attachment_mime = *row.cells[9],
+                                  .attachment_size = std::stoll(*row.cells[10]),
+                                  .attachment_iv = *row.cells[11]});
     }
     co_return out;
+}
+
+// One attachment per message: the client seals the bytes under the
+// conversation's current era key and uploads the opaque ciphertext first;
+// the send then claims it. Server caps bound the base64, not the plaintext.
+constexpr std::size_t kMaxChatAttachmentBase64 = 12 * 1024 * 1024; // ~8 MiB plain
+// The AES-GCM tag both clients append; the size column reports payload bytes,
+// so it comes off the decoded length.
+constexpr std::size_t kChatTagBytes = 16;
+
+std::size_t decoded_payload_size(std::string_view data_b64) {
+    std::size_t decoded = data_b64.size() / 4 * 3;
+    if (data_b64.size() >= 1 && data_b64.ends_with('=')) {
+        decoded -= 1;
+    }
+    if (data_b64.size() >= 2 && data_b64[data_b64.size() - 2] == '=') {
+        decoded -= 1;
+    }
+    return decoded > kChatTagBytes ? decoded - kChatTagBytes : 0;
+}
+
+net::awaitable<std::string> send_chat_attachment(db::pool& pool, const auth::user& actor,
+                                                 std::string_view cid, std::string_view name,
+                                                 std::string_view mime, std::string_view iv,
+                                                 std::string_view data) {
+    co_await require_member(pool, actor, cid);
+    if (data.empty() || data.size() > kMaxChatAttachmentBase64 || iv.empty() || iv.size() > 64) {
+        throw http::http_error{http::status::payload_too_large, "Attachment too large",
+                               "attachments hold up to 8 MiB of encrypted payload"};
+    }
+    if (mime.empty() || mime.size() > 120 || name.size() > 200) {
+        throw http::http_error{http::status::bad_request, "Invalid attachment metadata"};
+    }
+    auto rows = co_await pool.query(
+        "INSERT INTO chat_attachments (conversation_id, sender_id, name, mime, size, iv, data) "
+        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7) RETURNING id::text",
+        params_of(std::string{cid}, actor.id, std::string{name}, std::string{mime},
+                  std::to_string(decoded_payload_size(data)), std::string{iv}, std::string{data}));
+    co_return *rows.rows[0].cells[0];
+}
+
+net::awaitable<chat_attachment_data> get_chat_attachment(db::pool& pool, const auth::user& actor,
+                                                         std::string_view aid) {
+    auto rows = co_await pool.query(
+        "SELECT conversation_id::text, name, mime, iv, data FROM chat_attachments "
+        "WHERE id = $1::uuid",
+        params_of(std::string{aid}));
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Not found"};
+    }
+    const auto& c = rows.rows[0].cells;
+    const std::string attachment_cid = *c[0];
+    co_await require_member(pool, actor, attachment_cid);
+    co_return chat_attachment_data{.conversation_id = attachment_cid,
+                                   .name = c[1].value_or(""),
+                                   .mime = c[2].value_or(""),
+                                   .iv = c[3].value_or(""),
+                                   .data = c[4].value_or("")};
 }
 
 net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor,
                                          std::string_view cid, std::string_view blob,
                                          std::string_view iv, std::optional<int> key_generation,
-                                         std::string_view my_domain) {
+                                         std::string_view my_domain,
+                                         std::string_view attachment_id) {
     co_await require_member(pool, actor, cid);
     // Client-side sealed bodies: base64 ciphertext of up to 8 KiB plaintext.
     if (blob.empty() || blob.size() > 16 * 1024 || iv.empty() || iv.size() > 64) {
@@ -325,6 +394,11 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     std::string message_id;
     std::string created_at;
     std::vector<std::string> recipient_ids;
+    std::optional<std::string> attachment_param;
+    std::string attachment_name_text;
+    std::string attachment_mime_text;
+    std::string attachment_size_text;
+    std::string attachment_iv_text;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT id FROM conversations WHERE id = $1::uuid FOR UPDATE",
                           params_of(std::string{cid}));
@@ -375,10 +449,35 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                                        "you cannot message this user"};
             }
         }
+        // An attachment must be this conversation's, uploaded by the sender,
+        // and unclaimed: three 400s here beat a silently broken message.
+        if (!attachment_id.empty()) {
+            attachment_param = std::string{attachment_id};
+        }
+        if (attachment_param.has_value()) {
+            const auto owned =
+                co_await tx.query("SELECT name, mime, iv, size FROM chat_attachments c "
+                                  "WHERE c.id = $1::uuid "
+                                  "AND c.conversation_id = $2::uuid AND c.sender_id = $3::uuid "
+                                  "AND NOT EXISTS (SELECT 1 FROM messages m "
+                                  "WHERE m.attachment_id = c.id) FOR UPDATE OF c",
+                                  params_of(*attachment_param, std::string{cid}, actor.id));
+            if (owned.rows.empty()) {
+                throw http::http_error{http::status::bad_request, "Unknown attachment",
+                                       "attachment_id does not match this conversation"};
+            }
+            const auto& owned_cells = owned.rows[0].cells;
+            attachment_name_text = owned_cells[0].value_or("");
+            attachment_mime_text = owned_cells[1].value_or("");
+            attachment_iv_text = owned_cells[2].value_or("");
+            attachment_size_text = owned_cells[3].value_or("0");
+        }
         auto rows = co_await tx.query(
-            "INSERT INTO messages (conversation_id, sender_id, body, iv, key_generation) "
-            "VALUES ($1::uuid, $2::uuid, $3, $4, $5) RETURNING id::text, created_at::text",
-            params_of(std::string{cid}, actor.id, blob_text, iv_text, std::to_string(era)));
+            "INSERT INTO messages (conversation_id, sender_id, body, iv, key_generation, "
+            "attachment_id) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid) "
+            "RETURNING id::text, created_at::text",
+            params_of(std::string{cid}, actor.id, blob_text, iv_text, std::to_string(era),
+                      attachment_param));
         message_id = *rows.rows[0].cells[0];
         created_at = *rows.rows[0].cells[1];
         co_return;
@@ -415,7 +514,13 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                           .body = blob_text,
                           .iv = iv_text,
                           .created_at = created_at,
-                          .key_generation = era};
+                          .key_generation = era,
+                          .attachment_id = attachment_param.value_or(""),
+                          .attachment_name = attachment_name_text,
+                          .attachment_mime = attachment_mime_text,
+                          .attachment_size =
+                              attachment_size_text.empty() ? 0 : std::stoll(attachment_size_text),
+                          .attachment_iv = attachment_iv_text};
 }
 
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,
@@ -482,6 +587,101 @@ net::awaitable<void> leave_conversation(db::pool& pool, const auth::user& actor,
             params_of(std::string{cid}));
     }
     co_return;
+}
+
+// pg_notify payloads cap at 8000 bytes; a sealed SDP with trickle ICE keeps
+// individual signals well under that at 6 KiB of base64.
+constexpr std::size_t kMaxCallSignalBase64 = 6 * 1024;
+
+// The targets are interpolated into a Postgres uuid[] array literal: a
+// non-UUID would 500 the route, and commas or braces could bend the literal.
+bool is_uuid(std::string_view text) {
+    if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' ||
+        text[23] != '-') {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); i += 1) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            continue;
+        }
+        const char c = text[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
+                                       std::string_view cid, std::string_view blob,
+                                       std::string_view iv, const std::vector<std::string>& targets,
+                                       std::string_view my_domain) {
+    co_await require_member(pool, actor, cid);
+    if (blob.empty() || blob.size() > kMaxCallSignalBase64 || iv.empty() || iv.size() > 64) {
+        throw http::http_error{http::status::bad_request, "Invalid signal",
+                               "call signals carry up to 6 KiB of sealed payload"};
+    }
+    if (targets.empty() || targets.size() > 64) {
+        throw http::http_error{http::status::bad_request, "Invalid targets",
+                               "a call signal names 1..64 targets"};
+    }
+    // The relay stays inside the conversation: targets must be current
+    // members, or the endpoint would ring arbitrary users through a cid the
+    // caller merely belongs to.
+    std::string ids;
+    for (const auto& target : targets) {
+        if (!is_uuid(target)) {
+            throw http::http_error{http::status::bad_request, "Invalid targets",
+                                   "targets must be user ids"};
+        }
+        if (!ids.empty()) {
+            ids += ',';
+        }
+        ids += target;
+    }
+    auto rows = co_await pool.query(
+        "SELECT u.id::text, u.username, u.domain FROM conversation_members m "
+        "JOIN users u ON u.id = m.user_id "
+        "WHERE m.conversation_id = $1::uuid AND u.id = ANY($2::uuid[]) AND u.id <> $3::uuid",
+        params_of(std::string{cid}, "{" + ids + "}", actor.id));
+    if (rows.rows.empty()) {
+        co_return false; // nothing to ring (self-only targets): not an error
+    }
+    const json::object envelope{{"call", json::object{{"cid", std::string{cid}},
+                                                      {"from", actor.id},
+                                                      {"blob", std::string{blob}},
+                                                      {"iv", std::string{iv}}}}};
+    const std::string frame = json::serialize(envelope);
+    // Remote targets group by domain; the payload carries wire principals so
+    // each mirror resolves its own citizens.
+    std::map<std::string, json::array> remote;
+    for (const auto& row : rows.rows) {
+        const std::string domain = row.cells[2].value_or("");
+        if (domain.empty()) {
+            co_await pool.query("SELECT pg_notify('ether_journal', $1)",
+                                {"call:" + *row.cells[0] + ":" + frame});
+        } else {
+            remote[domain].push_back(json::string{fed_principal(*row.cells[1], domain, my_domain)});
+        }
+    }
+    bool has_remote = false;
+    if (!remote.empty()) {
+        const auto convo = co_await fed_lookup(pool, cid);
+        if (convo.has_value()) {
+            has_remote = true;
+            for (const auto& [domain, principals] : remote) {
+                co_await fed::outbox_append(
+                    pool, domain, "call-signal",
+                    json::object{{"origin_uuid", convo->origin_uuid},
+                                 {"sender", fed_principal(actor.username, "", my_domain)},
+                                 {"blob", std::string{blob}},
+                                 {"iv", std::string{iv}},
+                                 {"to", principals}});
+            }
+        }
+    }
+    co_return has_remote;
 }
 
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,

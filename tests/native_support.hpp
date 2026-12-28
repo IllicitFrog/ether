@@ -25,6 +25,7 @@
 #include <ether/db/pool.hpp>
 #include <ether/http/server.hpp>
 #include <ether/store/store.hpp>
+#include <ether/sync/notifier.hpp>
 #include <ether/sync/repo.hpp>
 #include <ether/sync/routes.hpp>
 #include <ether/sync/zip.hpp>
@@ -41,6 +42,9 @@ struct native_stack {
     ether::http::registry metrics;
     ether::http::router api;
     ether::http::ws_hub hub;
+    // Pumps pg_notify into the hub: without it, ws-targeted pushes (chat
+    // pings, call signaling) never reach the sockets.
+    ether::sync::notifier journal_notifier;
     ether::store::store storage;
     net::io_context io;
     std::unique_ptr<ether::http::server> server;
@@ -48,7 +52,8 @@ struct native_stack {
     std::string port;
 
     native_stack(db::pool& pool, const std::filesystem::path& store_root)
-        : storage(ether::store::storage_params{.root = store_root,
+        : journal_notifier(pool.dsn(), hub),
+          storage(ether::store::storage_params{.root = store_root,
                                                .zstd_level = 3,
                                                .encryption = true,
                                                .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
@@ -59,20 +64,27 @@ struct native_stack {
         ether::sync::wire_dr_routes(api, pool, storage);
         ether::sync::wire_wopi_routes(api, pool, storage, "", "", "");
         ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+        const std::vector<std::pair<std::string, std::size_t>> body_caps = {
+            {"/attachments", 16 * 1024 * 1024}};
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
-            &events_ws, 9 * 1024 * 1024);
+            &events_ws, 9 * 1024 * 1024, nullptr, body_caps);
         port = std::to_string(server->port());
         server->start();
+        journal_notifier.start();
         runner = std::thread{[this] { io.run(); }};
     }
 
     ~native_stack() {
+        // The runner stops FIRST: DR's restore/apply schedules a delayed
+        // std::exit(42) on the io thread (the deliberate restart), and the
+        // notifier's up-to-a-second join must not open a window for it.
         server->stop();
         io.stop();
         if (runner.joinable()) {
             runner.join();
         }
+        journal_notifier.stop(); // before the hub it publishes into
     }
 };
 
