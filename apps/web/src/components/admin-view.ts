@@ -765,14 +765,17 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const pending = requests.filter((r) => r.state === 'pending');
     if (pending.length > 0) {
       for (const request of pending) {
+        const mutual = request.outbound && request.has_key;
         const row = h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
-            h('span', null, request.outbound
-              ? `Waiting for ${request.domain} to approve`
-              : `${request.domain} asks to pair`),
+            h('span', null, mutual
+              ? `Mutual pairing with ${request.domain}`
+              : request.outbound
+                ? `Waiting for ${request.domain} to approve`
+                : `${request.domain} asks to pair`),
             h('span', { class: 'p-muted' }, request.has_key
-              ? (request.outbound
-                ? `they also asked — approve to pair now · key ${request.fingerprint}`
+              ? (mutual
+                ? `both servers requested — approve to confirm their key ${request.fingerprint} and pair`
                 : `key ${request.fingerprint}`)
               : 'their key has not arrived yet')));
         // The key in hand is the gate: an inbound request shows it, and our
