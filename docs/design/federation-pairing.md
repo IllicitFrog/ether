@@ -129,10 +129,10 @@ worth stating plainly:
   the emitter's own citizens' copies. A peer cannot force-accept a
   friendship, silence another peer's users, or remove members from a home
   conversation beyond pulling its own citizen out.
-- **The replay nonce ring is shared across peers** (a fixed 4,096-entry
-  window): a peer can evict entries only with validly signed requests of
-  its own, replays are idempotent, and the window is 30 s — insider-only,
-  low value.
+- **Replay protection is ringed per peer** (512 nonces each within the
+  30 s window): one peer cannot evict another peer's entries by flooding
+  its own validly signed requests, and a replayed request inside the
+  window is rejected outright.
 
 ## Phases
 

@@ -5,6 +5,8 @@
 
 #include <boost/asio/awaitable.hpp>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -91,9 +93,10 @@ class instance final : public http::federation_hooks {
     std::string private_key_pem_;
     mutable std::mutex peers_mutex_;
     std::vector<friend_pin> friends_;
-    // Replay cache: nonces seen per domain within the timestamp window.
-    std::vector<std::pair<std::string, std::string>> seen_;
-    std::size_t seen_cursor_ = 0;
+    // Replay cache: nonces seen per peer domain within the timestamp window. Ringed per
+    // peer — one shared ring would let a peer flood its own valid nonces to evict another
+    // peer's entries and replay its traffic.
+    std::map<std::string, std::deque<std::string>> seen_;
 };
 
 // ---- endpoints (wired under /federation/v1, all signature-gated) --------------

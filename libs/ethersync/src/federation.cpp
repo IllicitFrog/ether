@@ -1,6 +1,7 @@
 #include "ether/sync/federation.hpp"
 #include "repo_shared.hpp"
 
+#include <algorithm>
 #include <array>
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ssl.hpp>
@@ -41,7 +42,7 @@ namespace json = boost::json;
 namespace sync = ether::sync;
 
 constexpr auto kTimestampWindow = std::chrono::seconds{30};
-constexpr std::size_t kNonceCacheSize = 4096;
+constexpr std::size_t kNoncePerPeer = 512;
 constexpr std::string_view kSigPrefix = "ether-federation-v2";
 
 template <typename... Args> std::vector<std::optional<std::string>> params_of(Args... args) {
@@ -387,18 +388,16 @@ std::optional<friend_pin> instance::verify_request_with(const http::request& req
     if (!ed25519_verify(claimed.public_key_b64, data, signature)) {
         return std::nullopt;
     }
-    // Replay: one nonce per sender inside the timestamp window.
+    // Replay: one nonce per sender inside the timestamp window, ringed per peer so a
+    // flood of one peer's valid requests cannot evict another peer's entries.
     std::lock_guard lock(peers_mutex_);
-    for (auto& [seen_domain, seen_nonce] : seen_) {
-        if (seen_domain == claimed.domain && seen_nonce == nonce) {
-            return std::nullopt;
-        }
+    auto& ring = seen_[claimed.domain];
+    if (std::find(ring.begin(), ring.end(), std::string{nonce}) != ring.end()) {
+        return std::nullopt;
     }
-    if (seen_.size() < kNonceCacheSize) {
-        seen_.emplace_back(claimed.domain, nonce);
-    } else {
-        seen_[seen_cursor_] = {claimed.domain, nonce};
-        seen_cursor_ = (seen_cursor_ + 1) % kNonceCacheSize;
+    ring.push_back(std::string{nonce});
+    if (ring.size() > kNoncePerPeer) {
+        ring.pop_front();
     }
     return claimed;
 }
@@ -652,9 +651,9 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 if (payload.at("action") == "remove") {
                     // The leaver's wraps go with them (mirroring home); the era they unwrapped
                     // only dies on the next rotation — flag it stale like a local leave.
-                    co_await pool.query(
+                    const auto removed = co_await pool.query(
                         "DELETE FROM conversation_members WHERE conversation_id = $1::uuid AND "
-                        "user_id = $2::uuid",
+                        "user_id = $2::uuid RETURNING 1",
                         params_of(locus->id, user_id));
                     co_await pool.query(
                         "DELETE FROM conversation_keys WHERE conversation_id = $1::uuid AND "
@@ -663,6 +662,27 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     co_await pool.query(
                         "UPDATE conversations SET keys_stale = true WHERE id = $1::uuid",
                         params_of(locus->id));
+                    if (locus->home && !removed.rows.empty()) {
+                        // Fan the removal out to the remaining mirrors: a leave applied here
+                        // originated on the leaver's own server, and mirrors only otherwise
+                        // hear membership from the home they mirror. Home-locus applies are
+                        // the only ones that fan out, so propagation terminates.
+                        const json::object removal{{"origin_uuid", origin},
+                                                   {"principal", principal},
+                                                   {"action", "remove"}};
+                        auto mirrors = co_await pool.query(
+                            "SELECT DISTINCT u.domain FROM conversation_members m "
+                            "JOIN users u ON u.id = m.user_id "
+                            "WHERE m.conversation_id = $1::uuid AND u.domain <> ''",
+                            params_of(locus->id));
+                        for (const auto& row : mirrors.rows) {
+                            const std::string domain{*row.cells[0]};
+                            if (domain == emitter_domain) {
+                                continue;
+                            }
+                            co_await fed::outbox_append(pool, domain, "membership", removal);
+                        }
+                    }
                     continue;
                 }
                 if (locus->home && !(co_await is_member(pool, locus->id, user_id))) {

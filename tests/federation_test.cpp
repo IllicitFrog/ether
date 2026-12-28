@@ -729,7 +729,8 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     CHECK(std::stoi(*unread.rows[0].cells[0]) == 1);
 
     // A citizen leaving on the mirror side IS the one remove the home
-    // accepts: the emitter speaks for its own user only.
+    // accepts: the emitter speaks for its own user only. A third-server
+    // member rides along so the fan-out below has a mirror to reach.
     ether::test::run(
         pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                    "SELECT $1::uuid, id FROM users WHERE username = 'rita' AND domain = 'a.ca'",
@@ -739,6 +740,12 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
                                 "SELECT $1::uuid, id, id, 'rita-era', 'iv', 2 FROM users "
                                 "WHERE username = 'rita' AND domain = 'a.ca'",
                                 {home_id}));
+    ether::test::run(pool.query(
+        "INSERT INTO users (username, domain, pass_hash) VALUES ('sara', 'c.ca', '!fed-shadow')"));
+    ether::test::run(
+        pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                   "SELECT $1::uuid, id FROM users WHERE username = 'sara' AND domain = 'c.ca'",
+                   {home_id}));
     const auto leaving = boost::json::parse(R"([
       {"kind": "membership",
        "payload": {"origin_uuid": "33333333-3333-4333-8333-333333333333",
@@ -759,7 +766,20 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     // Carol herself stayed (her remove event above was refused).
     members = ether::test::run(pool.query(
         "SELECT count(*) FROM conversation_members WHERE conversation_id = $1::uuid", {home_id}));
-    CHECK(std::stoi(*members.rows[0].cells[0]) == 1);
+    CHECK(std::stoi(*members.rows[0].cells[0]) == 2); // carol + sara
+
+    // A removal the home applies is fanned out to the remaining mirrors, so a third
+    // server does not keep a departed member (and wrap for them) until its next
+    // rotation. Only a genuine departure fans out — replays of a spent remove stay
+    // quiet.
+    auto fanout = ether::test::run(
+        pool.query("SELECT domain, payload::text FROM federation_outbox WHERE domain <> 'a.ca'"));
+    REQUIRE(fanout.rows.size() == 1);
+    CHECK(*fanout.rows[0].cells[0] == "c.ca");
+    CHECK(fanout.rows[0].cells[1]->find("\"action\": \"remove\"") != std::string::npos);
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", leaving));
+    fanout = ether::test::run(pool.query("SELECT count(*) FROM federation_outbox"));
+    CHECK(std::stoi(*fanout.rows[0].cells[0]) == 1); // the replay added nothing new
 }
 
 TEST_CASE("federation applier applies friend events and keeps the social graph", "[fed]") {
