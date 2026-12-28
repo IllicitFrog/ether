@@ -906,6 +906,42 @@ std::string mb_artist_credit(const json::object& entry) {
     return mb_clip(out, kMbTextLimit);
 }
 
+// Genre tags ride as a voted list keyed `name` (older dumps may say `title`);
+// the loudest vote wins. Clipped to the committed-tag limit so an applied
+// genre never carries more text than a commit-time tag could.
+std::string mb_top_genre(const json::object& entry) {
+    const auto* genres = entry.if_contains("genres");
+    if (genres == nullptr || !genres->is_array()) {
+        return "";
+    }
+    std::string top;
+    long long best = -1;
+    for (const auto& genre : genres->as_array()) {
+        if (!genre.is_object()) {
+            continue;
+        }
+        const auto& g = genre.as_object();
+        const auto str = [&g](const char* field) -> std::string {
+            const auto* value = g.if_contains(field);
+            return value != nullptr && value->is_string() ? std::string{value->as_string()}
+                                                          : std::string{};
+        };
+        long long count = 0;
+        if (const auto* votes = g.if_contains("count"); votes != nullptr && votes->is_int64()) {
+            count = votes->as_int64();
+        }
+        std::string name = str("name");
+        if (name.empty()) {
+            name = str("title");
+        }
+        if (!name.empty() && count > best) {
+            best = count;
+            top = std::move(name);
+        }
+    }
+    return top.empty() ? std::string{} : mb_clip(top, 100);
+}
+
 // The web only renders a few fields per result; pass through those so
 // responses stay small and stable.
 std::string trim_mb_search(std::string_view body, std::string_view entity) {
@@ -935,7 +971,8 @@ std::string trim_mb_search(std::string_view body, std::string_view entity) {
             json::object item{{"id", str("id")},
                               {"title", str("title")},
                               {"artist", mb_artist_credit(e)},
-                              {"date", str(entity == "recording" ? "first-release-date" : "date")}};
+                              {"date", str(entity == "recording" ? "first-release-date" : "date")},
+                              {"genre", mb_top_genre(e)}};
             if (entity == "recording") {
                 const auto* length = e.if_contains("length");
                 item["duration_ms"] = length != nullptr && length->is_int64()
@@ -1033,6 +1070,12 @@ std::string trim_mb_release_impl(std::string_view body) {
                     credit != nullptr && credit->is_array() && !credit->as_array().empty()
                         ? mb_artist_credit(t)
                         : artist;
+                // Genres hang off the embedded recording; fall back to the
+                // track body for flattened shapes.
+                const auto* recording = t.if_contains("recording");
+                const std::string track_genre = recording != nullptr && recording->is_object()
+                                                    ? mb_top_genre(recording->as_object())
+                                                    : std::string{};
                 tracks.push_back(json::object{
                     {"position", t.if_contains("position") != nullptr && t.at("position").is_int64()
                                      ? json::value{t.at("position").as_int64()}
@@ -1042,6 +1085,8 @@ std::string trim_mb_release_impl(std::string_view body) {
                     {"length_ms", length != nullptr && length->is_int64()
                                       ? json::value{length->as_int64()}
                                       : json::value{0}},
+                    {"genre", !track_genre.empty() ? json::value{track_genre}
+                                                   : json::value{mb_top_genre(t)}},
                 });
             }
         }
@@ -1054,6 +1099,9 @@ std::string trim_mb_release_impl(std::string_view body) {
                      {"artist", mb_clip(artist, kMbTextLimit)},
                      {"date", date},
                      {"year", year_ok ? json::value{std::stoi(date.substr(0, 4))} : json::value{0}},
+                     // Release-level genre (release-group votes): the seed for
+                     // the album-match flow; tracks may carry their own.
+                     {"genre", mb_top_genre(obj)},
                      {"tracks", std::move(tracks)}});
 }
 
@@ -1084,7 +1132,7 @@ net::awaitable<std::string> musicbrainz_release(db::pool& pool, const auth::user
     // The id rides in the request URL: only a uuid shape gets through.
     require_uuid(release_id);
     const std::string url = "https://musicbrainz.org/ws/2/release/" + std::string{release_id} +
-                            "?inc=recordings+artist-credits&fmt=json";
+                            "?inc=recordings+artist-credits+genres&fmt=json";
     const auto doc = co_await mb_call(pool, url, fetch);
     co_return trim_mb_release(doc.body);
 }
@@ -1179,9 +1227,9 @@ net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
         }
         co_await tx.query(
             "INSERT INTO audio_meta (node_id, space_id, duration_ms, measured_by, title, artist, "
-            "album, album_artist, track_no, year, cover_hash, cover_mime) "
+            "album, album_artist, track_no, year, genre, cover_hash, cover_mime) "
             "VALUES ($1::uuid, $2::uuid, $3, NULL, $4::text, $5::text, $6::text, $7::text, "
-            "$8::int, $9::int, decode($10::text, 'hex'), $11::text) "
+            "$8::int, $9::int, $10::text, decode($11::text, 'hex'), $12::text) "
             "ON CONFLICT (node_id) DO UPDATE SET "
             "title = COALESCE($4::text, audio_meta.title), "
             "artist = COALESCE($5::text, audio_meta.artist), "
@@ -1189,15 +1237,17 @@ net::awaitable<void> musicbrainz_apply(db::pool& pool, const auth::user& actor,
             "album_artist = COALESCE($7::text, audio_meta.album_artist), "
             "track_no = COALESCE($8::int, audio_meta.track_no), "
             "year = COALESCE($9::int, audio_meta.year), "
-            "cover_hash = COALESCE(decode($10::text, 'hex'), audio_meta.cover_hash), "
-            "cover_mime = COALESCE($11::text, audio_meta.cover_mime), updated_at = now()",
+            "genre = COALESCE($10::text, audio_meta.genre), "
+            "cover_hash = COALESCE(decode($11::text, 'hex'), audio_meta.cover_hash), "
+            "cover_mime = COALESCE($12::text, audio_meta.cover_mime), updated_at = now()",
             // Unknown duration stores 0 (= "not measured yet"): the advance
             // pass skips such rows, and the first web playback measures the
             // real value — never a fake 1 ms length that ends tracks early.
             {node.id, node.space_id, std::to_string(duration_ms > 0 ? duration_ms : 0),
              opt_text(fields.title), opt_text(fields.artist), opt_text(fields.album),
              opt_text(fields.album_artist), opt_int(fields.track_no), opt_int(fields.year),
-             cover_hash, cover_bytes.has_value() ? std::optional{cover_mime} : std::nullopt});
+             opt_text(fields.genre), cover_hash,
+             cover_bytes.has_value() ? std::optional{cover_mime} : std::nullopt});
     });
 }
 

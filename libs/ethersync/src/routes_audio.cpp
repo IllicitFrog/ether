@@ -334,6 +334,7 @@ void wire_audio_routes(http::router& routes, db::pool& pool) {
                    fields.album_artist = opt_str("album_artist");
                    fields.track_no = opt_int("track_no");
                    fields.year = opt_int("year");
+                   fields.genre = opt_str("genre");
                    std::string release_id;
                    if (const auto* value = body.if_contains("release_id");
                        value != nullptr && value->is_string()) {

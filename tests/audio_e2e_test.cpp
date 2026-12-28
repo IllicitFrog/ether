@@ -749,6 +749,7 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                     R"("title":"Real Title","length":42000,)"
                     R"("artist-credit":[{"name":"Real Artist","joinphrase":" feat. "},)"
                     R"({"name":"Someone"}],"first-release-date":"1999-12-31",)"
+                    R"("genres":[{"name":"Jazz Fusion","count":12},{"name":"Jazz","count":9}],)"
                     R"("releases":[{"id":"11111111-2222-3333-4444-555555555555","title":"Real Album",)"
                     R"("date":"1999"}]}]})";
                 co_return ether::sync::mb_fetch_result{
@@ -774,6 +775,8 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         CHECK(recordings[0].as_object().at("id").as_string() == "rec-1");
         CHECK(recordings[0].as_object().at("title").as_string() == "Real Title");
         CHECK(recordings[0].as_object().at("artist").as_string() == "Real Artist feat. Someone");
+        // The loudest genre vote rides along for the modal to apply.
+        CHECK(recordings[0].as_object().at("genre").as_string() == "Jazz Fusion");
         CHECK(recordings[0].as_object().at("duration_ms").as_int64() == 42000);
         CHECK(recordings[0]
                   .as_object()
@@ -790,7 +793,8 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                                                      .album = "Real Album",
                                                      .album_artist = "Real Album Artist",
                                                      .track_no = 7,
-                                                     .year = 1999};
+                                                     .year = 1999,
+                                                     .genre = "Jazz Fusion"};
         ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node, fields,
                                                         "11111111-2222-3333-4444-555555555555",
                                                         42'000, true, fetch));
@@ -802,6 +806,7 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         CHECK(row.at("album_artist").as_string() == "Real Album Artist");
         CHECK(row.at("track_no").as_int64() == 7);
         CHECK(row.at("year").as_int64() == 1999);
+        CHECK(row.at("genre").as_string() == "Jazz Fusion");
         // Apply never touches the duration: the file's own measurement stands.
         const auto file_meta = ether::audio::extract_meta(bytes);
         REQUIRE(file_meta.has_value());
@@ -814,7 +819,7 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
 
         // A partial apply keeps the rest of the row (COALESCE semantics).
         const ether::sync::musicbrainz_fields only_title{
-            .title = "Better Title", .artist = "", .album = "", .album_artist = ""};
+            .title = "Better Title", .artist = "", .album = "", .album_artist = "", .genre = ""};
         ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, node, only_title, "", 0,
                                                         false, fetch));
         const auto after = body_json(request(
@@ -822,6 +827,8 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         const json::object kept = find_track(after, node);
         CHECK(kept.at("title").as_string() == "Better Title");
         CHECK(kept.at("artist").as_string() == "Real Artist");
+        // Empty genre in a partial apply keeps the applied tag (COALESCE).
+        CHECK(kept.at("genre").as_string() == "Jazz Fusion");
         CHECK(kept.at("has_cover").as_bool() == true);
 
         // Apply onto a file TagLib cannot parse (no row at commit): the
@@ -869,10 +876,12 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                 std::string::npos) {
                 const std::string body =
                     R"({"title":"Real Album","date":"1999-12-31",)"
+                    R"("genres":[{"name":"Modal Jazz","count":7},{"name":"Jazz","count":5}],)"
                     R"("artist-credit":[{"name":"Real Artist","joinphrase":""}],)"
                     R"("media":[{"position":1,"format":"CD","tracks":[)"
                     R"({"id":"rec-1","position":1,"title":"Alpha","length":180000,)"
-                    R"("artist-credit":[{"name":"Real Artist","joinphrase":""}]},)"
+                    R"("artist-credit":[{"name":"Real Artist","joinphrase":""}],)"
+                    R"("recording":{"genres":[{"name":"Hard Bop","count":6}]}},)"
                     R"({"id":"rec-2","position":2,"title":"Beta","length":200000}]}]})";
                 co_return ether::sync::mb_fetch_result{
                     .status = 200, .mime = "application/json", .body = body};
@@ -897,11 +906,18 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         CHECK(detail.as_object().at("title").as_string() == "Real Album");
         CHECK(detail.as_object().at("artist").as_string() == "Real Artist");
         CHECK(detail.as_object().at("year").as_int64() == 1999);
+        // Release-level votes seed the album genre…
+        CHECK(detail.as_object().at("genre").as_string() == "Modal Jazz");
         const auto& tracks = detail.as_object().at("tracks").as_array();
         REQUIRE(tracks.size() == 2);
         CHECK(tracks[0].as_object().at("position").as_int64() == 1);
         CHECK(tracks[0].as_object().at("title").as_string() == "Alpha");
         CHECK(tracks[0].as_object().at("length_ms").as_int64() == 180000);
+        // …and a recording with its own votes outranks the album seed: Alpha
+        // keeps its recording genre. Beta has none of its own — the trim
+        // reports that honestly and the web modal fills from the release.
+        CHECK(tracks[0].as_object().at("genre").as_string() == "Hard Bop");
+        CHECK(tracks[1].as_object().at("genre").as_string() == "");
         // A track without its own credit belongs to the release artist.
         CHECK(tracks[1].as_object().at("artist").as_string() == "Real Artist");
 
@@ -912,7 +928,8 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                                                     .album = "Real Album",
                                                     .album_artist = "Real Album Artist",
                                                     .track_no = 1,
-                                                    .year = 1999};
+                                                    .year = 1999,
+                                                    .genre = "Modal Jazz"};
         ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, album_a, alpha,
                                                         "11111111-2222-3333-4444-555555555555",
                                                         42'000, true, fetch));
@@ -921,7 +938,8 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
                                                    .album = "Real Album",
                                                    .album_artist = "Real Album Artist",
                                                    .track_no = 2,
-                                                   .year = 1999};
+                                                   .year = 1999,
+                                                   .genre = ""};
         ether::test::run(ether::sync::musicbrainz_apply(pool, alice_user, album_b, beta,
                                                         "11111111-2222-3333-4444-555555555555",
                                                         42'000, true, fetch));
@@ -932,6 +950,10 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         CHECK(find_track(listing, album_b).at("title").as_string() == "Beta");
         CHECK(find_track(listing, album_a).at("has_cover").as_bool() == true);
         CHECK(find_track(listing, album_b).at("has_cover").as_bool() == true);
+        // Alpha's apply carries the release genre; beta's carries none, so the
+        // fixture's committed tag survives untouched.
+        CHECK(find_track(listing, album_a).at("genre").as_string() == "Modal Jazz");
+        CHECK(find_track(listing, album_b).at("genre").as_string() == "Testpop");
     }
 
     SECTION("content streams in ranges for seeking") {

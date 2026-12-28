@@ -63,6 +63,7 @@ export interface MbRecording {
   date: string;
   duration_ms: number;
   releases: MbReleaseRef[];
+  genre: string;
 }
 
 export interface MbRelease {
@@ -71,6 +72,7 @@ export interface MbRelease {
   artist: string;
   date: string;
   has_cover: boolean;
+  genre: string;
 }
 
 export interface MbReleaseTrack {
@@ -78,6 +80,7 @@ export interface MbReleaseTrack {
   title: string;
   artist: string;
   length_ms: number;
+  genre: string;
 }
 
 export interface MbReleaseDetail {
@@ -86,6 +89,7 @@ export interface MbReleaseDetail {
   date: string;
   year: number;
   tracks: MbReleaseTrack[];
+  genre: string;
   error?: string;
 }
 
@@ -238,6 +242,7 @@ export const audioApi = {
           artist: String(r.artist ?? ''),
           date: String(r.date ?? ''),
           duration_ms: Number(r.duration_ms ?? 0),
+          genre: String(r.genre ?? ''),
           releases: asArr(r.releases ?? []).map((rel) => {
             const ro = asObj(rel);
             return { id: String(ro.id ?? ''), title: String(ro.title ?? ''), date: String(ro.date ?? '') };
@@ -254,6 +259,7 @@ export const audioApi = {
           artist: String(r.artist ?? ''),
           date: String(r.date ?? ''),
           has_cover: r.has_cover === true,
+          genre: String(r.genre ?? ''),
         };
       });
     }
@@ -268,6 +274,7 @@ export const audioApi = {
         title: String(t.title ?? ''),
         artist: String(t.artist ?? ''),
         length_ms: Number(t.length_ms ?? 0),
+        genre: String(t.genre ?? ''),
       };
     });
     return {
@@ -275,6 +282,7 @@ export const audioApi = {
       artist: String(o.artist ?? ''),
       date: String(o.date ?? ''),
       year: Number(o.year ?? 0),
+      genre: String(o.genre ?? ''),
       tracks,
       error: typeof o.error === 'string' ? o.error : undefined,
     };
@@ -284,7 +292,7 @@ export const audioApi = {
     nodeId: string,
     body: {
       fields: { title?: string; artist?: string; album?: string; album_artist?: string;
-        track_no?: number; year?: number };
+        track_no?: number; year?: number; genre?: string };
       release_id?: string;
       cover?: boolean;
       duration_ms?: number;

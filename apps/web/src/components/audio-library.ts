@@ -18,7 +18,7 @@ import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
 
-type Tab = 'albums' | 'tracks' | 'playlists' | 'folders';
+type Tab = 'albums' | 'tracks' | 'genres' | 'playlists' | 'folders';
 type SortKey = 'album' | 'title' | 'artist' | 'duration';
 
 interface AlbumGroup {
@@ -28,10 +28,17 @@ interface AlbumGroup {
   tracks: AudioTrack[];
 }
 
+interface GenreGroup {
+  genre: string;
+  tracks: AudioTrack[];
+}
+
 const UNKNOWN_ALBUM = 'Unknown album';
 const UNKNOWN_ARTIST = 'Unknown artist';
+const UNKNOWN_GENRE = 'Unknown genre';
 
 const albumKey = (g: AlbumGroup): string => `${g.artist}\n${g.album}`;
+const genreKey = (g: GenreGroup): string => g.genre.toLowerCase();
 const displayTitle = (t: AudioTrack): string => t.title || t.name;
 const displayArtist = (t: AudioTrack): string => t.artist || t.album_artist;
 const discPos = (t: AudioTrack): number => (t.disc_no > 0 ? t.disc_no : 9999);
@@ -65,6 +72,24 @@ function groupAlbums(tracks: AudioTrack[]): AlbumGroup[] {
   return out;
 }
 
+function groupGenres(tracks: AudioTrack[]): GenreGroup[] {
+  const groups = new Map<string, GenreGroup>();
+  for (const t of tracks) {
+    const genre = t.genre || UNKNOWN_GENRE;
+    const key = genre.toLowerCase();
+    let group = groups.get(key);
+    if (group == null) {
+      group = { genre, tracks: [] };
+      groups.set(key, group);
+    }
+    group.tracks.push(t);
+  }
+  const out = [...groups.values()];
+  for (const group of out) group.tracks.sort(byAlbumOrder);
+  out.sort((a, b) => a.genre.localeCompare(b.genre));
+  return out;
+}
+
 export async function audioLibraryView(
   root: HTMLElement,
   spaceId: string,
@@ -75,8 +100,8 @@ export async function audioLibraryView(
   let playlists: AudioPlaylist[] = [];
   let tab: Tab = dirId ? 'folders' : 'albums';
   let query = '';
-  let keepSearchFocus = false;
   let openAlbum: string | null = null;
+  let openGenre: string | null = null;
   let openPlaylistId: string | null = null;
   let playlistEntries: Array<AudioTrack & { position: number }> = [];
   let sortKey: SortKey = 'album';
@@ -303,6 +328,61 @@ export async function audioLibraryView(
     return grid;
   }
 
+  // ---- genres -----------------------------------------------------------------------
+
+  // Genre tags mirror the album flow: a flat list, click through to the
+  // tracks; a multi-genre tag stays one entry, exactly as it was committed.
+  function genresEl(): HTMLElement {
+    if (openGenre != null) {
+      const group = groupGenres(tracks).find((g) => genreKey(g) === openGenre);
+      if (group != null) {
+        const seconds = group.tracks.reduce((sum, t) => sum + t.duration_ms, 0);
+        return h('div', null,
+          h('div', { class: 'album-detail-head' },
+            h('button', {
+              class: 'btn soft',
+              onClick: () => {
+                openGenre = null;
+                render();
+              },
+            }, icon('prev'), 'All genres'),
+            h('div', { class: 'album-detail-title' },
+              h('strong', null, group.genre),
+              h('span', null,
+                `${group.tracks.length} track${group.tracks.length === 1 ? '' : 's'}`
+                + (seconds > 0 ? ` · ${fmtTime(seconds)}` : '')))),
+          trackTable(group.tracks, true));
+      }
+      openGenre = null; // stale key (retagged): fall through to the list
+    }
+    const q = query.trim().toLowerCase();
+    const rows = h('div', { class: 'playlist-rows' });
+    for (const group of groupGenres(tracks)) {
+      // A genre matches on its name or on any track it holds, so an artist
+      // or title query still leads to the genres containing it.
+      if (q !== '' && !group.genre.toLowerCase().includes(q) &&
+        !group.tracks.some((t) => matches(t, q))) continue;
+      const row = h('button', { class: 'playlist-row' },
+        h('strong', null, group.genre),
+        h('span', { class: 'playlist-count' },
+          `${group.tracks.length} track${group.tracks.length === 1 ? '' : 's'}`),
+        h('span', { class: 'spacer' }),
+        icon('chevron'));
+      row.addEventListener('click', () => {
+        openGenre = genreKey(group);
+        render();
+      });
+      rows.append(row);
+    }
+    if (rows.children.length === 0) {
+      rows.append(h('div', { class: 'empty-state' }, icon('audio'),
+        h('strong', null, 'No genres yet'),
+        h('span', { class: 'drop-hint' },
+          'Genre tags group here; untagged files land in “Unknown genre”.')));
+    }
+    return rows;
+  }
+
   // ---- playlists --------------------------------------------------------------------
 
   // Items rewrite as a whole list: the ordered ids ARE the playlist.
@@ -385,11 +465,15 @@ export async function audioLibraryView(
     const albumArtistIn = h('input', { class: 'input' }) as HTMLInputElement;
     const trackNoIn = h('input', { class: 'input mb-narrow', type: 'number', min: '0' }) as HTMLInputElement;
     const yearIn = h('input', { class: 'input mb-narrow', type: 'number', min: '0', max: '2200' }) as HTMLInputElement;
+    // Seeded with the committed tag; MB genre votes only overwrite when the
+    // release/recording actually carries one.
+    const genreIn = h('input', { class: 'input', value: track.genre }) as HTMLInputElement;
     const coverCheck = h('input', { type: 'checkbox' }) as HTMLInputElement;
 
     let chosenRelease: MbReleaseRef | null = null;
 
-    const fillMapping = (sel: { title: string; artist: string; date: string }, release: MbReleaseRef | null,
+    const fillMapping = (sel: { title: string; artist: string; date: string; genre?: string },
+      release: MbReleaseRef | null,
       albumTitle: string, coverable: boolean): void => {
       titleIn.value = sel.title;
       artistIn.value = sel.artist;
@@ -400,6 +484,7 @@ export async function audioLibraryView(
       yearIn.value = String(yearOf(sel.date));
       coverCheck.disabled = !coverable || release == null;
       coverCheck.checked = coverable && release != null;
+      if (sel.genre) genreIn.value = sel.genre;
     };
 
     let entityValue: 'recording' | 'release' = 'recording';
@@ -486,6 +571,7 @@ export async function audioLibraryView(
               album_artist: albumArtistIn.value.trim(),
               track_no: Number(trackNoIn.value) || 0,
               year: Number(yearIn.value) || 0,
+              genre: genreIn.value.trim(),
             },
             release_id: chosenRelease?.id ?? '',
             cover: coverCheck.checked && !coverCheck.disabled,
@@ -511,6 +597,7 @@ export async function audioLibraryView(
       h('label', null, 'Album artist', albumArtistIn),
       h('label', null, 'Track #', trackNoIn),
       h('label', null, 'Year', yearIn),
+      h('label', null, 'Genre', genreIn),
       h('label', { class: 'mb-cover' }, coverCheck, 'Fetch cover art from the release'));
 
     const overlay = h('div', { class: 'lightbox playlist-pick' },
@@ -574,6 +661,9 @@ export async function audioLibraryView(
       placeholder: 'Album artist',
       value: group.artist === UNKNOWN_ARTIST ? '' : group.artist,
     }) as HTMLInputElement;
+    // Empty until a release with genre votes loads; blank applies leave the
+    // committed tags alone.
+    const genreIn = h('input', { class: 'input', placeholder: 'From the release' }) as HTMLInputElement;
 
     let detail: MbReleaseDetail | null = null;
     let rid = '';
@@ -596,6 +686,7 @@ export async function audioLibraryView(
           }
           rid = releaseId;
           detail = { ...rel, title: rel.title || fallbackTitle };
+          genreIn.value = detail.genre;
           status.textContent = `Matched against: ${detail.title} — ${detail.artist}`;
           clear(resultsBox);
           picks = [];
@@ -693,6 +784,7 @@ export async function audioLibraryView(
                 album_artist: detail.artist,
                 track_no: rt.position,
                 year: detail.year,
+                genre: rt.genre || genreIn.value.trim(),
               },
               release_id: rid,
               cover: true,
@@ -721,6 +813,7 @@ export async function audioLibraryView(
         h('div', { class: 'mb-mapping' },
           h('label', null, 'Album', albumIn),
           h('label', null, 'Album artist', artistIn),
+          h('label', null, 'Genre', genreIn),
           h('label', { class: 'mb-cover' }, '\u00a0', searchBtn)),
         status,
         resultsBox,
@@ -873,12 +966,13 @@ export async function audioLibraryView(
       syncCheck.checked = audioFollowingIn(spaceId);
     });
     const tabs = h('nav', { class: 'audio-tabs' });    for (const [value, label] of [['albums', 'Albums'], ['tracks', 'All tracks'],
-      ['playlists', 'Playlists'], ['folders', 'Folders']] as const) {
+      ['genres', 'Genres'], ['playlists', 'Playlists'], ['folders', 'Folders']] as const) {
       tabs.append(h('button', {
         class: `audio-tab${tab === value ? ' on' : ''}`,
         onClick: () => {
           tab = value;
           openAlbum = null;
+          openGenre = null;
           openPlaylistId = null;
           render();
         },
@@ -891,11 +985,9 @@ export async function audioLibraryView(
       value: query,
     }) as HTMLInputElement;
     search.addEventListener('input', () => {
-      keepSearchFocus = true;
       query = search.value;
       render();
     });
-    if (keepSearchFocus) queueMicrotask(() => search.focus());
     const seconds = tracks.reduce((sum, t) => sum + t.duration_ms, 0);
     const stat = h('span', { class: 'audio-stat' },
       `${tracks.length} track${tracks.length === 1 ? '' : 's'}`
@@ -908,6 +1000,11 @@ export async function audioLibraryView(
   }
 
   function render(): void {
+    // The rebuild recreates the search box; carry focus and the caret across,
+    // else typing lands at position 0 and characters enter right-to-left.
+    const prev = body.querySelector<HTMLInputElement>('input.audio-search');
+    const caret =
+      prev !== null && document.activeElement === prev ? prev.selectionStart : null;
     clear(body);
     body.append(headerEl());
     if (tab === 'folders') {
@@ -916,13 +1013,18 @@ export async function audioLibraryView(
       const host = h('div', { class: 'audio-folders' });
       body.append(host);
       void browserView(host, spaceId, dirId, 'audio');
-      return;
-    }
-    if (tab === 'playlists') {
+    } else if (tab === 'playlists') {
       body.append(playlistsEl());
-      return;
+    } else if (tab === 'genres') {
+      body.append(genresEl());
+    } else {
+      body.append(tab === 'albums' ? albumsEl() : trackTable(visibleTracks(), true));
     }
-    body.append(tab === 'albums' ? albumsEl() : trackTable(visibleTracks(), true));
+    if (caret !== null) {
+      const search = body.querySelector<HTMLInputElement>('input.audio-search');
+      search?.focus();
+      search?.setSelectionRange(caret, caret);
+    }
   }
 
   await Promise.all([reload(), reloadPlaylists()]);

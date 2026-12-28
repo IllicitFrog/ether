@@ -1163,6 +1163,8 @@ struct musicbrainz_fields {
     std::string album_artist;
     int track_no{0};
     int year{0};
+    // Empty keeps the committed genre (COALESCE, like every other field).
+    std::string genre;
 };
 
 net::awaitable<std::string> musicbrainz_search(db::pool& pool, const auth::user& actor,
