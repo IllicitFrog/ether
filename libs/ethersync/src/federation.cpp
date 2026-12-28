@@ -897,94 +897,62 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
     // pin yet, so the signature is verified inline against the public key in
     // the body. The admin's approve click is the trust act; this endpoint
     // only proves the requester controls the key it claims.
-    routes.add(
-        http::verb::post, "/federation/v1/pair/request",
-        [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
-            const auto body = http::require_object(req);
-            const auto* domain_v = body.if_contains("domain");
-            const auto* key_v = body.if_contains("public_key");
-            const std::string domain{domain_v != nullptr && domain_v->is_string()
-                                         ? std::string{domain_v->get_string()}
-                                         : std::string{}};
-            const std::string public_key{key_v != nullptr && key_v->is_string()
-                                             ? std::string{key_v->get_string()}
-                                             : std::string{}};
-            if (domain.empty() || domain == fed.domain() || domain.size() > 253 ||
-                public_key.empty() || public_key.size() > 200) {
-                throw http::http_error{http::status::bad_request, "Invalid request",
-                                       "bad domain or key"};
-            }
-            const friend_pin claimed{.domain = domain,
-                                     .pair = "client",
-                                     .public_key_b64 = public_key,
-                                     .fingerprint = peer_fingerprint(public_key)};
-            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                                 std::chrono::system_clock::now().time_since_epoch())
-                                 .count();
-            const auto verified =
-                fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed);
-            if (!verified.has_value()) {
-                throw http::http_error{http::status::unauthorized, "Bad signature",
-                                       "the pairing request does not match its key"};
-            }
-            if (fed.friend_by_domain(domain).has_value()) {
-                // Already paired: the poll flips to approved on the
-                // requester's side from this response.
-                co_return http::make_json(http::status::ok,
-                                          http::json::object{{"state", "approved"},
-                                                             {"domain", fed.domain()},
-                                                             {"public_key", fed.public_key_b64()},
-                                                             {"fingerprint", fed.fingerprint()}});
-            }
-            // Mutual request: we asked this domain too and our own outbound
-            // row is still pending. Both admins actively asked, so pair now
-            // — the signed request IS the peer admin's consent, and the
-            // domain-name tie-break (smaller dials) gives both sides
-            // complementary roles without conferring. Without this the two
-            // requests would mask each other and wait forever. The requester
-            // discovers the pairing on its next status poll (15 s).
-            auto own =
-                co_await pool.query("SELECT outbound::int::text FROM federation_pair_requests "
-                                    "WHERE domain = $1 AND state = 'pending'",
-                                    {domain});
-            if (!own.rows.empty() && *own.rows[0].cells[0] == "1") {
-                const bool we_dial = fed.domain() < domain;
-                const std::string pair_role = we_dial ? "client" : "server";
-                co_await pool.query(
-                    "INSERT INTO federation_peers (domain, public_key, pair, mode) "
-                    "VALUES ($1, $2, $3, 'paired') "
-                    "ON CONFLICT (domain) DO UPDATE SET public_key = $2, pair = $3, "
-                    "mode = 'paired', updated_at = now()",
-                    {domain, public_key, pair_role});
-                fed.pin_peer(friend_pin{.domain = domain,
-                                        .pair = pair_role,
-                                        .mode = "paired",
-                                        .public_key_b64 = public_key,
-                                        .fingerprint = peer_fingerprint(public_key)});
-                co_await pool.query("UPDATE federation_pair_requests SET state = 'approved' "
-                                    "WHERE domain = $1",
-                                    {domain});
-                spdlog::info("mutual federation request from {} — paired automatically "
-                             "({} dials)",
-                             domain, we_dial ? fed.domain() : domain);
-                co_return http::make_json(http::status::ok,
-                                          http::json::object{{"state", "approved"},
-                                                             {"domain", fed.domain()},
-                                                             {"public_key", fed.public_key_b64()},
-                                                             {"fingerprint", fed.fingerprint()}});
-            }
-            // One-directional request: store it for the admin to approve —
-            // the approve click is the trust act.
-            co_await pool.query(
-                "INSERT INTO federation_pair_requests "
-                "(domain, public_key, fingerprint, state) "
-                "VALUES ($1, $2, $3, 'pending') ON CONFLICT (domain) DO UPDATE SET "
-                "public_key = EXCLUDED.public_key, fingerprint = EXCLUDED.fingerprint, "
-                "state = 'pending', "
-                "requested_at = now()",
-                {domain, public_key, claimed.fingerprint});
-            co_return http::make_json(http::status::ok, http::json::object{{"state", "pending"}});
-        });
+    routes.add(http::verb::post, "/federation/v1/pair/request",
+               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto body = http::require_object(req);
+                   const auto* domain_v = body.if_contains("domain");
+                   const auto* key_v = body.if_contains("public_key");
+                   const std::string domain{domain_v != nullptr && domain_v->is_string()
+                                                ? std::string{domain_v->get_string()}
+                                                : std::string{}};
+                   const std::string public_key{key_v != nullptr && key_v->is_string()
+                                                    ? std::string{key_v->get_string()}
+                                                    : std::string{}};
+                   if (domain.empty() || domain == fed.domain() || domain.size() > 253 ||
+                       public_key.empty() || public_key.size() > 200) {
+                       throw http::http_error{http::status::bad_request, "Invalid request",
+                                              "bad domain or key"};
+                   }
+                   const friend_pin claimed{.domain = domain,
+                                            .pair = "client",
+                                            .public_key_b64 = public_key,
+                                            .fingerprint = peer_fingerprint(public_key)};
+                   const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                   const auto verified =
+                       fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed);
+                   if (!verified.has_value()) {
+                       throw http::http_error{http::status::unauthorized, "Bad signature",
+                                              "the pairing request does not match its key"};
+                   }
+                   if (fed.friend_by_domain(domain).has_value()) {
+                       // Already paired: the poll flips to approved on the
+                       // requester's side from this response.
+                       co_return http::make_json(
+                           http::status::ok,
+                           http::json::object{{"state", "approved"},
+                                              {"domain", fed.domain()},
+                                              {"public_key", fed.public_key_b64()},
+                                              {"fingerprint", fed.fingerprint()}});
+                   }
+                   // A pairing never completes here — the admin's approve click is
+                   // the only trust act. The landing stores/refreshes the peer's
+                   // key on the single row-per-domain (an inbound row for a fresh
+                   // request; our own outbound row when we asked too, which is how
+                   // the card then offers Approve for a mutual request). No
+                   // auto-pair: two admins both clicking "request" must still gate
+                   // on one explicit approve, or pairing silently skips the human.
+                   co_await pool.query(
+                       "INSERT INTO federation_pair_requests "
+                       "(domain, public_key, fingerprint, state) "
+                       "VALUES ($1, $2, $3, 'pending') ON CONFLICT (domain) DO UPDATE SET "
+                       "public_key = EXCLUDED.public_key, fingerprint = EXCLUDED.fingerprint, "
+                       "state = 'pending', "
+                       "requested_at = now()",
+                       {domain, public_key, claimed.fingerprint});
+                   co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
+               });
 
     // Pairing status: the requester polls this.
     // Signature verified inline against the pending request's stored key;

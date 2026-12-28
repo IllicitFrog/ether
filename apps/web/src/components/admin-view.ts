@@ -771,9 +771,14 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
               ? `Waiting for ${request.domain} to approve`
               : `${request.domain} asks to pair`),
             h('span', { class: 'p-muted' }, request.has_key
-              ? `key ${request.fingerprint}`
+              ? (request.outbound
+                ? `they also asked — approve to pair now · key ${request.fingerprint}`
+                : `key ${request.fingerprint}`)
               : 'their key has not arrived yet')));
-        if (!request.outbound && request.has_key) {
+        // The key in hand is the gate: an inbound request shows it, and our
+        // own outbound row shows it too once the peer asks back (mutual).
+        // Either way a human must click Approve — nothing auto-pairs.
+        if (request.has_key) {
           row.append(h('span', { class: 'admin-actions' },
             h('button', {
               class: 'btn primary',
@@ -799,7 +804,7 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
                   toast((err as Error).message, 'error');
                 }
               },
-            }, 'Deny')));
+            }, request.outbound ? 'Cancel' : 'Deny')));
         } else if (request.outbound) {
           row.append(h('span', { class: 'admin-actions' },
             h('button', {

@@ -310,6 +310,27 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                   .at("state")
                   .as_string() == "pending");
 
+        // Mutual ask: this admin also clicked "request pairing" (the row
+        // flips to outbound) and the peer's loop re-dials pair/request. The
+        // landing must still refuse to pair — every pairing gates on one
+        // explicit approve, never on two requests masking each other.
+        ether::test::run(pool.query(
+            "UPDATE federation_pair_requests SET outbound = true WHERE domain = 'c.ca'"));
+        const auto resig = c.sign_request("POST", "/federation/v1/pair/request", body, "a.ca");
+        http::request<http::string_body> again{http::verb::post, "/federation/v1/pair/request", 11};
+        again.set("X-Ether-Key", resig.key);
+        again.set("X-Ether-Timestamp", resig.timestamp);
+        again.set("X-Ether-Nonce", resig.nonce);
+        again.set("X-Ether-Signature", resig.signature);
+        again.set(http::field::host, "127.0.0.1");
+        again.body() = body;
+        again.prepare_payload();
+        const auto mutual = fetch(port, again);
+        REQUIRE(mutual.result_int() == 200);
+        CHECK(boost::json::parse(mutual.body()).as_object().at("state").as_string() == "pending");
+        auto peers = ether::test::run(pool.query("SELECT count(*)::text FROM federation_peers"));
+        CHECK(*peers.rows[0].cells[0] == "0"); // no silent auto-pair
+
         // The admin's approve click, in full: the peers row AND the running
         // instance's pin (the route does exactly these two writes).
         ether::test::run(pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
