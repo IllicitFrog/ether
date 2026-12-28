@@ -431,3 +431,26 @@
 }
 
 
+
+/* Space-wide search: the bordered pill with a leading icon that contacts
+   and recipes use. */
+.browser-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 9px;
+  background: #fffdfb;
+  padding: 7px 12px;
+  min-width: 220px;
+  flex: 0 1 240px;
+}
+
+.browser-search input {
+  border: none;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  width: 100%;
+  color: var(--c-ink);
+}

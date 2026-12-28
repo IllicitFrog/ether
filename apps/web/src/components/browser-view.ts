@@ -125,7 +125,6 @@ export async function browserView(
   });
   const sharedFrom = sharedTag(spaceId);
   if (sharedFrom != null) crumbs.append(sharedFrom);
-
   const toolbar = h('div', { class: 'row-between' }, crumbs);
 
   const fileInput = h('input', {
@@ -252,6 +251,15 @@ export async function browserView(
   });
   const card = h('div', { class: 'card' }, selToolbar, table);
 
+  // Space-wide search box: while a query is active it replaces the folder
+  // table with recursive hits.
+  const searchInput = h('input', {
+    type: 'search',
+    placeholder: 'Search in space…',
+    title: 'Search the whole space',
+  }) as HTMLInputElement;
+  const searchPill = h('div', { class: 'browser-search' }, icon('search'), searchInput);
+
   // Folder sidebar: folders live in their own tree area; the table lists
   // files. Create sits beside the FOLDERS heading.
   const newFolderBtn = writable ? h('button', {
@@ -311,7 +319,7 @@ export async function browserView(
   // would otherwise shrink this row to its content), so the spacer can push
   // the buttons to the right edge.
   toolbar.style.flex = '1';
-  toolbar.append(h('span', { class: 'spacer' }), toolbarButtons);
+  toolbar.append(h('span', { class: 'spacer' }), searchPill, toolbarButtons);
   const pageHead = h('div', { class: 'page-head' }, toolbar);
 
   function rowFor(node: NodeInfo): HTMLTableRowElement {
@@ -454,6 +462,67 @@ export async function browserView(
     }
   }
 
+  // Space-wide search: while it lasts the folder table shows recursive
+  // hits; a hit navigates (dirs open, files land in their folder). The
+  // debounce + generation pair mirrors the global search page.
+  let searching = false;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchGeneration = 0;
+
+  async function runSearch(): Promise<void> {
+    const query = searchInput.value.trim();
+    const mine = ++searchGeneration;
+    let hits: NodeInfo[] = [];
+    if (query.length >= 2) {
+      try {
+        hits = await api.search(spaceId, query);
+      } catch (err) {
+        if (mine !== searchGeneration) return;
+        toast((err as Error).message, 'error');
+      }
+    }
+    if (mine !== searchGeneration) return;
+    searching = query.length >= 2;
+    sortRow.hidden = searching;
+    if (!searching) {
+      await refresh();
+      return;
+    }
+    selected.clear();
+    selectAll.checked = false;
+    selectAll.indeterminate = false;
+    renderSelToolbar();
+    clear(body);
+    if (hits.length === 0) {
+      body.append(h('tr', null, h('td', { colspan: writable ? '4' : '3' },
+        h('div', { class: 'empty-state' }, icon('search'),
+          h('strong', null, `No matches for “${query}”`),
+          h('span', { class: 'drop-hint' },
+            'Search matches file and folder names across the space')))));
+      return;
+    }
+    for (const node of hits) {
+      const row = h('tr', { class: 'row' },
+        ...(writable ? [h('td', { class: 'cell-check' })] : []),
+        h('td', null,
+          h('span', { class: 'node-name' }, icon(node.is_dir ? 'folder' : 'file'),
+            h('span', null, node.name))),
+        h('td', { class: 'cell-size' }, node.is_dir ? '—' : fmtBytes(node.size)),
+        h('td', null));
+      row.addEventListener('click', () => {
+        go(node.is_dir || node.parent_id == null
+          ? `#/s/${spaceId}/n/${node.id}`
+          : `#/s/${spaceId}/n/${node.parent_id}`);
+      });
+      body.append(row);
+    }
+  }
+
+  searchInput.addEventListener('input', () => {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => void runSearch(), 250);
+  });
+
   async function handleFiles(files: File[]): Promise<void> {
     // One listing for the whole batch: same name in this folder? -> new
     // version of the existing file (re-listing per file was N round trips).
@@ -505,9 +574,10 @@ export async function browserView(
   });
 
   let dragDepth = 0;
+  const sortRow = h('div', { class: 'sort-row' }, sortSelect);
   const shell = h('div', null,
     pageHead,
-    h('div', { class: 'sort-row' }, sortSelect),
+    sortRow,
     fileInput,
     h('div', { class: 'browser-split' }, tree.el, h('div', { class: 'browser-main' }, card)),
     dropOverlay,
@@ -539,8 +609,11 @@ export async function browserView(
   await refresh();
   const off = on('refresh', () => {
     if (state.spaceId === spaceId) {
-      void refresh();
-      void tree.refresh();
+      if (searching) void runSearch();
+      else {
+        void refresh();
+        void tree.refresh();
+      }
     }
   });
   const offNav = on('nav-away', () => {
