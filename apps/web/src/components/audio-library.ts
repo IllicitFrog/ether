@@ -1,5 +1,7 @@
-// Library view for audio spaces: albums, tracks, playlists, folders as tabs; the
-// metadata views read commit-time tags — tracks stay ordinary nodes underneath.
+// Library view for audio spaces: albums, tracks, genres, playlists, folders as
+// tabs; the metadata views read commit-time tags — tracks stay ordinary nodes
+// underneath. Sync and Shuffle are header switches; the sidebar player only
+// mirrors their state.
 
 import {
   api,
@@ -12,8 +14,8 @@ import {
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
-import { audioBarCurrent, audioBarPlay, audioBarPlayQueue, audioBarPlayShuffled,
-  audioFollowingIn, audioSyncTo, fmtTime, toggleSync } from './audio-player';
+import { audioBarCurrent, audioBarPlay, audioBarPlayShuffled, audioBarShuffleActive,
+  audioBarShuffleOff, audioFollowingIn, audioSyncTo, fmtTime, toggleSync } from './audio-player';
 import { browserView, canWriteIn } from './browser-view';
 import { confirmDialog, promptDialog } from './dialog';
 import { dropdown } from './dropdown';
@@ -293,19 +295,19 @@ export async function audioLibraryView(
                 render();
               },
             }, icon('prev'), 'All albums'),
-            shuffleBtn(group.tracks),
-            writable
-              ? h('button', {
-                  class: 'btn soft',
-                  onClick: () => mbAlbumModal(group),
-                }, icon('search'), 'Match on MusicBrainz')
-              : null,
             h('div', { class: 'album-detail-title' },
               h('strong', null, group.album),
               h('span', null,
                 `${group.artist} · ${group.tracks.length} track${group.tracks.length === 1 ? '' : 's'}`
                 + (seconds > 0 ? ` · ${fmtTime(seconds)}` : '')
-                + (group.year > 0 ? ` · ${group.year}` : '')))),
+                + (group.year > 0 ? ` · ${group.year}` : ''))),
+            h('span', { class: 'spacer' }),
+            writable
+              ? h('button', {
+                  class: 'btn soft',
+                  onClick: () => mbAlbumModal(group),
+                }, icon('search'), 'Match on MusicBrainz')
+              : null),
           trackTable(group.tracks, false));
       }
       openAlbum = null; // stale key (files moved on): fall through to the grid
@@ -356,7 +358,6 @@ export async function audioLibraryView(
                 render();
               },
             }, icon('prev'), 'All genres'),
-            shuffleBtn(group.tracks),
             h('div', { class: 'album-detail-title' },
               h('strong', null, group.genre),
               h('span', null,
@@ -488,17 +489,8 @@ export async function audioLibraryView(
   }
 
   // The + button on every track listing covers filling a playlist one track
-  // at a time; the bulk add-tracks modal went away with it.
-
-  // Shuffle rides the free transport, so any listener can start one from any
-  // listing — the tracks actually shown, search filter included.
-  function shuffleBtn(list: AudioTrack[]): HTMLElement {
-    return h('button', {
-      class: 'btn soft',
-      title: 'Play these tracks in random order',
-      onClick: () => audioBarPlayShuffled(list, spaceId, writable),
-    }, icon('shuffle'), 'Shuffle');
-  }
+  // at a time; the bulk add-tracks modal went away with it. Sync and Shuffle
+  // are header switches — playback state belongs to the transport.
 
   // Find on MusicBrainz: search seeded from tags, pick, apply — only the
   // side table changes; the file's bytes stay exactly as committed.
@@ -881,56 +873,6 @@ export async function audioLibraryView(
     if (openPlaylistId != null) {
       const head = playlists.find((pl) => pl.id === openPlaylistId);
       const total = playlistEntries.reduce((sum, entry) => sum + entry.duration_ms, 0);
-      const detailBtns = h('div', { class: 'row-between' });
-      // Shuffle is a listener action (it drives the transport like a row
-      // click does); the rest is editor territory.
-      if (playlistEntries.length > 0 && head != null) {
-        detailBtns.append(shuffleBtn(playlistEntries));
-        if (writable) {
-          detailBtns.append(h('button', {
-            class: 'btn primary',
-            title: 'Play the playlist',
-            onClick: () => audioBarPlayQueue(head.id, {
-              track: playlistEntries[0],
-              position: playlistEntries[0].position,
-            }, spaceId, writable),
-          }, icon('play'), 'Play'));
-        }
-      }
-      if (writable) {
-        detailBtns.append(
-          h('button', {
-            class: 'btn soft',
-            onClick: async () => {
-              const name = await promptDialog('Rename playlist', 'Playlist name', head?.name ?? '');
-              if (!name || name === head?.name) return;
-              try {
-                await api.audioPlaylistPut(spaceId, head!.id, { name });
-                await reloadPlaylists();
-                render();
-              } catch (err) {
-                toast((err as Error).message, 'error');
-              }
-            },
-          }, icon('pencil'), 'Rename'),
-          h('button', {
-            class: 'btn soft',
-            onClick: async () => {
-              const ok = await confirmDialog('Delete playlist',
-                `“${head?.name ?? ''}” and its track list go away. The tracks themselves stay.`,
-                'Delete');
-              if (!ok || head == null) return;
-              try {
-                await api.audioPlaylistDelete(spaceId, head.id);
-                openPlaylistId = null;
-                await reloadPlaylists();
-                render();
-              } catch (err) {
-                toast((err as Error).message, 'error');
-              }
-            },
-          }, icon('trash'), 'Delete'));
-      }
       return h('div', null,
         h('div', { class: 'album-detail-head' },
           h('button', {
@@ -947,7 +889,38 @@ export async function audioLibraryView(
               + (total > 0 ? ` · ${fmtTime(total)}` : '')
               + (writable ? ' · drag rows to reorder' : ''))),
           h('span', { class: 'spacer' }),
-          detailBtns),
+          writable ? h('div', { class: 'row-between' },
+            h('button', {
+              class: 'btn soft',
+              onClick: async () => {
+                const name = await promptDialog('Rename playlist', 'Playlist name', head?.name ?? '');
+                if (!name || name === head?.name) return;
+                try {
+                  await api.audioPlaylistPut(spaceId, head!.id, { name });
+                  await reloadPlaylists();
+                  render();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, icon('pencil'), 'Rename'),
+            h('button', {
+              class: 'btn soft',
+              onClick: async () => {
+                const ok = await confirmDialog('Delete playlist',
+                  `“${head?.name ?? ''}” and its track list go away. The tracks themselves stay.`,
+                  'Delete');
+                if (!ok || head == null) return;
+                try {
+                  await api.audioPlaylistDelete(spaceId, head.id);
+                  openPlaylistId = null;
+                  await reloadPlaylists();
+                  render();
+                } catch (err) {
+                  toast((err as Error).message, 'error');
+                }
+              },
+            }, icon('trash'), 'Delete')) : null),
         trackTable(playlistEntries, false, true,
           (from, to) => {
             const ids = playlistEntries.map((entry) => entry.id);
@@ -1008,18 +981,31 @@ export async function audioLibraryView(
   }
 
   function headerEl(): HTMLElement {
-    // The Sync toggle lives in the space header (the mini player only shows
-    // a synced dot); checking it takes the player over from another space.
-    const syncCheck = h('input', { type: 'checkbox' }) as HTMLInputElement;
-    syncCheck.checked = audioFollowingIn(spaceId);
-    syncCheck.addEventListener('change', () => {
-      if (syncCheck.checked) {
-        audioSyncTo(spaceId, writable);
-      } else if (audioFollowingIn(spaceId)) {
-        toggleSync(); // detach to local control
-      }
-      syncCheck.checked = audioFollowingIn(spaceId);
+    // Sync and Shuffle trail the tabs as sliding switches with their names
+    // underneath — transport states, not menu buttons. The player bar
+    // mirrors them with lit indicators.
+    const syncBox = h('input', { type: 'checkbox' }) as HTMLInputElement;
+    syncBox.checked = audioFollowingIn(spaceId);
+    syncBox.addEventListener('change', () => {
+      if (syncBox.checked) audioSyncTo(spaceId, writable);
+      else toggleSync();
     });
+    const syncSwitch = h('label', {
+      class: 'transport-switch',
+      title: 'Follow the space’s shared player',
+    }, syncBox, h('span', { class: 'transport-knob' }),
+      h('span', { class: 'transport-name' }, 'Sync'));
+    const shuffleBox = h('input', { type: 'checkbox' }) as HTMLInputElement;
+    shuffleBox.checked = audioBarShuffleActive();
+    shuffleBox.addEventListener('change', () => {
+      if (shuffleBox.checked) audioBarPlayShuffled(spaceId, writable);
+      else audioBarShuffleOff();
+    });
+    const shuffleSwitch = h('label', {
+      class: 'transport-switch',
+      title: 'Shuffle the space’s tracks',
+    }, shuffleBox, h('span', { class: 'transport-knob' }),
+      h('span', { class: 'transport-name' }, 'Shuffle'));
     const tabs = h('nav', { class: 'audio-tabs' });    for (const [value, label] of [['albums', 'Albums'], ['tracks', 'All tracks'],
       ['genres', 'Genres'], ['playlists', 'Playlists'], ['folders', 'Folders']] as const) {
       tabs.append(h('button', {
@@ -1048,10 +1034,7 @@ export async function audioLibraryView(
       `${tracks.length} track${tracks.length === 1 ? '' : 's'}`
       + (seconds > 0 ? ` · ${fmtTime(seconds)}` : ''));
     return h('div', { class: 'audio-head' },
-      h('label', { class: 'audio-sync-check', title: 'Follow the space’s shared player' },
-        syncCheck,
-        h('span', { class: 'audio-sync-chip' }, icon('sync'), h('span', null, 'Sync'))),
-      tabs, h('span', { class: 'spacer' }), stat, search);
+      tabs, h('span', { class: 'spacer' }), syncSwitch, shuffleSwitch, stat, search);
   }
 
   function render(): void {
@@ -1073,16 +1056,7 @@ export async function audioLibraryView(
     } else if (tab === 'genres') {
       body.append(genresEl());
     } else if (tab === 'tracks') {
-      const list = visibleTracks();
-      body.append(h('div', { class: 'album-detail-head' },
-        h('div', { class: 'album-detail-title' },
-          h('strong', null, 'All tracks'),
-          h('span', null,
-            `${list.length} track${list.length === 1 ? '' : 's'}`
-            + (query.trim() !== '' ? ' · filtered' : ''))),
-        h('span', { class: 'spacer' }),
-        list.length > 0 ? shuffleBtn(list) : null));
-      body.append(trackTable(list, true));
+      body.append(trackTable(visibleTracks(), true));
     } else {
       body.append(albumsEl());
     }
@@ -1123,10 +1097,16 @@ export async function audioLibraryView(
       render();
     }
   });
+  // Transport state changed under us (row clicks clear shuffle, mounts
+  // adopt the sync pref): keep the header switches truthful.
+  const offSyncState = on('sync', () => render());
+  const offShuffleState = on('shuffle', () => render());
   const offNav = on('nav-away', () => {
     offRefresh();
     offPlaylists();
     offPlayer();
+    offSyncState();
+    offShuffleState();
     offNav();
   });
 }

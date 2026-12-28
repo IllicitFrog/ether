@@ -1,61 +1,69 @@
 /* ---- audio library ---------------------------------------------------------------- */
 
+/* Sync and Shuffle by the search: sliding switches with their names
+   alongside — transport states, not menu buttons. */
+.transport-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--c-ink-soft);
+  transition: color 0.15s ease;
+}
+
+.transport-switch .transport-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.transport-switch input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.transport-switch .transport-knob {
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--c-line);
+  position: relative;
+  transition: background 0.15s ease;
+  flex: none;
+}
+
+.transport-switch .transport-knob::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fffdfb;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transition: left 0.15s ease;
+}
+
+.transport-switch input:checked + .transport-knob {
+  background: var(--c-primary);
+}
+
+.transport-switch input:checked + .transport-knob::after {
+  left: 15px;
+}
+
+.transport-switch:has(input:checked) {
+  color: var(--c-ink);
+}
+
 .audio-head {
   display: flex;
   align-items: center;
   gap: 12px;
   margin-bottom: 14px;
-}
-
-/* The space-level Sync toggle (follow the shared player or go detached):
-   a pill chip with a hidden checkbox — filled orange while following. */
-.audio-sync-check {
-  position: relative;
-  display: inline-flex;
-  cursor: pointer;
-}
-
-.audio-sync-check input {
-  position: absolute;
-  inset: 0;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.audio-sync-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--c-line);
-  border-radius: 999px;
-  padding: 5px 14px;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--c-ink-soft);
-  background: transparent;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-
-.audio-sync-chip .icon {
-  width: 14px;
-  height: 14px;
-}
-
-.audio-sync-check:hover .audio-sync-chip {
-  color: var(--c-ink);
-  border-color: var(--c-primary);
-}
-
-.audio-sync-check input:checked + .audio-sync-chip {
-  background: var(--c-primary);
-  border-color: var(--c-primary);
-  color: #fff;
-}
-
-.audio-sync-check input:focus-visible + .audio-sync-chip {
-  outline: 2px solid var(--c-primary);
-  outline-offset: 2px;
 }
 
 .audio-tabs {

@@ -4,7 +4,7 @@
 import { api, ApiError, type AudioPlayerState, type AudioTrack } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
-import { on, state } from '../state';
+import { emit, on, state } from '../state';
 import { watchedSpace } from '../ws';
 import { toast } from './toast';
 
@@ -53,6 +53,7 @@ let scrubbing = false;
 let joined = true; // false while a blocked autoplay waits for a gesture
 let awayTicks = 0; // poll scheduler while following a space the socket isn't on
 let offPlayer: (() => void) | null = null;
+let offShuffle: (() => void) | null = null;
 let offRefresh: (() => void) | null = null;
 let offAuth: (() => void) | null = null;
 let ticker: ReturnType<typeof setInterval> | null = null;
@@ -73,6 +74,7 @@ let playBtn: HTMLButtonElement | null = null;
 let prevBtn: HTMLButtonElement | null = null;
 let nextBtn: HTMLButtonElement | null = null;
 let syncDot: HTMLElement | null = null;
+let shuffleDot: HTMLElement | null = null;
 
 const currentIndex = (): number =>
   state_?.node_id == null ? -1 : tracks.findIndex((t) => t.id === state_!.node_id);
@@ -389,6 +391,7 @@ function renderBar(): void {
   if (prevBtn) prevBtn.disabled = controlled;
   if (nextBtn) nextBtn.disabled = controlled;
   if (syncDot) syncDot.classList.toggle('on', following);
+  if (shuffleDot) shuffleDot.classList.toggle('on', shuffleOrder != null);
   if (seek) {
     seek.disabled = controlled || track == null;
     const duration = following
@@ -436,13 +439,15 @@ function tick(): void {
   renderBar();
 }
 
-// Detaching inherits the room's repeat mode; re-joining adopts its state.
+// Driven by the header's Sync switch: detaching inherits the room's repeat
+// mode, re-joining adopts its state.
 export function toggleSync(): void {
   if (!mountedFor || !audio) return;
   following = !following;
   joined = true;
   awayTicks = 0;
   writeSyncPref(mountedFor, following);
+  emit('sync');
   if (following) {
     // Re-join the room: adopt its current state as-is.
     void refetchAndFollow();
@@ -561,9 +566,12 @@ function buildBar(): void {
       audio.currentTime = at / 1000;
     }
   });
-  // Indicator only — the Sync toggle itself lives in the audio space header.
-  syncDot = h('span', { class: 'side-player-sync', title: 'Synced with the space’s player' },
-    icon('sync'));
+  // The switches live in the space header; the bar mirrors their state with
+  // lit indicators so the transport stays readable from the sidebar.
+  syncDot = h('span', { class: 'side-player-sync',
+    title: 'Following the space’s shared player' }, icon('sync'));
+  shuffleDot = h('span', { class: 'side-player-shuffle',
+    title: 'Shuffling the space’s tracks' }, icon('shuffle'));
   const closeBtn = h('button', {
     class: 'icon-btn side-player-close',
     title: 'Close player',
@@ -577,7 +585,7 @@ function buildBar(): void {
     h('div', { class: 'side-player-top' },
       h('div', { class: 'side-player-meta' }, cover,
         h('div', { class: 'side-player-names' }, nameLabel, subLabel)),
-      syncDot, closeBtn),
+      syncDot, shuffleDot, closeBtn),
     h('div', { class: 'side-player-controls' },
       prevBtn, playBtn, nextBtn, seek, timeLabel),
   );
@@ -649,13 +657,13 @@ export function takeSidePlayerEl(): HTMLElement | null {
 }
 
 // Whether the player is synced with THIS space's shared transport — the
-// Sync chip in a space's header reads this.
+// header's Sync switch reads this.
 export function audioFollowingIn(spaceId: string): boolean {
   return mountedFor === spaceId && following;
 }
 
-// The Sync chip's check: follow this space's transport (taking the player
-// over from another space), or detach when already synced here.
+// The header switch's check: follow this space's transport (taking the
+// player over from another space), or detach when already synced here.
 export function audioSyncTo(spaceId: string, canEdit: boolean): void {
   if (mountedFor === spaceId) {
     if (!following) toggleSync(); // re-follow the room
@@ -674,6 +682,7 @@ function mountAudioBar(spaceId: string, canEdit: boolean): void {
   mountedFor = spaceId;
   canEditCurrent = canEdit;
   following = readSyncPref(spaceId);
+  emit('sync');
   joined = true;
   tracks = [];
   state_ = null;
@@ -700,6 +709,9 @@ function mountAudioBar(spaceId: string, canEdit: boolean): void {
     if (state.spaceId === mountedFor) refreshAudioTracks();
   });
   offAuth = on('auth-expired', () => unmountAudioBar());
+  // The bar owns the shuffle switch: any latch/clear (also row clicks) must
+  // land on it without a view re-render.
+  offShuffle = on('shuffle', () => renderBar());
   ticker = setInterval(tick, 500);
 }
 
@@ -723,9 +735,11 @@ export function syncAudioBar(spaceId: string | null, canEdit: boolean): void {
 function unmountAudioBar(): void {
   if (mountedFor == null) return;
   offPlayer?.();
+  offShuffle?.();
   offRefresh?.();
   offAuth?.();
   offPlayer = null;
+  offShuffle = null;
   offRefresh = null;
   offAuth = null;
   if (ticker != null) clearInterval(ticker);
@@ -741,6 +755,7 @@ function unmountAudioBar(): void {
   detachedRepeat = 'off';
   keepOnExit = false;
   awayTicks = 0;
+  emit('sync');
 }
 
 // Grid row click: editors move the shared clock, detached players load
@@ -748,7 +763,10 @@ function unmountAudioBar(): void {
 // pick resumes name order — any latched shuffle gives way.
 export function audioBarPlay(nodeId: string, spaceId?: string, canEdit = false): void {
   const begin = (): void => {
-    shuffleOrder = null;
+    if (shuffleOrder != null) {
+      shuffleOrder = null; // a plain pick resumes name order
+      emit('shuffle');
+    }
     startManual(nodeId);
   };
   if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
@@ -773,40 +791,6 @@ function startManual(nodeId: string): void {
   }
 }
 
-// Playlist detail play: joins the queue at the given item. Editors move the
-// shared transport into the queue; detached players load it locally.
-export function audioBarPlayQueue(
-  playlistId: string,
-  entry: QueueEntry,
-  spaceId?: string,
-  canEdit = false,
-): void {
-  if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
-    dismissed = false;
-    mountAudioBar(spaceId, canEdit);
-    void ready.then(() => startQueued(playlistId, entry));
-    return;
-  }
-  startQueued(playlistId, entry);
-}
-
-function startQueued(playlistId: string, entry: QueueEntry): void {
-  if (mountedFor == null) return;
-  shuffleOrder = null; // joining a queue leaves the free order behind
-  queue = { id: playlistId, items: [entry] };
-  void fetchQueue();
-  if (canControl()) {
-    void pushControl(entry.track.id, 0, true, {
-      playlist_id: playlistId,
-      playlist_pos: entry.position,
-    });
-  } else if (!following) {
-    playLocal(entry.track);
-  } else {
-    toast('Only editors control the synced player');
-  }
-}
-
 // Fisher-Yates over the ids; playback order only, so Math.random is plenty.
 function shuffledIds(list: AudioTrack[]): string[] {
   const ids = list.map((t) => t.id);
@@ -819,20 +803,21 @@ function shuffledIds(list: AudioTrack[]): string[] {
   return ids;
 }
 
-// Shuffle-start from any track listing: plays the given tracks in a random
-// order through the free transport — editors drive the room (everyone hears
-// the same sequence), detached players walk it locally, and a following
-// viewer gets the same toast as a row click would give.
-export function audioBarPlayShuffled(
-  list: AudioTrack[],
-  spaceId?: string,
-  canEdit = false,
-): void {
-  const ids = shuffledIds(list);
-  if (ids.length === 0) return;
+// Shuffle-start from the space header's switch: plays the space's tracks in
+// a random order through the free transport — editors drive the room
+// (everyone hears the same sequence), detached players walk it locally, and
+// a following viewer just gets told. Emits 'shuffle' on every path so the
+// switch always lands on the transport's actual state.
+export function audioBarPlayShuffled(spaceId?: string, canEdit = false): void {
   const begin = (): void => {
-    startManual(ids[0]);
-    shuffleOrder = ids; // startManual only moved the clock; the order stands
+    if (following && !canControl()) {
+      toast('Only editors control the synced player');
+    } else if (tracks.length > 0) {
+      const ids = shuffledIds(tracks);
+      startManual(ids[0]);
+      shuffleOrder = ids; // startManual only moved the clock; the order stands
+    }
+    emit('shuffle');
   };
   if (spaceId != null && (mountedFor == null || mountedFor !== spaceId)) {
     dismissed = false;
@@ -841,6 +826,20 @@ export function audioBarPlayShuffled(
     return;
   }
   begin();
+}
+
+// Whether the transport is walking a latched shuffle — the header switch
+// reads this on every render.
+export function audioBarShuffleActive(): boolean {
+  return shuffleOrder != null;
+}
+
+// Toggle off: the playing track continues, but prev/next and auto-advance
+// return to name order from wherever the transport sits.
+export function audioBarShuffleOff(): void {
+  if (shuffleOrder == null) return;
+  shuffleOrder = null;
+  emit('shuffle');
 }
 
 // What the shared transport is on right now ('' when nothing is queued) —

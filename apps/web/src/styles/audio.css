@@ -85,21 +85,25 @@
   color: var(--c-sidebar-soft);
 }
 
-/* Indicator only: the Sync toggle lives in the audio space header. */
-.side-player-sync {
+/* The switches live in the space header; the bar mirrors their state with
+   lit icons so the transport stays readable from the sidebar. */
+.side-player-sync,
+.side-player-shuffle {
   display: inline-flex;
   align-items: center;
   color: var(--c-sidebar-soft);
   opacity: 0.4;
-  transition: opacity 0.15s ease;
+  transition: opacity 0.15s ease, color 0.15s ease;
 }
 
-.side-player-sync.on {
+.side-player-sync.on,
+.side-player-shuffle.on {
   opacity: 1;
   color: var(--c-orange);
 }
 
-.side-player-sync .icon {
+.side-player-sync .icon,
+.side-player-shuffle .icon {
   width: 14px;
   height: 14px;
 }
