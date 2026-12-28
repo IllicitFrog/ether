@@ -152,12 +152,10 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
-    // Everyone the caller may address: all local users (keyed or not —
-    // sharing, groups and contact links never need a chat key) plus the
-    // caller's own accepted remote friends. has_chat_key lets the chat
-    // surfaces alone filter to people an E2EE conversation can wrap for.
-    // A remote server's user list is NEVER disclosed — remote people appear
-    // one at a time, and only to whoever befriended them.
+    // Everyone the caller may address: all local users (keyed or not) plus
+    // their own accepted remote friends — has_chat_key lets the chat pickers
+    // alone filter to wrappable people. Remote users appear one at a time,
+    // only to whoever befriended them.
     routes.add(http::verb::get, "/api/v1/chat/people",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);

@@ -2,7 +2,7 @@
 // a responsive thumbnail grid (photos + videos), and a click-to-enlarge
 // lightbox — <img> for photos, <video> for videos — with a rotate/crop editor.
 
-import { api, getToken, type NodeInfo } from '../api';
+import { api, mediaSrc, type NodeInfo } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { on, state } from '../state';
@@ -124,8 +124,7 @@ export async function photosView(
   // Same rule the file browser grooms its UI by; the server enforces anyway.
   let writable = false;
 
-  const contentUrl = (nodeId: string): string =>
-    `/api/v1/nodes/${nodeId}/content?token=${encodeURIComponent(getToken())}`;
+  const contentUrl = (nodeId: string): string => mediaSrc(`/api/v1/nodes/${nodeId}/content`);
 
   // Mass selection over the checked media tiles: bulk move, rename and
   // trash ride the same per-node endpoints as the lightbox buttons.
@@ -338,7 +337,7 @@ export async function photosView(
       class: 'photo-tile',
       title: `${photo.name} — click to enlarge`,
     }, h('img', {
-      src: api.thumbUrl(photo.id, getToken(), 256, photo.current_version_id),
+      src: api.thumbUrl(photo.id, 256, photo.current_version_id),
       alt: photo.name,
       loading: 'lazy',
     }));
@@ -381,7 +380,7 @@ export async function photosView(
         return;
       }
       const img = h('img', { class: 'lightbox-img', alt: current.name }) as HTMLImageElement;
-      img.src = api.thumbUrl(current.id, getToken(), 1024, current.current_version_id);
+      img.src = api.thumbUrl(current.id, 1024, current.current_version_id);
       stage.append(img);
     };
 

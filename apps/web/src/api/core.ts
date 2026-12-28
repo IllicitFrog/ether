@@ -87,13 +87,16 @@ export async function req(
   return type.includes('json') ? res.json() : res.blob();
 }
 
-// Internal /api/ image paths need the session token as a query parameter
-// (<img> tags cannot send headers); external links pass through untouched.
+// Internal /api/ media paths carry the token in the query (<img> tags
+// cannot send headers), and the open space's id so the federation proxy can
+// route them; external links pass through untouched.
 export function mediaSrc(url: string): string {
   if (!url) return '';
   if (!url.startsWith('/api/')) return url;
   const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}token=${encodeURIComponent(getToken())}`;
+  let out = `${url}${sep}token=${encodeURIComponent(getToken())}`;
+  if (spaceContext) out += `&space=${encodeURIComponent(spaceContext)}`;
+  return out;
 }
 
 // Only http(s) may become an href: javascript:/data: URLs are inert under

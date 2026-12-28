@@ -27,17 +27,21 @@ namespace fed = ether::fed;
 
 namespace {
 
-// Cached shadow sessions per origin domain. Tokens are server-held (never
-// seen by the SPA) and expire at the origin after an hour; the entry is
+// Cached shadow sessions per (acting user, origin domain) — a per-domain
+// key alone would hand one user's session to another. Tokens are server-held
+// (never seen by the SPA), expire at the origin after an hour; the entry is
 // refreshed at half-life and re-minted on a 401 with one retry.
 std::mutex session_mu;
-std::map<std::string, std::pair<std::string, std::chrono::steady_clock::time_point>> session_cache;
+std::map<std::pair<std::string, std::string>,
+         std::pair<std::string, std::chrono::steady_clock::time_point>>
+    session_cache;
 
 net::awaitable<std::string> origin_session(net::any_io_executor ex, fed::instance* fed,
                                            const fed::friend_pin& peer, const auth::user& actor) {
+    const std::pair key{actor.id, peer.domain};
     {
         const std::lock_guard lock{session_mu};
-        if (auto it = session_cache.find(peer.domain); it != session_cache.end()) {
+        if (auto it = session_cache.find(key); it != session_cache.end()) {
             auto& [token, refresh_at] = it->second;
             if (std::chrono::steady_clock::now() < refresh_at) {
                 co_return token;
@@ -52,18 +56,16 @@ net::awaitable<std::string> origin_session(net::any_io_executor ex, fed::instanc
     {
         const std::lock_guard lock{session_mu};
         // Refresh at half-life: the origin's TTL is one hour.
-        session_cache[peer.domain] = {token,
-                                      std::chrono::steady_clock::now() + std::chrono::minutes{30}};
+        session_cache[key] = {token,
+                              std::chrono::steady_clock::now() + std::chrono::minutes{30}};
     }
     co_return token;
 }
 
-// Extracts the space id a request is operating on: the segment after
-// /api/v1/spaces/ for space-scoped paths, or the X-Ether-Space header for
-// node-scoped and chunk routes (a client-supplied hint — it only picks
-// WHICH origin to ask; the origin's own grants do the authorizing).
+// Which space a request operates on: the {sid} segment, or the
+// X-Ether-Space header / ?space= query for node-scoped routes. A client
+// hint only — the origin's grants do the authorizing.
 std::optional<std::string> space_of(const request& req) {
-    spdlog::debug("space_of: target={}", std::string{req.target()});
     const auto parsed = boost::urls::parse_origin_form(req.target());
     if (!parsed.has_value()) {
         return std::nullopt;
@@ -102,9 +104,15 @@ std::optional<std::string> space_of(const request& req) {
         api_v1 && segments.size() >= 3 &&
         (segments[2] == "nodes" || segments[2] == "chunks" || segments[2] == "office");
     if (node_scoped) {
+        // Media elements cannot send headers; ?space= carries the hint.
         const std::string_view header{req["X-Ether-Space"]};
         if (!header.empty()) {
             return std::string{header};
+        }
+        for (const auto& param : parsed->params()) {
+            if (param.key == "space" && !param.value.empty()) {
+                return std::string{param.value.begin(), param.value.end()};
+            }
         }
     }
     return std::nullopt;
@@ -125,6 +133,7 @@ struct remote_chunk_source : http::body_source {
     net::any_io_executor ex;
     fed::instance* fed = nullptr;
     fed::friend_pin peer;
+    auth::user actor;
     std::string session;
     std::vector<std::string> hashes;
     std::size_t index = 0;
@@ -133,9 +142,27 @@ struct remote_chunk_source : http::body_source {
         if (index >= hashes.size()) {
             co_return std::nullopt;
         }
-        const auto chunk =
-            co_await fed::raw_call(ex, *fed, peer, "GET", "/api/v1/chunks/" + hashes[index++], "",
-                                   {{"Authorization", "Bearer " + session}});
+        const std::string chunk_target = "/api/v1/chunks/" + hashes[index++];
+        const auto auth = [&] {
+            return std::vector<std::pair<std::string, std::string>>{
+                {"Authorization", "Bearer " + session}};
+        };
+        auto chunk = co_await fed::raw_call(ex, *fed, peer, "GET", chunk_target, "", auth());
+        if (chunk.status == 401) {
+            // A long download outlives the origin's one-hour session TTL:
+            // re-mint once and retry before giving up on the transfer.
+            {
+                const std::lock_guard lock{session_mu};
+                session_cache.erase(std::pair{actor.id, peer.domain});
+            }
+            session = co_await origin_session(ex, fed, peer, actor);
+            chunk = co_await fed::raw_call(ex, *fed, peer, "GET", chunk_target, "", auth());
+        }
+        if (chunk.status != 200) {
+            // The head is already written; an aborted (truncated) transfer
+            // beats serving the origin's error body as file bytes.
+            throw http::http_error{http::status::bad_gateway, "Origin chunk fetch failed"};
+        }
         co_return std::vector<std::byte>{
             reinterpret_cast<const std::byte*>(chunk.body.data()),
             reinterpret_cast<const std::byte*>(chunk.body.data() + chunk.body.size())};
@@ -146,9 +173,6 @@ struct remote_chunk_source : http::body_source {
 
 http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
     return [pool, fed](const request& req) -> net::awaitable<std::optional<http::response>> {
-        spdlog::debug("proxy gate: invoked target={} fed-null={} domain='{}'",
-                      std::string{req.target()}, fed == nullptr,
-                      fed != nullptr ? fed->domain() : std::string{"(none)"});
         if (fed == nullptr || fed->domain().empty()) {
             co_return std::nullopt;
         }
@@ -156,7 +180,6 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         // Websocket upgrades and the auth surface never proxy.
         if (!target.starts_with("/api/v1/") || target.starts_with("/api/v1/events") ||
             target.starts_with("/api/v1/auth")) {
-            spdlog::debug("proxy gate: skip target {}", target);
             co_return std::nullopt;
         }
         // Bearer header first (the SPA's normal auth); ?token= as the media
@@ -164,17 +187,13 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         const auto token =
             auth::bearer_token(req).has_value() ? auth::bearer_token(req) : auth::query_token(req);
         if (!token.has_value()) {
-            spdlog::debug("proxy gate: skip no token");
             co_return std::nullopt;
         }
         const auto actor = co_await auth::resolve_session(*pool, *token);
         if (!actor.has_value()) {
-            spdlog::debug("proxy gate: skip no session");
             co_return std::nullopt;
         }
         const auto sid = space_of(req);
-        spdlog::debug("proxy gate: target={} sid={}", target,
-                      sid.has_value() ? *sid : std::string{"(none)"});
         if (!sid.has_value()) {
             co_return std::nullopt;
         }
@@ -201,10 +220,16 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
         const std::vector<std::pair<std::string, std::string>> auth_header{
             {"Authorization", "Bearer " + session}};
 
-        // Download relay: chunk-list first, then per-chunk streaming.
-        if (req.method() == boost::beast::http::verb::get && target.ends_with("/content")) {
+        // Download relay: chunk-list first, then per-chunk streaming. Matched
+        // on the PATH — media URLs carry ?token/&space= query, and a verbatim
+        // forward of the origin's streamed response would fail the channel's
+        // body-hash signature (streamed bodies sign empty).
+        const std::string target_path = target.substr(0, target.find('?'));
+        if (req.method() == boost::beast::http::verb::get &&
+            target_path.size() > 8 && target_path.ends_with("/content")) {
             const std::string hashes_target =
-                target.substr(0, target.size() - std::string{"/content"}.size()) + "/hashes";
+                target_path.substr(0, target_path.size() - std::string{"/content"}.size()) +
+                "/hashes";
             const auto list =
                 co_await fed::raw_call(ex, *fed, *peer, "GET", hashes_target, "", auth_header);
             if (list.status != 200) {
@@ -219,6 +244,7 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
             source->ex = ex;
             source->fed = fed;
             source->peer = *peer;
+            source->actor = *actor;
             source->session = session;
             source->hashes = std::move(hashes);
             http::response_base head{http::status::ok, 11};
@@ -233,7 +259,7 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
             // Session expired mid-flight: re-mint once and retry.
             {
                 const std::lock_guard lock{session_mu};
-                session_cache.erase(origin_domain);
+                session_cache.erase(std::pair{actor->id, origin_domain});
             }
             const std::string fresh = co_await origin_session(ex, fed, *peer, *actor);
             upstream =

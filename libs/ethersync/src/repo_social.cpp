@@ -59,9 +59,8 @@ json::object friend_payload(std::string_view requester, std::string_view address
     if (!state.empty()) {
         out["state"] = std::string{state};
     }
-    // The REMOTE party's chat key, when this event is crossing servers: the
-    // receiving side materializes that party's shadow and must be able to
-    // wrap conversation keys for them from the moment the graph lands.
+    // The remote party's chat key: the receiving shadow must be wrappable
+    // from the moment the graph lands.
     if (!chat_key.empty()) {
         out["chat_key"] = std::string{chat_key};
     }

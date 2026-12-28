@@ -197,13 +197,11 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
                                             std::string_view target,
                                             const http::json::value& body = {});
 
-// First-contact friend request to a server we have no pin for (TOFU): the
-// introduce carries our instance key plus the requesting user's chat key,
-// so the peer pins us on sight over its TLS and answers with the ONLY
-// disclosure — whether the one named user exists, their chat key, and the
-// peer's own instance key so we can pin it back. The requester's chat key
-// lands with their shadow, or conversations with the new friend could never
-// wrap for them. Throws on unreachable/unwilling peers.
+// First-contact friend request to an unpinned server (TOFU): carries our
+// instance key plus the requester's chat key (their shadow must be wrappable
+// or conversations with the new friend can never cover them). The answer is
+// the ONLY disclosure: found, the named user's chat key, the peer's instance
+// key. Throws on unreachable/unwilling peers.
 struct introduce_answer {
     bool found{false};
     std::string public_key;      // the peer's instance key (raw base64)

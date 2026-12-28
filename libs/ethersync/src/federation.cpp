@@ -643,8 +643,7 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                         continue;
                     }
                 }
-                // Membership events carry the principal's chat key — without
-                // it a mirror-side newcomer could never be wrapped for.
+                // The membership event carries the newcomer's chat key.
                 const std::string user_id = co_await resolve_principal(
                     pool, my_domain, principal,
                     payload.contains("public_key") && payload.at("public_key").is_string()
@@ -866,11 +865,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     // A block always outranks the graph: skip the event.
                     continue;
                 }
-                // The event may carry the REMOTE party's chat key — the
-                // shadow must be wrappable for from the moment the graph
-                // lands, or every conversation with that friend wedges on the
-                // key-coverage invariant. Absent (older peer) or junk keys
-                // are skipped, never stored.
+                // The remote party's chat key: the shadow must be wrappable
+                // from the moment the graph lands. Absent or junk is skipped.
                 if (const auto* key = payload.if_contains("chat_key");
                     key != nullptr && key->is_string()) {
                     const std::string chat_key{key->as_string()};
@@ -971,12 +967,9 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                               {"public_key", fed.public_key_b64()},
                                               {"fingerprint", fed.fingerprint()}});
                    }
-                   // A pairing never completes here — the admin's approve click
-                   // is the only trust act. The landing IS the peer asking: a
-                   // fresh row is inbound, and if we had our own outbound ask
-                   // pending the row flips to inbound too — one ask at a time,
-                   // and only the receiver ever holds an approve prompt. No
-                   // auto-pair, ever.
+                   // The landing IS the peer asking: a fresh row is inbound, and
+                   // our own pending outbound ask flips inbound too — one ask at a
+                   // time, only the receiver approves, nothing auto-pairs.
                    co_await pool.query(
                        "INSERT INTO federation_pair_requests "
                        "(domain, public_key, fingerprint, state) "
@@ -1083,12 +1076,9 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
-    // A pending ask, withdrawn: the asking server's admin cancelled (or
-    // denied our counter-ask). Verified inline against the key its request
-    // landed with — the same trust root the approve click would confirm.
-    // Drops the prompt, and if they had already been paired here, severs the
-    // pairing exactly like a revoke so a cancelled request can never leave
-    // a one-sided pairing behind.
+    // A pending ask, withdrawn by the asking server's admin. Verified
+    // inline against the landed key; severs an existing pairing like a
+    // revoke so a cancelled ask never leaves a one-sided pairing.
     routes.add(http::verb::post, "/federation/v1/pair/withdraw",
                [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto body = http::require_object(req);
@@ -1200,11 +1190,8 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 // nothing about why.
                 co_return http::make_json(http::status::ok, json::object{{"found", false}});
             }
-            // Their chat key rides the same request: without it the shadow
-            // lands keyless and every conversation with the new friend
-            // wedges on the key-coverage invariant. Absent or junk keys
-            // are simply not stored — the friend shows as "no chat key
-            // yet" to the addressee.
+            // Their chat key rides the same request, or conversations with
+            // the new friend wedge on key coverage. Junk is not stored.
             if (const auto* ck = body.if_contains("chat_key"); ck != nullptr && ck->is_string()) {
                 const std::string chat_key{ck->as_string()};
                 if (!chat_key.empty() && sync::is_p256_spki(chat_key)) {
@@ -1445,8 +1432,8 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
                                                 std::string_view requester_handle,
                                                 std::string_view target_username,
                                                 std::string_view requester_chat_key) {
-    // Named, not an inline temporary: gcc's dangling-pointer analysis cannot
-    // see that pair_call consumes the body before its first suspension.
+    // Named: gcc's dangling analysis cannot see pair_call consumes the body
+    // before its first suspension.
     const http::json::value body{http::json::object{
         {"requester", std::string{requester_handle}},
         {"target", std::string{target_username}},
@@ -1455,8 +1442,7 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
     }};
     const auto answer =
         co_await pair_call(ex, fed, peer_domain, "POST", "/federation/v1/social/introduce", body);
-    // By value: gcc's dangling-pointer analysis distrusts references into
-    // coroutine locals here, and the copy is a handful of small strings.
+    // By value: gcc's dangling analysis distrusts coroutine locals here.
     const http::json::object obj = answer.as_object();
     introduce_answer out;
     out.found = obj.contains("found") && obj.at("found").is_bool() && obj.at("found").as_bool();
@@ -1658,10 +1644,9 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                 json::object{{"ok", true}, {"domain", domain}, {"pair", pair_role}});
         });
 
-    // Deny doubles as cancel: for our own outbound ask it must tell the peer
-    // (a signed withdraw), or their card keeps an approvable request we
-    // already took back. Denying an inbound ask needs no notice — the
-    // requester's status poll reads the denied state on its next round.
+    // Deny doubles as cancel: an outbound ask must withdraw on the peer or
+    // their card keeps an approvable request we took back; an inbound deny
+    // is answered by the requester's own status poll.
     routes.add(http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
                [&pool, &fed, admin, audit](const request& req,
                                            const params& p) -> http::net::awaitable<response> {
@@ -1686,9 +1671,8 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                                               json::object{{"domain", fed.domain()},
                                                            {"public_key", fed.public_key_b64()}});
                        } catch (const std::exception& err) {
-                           // Unreachable peer: their prompt dies on our next
-                           // withdraw retry only if we keep dialing — we do
-                           // not. Their admin can still deny it there.
+                           // Unreachable peer: their admin can still deny the
+                           // ask on their side.
                            spdlog::info("withdraw notice to {} failed: {}", domain, err.what());
                        }
                    }

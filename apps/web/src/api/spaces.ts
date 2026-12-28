@@ -1,7 +1,7 @@
 // Space lifecycle: create/reorder/rename/delete, the trash graveyard and the
 // thumbnail URL builder.
 
-import { asArr, asObj, req } from './core';
+import { asArr, asObj, mediaSrc, req } from './core';
 
 export interface SpaceInfo {
   id: string;
@@ -68,8 +68,10 @@ export const spacesApi = {
   },
   // `version` rides along as a cache-buster: thumbs serve with a 24h
   // Cache-Control, so a new version must change the URL to be seen at once.
-  thumbUrl(nodeId: string, token: string, size: 256 | 1024 = 256, version?: string | null): string {
-    const base = `/api/v1/nodes/${nodeId}/thumb?size=${size}&token=${encodeURIComponent(token)}`;
+  // mediaSrc adds the token AND the open space's id, so thumbs on a federated
+  // space route through the proxy like every other media request.
+  thumbUrl(nodeId: string, size: 256 | 1024 = 256, version?: string | null): string {
+    const base = mediaSrc(`/api/v1/nodes/${nodeId}/thumb?size=${size}`);
     return version ? `${base}&v=${encodeURIComponent(version)}` : base;
   },
   async listSpaces(): Promise<SpaceInfo[]> {

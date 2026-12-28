@@ -8,7 +8,7 @@
 // the lock.
 
 import DOMPurify from 'dompurify';
-import { api, getToken, type BoardCategory, type BoardPost } from '../api';
+import { api, type BoardCategory, type BoardPost } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
@@ -373,7 +373,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
       coverPreview.append(
         h('img', {
           class: 'board-cover-mini',
-          src: api.thumbUrl(coverNodeId, getToken(), 256),
+          src: api.thumbUrl(coverNodeId, 256),
           alt: 'Title image',
         }),
         clearBtn,
@@ -448,7 +448,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
     const thumb = thread.cover_node_id
       ? h('img', {
           class: 'board-thread-thumb',
-          src: api.thumbUrl(thread.cover_node_id, getToken(), 256),
+          src: api.thumbUrl(thread.cover_node_id, 256),
           alt: thread.title,
           loading: 'lazy',
         })
@@ -680,7 +680,7 @@ export async function boardView(main: HTMLElement, spaceId: string): Promise<voi
         thread.cover_node_id
           ? h('img', {
               class: 'board-op-cover',
-              src: api.thumbUrl(thread.cover_node_id, getToken(), 1024),
+              src: api.thumbUrl(thread.cover_node_id, 1024),
               alt: thread.title,
             })
           : null,
