@@ -3,6 +3,26 @@
 import { h } from '../dom';
 import { icon, type IconName } from '../icons';
 
+// Eye button inside a password box: reveal until clicked back. Shared by the
+// login form, the vault gates and the chat key prompt.
+export function eyeToggle(input: HTMLInputElement): HTMLElement {
+  const toggle = h('button', {
+    type: 'button',
+    class: 'input-eye',
+    title: 'Show password',
+    'aria-label': 'Show password',
+  }, icon('eye'));
+  toggle.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    toggle.replaceChildren(icon(show ? 'eyeOff' : 'eye'));
+    const label = show ? 'Hide password' : 'Show password';
+    toggle.title = label;
+    toggle.setAttribute('aria-label', label);
+  });
+  return h('div', { class: 'input-eye-wrap' }, input, toggle);
+}
+
 export function promptDialog(title: string, placeholder: string, initial = ''): Promise<string | null> {
   return new Promise((resolve) => {
     const input = h('input', { type: 'text', placeholder, value: initial }) as HTMLInputElement;

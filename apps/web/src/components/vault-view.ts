@@ -8,7 +8,7 @@ import { resealChatIdentityForRekey } from '../chat-session';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { state } from '../state';
-import { confirmDialog } from './dialog';
+import { confirmDialog, eyeToggle } from './dialog';
 import { dropdown } from './dropdown';
 import { toast } from './toast';
 import {
@@ -114,20 +114,7 @@ function entryDialog(
       type: 'password', autocomplete: 'new-password',
       placeholder: '••••••••••', value: existing?.secret ?? '',
     }) as HTMLInputElement;
-    // Reveal toggle lives inside the field; generated passwords stay masked
-    // until it is used.
-    const eye = h('button', {
-      class: 'icon-btn vault-pw-eye', type: 'button',
-      title: 'Show password', 'aria-label': 'Show password',
-    }, icon('eye'));
-    eye.addEventListener('click', () => {
-      const showing = secret.type === 'text';
-      secret.type = showing ? 'password' : 'text';
-      eye.replaceChildren(icon(showing ? 'eye' : 'eyeOff'));
-      eye.title = showing ? 'Show password' : 'Hide password';
-      eye.setAttribute('aria-label', eye.title);
-    });
-    const secretWrap = h('div', { class: 'vault-pw-wrap' }, secret, eye);
+    const secretWrap = eyeToggle(secret);
     const notes = h('textarea', {
       rows: '2', placeholder: 'Notes (encrypted)', value: existing?.notes ?? '',
     }) as HTMLTextAreaElement;
@@ -272,8 +259,8 @@ function newPasswordDialog(): Promise<string | null> {
         done(pw.value);
       },
     },
-      h('div', { class: 'field' }, h('label', null, 'New vault password'), pw),
-      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), confirm),
+      h('div', { class: 'field' }, h('label', null, 'New vault password'), eyeToggle(pw)),
+      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), eyeToggle(confirm)),
       h('p', { class: 'p-muted vault-hint' },
         'Cannot be your login password. All entries are re-encrypted and a fresh recovery ',
         'code is issued — have pen and paper ready.'),
@@ -311,7 +298,7 @@ function vaultPasswordDialog(): Promise<string | null> {
         done(pw.value);
       },
     },
-      h('div', { class: 'field' }, h('label', null, 'Vault password'), pw),
+      h('div', { class: 'field' }, h('label', null, 'Vault password'), eyeToggle(pw)),
       h('p', { class: 'p-muted vault-hint' },
         'Confirm your vault password to wrap its key under a new one-time recovery code.'),
       h('div', { class: 'row-between' },
@@ -422,8 +409,8 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         })();
       },
     },
-      h('div', { class: 'field' }, h('label', null, 'Vault password'), master),
-      h('div', { class: 'field' }, h('label', null, 'Repeat vault password'), confirm),
+      h('div', { class: 'field' }, h('label', null, 'Vault password'), eyeToggle(master)),
+      h('div', { class: 'field' }, h('label', null, 'Repeat vault password'), eyeToggle(confirm)),
       h('p', { class: 'p-muted vault-hint' },
         'This password unlocks your vault and is the only way to decrypt your entries — ',
         'pick something you do not use elsewhere; it never leaves this device.'),
@@ -469,7 +456,7 @@ export async function vaultView(main: HTMLElement): Promise<void> {
         })();
       },
     },
-      h('div', { class: 'field' }, h('label', null, 'Vault password'), master),
+      h('div', { class: 'field' }, h('label', null, 'Vault password'), eyeToggle(master)),
       errorBox,
       h('div', { class: 'row-between' },
         h('span', null), unlock));
@@ -588,8 +575,8 @@ export async function vaultView(main: HTMLElement): Promise<void> {
       },
     },
       h('div', { class: 'field' }, h('label', null, 'Recovery code'), code),
-      h('div', { class: 'field' }, h('label', null, 'New vault password'), master),
-      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), confirm),
+      h('div', { class: 'field' }, h('label', null, 'New vault password'), eyeToggle(master)),
+      h('div', { class: 'field' }, h('label', null, 'Repeat new vault password'), eyeToggle(confirm)),
       h('p', { class: 'p-muted vault-hint' },
         'The code works once: the vault is re-encrypted with the new password and a fresh ',
         'recovery code is issued.'),

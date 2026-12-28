@@ -2,27 +2,8 @@ import { api, ApiError, setAuth } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { emit, state } from '../state';
+import { eyeToggle } from './dialog';
 import { toast } from './toast';
-
-// Eye button inside a password box: reveal until clicked back. Separate
-// helper because the sign-up form needs it on the repeat field too.
-function eyeToggle(input: HTMLInputElement): HTMLElement {
-  const toggle = h('button', {
-    type: 'button',
-    class: 'input-eye',
-    title: 'Show password',
-    'aria-label': 'Show password',
-  }, icon('eye'));
-  toggle.addEventListener('click', () => {
-    const show = input.type === 'password';
-    input.type = show ? 'text' : 'password';
-    toggle.replaceChildren(icon(show ? 'eyeOff' : 'eye'));
-    const label = show ? 'Hide password' : 'Show password';
-    toggle.title = label;
-    toggle.setAttribute('aria-label', label);
-  });
-  return h('div', { class: 'input-eye-wrap' }, input, toggle);
-}
 
 export function authView(root: HTMLElement): void {
   let mode: 'login' | 'register' = 'login';

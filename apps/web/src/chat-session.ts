@@ -11,7 +11,7 @@ import {
 import type { ChatIdentity } from './chat-crypto';
 import { checkKey, deriveKey } from './vault-crypto';
 import type { Sealed } from './vault-crypto';
-import { confirmDialog } from './components/dialog';
+import { confirmDialog, eyeToggle } from './components/dialog';
 
 interface ChatSession {
   identity: ChatIdentity;
@@ -62,7 +62,7 @@ function vaultPasswordDialog(verify?: (password: string) => Promise<boolean>): P
         });
       },
     },
-      h('div', { class: 'field' }, h('label', null, 'Vault password'), pw),
+      h('div', { class: 'field' }, h('label', null, 'Vault password'), eyeToggle(pw)),
       errorBox,
       h('div', { class: 'row-between' },
         h('button', { class: 'btn ghost', type: 'button', onClick: () => done(null) }, 'Cancel'),

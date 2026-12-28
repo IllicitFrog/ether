@@ -240,23 +240,6 @@
   margin-top: 6px;
 }
 
-/* Reveal eye sits inside the password field; text never runs under it. */
-.vault-pw-wrap {
-  position: relative;
-}
-
-.vault-pw-wrap input {
-  width: 100%;
-  padding-right: 42px;
-}
-
-.vault-pw-eye {
-  position: absolute;
-  right: 5px;
-  top: 50%;
-  transform: translateY(-50%);
-}
-
 /* Symbols checkbox in the password generator row. */
 .vault-gen-symbols {
   display: inline-flex;
