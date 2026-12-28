@@ -37,12 +37,14 @@ export const transferApi = {
     const out = asObj(await req('POST', `/api/v1/spaces/${spaceId}/nodes`, body));
     return node(out.node);
   },
+  // conflictCopied: the server detected a concurrent save (base_version mismatch)
+  // and preserved THIS upload as a separate copy instead of overwriting.
   async newVersion(
     nodeId: string,
     file: File,
     baseVersion: string | null,
     onProgress?: (sent: number, total: number) => void,
-  ): Promise<NodeInfo> {
+  ): Promise<NodeInfo & { conflictCopied?: boolean }> {
     const chunks: Array<{ hash: string; size: number; offset: number }> = [];
     let offset = 0;
     while (offset < file.size || (offset === 0 && file.size === 0)) {
@@ -56,7 +58,7 @@ export const transferApi = {
     const body: Record<string, unknown> = { size: file.size, chunks };
     if (baseVersion) body.base_version = baseVersion;
     const out = asObj(await req('POST', `/api/v1/nodes/${nodeId}/versions`, body));
-    return node(out.node);
+    return { ...node(out.node), conflictCopied: out.conflict_copied === true };
   },
   // Server-side photo edit: rotate in quarter-turns and/or crop, committed as
   // a new version. Only JPEG/PNG nodes are accepted by the route.

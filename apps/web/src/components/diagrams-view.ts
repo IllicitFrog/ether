@@ -7,6 +7,7 @@ import { api } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { DIAG_EXT, officeView } from './office-view';
+import { confirmDialog } from './dialog';
 import { go } from './app-shell';
 import { toast } from './toast';
 
@@ -78,6 +79,21 @@ export async function diagramsDocView(main: HTMLElement, spaceId: string,
       const updated = await api.newVersion(nodeId, file, node.current_version_id);
       node.current_version_id = updated.current_version_id;
       node.size = updated.size;
+      if (updated.conflictCopied) {
+        // Another editor saved first: this drawing is preserved as its own
+        // file rather than clobbering theirs — say so, and offer the reload.
+        status.textContent = 'saved as conflict copy';
+        toast('Someone saved first — your drawing was kept as a conflict copy', 'error');
+        void (async () => {
+          const reload = await confirmDialog(
+            'Conflict — your drawing was kept as a copy',
+            'Another editor saved first, so your version was preserved as a separate ' +
+              'file. Reloading picks up their changes; yours stays in the space.',
+            'Reload');
+          if (reload) window.location.reload();
+        })();
+        return;
+      }
       status.textContent = 'saved';
       window.setTimeout(() => {
         if (status.textContent === 'saved') status.textContent = '';
