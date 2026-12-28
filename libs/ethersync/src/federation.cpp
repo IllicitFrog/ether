@@ -1549,6 +1549,11 @@ net::awaitable<int> revoke_peer(db::pool& pool, instance& fed, std::string_view 
     // keeping them would pin this domain's shadows forever (ghost "Shared with me" listings).
     co_await pool.query("DELETE FROM federation_space_access WHERE origin_domain = $1",
                         {std::string{domain}});
+    // Sync cursors are pairing-scoped, not domain-scoped: a peer whose database was rebuilt
+    // restarts its outbox sequence at 1, and a kept pull cursor would silently skip its new
+    // events. Re-pairing resyncs from zero — applies are idempotent and undelivered outbox
+    // rows survive the reset.
+    co_await pool.query("DELETE FROM federation_state WHERE domain = $1", {std::string{domain}});
     std::vector<std::string> keep;
     for (const auto& peer : fed.friends()) {
         keep.push_back(peer.domain);
@@ -1709,6 +1714,18 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                            // ask on their side.
                            spdlog::info("withdraw notice to {} failed: {}", domain, err.what());
                        }
+                   }
+                   if (const auto peer = fed.friend_by_domain(domain); peer.has_value()) {
+                       // Denying a row whose pairing already went through is a revoke in
+                       // disguise: sever here too, or the peer stays pinned against our 401s
+                       // (and us against theirs) — a half-dead pair nobody's card explains.
+                       const auto ex = co_await net::this_coro::executor;
+                       try {
+                           co_await call(ex, fed, *peer, "POST", "/federation/v1/pair/revoke");
+                       } catch (const std::exception& err) {
+                           spdlog::info("revocation notice to {} failed: {}", domain, err.what());
+                       }
+                       co_await revoke_peer(pool, fed, domain);
                    }
                    co_await audit(actor, "admin.federation.deny", std::string{p.at("id")});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});

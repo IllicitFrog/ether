@@ -63,7 +63,38 @@ admin-page work.
   prunes that domain's shadows, mirrors and grants (same rule as the
   boot-time unfriend), and sends a best-effort signed revocation notice so
   the peer unpins and prunes too — an unreachable peer stays paired until
-  its admin revokes manually.
+  its admin revokes manually. Denying a request whose pairing already went
+  through is a revoke in disguise: it severs the pin, the peers row and the
+  sync cursors exactly like a revoke, so a deny can never leave a one-sided
+  pairing behind.
+
+## Lifecycle: sever, outage, re-pair
+
+What each transition leaves behind — the invariants that make churn safe:
+
+- **Sever (deny / withdraw / revoke, either side):** the peers row, the
+  runtime pin, the space-access registry and the sync cursors all go;
+  shadows are pruned except for keep-domains (friends, group members, chat
+  participants). Friendship rows, conversation mirrors and chat keys
+  survive by design, so a re-pair reconnects the graph untouched.
+- **Cursors are pairing-scoped:** a sever deletes `federation_state` for the
+  domain. A peer whose database was rebuilt restarts its outbox sequence at
+  1 — a kept pull cursor would silently skip its new events. Re-pairing
+  resyncs from zero; applies are idempotent (uuid dedup, upserts), and
+  undelivered outbox rows survive the reset.
+- **While severed,** events for that domain queue as dead letters (bounded
+  by activity). On re-pair they replay and converge — offline-queue
+  semantics, not loss. For a pair that is gone forever, the rows are
+  harmless; an operator can `DELETE FROM federation_outbox WHERE domain = …`
+  to reclaim them.
+- **Outages:** the client loop ticks every 3 s and backs off to 30 s while a
+  friend is unreachable; cursors resume where they left off, and the
+  ack-based pull redelivers anything whose response never landed. A server
+  restart reloads pins from `federation_peers` and cursors from
+  `federation_state` — no re-pair needed.
+- **Re-pair after revoke:** a fresh ask and a fresh approve on both sides.
+  The domain-name tie-break recomputes the same roles; kept shadows
+  reconnect on the first synced event.
 
 ## Threat model
 
@@ -72,6 +103,36 @@ the peer's TLS, so approving means "I trust this domain + this key
 fingerprint". Domain control + a valid cert is the minimum bootstrap
 assurance for public-CA deployments; the admin-visible fingerprint is the
 human check.
+
+For chat (E2EE) specifically, federation changes the trust surface in ways
+worth stating plainly:
+
+- **Servers see metadata, never content.** Both homes see who is in which
+  conversation, titles, timestamps, read receipts and sender names in
+  notifications. Bodies are opaque ciphertext to every server.
+- **A participant's home server is trusted with their availability, not
+  their secrets.** It can withhold or delay its citizen's mail, and — since
+  key bags are opaque blobs — it can fabricate a key-era replace for a
+  conversation its citizen is in, locking the era until members re-rotate.
+  Disruptive, recoverable, inherent to server-held membership with
+  client-held keys.
+- **No forward secrecy.** Eras are static ECDH wraps of one long-term,
+  vault-sealed chat key per user. A leaked private key exposes what that
+  key wrapped; rotation protects the future, not the past.
+- **TOFU is only as strong as first contact.** A MITM during the very first
+  introduce can shadow the pin; the fingerprint is the human backstop.
+  What a first-contact request can NEVER do is replace an existing pin's
+  key — a different key on a pinned domain answers 409, so identity theft
+  of an established peer requires its actual key or an admin action.
+- **Event state is pinned to its kind:** a friend-request may only ask, only
+  a friend-response answers, and notifications/read notices may only touch
+  the emitter's own citizens' copies. A peer cannot force-accept a
+  friendship, silence another peer's users, or remove members from a home
+  conversation beyond pulling its own citizen out.
+- **The replay nonce ring is shared across peers** (a fixed 4,096-entry
+  window): a peer can evict entries only with validly signed requests of
+  its own, replays are idempotent, and the window is 30 s — insider-only,
+  low value.
 
 ## Phases
 

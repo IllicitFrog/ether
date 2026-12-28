@@ -7,6 +7,7 @@
 #include <fstream>
 
 #include <boost/json.hpp>
+#include <ether/auth/sessions.hpp>
 #include <ether/http/server.hpp>
 #include <ether/sync/federation.hpp>
 #include <ether/sync/repo.hpp>
@@ -173,6 +174,7 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
     ether::http::router routes;
     ether::http::registry metrics;
     ether::fed::wire_federation_routes(routes, pool, pinned);
+    ether::fed::wire_federation_admin(routes, pool, pinned);
     ether::http::server server{io,      {"127.0.0.1", 0}, routes,  metrics, std::nullopt, nullptr,
                                nullptr, 1024 * 1024,      nullptr, {},      &pinned};
     server.start();
@@ -368,6 +370,74 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                   .as_object()
                   .at("state")
                   .as_string() == "denied");
+    }
+
+    SECTION("deny after approve severs the pairing and forgets the sync state") {
+        // A lived-in pairing's cursor row: the deny's sever must take it with the pin, so a
+        // later re-pair (or a peer whose database was rebuilt, resetting its outbox sequence)
+        // resyncs from zero instead of silently skipping events below a stale cursor.
+        ether::test::run(
+            pool.query("INSERT INTO federation_state (domain, pull_cursor, push_cursor) "
+                       "VALUES ('d.invalid', 40, 12)"));
+        ether::test::temp_dir d_keys{"ether-fed-d-srv-"};
+        ether::fed::instance d = make_instance(d_keys.path, "d.invalid");
+        const std::string body =
+            R"({"domain":"d.invalid","public_key":")" + d.public_key_b64() + R"("})";
+        const auto headers = d.sign_request("POST", "/federation/v1/pair/request", body, "a.ca");
+        http::request<http::string_body> ask{http::verb::post, "/federation/v1/pair/request", 11};
+        ask.set("X-Ether-Key", headers.key);
+        ask.set("X-Ether-Timestamp", headers.timestamp);
+        ask.set("X-Ether-Nonce", headers.nonce);
+        ask.set("X-Ether-Signature", headers.signature);
+        ask.set(http::field::host, "127.0.0.1");
+        ask.body() = body;
+        ask.prepare_payload();
+        REQUIRE(fetch(port, ask).result_int() == 200);
+
+        // The admin's approve click, then the deny of the now-approved row: the deny must
+        // behave as a revoke — unpin, clear the peers row and the sync cursors — or the
+        // pair halves (their side pinned, ours not, or the reverse). The sever notice to
+        // d.invalid cannot dial and is swallowed by design.
+        const auto id_rows = ether::test::run(
+            pool.query("SELECT id::text FROM federation_pair_requests WHERE domain = 'd.invalid'"));
+        REQUIRE(id_rows.rows.size() == 1);
+        ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash, role) "
+                                    "VALUES ('root', '', 'x', 'admin')"));
+        const auto token = ether::test::run(ether::auth::issue_session(
+            pool,
+            *ether::test::run(
+                 pool.query("SELECT id::text FROM users WHERE username = 'root' AND role = 'admin' "
+                            "AND domain = ''"))
+                 .rows[0]
+                 .cells[0],
+            std::chrono::seconds{3600}));
+        const auto admin = [&](const std::string& target) {
+            http::request<http::string_body> req{http::verb::post, target, 11};
+            req.set("Authorization", "Bearer " + token);
+            req.set(http::field::host, "127.0.0.1");
+            return req;
+        };
+        REQUIRE(fetch(port, admin("/api/v1/admin/federation/requests/" + *id_rows.rows[0].cells[0] +
+                                  "/approve"))
+                    .result_int() == 200);
+        auto peers = ether::test::run(
+            pool.query("SELECT count(*)::text FROM federation_peers WHERE domain = 'd.invalid'"));
+        REQUIRE(std::stoi(*peers.rows[0].cells[0]) == 1);
+        CHECK(pinned.friend_by_domain("d.invalid").has_value());
+        REQUIRE(fetch(port, admin("/api/v1/admin/federation/requests/" + *id_rows.rows[0].cells[0] +
+                                  "/deny"))
+                    .result_int() == 200);
+        peers = ether::test::run(
+            pool.query("SELECT count(*)::text FROM federation_peers WHERE domain = 'd.invalid'"));
+        CHECK(std::stoi(*peers.rows[0].cells[0]) == 0);
+        CHECK(!pinned.friend_by_domain("d.invalid").has_value());
+        auto state = ether::test::run(
+            pool.query("SELECT count(*)::text FROM federation_state WHERE domain = 'd.invalid'"));
+        CHECK(std::stoi(*state.rows[0].cells[0]) == 0);
+        auto row_state = ether::test::run(
+            pool.query("SELECT state FROM federation_pair_requests WHERE domain = 'd.invalid'"));
+        REQUIRE(row_state.rows.size() == 1);
+        CHECK(*row_state.rows[0].cells[0] == "denied");
     }
 
     // The bulk directory is gone by design: a signed request for the whole
