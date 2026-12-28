@@ -765,25 +765,20 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
     const pending = requests.filter((r) => r.state === 'pending');
     if (pending.length > 0) {
       for (const request of pending) {
-        const mutual = request.outbound && request.has_key;
         const row = h('div', { class: 'settings-row' },
           h('span', { class: 'settings-row-name' },
-            h('span', null, mutual
-              ? `Mutual pairing with ${request.domain}`
-              : request.outbound
-                ? `Waiting for ${request.domain} to approve`
-                : `${request.domain} asks to pair`),
-            h('span', { class: 'p-muted' }, request.has_key
-              ? (mutual
-                ? `both servers requested — approve to confirm their key ${request.fingerprint} and pair`
-                : `key ${request.fingerprint}`)
-              : 'their key has not arrived yet')));
-        // The key in hand is the gate: an inbound request shows it, and our
-        // own outbound row shows it too once the peer asks back (mutual).
-        // Either way a human must click Approve — nothing auto-pairs.
-        if (request.has_key) {
-          row.append(h('span', { class: 'admin-actions' },
-            h('button', {
+            h('span', null, request.outbound
+              ? `Waiting for ${request.domain} to approve`
+              : `${request.domain} asks to pair`),
+            h('span', { class: 'p-muted' }, request.outbound
+              ? 'their admin sees the request on their Federation card'
+              : `key ${request.fingerprint}`)));
+        // Only the receiver ever approves: an inbound row carries the
+        // peer's key, an outbound row is our own ask and can only be
+        // cancelled (which withdraws it on their side too).
+        row.append(h('span', { class: 'admin-actions' },
+          !request.outbound
+            ? h('button', {
               class: 'btn primary',
               onClick: async () => {
                 try {
@@ -795,34 +790,20 @@ export async function adminView(main: HTMLElement, me: { id: string; role: strin
                   toast((err as Error).message, 'error');
                 }
               },
-            }, 'Approve'),
-            h('button', {
-              class: 'btn ghost',
-              onClick: async () => {
-                try {
-                  await api.adminPost(
-                    `/api/v1/admin/federation/requests/${request.id}/deny`, {});
-                  await render();
-                } catch (err) {
-                  toast((err as Error).message, 'error');
-                }
-              },
-            }, request.outbound ? 'Cancel' : 'Deny')));
-        } else if (request.outbound) {
-          row.append(h('span', { class: 'admin-actions' },
-            h('button', {
-              class: 'btn ghost',
-              onClick: async () => {
-                try {
-                  await api.adminPost(
-                    `/api/v1/admin/federation/requests/${request.id}/deny`, {});
-                  await render();
-                } catch (err) {
-                  toast((err as Error).message, 'error');
-                }
-              },
-            }, 'Cancel')));
-        }
+            }, 'Approve')
+            : null,
+          h('button', {
+            class: 'btn ghost',
+            onClick: async () => {
+              try {
+                await api.adminPost(
+                  `/api/v1/admin/federation/requests/${request.id}/deny`, {});
+                await render();
+              } catch (err) {
+                toast((err as Error).message, 'error');
+              }
+            },
+          }, request.outbound ? 'Cancel' : 'Deny')));
         wrap.append(row);
       }
     }

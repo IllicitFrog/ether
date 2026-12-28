@@ -201,9 +201,11 @@ template <typename Stream> net::awaitable<void> serve(Stream& stream, const sess
             const auto normalized = router::normalized_path(req);
             // The pairing bootstrap endpoints carry their own proof (inline
             // signature against the claimed key) and run their checks in the
-            // route handler — same for the TOFU friend introduce.
+            // route handler — same for the TOFU friend introduce and the
+            // withdraw that cancels an ask before any pin exists.
             const bool bootstrap = normalized == "/federation/v1/pair/request" ||
                                    normalized == "/federation/v1/pair/status" ||
+                                   normalized == "/federation/v1/pair/withdraw" ||
                                    normalized == "/federation/v1/social/introduce";
             if (ctx.fed != nullptr && normalized.starts_with("/federation/v1/") && !bootstrap) {
                 const auto sender = ctx.fed->verify_request(req);

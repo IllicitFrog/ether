@@ -936,19 +936,18 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                               {"public_key", fed.public_key_b64()},
                                               {"fingerprint", fed.fingerprint()}});
                    }
-                   // A pairing never completes here — the admin's approve click is
-                   // the only trust act. The landing stores/refreshes the peer's
-                   // key on the single row-per-domain (an inbound row for a fresh
-                   // request; our own outbound row when we asked too, which is how
-                   // the card then offers Approve for a mutual request). No
-                   // auto-pair: two admins both clicking "request" must still gate
-                   // on one explicit approve, or pairing silently skips the human.
+                   // A pairing never completes here — the admin's approve click
+                   // is the only trust act. The landing IS the peer asking: a
+                   // fresh row is inbound, and if we had our own outbound ask
+                   // pending the row flips to inbound too — one ask at a time,
+                   // and only the receiver ever holds an approve prompt. No
+                   // auto-pair, ever.
                    co_await pool.query(
                        "INSERT INTO federation_pair_requests "
                        "(domain, public_key, fingerprint, state) "
                        "VALUES ($1, $2, $3, 'pending') ON CONFLICT (domain) DO UPDATE SET "
                        "public_key = EXCLUDED.public_key, fingerprint = EXCLUDED.fingerprint, "
-                       "state = 'pending', "
+                       "state = 'pending', outbound = false, "
                        "requested_at = now()",
                        {domain, public_key, claimed.fingerprint});
                    co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
@@ -1046,6 +1045,43 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                    const auto pruned = co_await revoke_peer(pool, fed, sender);
                    spdlog::info("federation with {} revoked by the peer (pruned {})", sender,
                                 pruned);
+                   co_return http::make_json(http::status::ok, json::object{{"ok", true}});
+               });
+
+    // A pending ask, withdrawn: the asking server's admin cancelled (or
+    // denied our counter-ask). Verified inline against the key its request
+    // landed with — the same trust root the approve click would confirm.
+    // Drops the prompt, and if they had already been paired here, severs the
+    // pairing exactly like a revoke so a cancelled request can never leave
+    // a one-sided pairing behind.
+    routes.add(http::verb::post, "/federation/v1/pair/withdraw",
+               [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+                   const auto body = http::require_object(req);
+                   const std::string domain{body.if_contains("domain") != nullptr &&
+                                                    body.at("domain").is_string()
+                                                ? std::string{body.at("domain").as_string()}
+                                                : std::string{}};
+                   auto rows = co_await pool.query(
+                       "SELECT public_key FROM federation_pair_requests WHERE domain = $1",
+                       {domain});
+                   if (rows.rows.empty() || !rows.rows[0].cells[0].has_value()) {
+                       // Nothing was ever asked of us under that key.
+                       throw http::http_error{http::status::not_found, "No pairing request"};
+                   }
+                   const std::string public_key{*rows.rows[0].cells[0]};
+                   const friend_pin claimed{.domain = domain,
+                                            .pair = "client",
+                                            .public_key_b64 = public_key,
+                                            .fingerprint = peer_fingerprint(public_key)};
+                   const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
+                   if (!fed.verify_request_with(req, static_cast<std::int64_t>(now), claimed)
+                            .has_value()) {
+                       throw http::http_error{http::status::unauthorized, "Bad signature"};
+                   }
+                   const auto pruned = co_await revoke_peer(pool, fed, domain);
+                   spdlog::info("federation request from {} withdrawn (pruned {})", domain, pruned);
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
 
@@ -1461,28 +1497,44 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
     };
 
     // Outbound pairing request: stores the pending row locally and the
-    // pairing loop dials the peer until approved or denied.
-    routes.add(http::verb::post, "/api/v1/admin/federation/request",
-               [&pool, &fed, admin, audit](const request& req,
-                                           const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await admin(req);
-                   const auto body = http::require_object(req);
-                   const auto* domain_v = body.if_contains("domain");
-                   const std::string domain{domain_v != nullptr && domain_v->is_string()
-                                                ? std::string{domain_v->get_string()}
-                                                : std::string{}};
-                   if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
-                       throw http::http_error{http::status::bad_request, "Invalid request",
-                                              "bad domain"};
-                   }
-                   co_await pool.query("INSERT INTO federation_pair_requests "
-                                       "(domain, state, outbound) VALUES ($1, 'pending', true) "
-                                       "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
-                                       "outbound = true, requested_at = now()",
-                                       {domain});
-                   co_await audit(actor, "admin.federation.request", domain);
-                   co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
-               });
+    // pairing loop dials the peer until approved or denied. One ask at a
+    // time: if the peer already asked us, their prompt is the only path —
+    // answering it here would just breed a second, confusing direction.
+    routes.add(
+        http::verb::post, "/api/v1/admin/federation/request",
+        [&pool, &fed, admin, audit](const request& req,
+                                    const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await admin(req);
+            const auto body = http::require_object(req);
+            const auto* domain_v = body.if_contains("domain");
+            const std::string domain{domain_v != nullptr && domain_v->is_string()
+                                         ? std::string{domain_v->get_string()}
+                                         : std::string{}};
+            if (domain.empty() || domain == fed.domain() || domain.size() > 253) {
+                throw http::http_error{http::status::bad_request, "Invalid request", "bad domain"};
+            }
+            auto existing = co_await pool.query("SELECT outbound::int::text FROM "
+                                                "federation_pair_requests "
+                                                "WHERE domain = $1 AND state = 'pending'",
+                                                {domain});
+            if (!existing.rows.empty() && *existing.rows[0].cells[0] == "0") {
+                throw http::http_error{http::status::conflict, "Already asked",
+                                       domain +
+                                           " already asked to pair — approve or deny their request "
+                                           "instead of asking back"};
+            }
+            // A fresh ask starts keyless: a key on the row belongs to
+            // the peer's ask, and a stale one must never look like
+            // their answer.
+            co_await pool.query("INSERT INTO federation_pair_requests "
+                                "(domain, state, outbound) VALUES ($1, 'pending', true) "
+                                "ON CONFLICT (domain) DO UPDATE SET state = 'pending', "
+                                "outbound = true, public_key = NULL, fingerprint = NULL, "
+                                "requested_at = now()",
+                                {domain});
+            co_await audit(actor, "admin.federation.request", domain);
+            co_return http::make_json(http::status::ok, json::object{{"state", "pending"}});
+        });
 
     routes.add(http::verb::get, "/api/v1/admin/federation/requests",
                [&pool, admin](const request& req, const params&) -> http::net::awaitable<response> {
@@ -1549,13 +1601,40 @@ void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed) 
                 json::object{{"ok", true}, {"domain", domain}, {"pair", pair_role}});
         });
 
+    // Deny doubles as cancel: for our own outbound ask it must tell the peer
+    // (a signed withdraw), or their card keeps an approvable request we
+    // already took back. Denying an inbound ask needs no notice — the
+    // requester's status poll reads the denied state on its next round.
     routes.add(http::verb::post, "/api/v1/admin/federation/requests/{id}/deny",
-               [&pool, admin, audit](const request& req,
-                                     const params& p) -> http::net::awaitable<response> {
+               [&pool, &fed, admin, audit](const request& req,
+                                           const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await admin(req);
+                   auto rows = co_await pool.query(
+                       "SELECT domain, outbound::int::text FROM federation_pair_requests "
+                       "WHERE id = $1::uuid",
+                       {std::string{p.at("id")}});
+                   if (rows.rows.empty()) {
+                       throw http::http_error{http::status::not_found, "Request not found"};
+                   }
+                   const std::string domain{*rows.rows[0].cells[0]};
+                   const bool outbound{*rows.rows[0].cells[1] == "1"};
                    co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' "
                                        "WHERE id = $1::uuid",
                                        {std::string{p.at("id")}});
+                   if (outbound) {
+                       const auto ex = co_await net::this_coro::executor;
+                       try {
+                           co_await pair_call(ex, fed, domain, "POST",
+                                              "/federation/v1/pair/withdraw",
+                                              json::object{{"domain", fed.domain()},
+                                                           {"public_key", fed.public_key_b64()}});
+                       } catch (const std::exception& err) {
+                           // Unreachable peer: their prompt dies on our next
+                           // withdraw retry only if we keep dialing — we do
+                           // not. Their admin can still deny it there.
+                           spdlog::info("withdraw notice to {} failed: {}", domain, err.what());
+                       }
+                   }
                    co_await audit(actor, "admin.federation.deny", std::string{p.at("id")});
                    co_return http::make_json(http::status::ok, json::object{{"ok", true}});
                });
@@ -1664,8 +1743,15 @@ net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& 
                 const auto answer = co_await pair_call(io.get_executor(), fed, domain, "GET",
                                                        "/federation/v1/pair/status");
                 const auto& obj = answer.as_object();
-                if (const auto* state = obj.if_contains("state");
-                    state == nullptr || state->as_string() != "approved") {
+                const auto* state = obj.if_contains("state");
+                if (state == nullptr || state->as_string() != "approved") {
+                    // A denied answer retires our ask for good — the card
+                    // must stop saying "waiting for their admin".
+                    if (state != nullptr && state->as_string() == "denied") {
+                        co_await pool.query("UPDATE federation_pair_requests SET state = 'denied' "
+                                            "WHERE id = $1",
+                                            {id});
+                    }
                     continue;
                 }
                 const std::string peer_key{std::string{obj.at("public_key").as_string()}};

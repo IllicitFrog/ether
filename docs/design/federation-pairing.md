@@ -38,21 +38,28 @@ admin-page work.
   that claimed key — the approve click is the trust act). B's admin sees the
   request (domain, fingerprint) and approves or denies. A polls
   `/federation/v1/pair/status`; the approved payload carries B's public key.
-- There is always exactly one human approval for a one-directional
-  request. A mutual request (both admins asked) pairs automatically: the
-  peer's POST landing on our own pending outbound row IS the peer admin's
-  consent (their server signed it), and the domain-name tie-break (smaller
-  dials) gives both sides complementary roles without conferring. The
-  sender never sees an approve prompt for their own request.
+- Only the receiver ever holds an approve prompt. One ask is pending between
+  two servers at a time: asking a domain back while their ask sits pending is
+  refused ("approve or deny their request"), and a landing pair/request
+  flips any of our own pending outbound rows for that domain to inbound.
+  Nothing auto-pairs — both admins clicking "request" still leaves exactly
+  one prompt, on the receiver.
+- Cancelling our own ask (or denying theirs) propagates: the cancel dials a
+  signed `/federation/v1/pair/withdraw` (verified inline against the key
+  their request landed with) so the peer's prompt dies and any pairing their
+  earlier approve had already made is severed; a deny is answered to the
+  requester's status poll as `denied`, which retires their waiting row.
+  An unreachable peer keeps its prompt until their admin denies it there.
 - Roles derive from a domain-name tie-break both sides compute identically:
   the lexicographically smaller domain dials (`pair = "client"`), the other
   serves (`pair = "server"`). Complementary by construction, no conferring.
-- Denied requests are kept for audit and rate-limit nothing structurally:
-  a re-request flips the row back to pending; the admin gate is the
-  protection. Revoking a peer unpins it, prunes that domain's shadows,
-  mirrors and grants (same rule as the boot-time unfriend), and sends a
-  best-effort signed revocation notice so the peer unpins and prunes too —
-  an unreachable peer stays paired until its admin revokes manually.
+- Denied requests are kept for audit (the key record stays with the row) and
+  rate-limit nothing structurally: a re-request flips the row back to
+  pending; the admin gate is the protection. Revoking a peer unpins it,
+  prunes that domain's shadows, mirrors and grants (same rule as the
+  boot-time unfriend), and sends a best-effort signed revocation notice so
+  the peer unpins and prunes too — an unreachable peer stays paired until
+  its admin revokes manually.
 
 ## Threat model
 

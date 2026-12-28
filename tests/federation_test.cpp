@@ -279,6 +279,12 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         req.set(http::field::host, "127.0.0.1");
         req.body() = body;
         req.prepare_payload();
+        // We asked c.ca first (our own outbound row); their ask lands on top
+        // of it. The row must flip to inbound — one ask at a time, only the
+        // receiver ever approves, and the old code's silent auto-pair on two
+        // asks would have answered "approved" here.
+        ether::test::run(pool.query("INSERT INTO federation_pair_requests (domain, state, "
+                                    "outbound) VALUES ('c.ca', 'pending', true)"));
         const auto res = fetch(port, req);
         REQUIRE(res.result_int() == 200);
         CHECK(boost::json::parse(res.body()).as_object().at("state").as_string() == "pending");
@@ -288,7 +294,7 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                        "FROM federation_pair_requests WHERE domain = 'c.ca'"));
         REQUIRE(row.rows.size() == 1);
         CHECK(*row.rows[0].cells[0] == "pending");
-        CHECK(*row.rows[0].cells[1] == "0"); // inbound: the approver's mirror
+        CHECK(*row.rows[0].cells[1] == "0"); // flipped inbound by their landing
         CHECK(*row.rows[0].cells[2] == "1"); // the requester's key arrived
 
         // The status poll reads the same pending state (signed against the
@@ -310,27 +316,6 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
                   .at("state")
                   .as_string() == "pending");
 
-        // Mutual ask: this admin also clicked "request pairing" (the row
-        // flips to outbound) and the peer's loop re-dials pair/request. The
-        // landing must still refuse to pair — every pairing gates on one
-        // explicit approve, never on two requests masking each other.
-        ether::test::run(pool.query(
-            "UPDATE federation_pair_requests SET outbound = true WHERE domain = 'c.ca'"));
-        const auto resig = c.sign_request("POST", "/federation/v1/pair/request", body, "a.ca");
-        http::request<http::string_body> again{http::verb::post, "/federation/v1/pair/request", 11};
-        again.set("X-Ether-Key", resig.key);
-        again.set("X-Ether-Timestamp", resig.timestamp);
-        again.set("X-Ether-Nonce", resig.nonce);
-        again.set("X-Ether-Signature", resig.signature);
-        again.set(http::field::host, "127.0.0.1");
-        again.body() = body;
-        again.prepare_payload();
-        const auto mutual = fetch(port, again);
-        REQUIRE(mutual.result_int() == 200);
-        CHECK(boost::json::parse(mutual.body()).as_object().at("state").as_string() == "pending");
-        auto peers = ether::test::run(pool.query("SELECT count(*)::text FROM federation_peers"));
-        CHECK(*peers.rows[0].cells[0] == "0"); // no silent auto-pair
-
         // The admin's approve click, in full: the peers row AND the running
         // instance's pin (the route does exactly these two writes).
         ether::test::run(pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
@@ -347,6 +332,37 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         const auto answer = boost::json::parse(approved.body()).as_object();
         CHECK(answer.at("state").as_string() == "approved");
         CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
+
+        // A withdrawn ask: the peer's admin cancels after we already
+        // approved. The signed withdraw — verified against the key their
+        // request landed with — retires the row AND severs the pairing, so a
+        // cancelled request never leaves a one-sided pairing behind.
+        const std::string withdraw_body = R"({"domain":"c.ca"})";
+        const auto wsig =
+            c.sign_request("POST", "/federation/v1/pair/withdraw", withdraw_body, "a.ca");
+        http::request<http::string_body> wreq{http::verb::post, "/federation/v1/pair/withdraw", 11};
+        wreq.set("X-Ether-Key", wsig.key);
+        wreq.set("X-Ether-Timestamp", wsig.timestamp);
+        wreq.set("X-Ether-Nonce", wsig.nonce);
+        wreq.set("X-Ether-Signature", wsig.signature);
+        wreq.set(http::field::host, "127.0.0.1");
+        wreq.body() = withdraw_body;
+        wreq.prepare_payload();
+        REQUIRE(fetch(port, wreq).result_int() == 200);
+        auto after =
+            ether::test::run(pool.query("SELECT state, (public_key IS NOT NULL)::int::text FROM "
+                                        "federation_pair_requests WHERE domain = 'c.ca'"));
+        REQUIRE(after.rows.size() == 1);
+        CHECK(*after.rows[0].cells[0] == "denied");
+        CHECK(*after.rows[0].cells[1] == "1"); // the key record stays for audit
+        auto severed = ether::test::run(pool.query("SELECT count(*)::text FROM federation_peers"));
+        CHECK(*severed.rows[0].cells[0] == "0");
+        // The pin went with the pairing: a fresh poll now answers denied —
+        // the same answer that retires the waiting row on their side.
+        CHECK(boost::json::parse(fetch(port, signed_status()).body())
+                  .as_object()
+                  .at("state")
+                  .as_string() == "denied");
     }
 
     // The bulk directory is gone by design: a signed request for the whole
