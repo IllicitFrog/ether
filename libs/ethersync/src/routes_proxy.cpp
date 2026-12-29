@@ -29,6 +29,37 @@ std::map<std::pair<std::string, std::string>,
          std::pair<std::string, std::chrono::steady_clock::time_point>>
     session_cache;
 
+// Credential query parameters must never reach the peer: the user already
+// authenticated here and the relay carries its own shadow session in the
+// Authorization header, so a forwarded ?token= would hand the origin server
+// (and every proxy log along the way) a reusable credential for THIS server.
+std::string strip_auth_query(const std::string& target) {
+    const auto question = target.find('?');
+    if (question == std::string::npos) {
+        return target;
+    }
+    const std::string path = target.substr(0, question);
+    std::string kept;
+    std::size_t start = question + 1;
+    while (start < target.size()) {
+        const auto amp = target.find('&', start);
+        const std::string pair =
+            target.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
+        if (const auto eq = pair.find('=');
+            pair.substr(0, eq) != "token" && pair.substr(0, eq) != "access_token") {
+            if (!kept.empty()) {
+                kept += '&';
+            }
+            kept += pair;
+        }
+        if (amp == std::string::npos) {
+            break;
+        }
+        start = amp + 1;
+    }
+    return kept.empty() ? path : path + '?' + kept;
+}
+
 net::awaitable<std::string> origin_session(net::any_io_executor ex, fed::instance* fed,
                                            const fed::friend_pin& peer, const auth::user& actor) {
     const std::pair key{actor.id, peer.domain};
@@ -239,8 +270,10 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
             co_return http::response::streamed(std::move(head), std::move(source));
         }
 
-        // Everything else: forward verbatim and pass the response through.
-        auto upstream = co_await fed::raw_call(ex, *fed, *peer, req.method_string(), target,
+        // Everything else: forward verbatim (minus credentials) and pass the
+        // response through.
+        const std::string forward_target = strip_auth_query(target);
+        auto upstream = co_await fed::raw_call(ex, *fed, *peer, req.method_string(), forward_target,
                                                req.body(), auth_header, 32 * 1024 * 1024);
         if (upstream.status == 401) {
             // Session expired mid-flight: re-mint once and retry.
@@ -249,9 +282,9 @@ http::router::guard federation_proxy_gate(db::pool* pool, fed::instance* fed) {
                 session_cache.erase(std::pair{actor->id, origin_domain});
             }
             const std::string fresh = co_await origin_session(ex, fed, *peer, *actor);
-            upstream =
-                co_await fed::raw_call(ex, *fed, *peer, req.method_string(), target, req.body(),
-                                       {{"Authorization", "Bearer " + fresh}}, 32 * 1024 * 1024);
+            upstream = co_await fed::raw_call(ex, *fed, *peer, req.method_string(), forward_target,
+                                              req.body(), {{"Authorization", "Bearer " + fresh}},
+                                              32 * 1024 * 1024);
         }
         http::response res{static_cast<http::status>(upstream.status), 11};
         res.set(boost::beast::http::field::content_type, upstream.content_type);

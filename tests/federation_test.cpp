@@ -744,6 +744,14 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     ether::test::run(pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
                                 "SELECT $1::uuid, id FROM users WHERE username = 'carol'",
                                 {home_id}));
+    // The friend's own citizen is a member too — senders must belong to the
+    // conversation, so the legit message below needs the shadow in the room.
+    ether::test::run(pool.query(
+        "INSERT INTO users (username, domain, pass_hash) VALUES ('rita', 'a.ca', '!fed-shadow')"));
+    ether::test::run(
+        pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                   "SELECT $1::uuid, id FROM users WHERE username = 'rita' AND domain = 'a.ca'",
+                   {home_id}));
 
     const auto events = boost::json::parse(R"([
       {"kind": "membership",
@@ -769,10 +777,11 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     ])");
     ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", events));
 
-    // Home membership untouched: the friend cannot remove our local member.
+    // Home membership untouched: the friend cannot remove our local member
+    // (carol and rita remain; the bare-name remove named neither).
     auto members = ether::test::run(pool.query(
         "SELECT count(*) FROM conversation_members WHERE conversation_id = $1::uuid", {home_id}));
-    CHECK(std::stoi(*members.rows[0].cells[0]) == 1);
+    CHECK(std::stoi(*members.rows[0].cells[0]) == 2);
     // A message attributed to our LOCAL user by bare name is ignored...
     auto spoofed = ether::test::run(pool.query(
         "SELECT count(*) FROM messages WHERE id = '44444444-4444-4444-8444-444444444444'"));
@@ -804,12 +813,14 @@ TEST_CASE("federation applier guards home conversations and skips poison events"
     // member rides along so the fan-out below has a mirror to reach.
     ether::test::run(
         pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
-                   "SELECT $1::uuid, id FROM users WHERE username = 'rita' AND domain = 'a.ca'",
+                   "SELECT $1::uuid, id FROM users WHERE username = 'rita' AND domain = 'a.ca' "
+                   "ON CONFLICT DO NOTHING",
                    {home_id}));
     ether::test::run(pool.query("INSERT INTO conversation_keys (conversation_id, user_id, "
                                 "wrapped_by, blob, iv, generation) "
                                 "SELECT $1::uuid, id, id, 'rita-era', 'iv', 2 FROM users "
-                                "WHERE username = 'rita' AND domain = 'a.ca'",
+                                "WHERE username = 'rita' AND domain = 'a.ca' "
+                                "ON CONFLICT DO NOTHING",
                                 {home_id}));
     ether::test::run(pool.query(
         "INSERT INTO users (username, domain, pass_hash) VALUES ('sara', 'c.ca', '!fed-shadow')"));

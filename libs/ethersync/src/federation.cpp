@@ -454,15 +454,20 @@ namespace {
 
 // "bob@b.ca" seen from b.ca resolves to the LOCAL bob (domain = ''); from anywhere else it
 // resolves to (or creates) a shadow row: no password, no email, never a login. Returns uuid.
+// key_domain pins key writes: a chat key is only ever accepted for a principal the
+// EMITTER plausibly owns — an event from b.ca must not mint or replace the key of a
+// shadow homed on a third server, let alone a local identity.
 net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view my_domain,
                                               std::string_view principal,
-                                              std::string_view chat_public_key = {}) {
+                                              std::string_view chat_public_key = {},
+                                              std::string_view key_domain = {}) {
     const auto at = principal.find('@');
     const std::string username{principal.substr(0, at)};
     const std::string domain =
         at == std::string::npos ? std::string{my_domain} : std::string{principal.substr(at + 1)};
     const bool local = domain.empty() || domain == my_domain;
     const std::string lookup_domain = local ? std::string{} : domain;
+    const bool key_trusted = !local && !key_domain.empty() && domain == key_domain;
     auto rows =
         co_await pool.query("SELECT id::text FROM users WHERE username = $1 AND domain = $2",
                             params_of(username, lookup_domain));
@@ -470,7 +475,8 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
     // fact about the remote user — store it, or conversations wedge on key coverage forever.
     const std::string id{rows.rows.empty() ? std::string{} : *rows.rows[0].cells[0]};
     if (!rows.rows.empty()) {
-        if (local || chat_public_key.empty() || !sync::is_p256_spki(std::string{chat_public_key})) {
+        if (!key_trusted || chat_public_key.empty() ||
+            !sync::is_p256_spki(std::string{chat_public_key})) {
             co_return id;
         }
         co_await pool.query(
@@ -488,7 +494,8 @@ net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view m
         "RETURNING id::text",
         params_of(username, domain));
     const std::string fresh{*created.rows[0].cells[0]};
-    if (!chat_public_key.empty() && sync::is_p256_spki(std::string{chat_public_key})) {
+    if (key_trusted && !chat_public_key.empty() &&
+        sync::is_p256_spki(std::string{chat_public_key})) {
         co_await pool.query(
             "INSERT INTO chat_identities (user_id, public_key) VALUES ($1::uuid, $2) "
             "ON CONFLICT (user_id) DO NOTHING",
@@ -627,7 +634,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                             ? std::string{member.at("public_key").as_string()}
                             : std::string{};
                     const std::string user_id = co_await resolve_principal(
-                        pool, my_domain, principal_part(member.at("principal")), member_key);
+                        pool, my_domain, principal_part(member.at("principal")), member_key,
+                        emitter_domain);
                     co_await pool.query(
                         "INSERT INTO conversation_members (conversation_id, user_id) "
                         "VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING",
@@ -664,7 +672,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     pool, my_domain, principal,
                     payload.contains("public_key") && payload.at("public_key").is_string()
                         ? std::string{payload.at("public_key").as_string()}
-                        : std::string{});
+                        : std::string{},
+                    emitter_domain);
                 if (payload.at("action") == "remove") {
                     // The leaver's wraps go with them (mirroring home); the era they unwrapped
                     // only dies on the next rotation — flag it stale like a local leave.
@@ -745,6 +754,14 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string sender =
                     co_await resolve_principal(pool, my_domain, sender_principal);
+                // The emitter vouches for its relays, but the sender must still be
+                // part of this conversation — a forged principal must not inject
+                // messages as someone who was never in the room.
+                if (!co_await is_member(pool, locus->id, sender)) {
+                    spdlog::warn("federation: ignored message from non-member {} on {}",
+                                 sender_principal, emitter_domain);
+                    continue;
+                }
                 const int key_generation =
                     payload.contains("key_generation") && payload.at("key_generation").is_number()
                         ? static_cast<int>(payload.at("key_generation").as_int64())
@@ -797,6 +814,14 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string sender =
                     co_await resolve_principal(pool, my_domain, sender_principal);
+                // Same member gate as messages: signaling rings and SDPs are
+                // addressed to citizens of this server, and the claimed sender
+                // has to be in the conversation they ring from.
+                if (!co_await is_member(pool, locus->id, sender)) {
+                    spdlog::warn("federation: ignored call signal from non-member {} on {}",
+                                 sender_principal, emitter_domain);
+                    continue;
+                }
                 // Canonical principals of this server's citizens in the call.
                 const auto members =
                     co_await pool.query("SELECT u.id::text, u.username, u.domain "
@@ -847,6 +872,13 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
+                // A receipt marks THIS conversation read for the reader: the
+                // reader has to be a member of it.
+                if (!co_await is_member(pool, locus->id, user_id)) {
+                    spdlog::warn("federation: ignored receipt for non-member {} on {}", principal,
+                                 emitter_domain);
+                    continue;
+                }
                 co_await pool.query(
                     "UPDATE conversation_members SET last_read_at = $3::timestamptz "
                     "WHERE conversation_id = $1::uuid AND user_id = $2::uuid",
@@ -950,6 +982,25 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     !principal_on_domain(addressee, my_domain)) {
                     continue; // not our pair — a friend-of-friends leak, ignore
                 }
+                // The emitter must be a party's own server: requests are spoken by
+                // the requester's server; a response arrives relayed by the
+                // requester's server (which learned the addressee's decision over
+                // the pair); a removal may come from either party's. Without this
+                // pin, any paired peer could rewrite the graph of a pair it merely
+                // relays for — including two of our own users.
+                const bool requester_local = principal_on_domain(requester, my_domain);
+                const bool addressee_local = principal_on_domain(addressee, my_domain);
+                if (requester_local && addressee_local) {
+                    continue; // a friendship between locals never crosses the wire
+                }
+                const bool emitter_owns = kind == "friend-request"
+                                              ? principal_on_domain(requester, emitter_domain)
+                                              : principal_on_domain(requester, emitter_domain) ||
+                                                    principal_on_domain(addressee, emitter_domain);
+                if (!emitter_owns) {
+                    spdlog::warn("federation: ignored {} from non-owning {}", kind, emitter_domain);
+                    continue;
+                }
                 const std::string requester_id =
                     co_await resolve_principal(pool, my_domain, requester);
                 const std::string addressee_id =
@@ -959,17 +1010,24 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 // The remote party's chat key: the shadow must be wrappable
-                // from the moment the graph lands. Absent or junk is skipped.
+                // from the moment the graph lands. Absent or junk is skipped,
+                // and only the emitter's own citizen's key is ever accepted —
+                // a peer must not mint keys for users it does not home.
                 if (const auto* key = payload.if_contains("chat_key");
                     key != nullptr && key->is_string()) {
                     const std::string chat_key{key->as_string()};
-                    const bool requester_remote = !principal_on_domain(requester, my_domain);
-                    if (!chat_key.empty() && sync::is_p256_spki(chat_key)) {
+                    const std::string key_owner =
+                        principal_on_domain(requester, emitter_domain) && !requester_local
+                            ? requester_id
+                        : principal_on_domain(addressee, emitter_domain) && !addressee_local
+                            ? addressee_id
+                            : std::string{};
+                    if (!chat_key.empty() && !key_owner.empty() && sync::is_p256_spki(chat_key)) {
                         co_await pool.query(
                             "INSERT INTO chat_identities (user_id, public_key) "
                             "VALUES ($1::uuid, $2) ON CONFLICT (user_id) DO UPDATE SET "
                             "public_key = EXCLUDED.public_key",
-                            params_of(requester_remote ? requester_id : addressee_id, chat_key));
+                            params_of(key_owner, chat_key));
                     }
                 }
                 if (kind == "friend-remove") {
@@ -987,6 +1045,19 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     if (!legal) {
                         spdlog::warn("federation: ignored {} with state {}", kind, state);
                         continue;
+                    }
+                    // A response answers a request that exists here: without a pending
+                    // row in either orientation, an accepted would fabricate consent.
+                    if (kind == "friend-response") {
+                        const auto pending = co_await pool.query(
+                            "SELECT 1 FROM friendships WHERE state = 'pending' AND "
+                            "((requester = $1::uuid AND addressee = $2::uuid) OR "
+                            "(requester = $2::uuid AND addressee = $1::uuid))",
+                            params_of(requester_id, addressee_id));
+                        if (pending.rows.empty()) {
+                            spdlog::warn("federation: ignored {} with no pending request", kind);
+                            continue;
+                        }
                     }
                     // accepted outranks everything: a stale pending replay
                     // must not demote an established friendship.

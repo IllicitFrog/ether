@@ -221,7 +221,7 @@ bool valid_recipe_image_url(std::string_view url) {
     if (url.starts_with("/api/v1/spaces/") && url.size() <= 200) {
         return true;
     }
-    return url.substr(0, 4) == "http" && url.size() <= 2000;
+    return (url.starts_with("http://") || url.starts_with("https://")) && url.size() <= 2000;
 }
 
 const recipe_input& validate_recipe(const recipe_input& input) {
@@ -267,7 +267,8 @@ const recipe_input& validate_recipe(const recipe_input& input) {
                                "servings must be at most 50 characters"};
     }
     if (input.source_url.size() > 2000 ||
-        (!input.source_url.empty() && input.source_url.substr(0, 4) != "http")) {
+        (!input.source_url.empty() && !input.source_url.starts_with("http://") &&
+         !input.source_url.starts_with("https://"))) {
         throw http::http_error{http::status::bad_request, "Invalid recipe",
                                "source_url must be http(s) and under 2000 characters"};
     }

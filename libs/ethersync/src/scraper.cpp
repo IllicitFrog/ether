@@ -113,25 +113,34 @@ struct get_query {
 };
 
 // SSRF guard: scraping faces outward only. Loopback (the ops listener,
-// PostgreSQL's socket proxy), RFC1918 and IPv6 ULA/link-local ranges are
-// refused — checked per hop, because redirects re-resolve.
+// PostgreSQL's socket proxy), RFC1918, CGNAT, link-local and IPv6 ULA ranges
+// are refused — checked per hop, because redirects re-resolve.
+bool v4_public(const asio::ip::address_v4& address) {
+    const auto bytes = address.to_bytes();
+    // This-network, loopback, RFC1918, CGNAT 100.64/10, link-local, reserved.
+    return !(bytes[0] == 0 || bytes[0] == 10 || bytes[0] == 127 ||
+             (bytes[0] == 100 && (bytes[1] & 0xC0) == 64) ||
+             (bytes[0] == 172 && (bytes[1] & 0xf0) == 16) || (bytes[0] == 192 && bytes[1] == 168) ||
+             (bytes[0] == 169 && bytes[1] == 254) || (bytes[0] & 0xf0) == 240);
+}
+
 bool address_public(const asio::ip::address& address) {
     if (address.is_loopback() || address.is_multicast() || address.is_unspecified()) {
         return false;
     }
     if (address.is_v4()) {
-        const auto bytes = address.to_v4().to_bytes();
-        // RFC1918 + link-local 169.254/16.
-        return !(bytes[0] == 10 || (bytes[0] == 172 && (bytes[1] & 0xf0) == 16) ||
-                 (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 169 && bytes[1] == 254));
+        return v4_public(address.to_v4());
     }
-    if (address.to_v6().is_link_local()) {
+    const auto v6 = address.to_v6();
+    const auto bytes = v6.to_bytes();
+    if (v6.is_v4_mapped()) {
+        // Normalize to v4 first: ::ffff:192.168.0.1 must fail the v4 rules
+        // instead of sailing through on its v6 form.
+        return v4_public(asio::ip::address_v4(
+            std::array<unsigned char, 4>{bytes[12], bytes[13], bytes[14], bytes[15]}));
+    }
+    if (v6.is_link_local()) {
         return false;
-    }
-    const auto bytes = address.to_v6().to_bytes();
-    if (address.to_v6().is_v4_mapped()) {
-        const unsigned char v4 = bytes[12];
-        return !(v4 == 10 || v4 == 127 || v4 == 0);
     }
     return (bytes[0] & 0xFE) != 0xFC; // unique-local fc00::/7 out too
 }

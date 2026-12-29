@@ -198,9 +198,9 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
                                "expected a chunks array"};
     }
     if (const auto declared = body.if_contains("size");
-        declared == nullptr || !declared->is_int64()) {
+        declared == nullptr || !declared->is_int64() || declared->get_int64() < 0) {
         throw http::http_error{http::status::bad_request, "Invalid manifest",
-                               "expected an integer size"};
+                               "expected a non-negative integer size"};
     } else {
         size = static_cast<std::uint64_t>(declared->get_int64());
     }
@@ -210,10 +210,17 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
             throw http::http_error{http::status::bad_request, "Invalid manifest"};
         }
         const auto& obj = chunk.as_object();
-        out.push_back(
-            manifest_chunk{.hash_hex = http::require_string(obj, "hash"),
-                           .size = static_cast<std::uint64_t>(obj.at("size").as_int64()),
-                           .offset = static_cast<std::uint64_t>(obj.at("offset").as_int64())});
+        const auto int_field = [&obj](const char* name) {
+            const auto& value = obj.at(name);
+            if (!value.is_int64() || value.get_int64() < 0) {
+                throw http::http_error{http::status::bad_request, "Invalid manifest",
+                                       "chunk sizes and offsets must be non-negative"};
+            }
+            return static_cast<std::uint64_t>(value.get_int64());
+        };
+        out.push_back(manifest_chunk{.hash_hex = http::require_string(obj, "hash"),
+                                     .size = int_field("size"),
+                                     .offset = int_field("offset")});
     }
     return out;
 }

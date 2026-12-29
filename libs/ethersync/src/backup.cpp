@@ -495,6 +495,22 @@ struct span_chunk {
     std::uint64_t size{0};
 };
 
+// The hash lands in an object-store path (xx/remainder under the root):
+// exactly 64 hex characters is the BLAKE3 fact, and anything else must never
+// reach path construction.
+bool hex_hash_ok(const std::string& hash) {
+    if (hash.size() != 64) {
+        return false;
+    }
+    for (const char c : hash) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Parsed {"size", "chunks":[{hash,size,offset}]} of an uploaded backup.
 net::awaitable<std::expected<std::vector<span_chunk>, std::string>>
 parse_upload_manifest(const json::object& body, std::uint64_t& total_out) {
@@ -521,10 +537,22 @@ parse_upload_manifest(const json::object& body, std::uint64_t& total_out) {
         }
         span_chunk span;
         span.hash = std::string{hash->as_string()};
+        // Every field is attacker-chosen: negative int64s would wrap into
+        // huge unsigned values, the hash lands in a filesystem path, and the
+        // running sum must not overflow its tiling check.
+        if (size->as_int64() < 0 || offset->as_int64() < 0) {
+            co_return std::unexpected("chunk size and offset must be non-negative");
+        }
         span.size = static_cast<std::uint64_t>(size->as_int64());
         span.offset = static_cast<std::uint64_t>(offset->as_int64());
+        if (!hex_hash_ok(span.hash)) {
+            co_return std::unexpected("chunk hash must be 64 hex characters");
+        }
         if (span.offset != covered) {
             co_return std::unexpected("chunk offsets must tile the archive with no gaps");
+        }
+        if (span.size > std::numeric_limits<std::uint64_t>::max() - covered) {
+            co_return std::unexpected("chunk manifest overflows the declared size");
         }
         covered += span.size;
         chunks.push_back(std::move(span));

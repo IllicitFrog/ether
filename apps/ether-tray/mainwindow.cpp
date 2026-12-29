@@ -150,17 +150,26 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     });
     // The tray's session rides into the webview: a creation-time script seeds
     // the web app's localStorage token before its scripts run, so the page
-    // boots signed in as the tray account (no second login).
+    // boots signed in as the tray account (no second login). The script is
+    // profile-wide, so it origin-gates ITSELF — a bearer token landing in any
+    // other origin's localStorage (a stray navigation, a crafted link) would
+    // be exfiltratable by that page.
     QWebEngineScript sso;
     sso.setName(QStringLiteral("ether-tray-sso"));
     sso.setInjectionPoint(QWebEngineScript::InjectionPoint::DocumentCreation);
     sso.setWorldId(QWebEngineScript::MainWorld);
     sso.setRunsOnSubFrames(false);
+    const int sso_port = server_.port(server_.scheme() == "https" ? 443 : 80);
+    const QString origin = QStringLiteral("%1://%2:%3")
+                               .arg(server_.scheme(), server_.host(), QString::number(sso_port));
     QString escaped = token_;
     escaped.replace('\\', "\\\\").replace('\'', "\\'");
-    sso.setSourceCode(QStringLiteral("try { localStorage.setItem('ether.token', '%1'); "
-                                     "localStorage.removeItem('ether.user'); } catch (e) {}")
-                          .arg(escaped));
+    QString origin_escaped = origin;
+    origin_escaped.replace('\\', "\\\\").replace('\'', "\\'");
+    sso.setSourceCode(QStringLiteral("try { if (location.origin === '%2') { "
+                                     "localStorage.setItem('ether.token', '%1'); "
+                                     "localStorage.removeItem('ether.user'); } } catch (e) {}")
+                          .arg(escaped, origin_escaped));
     view_->page()->profile()->scripts()->insert(sso);
     setCentralWidget(view_);
     view_->load(server_);
@@ -351,9 +360,22 @@ void MainWindow::navigate_to(const QString& hash) {
     show();
     raise();
     activateWindow();
+    // The link is appended after the fragment marker, so nothing in it can
+    // move the page off the server's origin — the hardening is loading it as
+    // a fragment, never as a URL; control characters are rejected outright.
+    QString fragment = hash;
+    if (fragment.startsWith(QLatin1Char('#'))) {
+        fragment.remove(0, 1);
+    }
+    for (const QChar& c : fragment) {
+        if (c.category() == QChar::Other_Control) {
+            view_->load(server_);
+            return;
+        }
+    }
     // Always load the full route URL: a hash-only hop onto a page that is
     // still booting would silently land on the app home instead.
-    view_->load(QUrl{server_.toString() + hash});
+    view_->load(QUrl{server_.toString() + QLatin1Char('#') + fragment});
 }
 
 void MainWindow::showEvent(QShowEvent* event) {

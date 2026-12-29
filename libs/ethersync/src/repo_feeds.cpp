@@ -113,7 +113,11 @@ net::awaitable<void> fetch_one(db::pool& pool, const db::row& row, int poll_minu
         entries.push_back(json::object{
             {"guid", clip(item.guid.empty() ? item.title : item.guid, 2000)},
             {"title", clip(item.title, 500)},
-            {"link", clip(item.link, 2000)},
+            // Feed links render as hrefs and come from an arbitrary remote
+            // document: only http(s) URLs are ever stored.
+            {"link", item.link.starts_with("http://") || item.link.starts_with("https://")
+                         ? clip(item.link, 2000)
+                         : std::string{}},
             {"author", clip(item.author, 200)},
             {"summary", clip(item.summary, 20000)},
             {"epoch", std::to_string(parse_feed_time(item.published))},
