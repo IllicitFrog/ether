@@ -143,9 +143,7 @@ bool object_store::exists(const std::string& hex_hash) {
 }
 
 std::filesystem::path object_store::object_path(const std::string& hex_hash) const {
-    // Callers usually pre-validate, but path construction is the one place a
-    // bad hash becomes traversal: refuse anything that is not exactly the
-    // content-addressed shape.
+    // Last line of defense: a bad hash here becomes path traversal.
     const bool hex = hex_hash.size() == 64 &&
                      hex_hash.find_first_not_of("0123456789abcdef") == std::string::npos;
     if (!hex) {

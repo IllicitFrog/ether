@@ -335,11 +335,10 @@ net::awaitable<std::string> http_get(const std::string& url) {
         if (!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())) {
             throw http::http_error{http::status::bad_gateway, "SNI failed", url};
         }
-        // verify_peer alone accepts ANY CA-trusted certificate: pin the
-        // handshake to the configured host, or a network attacker with any
-        // trusted cert could impersonate the editor and hand out templates.
-        SSL_set_hostflags(stream.native_handle(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (!SSL_set1_host(stream.native_handle(), host.c_str())) {
+        // verify_peer alone accepts any CA-trusted cert: pin the host.
+        X509_VERIFY_PARAM* param = SSL_get0_param(stream.native_handle());
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (X509_VERIFY_PARAM_set1_host(param, host.c_str(), 0) != 1) {
             throw http::http_error{http::status::bad_gateway, "Host verification failed", url};
         }
 #pragma GCC diagnostic pop
@@ -514,9 +513,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 if (!grant.can_write) {
                     throw http::http_error{http::status::forbidden, "Read-only access token"};
                 }
-                // Tokens live 24 hours: the stored grant can outlive the
-                // membership it was minted from, so every mutating lock op
-                // re-resolves the node and re-checks the live role.
+                // The 24h token can outlive its membership: recheck the live role.
                 const node_info node = co_await get_node(pool, grant.user, p.at("nid"));
                 if ((co_await role_on_node(pool, grant.user, node)) < access_role::editor) {
                     throw http::http_error{http::status::forbidden, "Write access revoked"};
@@ -526,9 +523,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 if (lock_header.empty()) {
                     throw http::http_error{http::status::bad_request, "Missing X-WOPI-Lock"};
                 }
-                // Read-modify-write under a per-node advisory lock: two
-                // editors racing LOCK must not both observe "no lock" and
-                // silently overwrite each other.
+                // Read-modify-write under a per-node advisory lock.
                 bool conflict = false;
                 co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
                     co_await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))",

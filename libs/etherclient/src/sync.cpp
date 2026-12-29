@@ -1000,11 +1000,8 @@ bool sync_engine::pull_delta(state_map& state) {
         }
         const fs::path path = opts_.root / fs::path{key};
 
-        // Every branch below touches the filesystem — create, download,
-        // rename, remove_all. A symlinked component (including a symlinked
-        // parent) would divert the write or the delete outside the root, so
-        // refuse the whole change and let the cursor move on; the full walk
-        // reconciles what was skipped.
+        // Every branch below touches the filesystem: refuse symlinked
+        // components rather than divert writes or deletes outside the root.
         if (!remote_writable(path, last_)) {
             if (change.seq > cursor_) {
                 cursor_ = change.seq;
@@ -1137,9 +1134,7 @@ void sync_engine::pull_remote(state_map& state, const std::string& parent_node, 
         seen_keys.insert(key);
 
         if (node.is_dir) {
-            // Directory creation walks remote_writable on every component:
-            // a planted local symlink must not divert the pull outside the
-            // root (the guard reports into last_.errors).
+            // A planted symlink must not divert the pull outside the root.
             if (!remote_writable(path, last_)) {
                 continue;
             }

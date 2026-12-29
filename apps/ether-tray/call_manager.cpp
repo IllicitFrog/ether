@@ -91,7 +91,7 @@ void CallManager::decrypt(const std::string& cid, const std::string& blob, const
         done(std::nullopt);
         return;
     }
-    dialog_->fetch_keys_for(cid, [this, cid, blob, iv, done = std::move(done)](
+    dialog_->fetch_keys_for(cid, [cid, blob, iv, done = std::move(done)](
                                      const std::map<int, std::vector<std::byte>>& eras) {
         for (auto era = eras.rbegin(); era != eras.rend(); ++era) {
             try {
@@ -245,7 +245,7 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
             // One busy callee does not end a group ring; only when every
             // target has declined does the caller stand down.
             busy_peers_.insert(from);
-            if (others(cid_).size() > busy_peers_.size()) {
+            if (static_cast<qint64>(others(cid_).size()) > busy_peers_.size()) {
                 return;
             }
             ring_timer_.stop();

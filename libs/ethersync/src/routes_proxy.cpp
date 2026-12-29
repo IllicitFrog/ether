@@ -29,10 +29,8 @@ std::map<std::pair<std::string, std::string>,
          std::pair<std::string, std::chrono::steady_clock::time_point>>
     session_cache;
 
-// Credential query parameters must never reach the peer: the user already
-// authenticated here and the relay carries its own shadow session in the
-// Authorization header, so a forwarded ?token= would hand the origin server
-// (and every proxy log along the way) a reusable credential for THIS server.
+// The relay authenticates via its own shadow session: a forwarded
+// ?token= would leak a reusable credential for THIS server to the peer.
 std::string strip_auth_query(const std::string& target) {
     const auto question = target.find('?');
     if (question == std::string::npos) {

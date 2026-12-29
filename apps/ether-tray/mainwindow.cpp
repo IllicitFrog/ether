@@ -145,9 +145,8 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     connect(view_, &QWebEngineView::loadFinished, this, [this](bool ok) {
         page_loaded_ = ok && !page_loaded_; // loadStarted already cleared it
     });
-    // Seeds the web app's token before its scripts run. The script is
-    // profile-wide, so it origin-gates itself — the token must never land
-    // in another origin's localStorage.
+    // Seeds the web app's token; profile-wide, so it origin-gates itself —
+    // the token must never land in another origin's localStorage.
     QWebEngineScript sso;
     sso.setName(QStringLiteral("ether-tray-sso"));
     sso.setInjectionPoint(QWebEngineScript::InjectionPoint::DocumentCreation);
@@ -235,9 +234,8 @@ void MainWindow::open_vault_dialog() {
     vault_dialog_->activateWindow();
 }
 
-// One long-lived events socket, 3s reconnects. The session token never
-// rides in the URL: an async one-time ticket (token fallback for older
-// servers), like the web client.
+// One events socket, 3s reconnects. The token never rides in the URL:
+// async one-time ticket, token fallback for older servers (web parity).
 void MainWindow::connect_events() {
     if (events_.state() != QAbstractSocket::UnconnectedState) {
         return;
@@ -277,9 +275,7 @@ void MainWindow::connect_events() {
     });
 }
 
-// The dialog exists for the whole session: calls need its era keys and
-// rosters even when it has never been opened, so the constructor builds it
-// hidden and wires both directions with the call manager.
+// Built hidden at startup: calls need era keys before any chat open.
 void MainWindow::ensure_chat_dialog() {
     if (chat_dialog_ != nullptr) {
         return;

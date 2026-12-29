@@ -453,10 +453,7 @@ bool instance::verify_response(const http::response_base& res, const friend_pin&
 namespace {
 
 // "bob@b.ca" seen from b.ca resolves to the LOCAL bob (domain = ''); from anywhere else it
-// resolves to (or creates) a shadow row: no password, no email, never a login. Returns uuid.
-// key_domain pins key writes: a chat key is only ever accepted for a principal the
-// EMITTER plausibly owns — an event from b.ca must not mint or replace the key of a
-// shadow homed on a third server, let alone a local identity.
+// resolves to (or creates) a shadow row; key_domain pins key writes to the emitter's citizens.
 net::awaitable<std::string> resolve_principal(db::pool& pool, std::string_view my_domain,
                                               std::string_view principal,
                                               std::string_view chat_public_key = {},
@@ -754,9 +751,7 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string sender =
                     co_await resolve_principal(pool, my_domain, sender_principal);
-                // The emitter vouches for its relays, but the sender must still be
-                // part of this conversation — a forged principal must not inject
-                // messages as someone who was never in the room.
+                // A forged principal must not inject messages as a non-member.
                 if (!co_await is_member(pool, locus->id, sender)) {
                     spdlog::warn("federation: ignored message from non-member {} on {}",
                                  sender_principal, emitter_domain);
@@ -814,9 +809,7 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                 }
                 const std::string sender =
                     co_await resolve_principal(pool, my_domain, sender_principal);
-                // Same member gate as messages: signaling rings and SDPs are
-                // addressed to citizens of this server, and the claimed sender
-                // has to be in the conversation they ring from.
+                // Same member gate as messages.
                 if (!co_await is_member(pool, locus->id, sender)) {
                     spdlog::warn("federation: ignored call signal from non-member {} on {}",
                                  sender_principal, emitter_domain);
@@ -831,9 +824,7 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                                         "AND (u.domain = '' OR u.domain = $2)",
                                         params_of(locus->id, std::string{my_domain}));
                 const auto& to = payload.at("to").as_array();
-                // Mirror the local relay's caps: the frame rides pg_notify,
-                // whose payloads die at 8000 bytes, so an oversized blob from
-                // a paired peer would silently drop the signal.
+                // pg_notify dies at 8000 bytes: mirror the local relay's caps.
                 const auto& blob = payload.at("blob").as_string();
                 const auto& iv = payload.at("iv").as_string();
                 if (blob.empty() || blob.size() > 6 * 1024 || iv.empty() || iv.size() > 64) {
@@ -982,12 +973,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     !principal_on_domain(addressee, my_domain)) {
                     continue; // not our pair — a friend-of-friends leak, ignore
                 }
-                // The emitter must be a party's own server: requests are spoken by
-                // the requester's server; a response arrives relayed by the
-                // requester's server (which learned the addressee's decision over
-                // the pair); a removal may come from either party's. Without this
-                // pin, any paired peer could rewrite the graph of a pair it merely
-                // relays for — including two of our own users.
+                // The emitter must be a party's own server, or a paired peer could
+                // rewrite the graph of a pair it merely relays for.
                 const bool requester_local = principal_on_domain(requester, my_domain);
                 const bool addressee_local = principal_on_domain(addressee, my_domain);
                 if (requester_local && addressee_local) {
@@ -1009,10 +996,8 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     // A block always outranks the graph: skip the event.
                     continue;
                 }
-                // The remote party's chat key: the shadow must be wrappable
-                // from the moment the graph lands. Absent or junk is skipped,
-                // and only the emitter's own citizen's key is ever accepted —
-                // a peer must not mint keys for users it does not home.
+                // Only the emitter's own citizen's key is accepted, and only if
+                // valid — the shadow must be wrappable from the moment the graph lands.
                 if (const auto* key = payload.if_contains("chat_key");
                     key != nullptr && key->is_string()) {
                     const std::string chat_key{key->as_string()};

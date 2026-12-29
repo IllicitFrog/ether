@@ -150,7 +150,7 @@ void CallWindow::drop_tiles_prefix(const QString& prefix) {
             it.value()->deleteLater();
             it = tiles_.erase(it);
         } else {
-            it += 1;
+            ++it;
         }
     }
 }

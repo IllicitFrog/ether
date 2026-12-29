@@ -123,9 +123,8 @@ net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
     co_return result;
 }
 
-// Unreferenced chunks are somebody's half-finished upload: a global ceiling
-// keeps an authenticated flood from owning the disk until the one-day gc
-// pass reclaims them. Thrown text surfaces as an unprocessable entity.
+// Unreferenced chunks are half-finished uploads: cap them so a flood
+// cannot own the disk before the one-day gc pass.
 net::awaitable<std::uint64_t> store::pending_bytes() {
     const auto rows = co_await database_.query(
         "SELECT COALESCE(sum(stored_size), 0)::text FROM chunks WHERE refcount <= 0");

@@ -35,15 +35,18 @@ inline std::vector<uint8_t> rgba_to_i420(const uint8_t* rgba, int width, int hei
     uint8_t* u = y + y_size;
     uint8_t* v = u + c_width * c_height;
     for (int row = 0; row < height; row += 1) {
-        const uint8_t* line = rgba + static_cast<std::size_t>(row) * width * 4;
-        uint8_t* y_line = y + static_cast<std::size_t>(row) * width;
+        const uint8_t* line =
+            rgba + static_cast<std::size_t>(row) * static_cast<std::size_t>(width) * 4;
+        uint8_t* y_line = y + static_cast<std::size_t>(row) * static_cast<std::size_t>(width);
         for (int col = 0; col < width; col += 1) {
             const int r = line[col * 4];
             const int g = line[col * 4 + 1];
             const int b = line[col * 4 + 2];
             y_line[col] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
             if (row % 2 == 0 && col % 2 == 0) {
-                const std::size_t at = static_cast<std::size_t>(row / 2) * c_width + col / 2;
+                const std::size_t at =
+                    static_cast<std::size_t>(row / 2) * static_cast<std::size_t>(c_width) +
+                    static_cast<std::size_t>(col / 2);
                 // Chroma centers at 128; the shifted sums clamp at the extremes.
                 const int cb = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
                 const int cr = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
@@ -61,9 +64,12 @@ inline QImage i420_to_qimage(const uint8_t* y, const uint8_t* u, const uint8_t* 
     QImage image(width, height, QImage::Format_RGB32);
     for (int row = 0; row < height; row += 1) {
         auto* out = reinterpret_cast<uint32_t*>(image.scanLine(row));
-        const uint8_t* y_line = y + static_cast<std::size_t>(row) * y_stride;
-        const uint8_t* u_line = u + static_cast<std::size_t>(row / 2) * c_stride;
-        const uint8_t* v_line = v + static_cast<std::size_t>(row / 2) * c_stride;
+        const uint8_t* y_line =
+            y + static_cast<std::size_t>(row) * static_cast<std::size_t>(y_stride);
+        const uint8_t* u_line =
+            u + static_cast<std::size_t>(row / 2) * static_cast<std::size_t>(c_stride);
+        const uint8_t* v_line =
+            v + static_cast<std::size_t>(row / 2) * static_cast<std::size_t>(c_stride);
         for (int col = 0; col < width; col += 1) {
             const int luma = y_line[col];
             const int cb = u_line[col / 2] - 128;
@@ -115,8 +121,8 @@ class Vp8Encoder {
             return {};
         }
         vpx_image_t image;
-        vpx_img_wrap(&image, VPX_IMG_FMT_I420, width_, height_, 1,
-                     const_cast<uint8_t*>(i420.data()));
+        vpx_img_wrap(&image, VPX_IMG_FMT_I420, static_cast<unsigned int>(width_),
+                     static_cast<unsigned int>(height_), 1, const_cast<uint8_t*>(i420.data()));
         const vpx_codec_err_t status = vpx_codec_encode(
             &ctx_, &image, timestamp_, 1, force_key ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME);
         timestamp_ += 1;

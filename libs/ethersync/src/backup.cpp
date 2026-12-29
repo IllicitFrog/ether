@@ -495,9 +495,7 @@ struct span_chunk {
     std::uint64_t size{0};
 };
 
-// The hash lands in an object-store path (xx/remainder under the root):
-// exactly 64 hex characters is the BLAKE3 fact, and anything else must never
-// reach path construction.
+// The hash lands in an object-store path: only the BLAKE3 shape qualifies.
 bool hex_hash_ok(const std::string& hash) {
     if (hash.size() != 64) {
         return false;
@@ -537,9 +535,7 @@ parse_upload_manifest(const json::object& body, std::uint64_t& total_out) {
         }
         span_chunk span;
         span.hash = std::string{hash->as_string()};
-        // Every field is attacker-chosen: negative int64s would wrap into
-        // huge unsigned values, the hash lands in a filesystem path, and the
-        // running sum must not overflow its tiling check.
+        // Every field is attacker-chosen: negatives would wrap unsigned.
         if (size->as_int64() < 0 || offset->as_int64() < 0) {
             co_return std::unexpected("chunk size and offset must be non-negative");
         }

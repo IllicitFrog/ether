@@ -145,9 +145,7 @@ export function createCallManager(host: CallHost) {
 
   // ---- signaling ---------------------------------------------------------
 
-  // cid and callId are parameters, not the live lets: an await inside (the
-  // era key fetch) must never seal or post under a conversation the call
-  // moved on to.
+  // Explicit ids: the era-key await must not seal under a moved-on call.
   async function signal(payload: Omit<CallSignal, 'v' | 'sid' | 'call' | 'from' | 'n'>,
                         to: string[], convoId: string = cid,
                         callIdArg: string = callId): Promise<void> {
@@ -171,8 +169,7 @@ export function createCallManager(host: CallHost) {
   function newPeer(peerId: string, offerer: boolean): Peer {
     const old = peers.get(peerId);
     if (old != null) {
-      // A renegotiation race replaced this peer's connection: close the old
-      // one or it lingers, its handlers still acting under the same id.
+      // A renegotiation race replaced this peer: close the old connection.
       try {
         old.pc.close();
       } catch {
@@ -383,9 +380,7 @@ export function createCallManager(host: CallHost) {
       if (now - signal_.iat > MAX_SIGNAL_AGE_S || signal_.iat - now > 5) return;
     }
     if (signal_.call !== callId || state === 'idle') {
-      // A ring starts a session only from idle; a ring for someone else's
-      // call still deserves a busy so the caller never rings a busy peer
-      // out for the full 45 seconds.
+      // A ring starts only from idle; anyone else's ring still gets a busy.
       if (signal_.t === 'ring') {
         if (state === 'idle' && signal_.from !== host.me) {
           cid = signalCid;

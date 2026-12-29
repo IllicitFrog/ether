@@ -246,9 +246,8 @@ bool sign_in(QWidget* parent, Connection& conn) {
         conn.port = QString::number(url.port(conn.tls ? 443 : 80));
         auto api = make_api(conn, settings);
         if (conn.tls && settings.value(pin_key(conn)).toString().isEmpty()) {
-            // First contact with this server: show the certificate BEFORE any
-            // credential rides the connection. A man-in-the-middle present at
-            // sign-in otherwise harvests the password and pins their own key.
+            // Fingerprint before credentials, so a present attacker
+            // harvests nothing and cannot pin their own key.
             const std::string served = api->ping() ? api->fingerprint() : std::string{};
             QString fingerprint;
             for (std::size_t i = 0; i + 1 < served.size(); i += 2) {
@@ -314,11 +313,8 @@ int main(int argc, char** argv) {
     QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
     QApplication::setApplicationName("ether-tray");
     QApplication::setOrganizationName("ether");
-    // Calls inside the hosted web UI need a secure context for mic/cam;
-    // Chromium locks these flags once the application object exists, so every
-    // plain-HTTP server the user has signed into is marked secure up front
-    // (the https servers need no help). The native call window never needed
-    // this.
+    // Mark every signed-into plain-HTTP server as a secure context before
+    // Chromium locks the flags (mic/cam in the hosted web UI needs it).
     {
         const QSettings settings;
         QStringList origins;

@@ -408,7 +408,8 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                                                              .make = extracted->make,
                                                              .model = extracted->model,
                                                              .width = extracted->width,
-                                                             .height = extracted->height}};
+                                                             .height = extracted->height,
+                                                             .tags = {}}};
                 }
             }
             if (!meta.has_value()) {

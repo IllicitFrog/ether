@@ -24,9 +24,7 @@ struct storage_params {
     int zstd_level{3};
     bool encryption{true};
     chunking_params chunking{1024 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024};
-    // Ceiling on unreferenced (refcount <= 0) chunk bytes: uploads that never
-    // committed. Bounds the disk an authenticated flood can own between
-    // ingest and the one-day gc pass.
+    // Ceiling on unreferenced chunk bytes (0 disables).
     std::uint64_t pending_cap{16ull << 30};
 };
 

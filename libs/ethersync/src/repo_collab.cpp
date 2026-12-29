@@ -92,11 +92,8 @@ net::awaitable<void> emit_grant_events(db::pool& pool, std::string_view kind, st
     }
 }
 
-// Group changes must retire the federated listings the group carried:
-// delete_group drops its grants outright, and removing a member drops the
-// grants that member reached through the group. Without revocation events
-// the remote Shared-with-me rows linger until an unrelated event refreshes
-// them. Collected BEFORE the grants vanish, emitted after they do.
+// Retire the federated listings a group change wipes out: collected
+// BEFORE the grants vanish, emitted after they do.
 net::awaitable<std::vector<std::tuple<std::string, std::string, std::string>>>
 collect_group_revocations(db::pool& pool, std::string_view gid, std::string_view uid = {}) {
     const std::string member_filter = uid.empty() ? "" : " AND u.id = $2::uuid";

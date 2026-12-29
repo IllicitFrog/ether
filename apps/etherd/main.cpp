@@ -108,9 +108,8 @@ asio::awaitable<void> retention_loop(ether::db::pool& pool, ether::store::store&
             spdlog::info("retention: purged {} spaces, {} users past grace, {} trashed nodes",
                          purged_spaces, purged_users, purged_trash);
         }
-        // Chunk gc runs every pass, purge or no: uploads that never committed
-        // sit at refcount 0 and would otherwise pile up until a purge happened
-        // to run (the one-day TTL already protects in-flight uploads).
+        // Gc every pass: uncommitted uploads sit at refcount 0 until the
+        // one-day TTL (which already protects in-flight uploads).
         std::uint64_t collected = 0;
         co_await phase("chunk gc",
                        [&]() -> asio::awaitable<void> { collected = co_await storage.gc(); });
