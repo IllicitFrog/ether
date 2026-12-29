@@ -245,6 +245,38 @@ bool sign_in(QWidget* parent, Connection& conn) {
         conn.host = url.host();
         conn.port = QString::number(url.port(conn.tls ? 443 : 80));
         auto api = make_api(conn, settings);
+        if (conn.tls && settings.value(pin_key(conn)).toString().isEmpty()) {
+            // First contact with this server: show the certificate BEFORE any
+            // credential rides the connection. A man-in-the-middle present at
+            // sign-in otherwise harvests the password and pins their own key.
+            const std::string served = api->ping() ? api->fingerprint() : std::string{};
+            QString fingerprint;
+            for (std::size_t i = 0; i + 1 < served.size(); i += 2) {
+                if (!fingerprint.isEmpty()) {
+                    fingerprint += QLatin1Char(':');
+                }
+                fingerprint += QString::fromStdString(served.substr(i, 2));
+            }
+            const auto trust = QMessageBox::question(
+                &dialog, QApplication::tr("Trust this server?"),
+                fingerprint.isEmpty()
+                    ? QApplication::tr("First connection to %1 — the server did not "
+                                       "present a certificate. Continue?")
+                          .arg(conn.host + QLatin1Char(':') + conn.port)
+                    : QApplication::tr("First connection to %1.\n\n"
+                                       "Certificate SHA-256:\n%2\n\n"
+                                       "Trust it and sign in? Later connections refuse "
+                                       "anything but this exact certificate.")
+                          .arg(conn.host + QLatin1Char(':') + conn.port, fingerprint),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            if (trust != QMessageBox::Yes) {
+                continue; // back to the form; nothing was sent but the probe
+            }
+            if (!served.empty()) {
+                settings.setValue(pin_key(conn), QString::fromStdString(served));
+                api = make_api(conn, settings); // rebuild with the pin active
+            }
+        }
         try {
             api->login(username->text().toStdString(), password->text().toStdString());
             conn.token = QString::fromStdString(api->token());

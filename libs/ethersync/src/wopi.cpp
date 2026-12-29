@@ -335,6 +335,13 @@ net::awaitable<std::string> http_get(const std::string& url) {
         if (!SSL_set_tlsext_host_name(stream.native_handle(), host.c_str())) {
             throw http::http_error{http::status::bad_gateway, "SNI failed", url};
         }
+        // verify_peer alone accepts ANY CA-trusted certificate: pin the
+        // handshake to the configured host, or a network attacker with any
+        // trusted cert could impersonate the editor and hand out templates.
+        SSL_set_hostflags(stream.native_handle(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (!SSL_set1_host(stream.native_handle(), host.c_str())) {
+            throw http::http_error{http::status::bad_gateway, "Host verification failed", url};
+        }
 #pragma GCC diagnostic pop
         co_await stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
         co_await beast::http::async_write(stream, req, net::use_awaitable);
@@ -507,25 +514,65 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 if (!grant.can_write) {
                     throw http::http_error{http::status::forbidden, "Read-only access token"};
                 }
+                // Tokens live 24 hours: the stored grant can outlive the
+                // membership it was minted from, so every mutating lock op
+                // re-resolves the node and re-checks the live role.
+                const node_info node = co_await get_node(pool, grant.user, p.at("nid"));
+                if ((co_await role_on_node(pool, grant.user, node)) < access_role::editor) {
+                    throw http::http_error{http::status::forbidden, "Write access revoked"};
+                }
             }
             if (override_header == "LOCK" || override_header == "REFRESH_LOCK") {
                 if (lock_header.empty()) {
                     throw http::http_error{http::status::bad_request, "Missing X-WOPI-Lock"};
                 }
-                if (current.has_value() && !lock_owner && current->lock_value != lock_header) {
+                // Read-modify-write under a per-node advisory lock: two
+                // editors racing LOCK must not both observe "no lock" and
+                // silently overwrite each other.
+                bool conflict = false;
+                co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+                    co_await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))",
+                                      {std::string{p.at("nid")}});
+                    const auto locked =
+                        co_await tx.query("SELECT lock_value, user_id::text FROM wopi_locks "
+                                          "WHERE node_id = $1::uuid AND expires_at > now()",
+                                          {std::string{p.at("nid")}});
+                    if (!locked.rows.empty()) {
+                        const wopi_lock held{.lock_value = *locked.rows[0].cells[0],
+                                             .user_id = *locked.rows[0].cells[1]};
+                        if (held.user_id != grant.user.id && held.lock_value != lock_header) {
+                            conflict = true;
+                            co_return;
+                        }
+                    }
+                    co_await tx.query(
+                        "INSERT INTO wopi_locks (node_id, lock_value, user_id, expires_at) "
+                        "VALUES ($1::uuid, $2, $3::uuid, now() + interval '30 minutes') "
+                        "ON CONFLICT (node_id) DO UPDATE SET lock_value = $2, user_id = $3::uuid, "
+                        "expires_at = now() + interval '30 minutes'",
+                        {std::string{p.at("nid")}, lock_header, grant.user.id});
+                });
+                if (conflict) {
                     co_return lock_conflict(current);
                 }
-                co_await set_wopi_lock(
-                    pool, p.at("nid"),
-                    wopi_lock{.lock_value = lock_header, .user_id = grant.user.id});
                 co_return empty_ok();
             }
             if (override_header == "UNLOCK") {
-                // The lock string must match, holder or not.
-                if (!current.has_value() || current->lock_value != lock_header) {
+                // The lock string must match, holder or not — and the check
+                // and the delete are one serialized step.
+                bool conflict = false;
+                co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+                    co_await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))",
+                                      {std::string{p.at("nid")}});
+                    const auto deleted = co_await tx.query(
+                        "DELETE FROM wopi_locks WHERE node_id = $1::uuid AND lock_value = $2 "
+                        "RETURNING 1",
+                        {std::string{p.at("nid")}, lock_header});
+                    conflict = deleted.rows.empty();
+                });
+                if (conflict) {
                     co_return lock_conflict(current);
                 }
-                co_await clear_wopi_lock(pool, p.at("nid"));
                 co_return empty_ok();
             }
             throw http::http_error{http::status::not_implemented, "Unsupported X-WOPI-Override",

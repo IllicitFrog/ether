@@ -123,8 +123,30 @@ net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
     co_return result;
 }
 
+// Unreferenced chunks are somebody's half-finished upload: a global ceiling
+// keeps an authenticated flood from owning the disk until the one-day gc
+// pass reclaims them. Thrown text surfaces as an unprocessable entity.
+net::awaitable<std::uint64_t> store::pending_bytes() {
+    const auto rows = co_await database_.query(
+        "SELECT COALESCE(sum(stored_size), 0)::text FROM chunks WHERE refcount <= 0");
+    co_return rows.rows.empty() || !rows.rows[0].cells[0].has_value()
+        ? 0
+        : std::strtoull((*rows.rows[0].cells[0]).c_str(), nullptr, 10);
+}
+
+net::awaitable<void> store::check_pending_room(std::uint64_t incoming) {
+    if (params_.pending_cap == 0) {
+        co_return; // 0 disables the ceiling
+    }
+    const std::uint64_t pending = co_await pending_bytes();
+    if (pending + incoming > params_.pending_cap) {
+        throw std::runtime_error{"pending chunk storage is full; commit or wait for the gc pass"};
+    }
+}
+
 net::awaitable<void> store::ingest_chunk(const std::string& hex_hash,
                                          std::span<const std::byte> compressed) {
+    co_await check_pending_room(compressed.size());
     std::vector<std::byte> body{compressed.begin(), compressed.end()};
     std::uint64_t stored_size = 0;
     std::size_t plain_size = 0;
@@ -198,6 +220,11 @@ store::missing_hashes(std::span<const std::string> hex_hashes) {
 net::awaitable<void>
 store::ingest_batch(std::vector<std::pair<std::string, std::vector<std::byte>>> chunks) {
     const std::size_t count = chunks.size();
+    std::uint64_t incoming = 0;
+    for (const auto& [hex, compressed] : chunks) {
+        incoming += compressed.size();
+    }
+    co_await check_pending_room(incoming);
     std::vector<std::uint64_t> plain_sizes(count);
     std::vector<std::uint64_t> stored_sizes(count, 0);
     co_await net::co_spawn(
@@ -244,6 +271,7 @@ store::ingest_batch(std::vector<std::pair<std::string, std::vector<std::byte>>> 
 }
 
 net::awaitable<std::string> store::ingest_plain(std::span<const std::byte> plain) {
+    co_await check_pending_room(plain.size());
     std::vector<std::byte> input{plain.begin(), plain.end()};
     const std::string hex = to_hex(hash_bytes(input));
     std::uint64_t stored_size = 0;

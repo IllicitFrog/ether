@@ -24,6 +24,10 @@ struct storage_params {
     int zstd_level{3};
     bool encryption{true};
     chunking_params chunking{1024 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024};
+    // Ceiling on unreferenced (refcount <= 0) chunk bytes: uploads that never
+    // committed. Bounds the disk an authenticated flood can own between
+    // ingest and the one-day gc pass.
+    std::uint64_t pending_cap{16ull << 30};
 };
 
 struct stored_chunk {
@@ -110,6 +114,9 @@ class store {
     [[nodiscard]] bool encrypted() const { return master_.has_value(); }
 
   private:
+    // Pending-ingest accounting for the unreferenced-chunk ceiling.
+    net::awaitable<std::uint64_t> pending_bytes();
+    net::awaitable<void> check_pending_room(std::uint64_t incoming);
     std::vector<std::byte> read_chunk_blocking(const std::string& hash_hex, bool verify);
     void store_chunk(const std::vector<std::byte>& chunk, std::string& hash_hex_out,
                      std::uint64_t& plain_size_out, std::uint64_t& stored_size_out);

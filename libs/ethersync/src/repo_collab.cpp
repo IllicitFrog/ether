@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace ether::sync {
@@ -88,6 +89,38 @@ net::awaitable<void> emit_grant_events(db::pool& pool, std::string_view kind, st
             }
         }
         co_await fed::outbox_append(pool, domain, kind, payload);
+    }
+}
+
+// Group changes must retire the federated listings the group carried:
+// delete_group drops its grants outright, and removing a member drops the
+// grants that member reached through the group. Without revocation events
+// the remote Shared-with-me rows linger until an unrelated event refreshes
+// them. Collected BEFORE the grants vanish, emitted after they do.
+net::awaitable<std::vector<std::tuple<std::string, std::string, std::string>>>
+collect_group_revocations(db::pool& pool, std::string_view gid, std::string_view uid = {}) {
+    const std::string member_filter = uid.empty() ? "" : " AND u.id = $2::uuid";
+    auto rows = co_await pool.query(
+        "SELECT g.space_id::text, u.username || '@' || u.domain, u.domain "
+        "FROM grants g "
+        "JOIN group_members m ON m.group_id = g.principal_id AND g.principal_type = 'group' "
+        "JOIN users u ON u.id = m.user_id "
+        "WHERE g.principal_type = 'group' AND g.principal_id = $1::uuid AND u.domain <> ''" +
+            member_filter,
+        uid.empty() ? params_of(std::string{gid}) : params_of(std::string{gid}, std::string{uid}));
+    std::vector<std::tuple<std::string, std::string, std::string>> out;
+    for (const auto& row : rows.rows) {
+        out.emplace_back(*row.cells[0], *row.cells[1], *row.cells[2]);
+    }
+    co_return out;
+}
+
+net::awaitable<void>
+emit_group_revocations(db::pool& pool,
+                       const std::vector<std::tuple<std::string, std::string, std::string>>& all) {
+    for (const auto& [space_id, principal, domain] : all) {
+        json::object payload{{"space_id", space_id}, {"principal", principal}};
+        co_await fed::outbox_append(pool, domain, "grant-revoked", payload);
     }
 }
 } // namespace
@@ -556,6 +589,7 @@ net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::
     // Grants have no FK to groups (polymorphic principal): drop them with the
     // group or they linger as zombies the sharing view still renders. One
     // transaction so a failure can't leave a live group without its grants.
+    const auto revocations = co_await collect_group_revocations(pool, gid);
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query(
             "DELETE FROM grants WHERE principal_type = 'group' AND principal_id = $1::uuid",
@@ -563,6 +597,7 @@ net::awaitable<void> delete_group(db::pool& pool, const auth::user& actor, std::
         co_await tx.query("DELETE FROM groups WHERE id = $1::uuid", {std::string{gid}});
         co_return;
     });
+    co_await emit_group_revocations(pool, revocations);
     co_return;
 }
 
@@ -860,9 +895,14 @@ net::awaitable<void> remove_group_member(db::pool& pool, const auth::user& actor
         throw http::http_error{http::status::bad_request, "Owner cannot leave",
                                "transfer the group to leave it"};
     }
+    // The departed member loses every grant the group carried: collect the
+    // federated listings while the membership still exists, then retire them
+    // after the delete.
+    const auto revocations = co_await collect_group_revocations(pool, gid, uid);
     co_await pool.query(
         "DELETE FROM group_members WHERE group_id = $1::uuid AND user_id = $2::uuid",
         {std::string{gid}, std::string{uid}});
+    co_await emit_group_revocations(pool, revocations);
     co_return;
 }
 

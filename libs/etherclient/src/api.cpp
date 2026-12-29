@@ -278,6 +278,15 @@ bool api_client::token_valid() {
     }
 }
 
+bool api_client::ping() {
+    try {
+        (void)send("GET", "/healthz", {}, "");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 std::vector<remote_space> api_client::list_spaces() {
     const auto res = send("GET", "/api/v1/spaces", {}, "");
     check(res);

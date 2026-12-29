@@ -87,9 +87,8 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     view_ = new QWebEngineView{this};
     connect(view_->page(), &QWebEnginePage::certificateError, this,
             [pin](const QWebEngineCertificateError& error) { accept_self_signed(error, pin); });
-    // The events websocket rides the same self-signed certificate as the
-    // API: accept only the pinned leaf, and let a transport error restart
-    // the reconnect timer — a failed handshake fires no `disconnected`.
+    // Events socket: accept only the pinned leaf; handshake failures fire
+    // no `disconnected`, so errors restart the reconnect timer.
     connect(&events_, &QWebSocket::sslErrors, this, [this](const QList<QSslError>& errors) {
         const auto accept = pinned_errors(errors, cert_pin_);
         if (!accept.isEmpty()) {
@@ -98,10 +97,8 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     });
     connect(&events_, &QWebSocket::errorOccurred, this,
             [this](QAbstractSocket::SocketError) { events_retry_.start(3000); });
-    // QtWebEngine has no permission UI: capture requests are denied silently
-    // unless granted here, so the hosted UI could never open mic, camera or
-    // screen. Only the server's own origin gets them — it is the only page
-    // this shell hosts, and anything else asking stays denied.
+    // QtWebEngine denies capture silently without this; only the hosted
+    // server origin gets it.
     connect(view_->page(), &QWebEnginePage::permissionRequested, this,
             [this](QWebEnginePermission request) {
                 const int fallback = server_.scheme() == "https" ? 443 : 80;
@@ -148,12 +145,9 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     connect(view_, &QWebEngineView::loadFinished, this, [this](bool ok) {
         page_loaded_ = ok && !page_loaded_; // loadStarted already cleared it
     });
-    // The tray's session rides into the webview: a creation-time script seeds
-    // the web app's localStorage token before its scripts run, so the page
-    // boots signed in as the tray account (no second login). The script is
-    // profile-wide, so it origin-gates ITSELF — a bearer token landing in any
-    // other origin's localStorage (a stray navigation, a crafted link) would
-    // be exfiltratable by that page.
+    // Seeds the web app's token before its scripts run. The script is
+    // profile-wide, so it origin-gates itself — the token must never land
+    // in another origin's localStorage.
     QWebEngineScript sso;
     sso.setName(QStringLiteral("ether-tray-sso"));
     sso.setInjectionPoint(QWebEngineScript::InjectionPoint::DocumentCreation);
@@ -241,13 +235,9 @@ void MainWindow::open_vault_dialog() {
     vault_dialog_->activateWindow();
 }
 
-// Chat needs its own client for the same reason the vault dialog does: the
-// worker's client lives on the worker thread.
-// One long-lived events socket; reconnects with backoff-free 3s spacing —
-// the server being down is the common case and the poll covers the gap.
-// The session token never rides in the connection URL: a one-time ticket is
-// fetched asynchronously (POST /api/v1/ws-ticket), like the web client; an
-// older server without ticketing falls back to the token.
+// One long-lived events socket, 3s reconnects. The session token never
+// rides in the URL: an async one-time ticket (token fallback for older
+// servers), like the web client.
 void MainWindow::connect_events() {
     if (events_.state() != QAbstractSocket::UnconnectedState) {
         return;
@@ -360,9 +350,7 @@ void MainWindow::navigate_to(const QString& hash) {
     show();
     raise();
     activateWindow();
-    // The link is appended after the fragment marker, so nothing in it can
-    // move the page off the server's origin — the hardening is loading it as
-    // a fragment, never as a URL; control characters are rejected outright.
+    // Appended after '#', the link cannot leave the server's origin.
     QString fragment = hash;
     if (fragment.startsWith(QLatin1Char('#'))) {
         fragment.remove(0, 1);

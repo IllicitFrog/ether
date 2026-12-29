@@ -51,8 +51,7 @@ CallManager::CallManager(std::unique_ptr<ether::client::api_client> api, QObject
     } catch (const std::exception&) {
         me_id_.clear(); // the server may be down; sends will fail loudly
     }
-    // Timers are wired once for the manager's lifetime: per-call re-connects
-    // would stack duplicate slots (Qt never dedupes identical connections).
+    // One wiring for the manager's lifetime: Qt never dedupes connections.
     connect(&ring_timer_, &QTimer::timeout, this, [this] {
         if (state_ == State::RingingOut) {
             send_signal({{"t", "cancel"}}, others(cid_), cid_, call_id_);
@@ -196,9 +195,7 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
     if (seen_.size() > 500) {
         seen_.clear();
     }
-    // Freshness: the sealed body carries its issuing second. Replaying an old
-    // envelope (the relay can, members trivially can) stops mattering when a
-    // minute-old ring or SDP is refused outright.
+    // Freshness: a minute-old sealed body is a replayed ring or dead SDP.
     const qint64 iat = s["iat"].toInteger(-1);
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     if (iat <= 0 || now - iat > 60 || iat - now > 5) {
@@ -209,9 +206,7 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
     const auto from = s["from"].toString().toStdString();
 
     if (call != QString::fromStdString(call_id_) || state_ == State::Idle) {
-        // A ring starts a session only from idle; a ring for someone else's
-        // call still deserves a busy so the caller never rings a busy peer
-        // out for the full 45 seconds.
+        // A ring starts only from idle; anyone else's ring still gets a busy.
         if (type == "ring") {
             if (state_ == State::Idle) {
                 advance_epoch();
@@ -473,17 +468,15 @@ void CallManager::teardown() {
 
 CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offerer) {
     rtc::Configuration config; // host candidates only: a LAN call stays direct
-    // Signaling is driven by hand (join -> offer -> answer): libdatachannel's
-    // default auto-negotiation would offer on addTrack and answer behind our
-    // back, leaving our explicit setLocalDescription calls to throw off state.
+    // Hand-driven signaling: auto-negotiation would fight our explicit
+    // setLocalDescription calls and throw them off state.
     config.disableAutoNegotiation = true;
     auto pc = std::make_shared<rtc::PeerConnection>(config);
     Peer peer;
     peer.pc = pc;
 
-    // Local SDP and ICE trickle out as signals the moment they exist. The
-    // call id is captured, not re-read: a queued callback from a torn-down
-    // call must never send under the next call's ids.
+    // Trickle local SDP/ICE; the captured call id stops a torn-down call's
+    // queued callbacks from sending under the next call's ids.
     const auto call_id = call_id_;
     pc->onLocalDescription([this, peer_id, call_id](const rtc::Description& description) {
         QMetaObject::invokeMethod(
@@ -526,11 +519,8 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
         }
     });
     pc->onTrack([this, peer_id, call_id](std::shared_ptr<rtc::Track> track) {
-        // Runs on the rtc thread during setRemoteDescription — strictly
-        // before our answer. reciprocate() strips SSRCs from the negotiated
-        // track, and undeclared SSRCs are dropped by multi-m-line dispatch,
-        // so declare ours right here: the answer description is composed
-        // from the track description.
+        // On the rtc thread, before the answer: reciprocate() strips SSRCs
+        // and multi-m-line dispatch drops undeclared ones — declare ours.
         auto desc = track->description();
         const auto ssrc = next_ssrc();
         desc.addSSRC(ssrc, "ether");
@@ -549,18 +539,15 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
     if (offerer) {
         rtc::Description::Audio audio_desc("audio", rtc::Description::Direction::SendRecv);
         audio_desc.addOpusCodec(111);
-        // The SSRC must be declared in the SDP: with more than one m-line,
-        // libdatachannel routes incoming RTP strictly by declared SSRC, and
-        // undeclared packets are dropped silently.
+        // With >1 m-line, RTP dispatch is strictly by declared SSRC.
         const auto audio_ssrc = next_ssrc();
         audio_desc.addSSRC(audio_ssrc, "ether");
         peer.audio_track = pc->addTrack(audio_desc);
         peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(audio_ssrc, "ether", 111,
                                                                           ether_call::kSampleRate);
         auto audio_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
-        // Incoming runs deepest-first: the receiving session swallows the
-        // peer's RTCP, then the depacketizer strips RTP headers so onMessage
-        // sees bare opus frames. The packetizer itself only touches outgoing.
+        // Incoming deepest-first: RTCP swallowed, then headers stripped, so
+        // onMessage sees bare opus frames.
         auto audio_depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
         audio_packetizer->addToChain(audio_depacketizer);
         audio_depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
@@ -607,9 +594,7 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
     return peers_.at(peer_id);
 }
 
-// Answerer-side tracks arrive inside the offer: wire decode on the way in;
-// the negotiated track carries our outgoing media too, under the SSRC the
-// onTrack callback declared in the answer.
+// Answerer-side tracks arrive inside the offer; the declared SSRC is ours.
 void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<rtc::Track>& track,
                              std::uint32_t ssrc) {
     Peer& peer = peers_.contains(peer_id) ? peers_.at(peer_id) : make_peer(peer_id, false);
@@ -637,9 +622,8 @@ void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<r
             },
             nullptr);
     } else if (kind == "video") {
-        // The first video m-line carries our outgoing stream; later ones (a
-        // web screen-share renegotiation) are decode-only, each with its own
-        // decoder so the two streams never interleave.
+        // First video m-line sends; later ones (web screen share) decode
+        // only, each with its own decoder.
         const auto mid = track->description().mid();
         const bool primary = peer.video_track == nullptr;
         peer.video_decoders[mid] = std::make_unique<ether_call::Vp8Decoder>();
@@ -828,9 +812,8 @@ void CallManager::send_audio_frame() {
         mic_carry_.clear(); // hopelessly behind: skip rather than burst stale audio
     }
 
-    // Playback: one mixed frame per tick, summed from every peer's jitter
-    // buffer with clamping — the whole mixer. The small per-peer prebuffer
-    // decouples network jitter from sink pacing, so starvation stops ticking.
+    // One mixed frame per tick from each peer's jitter buffer; the
+    // prebuffer decouples network jitter from sink pacing.
     if (audio_play_io_ != nullptr) {
         const qint64 frame_bytes = ether_call::kFrameSamples * 2;
         if (!play_started_) {

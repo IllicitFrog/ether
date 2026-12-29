@@ -262,6 +262,10 @@ class api_client {
     void login(std::string_view username, std::string_view password);
     void logout();
     bool token_valid();
+    // Credential-free probe: a GET /healthz, so the TLS handshake completes
+    // and fingerprint() reports the served certificate BEFORE any password
+    // rides the connection. Never throws; false when unreachable.
+    bool ping();
 
     std::vector<remote_space> list_spaces();
     remote_space create_space(std::string_view name, std::string_view kind = "files");

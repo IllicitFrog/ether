@@ -70,9 +70,8 @@ class CallManager : public QObject {
         std::shared_ptr<rtc::Track> video_track; // primary video (sends)
         std::shared_ptr<rtc::RtpPacketizationConfig> audio_config;
         std::shared_ptr<rtc::RtpPacketizationConfig> video_config;
-        // Per-mid decode state: a renegotiated screen share arrives as a
-        // second video m-line whose frames must not interleave with the
-        // camera's in one decoder.
+        // Per-mid decoders: a renegotiated screen share is a second
+        // video m-line whose frames must not interleave with the camera's.
         std::map<std::string, std::unique_ptr<ether_call::Vp8Decoder>> video_decoders;
         QByteArray jitter;                    // decoded PCM awaiting the mixer
         qint64 tile_shown_ms{-1000};          // decode stays continuous; repaints cap
@@ -81,8 +80,7 @@ class CallManager : public QObject {
     };
 
     void handle_signal(const QJsonObject& signal, const std::string& signal_cid);
-    // cid and call_id are passed explicitly, not read from the members: the
-    // async key fetch completes long after the caller's state may have moved.
+    // Explicit ids: the async key fetch outlives the caller's state.
     void send_signal(const QJsonObject& fields, const std::vector<std::string>& to,
                      const std::string& cid, const std::string& call_id);
     // Opens a sealed envelope with any held era of that conversation (the
@@ -122,7 +120,7 @@ class CallManager : public QObject {
     std::string me_id_;
 
     State state_{State::Idle};
-    std::uint64_t epoch_{0}; // bumped on every call start; async results compare
+    std::uint64_t epoch_{0}; // async results from older calls are discarded
     std::string cid_;
     std::string call_id_;
     std::string caller_;           // who an incoming ring came from (declines answer them)
