@@ -20,7 +20,7 @@ class OpusCodec {
   public:
     OpusCodec() {
         encoder_ = opus_encoder_create(kSampleRate, 1, OPUS_APPLICATION_VOIP, nullptr);
-        opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(24000));
+        opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(48000));
         opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(1));
         opus_encoder_ctl(encoder_, OPUS_SET_PACKET_LOSS_PERC(10));
         decoder_ = opus_decoder_create(kSampleRate, 1, nullptr);
@@ -36,7 +36,7 @@ class OpusCodec {
 
     // Encodes one 20 ms frame of int16 mono PCM; empty on encoder failure.
     std::vector<uint8_t> encode(const int16_t* pcm) {
-        std::vector<uint8_t> out(512); // ample for 24 kbps / 20 ms
+        std::vector<uint8_t> out(1024); // ample for 48 kbps / 20 ms
         const int size = opus_encode(encoder_, pcm, kFrameSamples, out.data(),
                                      static_cast<opus_int32>(out.size()));
         if (size < 0) {

@@ -121,27 +121,38 @@ void CallManager::send_signal(const QJsonObject& fields, const std::vector<std::
                         {"sid", signal_id().toString(QUuid::WithoutBraces)},
                         {"call", QString::fromStdString(call_id)},
                         {"from", QString::fromStdString(me_id_)},
-                        {"n", static_cast<int>(++seq_)}};
+                        {"n", static_cast<int>(++seq_)},
+                        {"iat", static_cast<qint64>(QDateTime::currentSecsSinceEpoch())}};
     for (auto it = fields.begin(); it != fields.end(); it += 1) {
         payload.insert(it.key(), it.value());
     }
     const QByteArray text = QJsonDocument{payload}.toJson(QJsonDocument::Compact);
     // The key fetch outlives the caller's state: the captured cid is what the
     // envelope seals under and posts to, never whatever cid_ holds later.
-    dialog_->fetch_keys_for(
-        cid, [this, cid, text, to](const std::map<int, std::vector<std::byte>>& eras) {
-            if (eras.empty()) {
-                return;
+    dialog_->fetch_keys_for(cid, [this, cid, text, to, t = fields["t"].toString()](
+                                     const std::map<int, std::vector<std::byte>>& eras) {
+        if (eras.empty()) {
+            qWarning() << "call:" << t << "dropped — no era keys for" << cid.c_str()
+                       << "(locked chat? unlock the conversation)";
+            if (state_ == State::RingingOut) {
+                teardown();
+                QMessageBox::information(dialog_, tr("Ether call"),
+                                         tr("Unlock this chat before calling — its "
+                                            "conversation keys are locked."));
             }
-            try {
-                const auto* plain = reinterpret_cast<const std::byte*>(text.constData());
-                const auto sealed = ether::client::seal_call_bytes(
-                    eras.rbegin()->second, cid,
-                    std::vector<std::byte>{plain, plain + static_cast<std::size_t>(text.size())});
-                api_->post_call_signal(cid, to, sealed.blob, sealed.iv);
-            } catch (const std::exception&) {
-            }
-        });
+            return;
+        }
+        try {
+            const auto* plain = reinterpret_cast<const std::byte*>(text.constData());
+            const auto sealed = ether::client::seal_call_bytes(
+                eras.rbegin()->second, cid,
+                std::vector<std::byte>{plain, plain + static_cast<std::size_t>(text.size())});
+            api_->post_call_signal(cid, to, sealed.blob, sealed.iv);
+            qWarning() << "call:" << t << "sent to" << to.size() << "peers";
+        } catch (const std::exception& e) {
+            qWarning() << "call:" << t << "post failed:" << e.what();
+        }
+    });
 }
 
 std::vector<std::string> CallManager::others(const std::string& cid) const {
@@ -195,11 +206,18 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
     if (seen_.size() > 500) {
         seen_.clear();
     }
-    // Freshness: a minute-old sealed body is a replayed ring or dead SDP.
+    // Freshness: a stamped signal older than a minute is a replayed ring or a
+    // dead SDP. Old builds send no iat at all — accept those (sid dedupe
+    // already catches exact replays) so mixed-version meshes stay working.
     const qint64 iat = s["iat"].toInteger(-1);
     const qint64 now = QDateTime::currentSecsSinceEpoch();
-    if (iat <= 0 || now - iat > 60 || iat - now > 5) {
+    if (iat > 0 && (now - iat > 60 || iat - now > 5)) {
+        qWarning() << "call: dropped" << s["t"].toString() << "signal — iat" << iat << "vs now"
+                   << now << "(stale replay or clock skew > 60s between peers)";
         return;
+    }
+    if (iat <= 0) {
+        qWarning() << "call:" << s["t"].toString() << "signal without iat — old sender build";
     }
     const QString type = s["t"].toString();
     const QString call = s["call"].toString();
@@ -355,6 +373,8 @@ void CallManager::start(const std::string& cid, const QString& media) {
         QMessageBox::information(dialog_, tr("Ether call"), tr("No one to call yet"));
         return;
     }
+    qWarning() << "call: starting" << media << "call in" << cid.c_str() << "with" << targets.size()
+               << "targets";
     cid_ = cid;
     call_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     media_ = media;
@@ -546,25 +566,21 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
         peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(audio_ssrc, "ether", 111,
                                                                           ether_call::kSampleRate);
         auto audio_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
-        // Incoming deepest-first: RTCP swallowed, then headers stripped, so
-        // onMessage sees bare opus frames.
+        // Incoming deepest-first: RTCP swallowed, then headers stripped.
         auto audio_depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
         audio_packetizer->addToChain(audio_depacketizer);
         audio_depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
         peer.audio_track->setMediaHandler(audio_packetizer);
-        peer.audio_track->onMessage(
-            [this, peer_id](rtc::message_variant data) {
-                if (std::holds_alternative<rtc::binary>(data)) {
-                    auto payload = std::move(std::get<rtc::binary>(data));
-                    QMetaObject::invokeMethod(
-                        this,
-                        [this, peer_id, payload = std::move(payload)] {
-                            on_remote_audio(peer_id, payload);
-                        },
-                        Qt::QueuedConnection);
-                }
-            },
-            nullptr);
+        // The depacketizer stamps FrameInfo on every frame: receive via
+        // onFrame — onMessage silently drops stamped frames.
+        peer.audio_track->onFrame([this, peer_id](rtc::binary payload, const rtc::FrameInfo&) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, peer_id, payload = std::move(payload)] {
+                    on_remote_audio(peer_id, payload);
+                },
+                Qt::QueuedConnection);
+        });
         if (media_ == QStringLiteral("video")) {
             rtc::Description::Video video_desc("video", rtc::Description::Direction::SendRecv);
             video_desc.addVP8Codec(96);
@@ -608,19 +624,15 @@ void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<r
         packetizer->addToChain(depacketizer);
         depacketizer->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
         track->setMediaHandler(packetizer);
-        track->onMessage(
-            [this, peer_id](rtc::message_variant data) {
-                if (std::holds_alternative<rtc::binary>(data)) {
-                    auto payload = std::move(std::get<rtc::binary>(data));
-                    QMetaObject::invokeMethod(
-                        this,
-                        [this, peer_id, payload = std::move(payload)] {
-                            on_remote_audio(peer_id, payload);
-                        },
-                        Qt::QueuedConnection);
-                }
-            },
-            nullptr);
+        // Depacketizer stamps FrameInfo: onFrame, never onMessage.
+        track->onFrame([this, peer_id](rtc::binary payload, const rtc::FrameInfo&) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, peer_id, payload = std::move(payload)] {
+                    on_remote_audio(peer_id, payload);
+                },
+                Qt::QueuedConnection);
+        });
     } else if (kind == "video") {
         // First video m-line sends; later ones (web screen share) decode
         // only, each with its own decoder.
@@ -714,7 +726,11 @@ void CallManager::acquire_media(bool camera) {
     format.setSampleFormat(QAudioFormat::Int16);
     audio_source_ = new QAudioSource(QMediaDevices::defaultAudioInput(), format, this);
     audio_io_ = audio_source_->start();
-    audio_sink_ = new QAudioSink(QMediaDevices::defaultAudioOutput(), format, this);
+    // Playback opens stereo: mono streams come out of one ear on stacks
+    // that pass mono through without upmixing, so duplicate on our side.
+    QAudioFormat play_format = format;
+    play_format.setChannelCount(2);
+    audio_sink_ = new QAudioSink(QMediaDevices::defaultAudioOutput(), play_format, this);
     audio_play_io_ = audio_sink_->start();
     audio_codec_ = std::make_unique<ether_call::OpusCodec>();
     video_clock_.start();
@@ -815,11 +831,11 @@ void CallManager::send_audio_frame() {
     // One mixed frame per tick from each peer's jitter buffer; the
     // prebuffer decouples network jitter from sink pacing.
     if (audio_play_io_ != nullptr) {
-        const qint64 frame_bytes = ether_call::kFrameSamples * 2;
+        const qint64 mono_bytes = ether_call::kFrameSamples * 2;
         if (!play_started_) {
             bool buffered = false;
             for (const auto& [id, peer] : peers_) {
-                if (peer.jitter.size() >= frame_bytes * 3) {
+                if (peer.jitter.size() >= mono_bytes * 3) {
                     buffered = true;
                 }
             }
@@ -831,27 +847,31 @@ void CallManager::send_audio_frame() {
         std::vector<std::int32_t> mix(ether_call::kFrameSamples, 0);
         bool audible = false;
         for (auto& [id, peer] : peers_) {
-            if (peer.jitter.size() >= frame_bytes) {
+            if (peer.jitter.size() >= mono_bytes) {
                 const auto* in = reinterpret_cast<const int16_t*>(peer.jitter.constData());
                 for (std::size_t i = 0; i < ether_call::kFrameSamples; i += 1) {
                     mix[i] += in[i];
                 }
-                peer.jitter.remove(0, frame_bytes);
+                peer.jitter.remove(0, mono_bytes);
                 audible = true;
             }
             // Bound per-peer latency: a runaway buffer means clock drift.
-            if (peer.jitter.size() > frame_bytes * 8) {
-                peer.jitter.remove(0, peer.jitter.size() - frame_bytes * 4);
+            if (peer.jitter.size() > mono_bytes * 8) {
+                peer.jitter.remove(0, peer.jitter.size() - mono_bytes * 4);
             }
         }
         if (!audible) {
             return; // every peer starved this tick; the sink rides its buffer
         }
-        std::vector<int16_t> out(ether_call::kFrameSamples);
+        // Mixed mono frame -> duplicated stereo: voice in both ears.
+        std::vector<int16_t> stereo(ether_call::kFrameSamples * 2);
         for (std::size_t i = 0; i < ether_call::kFrameSamples; i += 1) {
-            out[i] = static_cast<int16_t>(std::clamp(mix[i], -32768, 32767));
+            const auto sample = static_cast<int16_t>(std::clamp(mix[i], -32768, 32767));
+            stereo[i * 2] = sample;
+            stereo[i * 2 + 1] = sample;
         }
-        audio_play_io_->write(reinterpret_cast<const char*>(out.data()), frame_bytes);
+        audio_play_io_->write(reinterpret_cast<const char*>(stereo.data()),
+                              static_cast<qint64>(stereo.size() * 2));
     }
 }
 

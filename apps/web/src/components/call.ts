@@ -372,12 +372,15 @@ export function createCallManager(host: CallHost) {
     if (seen.size > 500) {
       seen.clear();
     }
-    // Freshness: a sealed body older than a minute is a replayed ring or a
-    // useless SDP, and both should be refused outright.
-    if (signal_.iat == null) return;
-    {
+    // Freshness: a stamped signal older than a minute is a replayed ring or a
+    // dead SDP. Old builds send no iat at all — accept those (sid dedupe
+    // already catches exact replays) so mixed-version meshes stay working.
+    if (signal_.iat != null) {
       const now = Math.floor(Date.now() / 1000);
-      if (now - signal_.iat > MAX_SIGNAL_AGE_S || signal_.iat - now > 5) return;
+      if (now - signal_.iat > MAX_SIGNAL_AGE_S || signal_.iat - now > 5) {
+        console.warn('call: dropped stale signal, age', now - signal_.iat, 's — clock skew?');
+        return;
+      }
     }
     if (signal_.call !== callId || state === 'idle') {
       // A ring starts only from idle; anyone else's ring still gets a busy.

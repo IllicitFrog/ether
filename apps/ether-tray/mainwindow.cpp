@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSettings>
@@ -95,8 +96,12 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
             events_.ignoreSslErrors(accept);
         }
     });
-    connect(&events_, &QWebSocket::errorOccurred, this,
-            [this](QAbstractSocket::SocketError) { events_retry_.start(3000); });
+    connect(&events_, &QWebSocket::connected, this,
+            [] { qWarning() << "events: socket connected"; });
+    connect(&events_, &QWebSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
+        qWarning() << "events: socket error" << error;
+        events_retry_.start(3000);
+    });
     // QtWebEngine denies capture silently without this; only the hosted
     // server origin gets it.
     connect(view_->page(), &QWebEnginePage::permissionRequested, this,
@@ -248,14 +253,19 @@ void MainWindow::connect_events() {
         QStringLiteral("%1://%2:%3").arg(server_.scheme(), server_.host()).arg(port);
     QNetworkRequest ticket_request{QUrl(base + "/api/v1/ws-ticket")};
     ticket_request.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
+    ticket_request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    qWarning() << "events: requesting ticket from" << base
+               << "app-proxy:" << QNetworkProxy::applicationProxy().type();
     auto* reply = events_nam_->post(ticket_request, QByteArrayLiteral("{}"));
     connect(reply, &QNetworkReply::sslErrors, this, [this, reply](const QList<QSslError>& errors) {
         const auto accept = pinned_errors(errors, cert_pin_);
+        qWarning() << "events: ticket ssl errors" << errors.size() << "accepting" << accept.size();
         if (!accept.isEmpty()) {
             reply->ignoreSslErrors(accept);
         }
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, base] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, base, port] {
+        qWarning() << "events: ticket reply:" << reply->error() << reply->errorString();
         reply->deleteLater();
         QString query;
         if (reply->error() == QNetworkReply::NoError) {
@@ -269,7 +279,15 @@ void MainWindow::connect_events() {
         if (query.isEmpty()) {
             query = QStringLiteral("token=") + QString::fromUtf8(QUrl::toPercentEncoding(token_));
         }
-        QUrl url{base + "/api/v1/events"};
+        qWarning() << "events: opening socket with"
+                   << (query.startsWith("ticket=") ? "ticket" : "token-fallback");
+        // QWebSocket only accepts ws/wss schemes — the https base must be
+        // translated, not reused.
+        QUrl url;
+        url.setScheme(server_.scheme() == "https" ? QStringLiteral("wss") : QStringLiteral("ws"));
+        url.setHost(server_.host());
+        url.setPort(port);
+        url.setPath(QStringLiteral("/api/v1/events"));
         url.setQuery(query);
         events_.open(url);
     });
