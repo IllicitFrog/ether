@@ -54,6 +54,16 @@ class ChatDialog : public QWidget {
     // Contacts hands a linked account over: open (or dedupe to) the DM and
     // land inside it. Shows the unlock prompt when the chat is locked.
     void open_dm_with(const std::string& user_id);
+    // Whether this account has a chat key that still needs the vault unlock.
+    // False once unlocked — and for accounts without a chat key at all, so
+    // they are never prompted.
+    bool needs_unlock();
+    // The small standalone unlock prompt (the only unlock UI): returns
+    // whether the chat ended up unlocked.
+    bool prompt_unlock();
+    // Attempts the vault unlock; false + |error| on failure. Initializes the
+    // whole chat (rendering, poll, era keys) even while the dialog is hidden.
+    bool unlock_with(const QString& password, QString* error);
     // Call support: the call manager needs eras, rosters and names for
     // conversations this dialog may never have opened.
     void fetch_keys_for(
@@ -86,8 +96,6 @@ class ChatDialog : public QWidget {
 
   private:
     // Identity loading: the chat private key is sealed under the vault key.
-    void render_locked();
-    void load_identity(const QString& password);
     void render_chat();
     void refresh();
     void send();
@@ -119,7 +127,8 @@ class ChatDialog : public QWidget {
     void bg_run();
     void bg_post(std::function<void()> job);
     void arm_poll();
-    void check_chat_state();
+    // Why the chat cannot unlock yet ('' when it can).
+    QString locked_reason();
     void show_send_error(const std::string& what);
     void show_call_page(bool call);
     // Pin the message list to its latest after the layout settles (twice:
@@ -188,11 +197,8 @@ class ChatDialog : public QWidget {
     std::atomic<bool> bg_busy_{false};
     std::atomic<bool> pending_refresh_{false};
     // widgets
-    QWidget* locked_view_{nullptr};
     QWidget* chat_view_{nullptr};
-    QLineEdit* password_{nullptr};
-    QPushButton* unlock_btn_{nullptr};
-    QLabel* error_{nullptr};
+    QLabel* empty_state_{nullptr};
     QListWidget* convo_list_{nullptr};
     QPushButton* new_chat_btn_{nullptr};
     QScrollArea* messages_scroll_{nullptr};

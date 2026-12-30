@@ -337,6 +337,17 @@ void MainWindow::open_chat_dialog() {
     chat_dialog_->activateWindow();
 }
 
+// Chat and calls stay deaf until the vault key unseals the chat identity:
+// ask for it at startup with the small unlock prompt instead of silently
+// missing rings — and without opening the whole chat window. Accounts
+// without a chat key never see it.
+void MainWindow::maybe_prompt_chat_unlock() {
+    ensure_chat_dialog();
+    if (chat_dialog_ != nullptr && chat_dialog_->needs_unlock()) {
+        chat_dialog_->prompt_unlock();
+    }
+}
+
 // Notes and contacts are plain REST (no E2EE), so they share one dialog
 // client each and talk to the server synchronously, like the vault.
 void MainWindow::open_notes_dialog() {

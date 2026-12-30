@@ -457,6 +457,9 @@ int main(int argc, char** argv) {
     const QUrl base = normalize_server(
         QString("%1://%2:%3").arg(conn.tls ? "https" : "http", conn.host, conn.port));
     MainWindow window{base, conn.username, conn.token, worker};
+    // Chat and calls initialize on the vault unlock: ask for it at startup
+    // (accounts with a chat key only) so incoming rings are not missed.
+    window.maybe_prompt_chat_unlock();
     QObject::connect(&window, &MainWindow::notifications_pending, worker,
                      &SyncWorker::poll_notifications, Qt::QueuedConnection);
     // A second launch's poke: bring the existing window up, same as a tray

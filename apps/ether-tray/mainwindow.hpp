@@ -33,6 +33,8 @@ class MainWindow : public QMainWindow {
     void open_sync_dialog();
     void open_vault_dialog();
     void open_chat_dialog();
+    // Surfaces the chat unlock prompt at startup when an identity exists.
+    void maybe_prompt_chat_unlock();
     void open_notes_dialog();
     void open_contacts_dialog();
     // Brings the window up and points the webview at an in-app route

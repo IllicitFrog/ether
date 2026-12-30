@@ -121,7 +121,6 @@ ChatDialog::ChatDialog(std::unique_ptr<ether::client::api_client> api,
         }
     });
     new QVBoxLayout{this};
-    render_locked();
     bg_thread_ = std::thread{[this] { bg_run(); }};
 }
 
@@ -169,8 +168,32 @@ void ChatDialog::showEvent(QShowEvent* event) {
         open_at_bottom_ = true;
         arm_poll();
         refresh();
+    } else if (!needs_unlock()) {
+        // Nothing to unlock (no chat key, or the server is unreachable):
+        // show why instead of a blank window.
+        const QString reason = locked_reason();
+        if (empty_state_ == nullptr) {
+            empty_state_ = new QLabel;
+            empty_state_->setProperty("role", "muted");
+            empty_state_->setWordWrap(true);
+            empty_state_->setAlignment(Qt::AlignCenter);
+            layout()->addWidget(empty_state_);
+        }
+        empty_state_->setText(reason);
+        empty_state_->show();
     } else {
-        check_chat_state();
+        // The unlock prompt runs once the window is on screen. A decline
+        // closes it — a locked chat window has no content of its own.
+        QTimer::singleShot(0, this, [this] {
+            if (identity_loaded_) {
+                return;
+            }
+            if (prompt_unlock()) {
+                chat_view_->show();
+            } else {
+                hide();
+            }
+        });
     }
     update_call_pane();
 }
@@ -250,73 +273,83 @@ void ChatDialog::arm_poll() {
     poll_.start();
 }
 
-// Probes the chat identity and vault when the dialog opens: without either,
-// the password prompt is disabled and the reason shown instead of failing
-// after the user typed a password.
-void ChatDialog::check_chat_state() {
+bool ChatDialog::needs_unlock() {
+    if (identity_loaded_) {
+        return false;
+    }
+    return locked_reason().isEmpty();
+}
+
+// Probes the server on each call, so an unreachable server reads as
+// "nothing to unlock" instead of blocking startup on a dead connection.
+QString ChatDialog::locked_reason() {
     try {
         identity_row_ = api_->chat_identity();
         meta_ = api_->vault();
     } catch (const std::exception&) {
-        return; // unreachable: leave the prompt enabled, unlock will retry
+        return tr("Could not reach the server — check the connection and try again.");
     }
-    if (identity_row_.has_value() && meta_.has_value()) {
-        password_->setEnabled(true);
-        unlock_btn_->setEnabled(true);
-        return;
-    }
-    password_->setEnabled(false);
-    unlock_btn_->setEnabled(false);
     if (!identity_row_.has_value()) {
-        error_->setText(tr("No chat key yet — open Messages in the web app once to create one."));
-    } else {
-        error_->setText(tr("No vault on this account yet — create one in the web app."));
+        return tr("No chat key yet — open Messages in the web app once to create one.");
     }
-    error_->show();
+    if (!meta_.has_value()) {
+        return tr("No vault on this account yet — create one in the web app.");
+    }
+    return {};
 }
 
-void ChatDialog::render_locked() {
-    identity_loaded_ = false;
-    poll_.stop();
-    setWindowTitle(tr("Ether chat — %1 (locked)").arg(username_));
-    if (locked_view_ == nullptr) {
-        locked_view_ = new QWidget;
-        const auto box = new QVBoxLayout{locked_view_};
-        password_ = new QLineEdit;
-        password_->setEchoMode(QLineEdit::Password);
-        password_->setPlaceholderText(tr("Vault password"));
-        error_ = new QLabel;
-        error_->setProperty("role", "error");
-        error_->setWordWrap(true);
-        error_->hide();
-        unlock_btn_ = new QPushButton{tr("Unlock chat")};
-        unlock_btn_->setProperty("variant", "primary");
-        unlock_btn_->setDefault(true);
-        const auto row = new QHBoxLayout;
-        row->addWidget(password_, 1);
-        row->addWidget(unlock_btn_);
-        box->addWidget(
-            new QLabel{tr("Chat is end-to-end encrypted. Your chat key is sealed in your "
-                          "vault — unlock to read and send in this window.")});
-        box->addLayout(row);
-        box->addWidget(error_);
-        connect(unlock_btn_, &QPushButton::clicked, this,
-                [this]() { load_identity(password_->text()); });
-        connect(password_, &QLineEdit::returnPressed, this,
-                [this]() { load_identity(password_->text()); });
-        layout()->addWidget(locked_view_);
+bool ChatDialog::prompt_unlock() {
+    if (identity_loaded_) {
+        return true;
     }
-    if (chat_view_ != nullptr) {
-        chat_view_->hide();
+    QDialog dialog{this};
+    dialog.setWindowTitle(tr("Unlock chat"));
+    dialog.setStyleSheet(tray_theme::style_sheet());
+    auto* intro = new QLabel{tr("Chat is end-to-end encrypted — unlock your vault key to "
+                                "receive calls and messages in the tray.")};
+    intro->setWordWrap(true);
+    auto* password = new QLineEdit{&dialog};
+    password->setEchoMode(QLineEdit::Password);
+    password->setPlaceholderText(tr("Vault password"));
+    auto* unlock = new QPushButton{tr("Unlock"), &dialog};
+    unlock->setProperty("variant", "primary");
+    unlock->setDefault(true);
+    auto* later = new QPushButton{tr("Not now"), &dialog};
+    auto* row = new QHBoxLayout;
+    row->setSpacing(8);
+    row->addWidget(password, 1);
+    row->addWidget(unlock);
+    row->addWidget(later);
+    auto* error = new QLabel{&dialog};
+    error->setProperty("role", "error");
+    error->setWordWrap(true);
+    error->hide();
+
+    const auto box = new QVBoxLayout{&dialog};
+    box->setContentsMargins(16, 14, 16, 14);
+    box->setSpacing(10);
+    box->addWidget(intro);
+    box->addLayout(row);
+    box->addWidget(error);
+    dialog.resize(440, dialog.sizeHint().height());
+    QObject::connect(later, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(unlock, &QPushButton::clicked, &dialog, &QDialog::accept);
+    QObject::connect(password, &QLineEdit::returnPressed, &dialog, &QDialog::accept);
+
+    while (dialog.exec() == QDialog::Accepted) {
+        QString error_text;
+        if (unlock_with(password->text(), &error_text)) {
+            return true;
+        }
+        error->setText(error_text);
+        error->show();
     }
-    locked_view_->show();
-    password_->clear();
-    error_->hide();
-    password_->setFocus();
+    return false;
 }
 
-void ChatDialog::load_identity(const QString& password) {
-    error_->hide();
+// Era keys and the poll live only after this succeeds, so calls and message
+// refresh initialize right here — even while the dialog stays hidden.
+bool ChatDialog::unlock_with(const QString& password, QString* error) {
     try {
         // The identity and vault meta were probed when the dialog opened; if
         // that probe could not reach the server, fetch them now.
@@ -325,15 +358,12 @@ void ChatDialog::load_identity(const QString& password) {
             meta_ = api_->vault();
         }
         if (!identity_row_.has_value()) {
-            error_->setText(
-                tr("No chat key yet — open Messages in the web app once to create one."));
-            error_->show();
-            return;
+            *error = tr("No chat key yet — open Messages in the web app once to create one.");
+            return false;
         }
         if (!meta_.has_value()) {
-            error_->setText(tr("No vault on this account yet — create one in the web app."));
-            error_->show();
-            return;
+            *error = tr("No vault on this account yet — create one in the web app.");
+            return false;
         }
         const auto vault_key =
             ether::client::derive_vault_key(password.toStdString(), meta_->salt, meta_->iterations);
@@ -345,18 +375,16 @@ void ChatDialog::load_identity(const QString& password) {
         identity_loaded_ = true;
         me_id_ = api_->me_id();
     } catch (const ether::client::client_error& err) {
-        error_->setText(
-            tr("Could not reach the vault: %1").arg(QString::fromStdString(err.title())));
-        error_->show();
-        return;
+        *error = tr("Could not reach the vault: %1").arg(QString::fromStdString(err.title()));
+        return false;
     } catch (const std::exception&) {
-        error_->setText(tr("Wrong vault password."));
-        error_->show();
-        return;
+        *error = tr("Wrong vault password.");
+        return false;
     }
     render_chat();
     arm_poll();
     refresh();
+    return true;
 }
 
 void ChatDialog::render_chat() {
@@ -576,7 +604,6 @@ void ChatDialog::render_chat() {
         connect(input_, &QLineEdit::returnPressed, this, [this]() { send(); });
         layout()->addWidget(chat_view_);
     }
-    locked_view_->hide();
     chat_view_->show();
     header_->setText(tr("Signed in as %1 · key unlocked").arg(username_));
     input_->setFocus();
