@@ -554,8 +554,8 @@ function slideshow(urls: string[], alt: string): HTMLElement {
 }
 
 // Single recipe page: #/s/:space/r/:recipe — full-width layout with the
-// square picture top-left, times/tags/books/nutrition beside it, ingredients
-// underneath and steps in the right column.
+// square picture top-left, times/books/nutrition/source beside it,
+// ingredients and steps underneath, notes full-width at the bottom.
 export async function recipePageView(main: HTMLElement, spaceId: string, recipeId: string): Promise<void> {
   const body = h('div', { class: 'recipes recipe-page' });
 
@@ -620,19 +620,21 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
               h('div', { class: 'nutri-row' },
                 h('span', { class: 'nutri-label' }, row.label),
                 h('span', { class: 'nutri-value' }, row.value)))),
-          renderNotes(r.description)),
-        h('div', { class: 'recipe-layout-ingredients' },
           r.source_url
             ? h('a', { class: 'recipe-source', href: safeUrl(r.source_url), target: '_blank', rel: 'noopener noreferrer' },
               'View original recipe ↗')
-            : null,
+            : null),
+        h('div', { class: 'recipe-layout-ingredients' },
           h('h3', null, 'Ingredients'),
           h('ul', { class: 'recipe-ing' },
             ...r.ingredients.map((i) => h('li', null, i)))),
         h('div', { class: 'recipe-layout-steps' },
           h('h3', null, 'Steps'),
           h('ol', { class: 'recipe-steps' },
-            ...r.steps.map((s) => h('li', null, s))))));
+            ...r.steps.map((s) => h('li', null, s)))),
+        r.description.trim()
+          ? h('div', { class: 'recipe-layout-notes' }, renderNotes(r.description))
+          : null));
   }
 
   try {

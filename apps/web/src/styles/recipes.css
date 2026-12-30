@@ -221,6 +221,14 @@
   grid-row: 2;
 }
 
+/* Notes span the full card width as their own band below both columns. */
+.recipe-layout-notes {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  border-top: 1px solid var(--c-line);
+  padding-top: 14px;
+}
+
 .recipe-slideshow {
   position: relative;
   aspect-ratio: 1 / 1;
@@ -485,13 +493,22 @@
   .recipe-layout-pics,
   .recipe-layout-info,
   .recipe-layout-ingredients,
-  .recipe-layout-steps {
+  .recipe-layout-steps,
+  .recipe-layout-notes {
     grid-column: 1;
     grid-row: auto;
   }
 }
 
-.recipe-layout-steps h3,
+/* Section titles share one format across Ingredients / Steps. */
+.recipe-layout-ingredients h3,
+.recipe-layout-steps h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+
 /* Items read as individuals, not a paragraph. */
 .recipe-ing,
 .recipe-steps {
