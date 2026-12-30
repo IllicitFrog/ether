@@ -263,7 +263,9 @@ void MainWindow::connect_events() {
     ticket_request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     qWarning() << "events: requesting ticket from" << base
                << "app-proxy:" << QNetworkProxy::applicationProxy().type();
-    auto* reply = events_nam_->post(ticket_request, QByteArrayLiteral("{}"));
+    // calls=true: this socket is call-capable — rings target it, and its
+    // lifetime is the user's call availability.
+    auto* reply = events_nam_->post(ticket_request, QByteArrayLiteral(R"({"calls": true})"));
     connect(reply, &QNetworkReply::sslErrors, this, [this, reply](const QList<QSslError>& errors) {
         const auto accept = pinned_errors(errors, cert_pin_);
         qWarning() << "events: ticket ssl errors" << errors.size() << "accepting" << accept.size();

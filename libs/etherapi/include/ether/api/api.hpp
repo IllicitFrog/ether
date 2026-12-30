@@ -33,18 +33,26 @@ struct auth_limits {
 
 // One-time short-lived tickets for the events websocket, so session tokens
 // stop riding in connection URLs (access logs, browser history). Issued by
-// POST /api/v1/ws-ticket, consumed once by the ws authorize path.
+// POST /api/v1/ws-ticket, consumed once by the ws authorize path. The ticket
+// carries whether the client is call-capable (tray, phone): web sessions are
+// not, and never become call targets.
 class ws_tickets {
   public:
     // Returns the opaque ticket for the user.
-    std::string issue(const std::string& user_id);
-    // Consumes a ticket: returns its user id once, then never again.
-    std::optional<std::string> consume(const std::string& ticket);
+    std::string issue(const std::string& user_id, bool calls);
+    // Consumes a ticket: returns its user id and call capability once, then
+    // never again.
+    std::optional<std::pair<std::string, bool>> consume(const std::string& ticket);
 
   private:
+    struct open_ticket {
+        std::string user_id;
+        bool calls{false};
+        std::chrono::steady_clock::time_point expires;
+    };
+
     std::mutex mu_;
-    std::unordered_map<std::string, std::pair<std::string, std::chrono::steady_clock::time_point>>
-        open_;
+    std::unordered_map<std::string, open_ticket> open_;
 };
 
 // API surface (TLS listener): register / login / me / logout / admin ping.

@@ -20,7 +20,7 @@
 
 namespace ether::sync {
 
-void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) {
+void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, http::ws_hub* hub) {
 
     // ---- private messages -------------------------------------------------------
 
@@ -30,7 +30,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
             members.push_back(json::object{{"id", member.user_id},
                                            {"username", member.username},
                                            {"read_at", member.read_at},
-                                           {"presence", member.presence}});
+                                           {"presence", member.presence},
+                                           {"call_ready", member.call_ready}});
         }
         return json::object{{"id", c.id},
                             {"kind", c.kind},
@@ -181,32 +182,42 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed) 
 
     // WebRTC call signaling: the body is a sealed envelope this server only
     // relays — membership gates who can ring whom, the payload stays opaque.
-    routes.add(http::verb::post, "/api/v1/conversations/{cid}/call-signal",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   const auto body = http::require_object(req);
-                   std::vector<std::string> to;
-                   if (const auto* value = body.if_contains("to");
-                       value != nullptr && value->is_array()) {
-                       for (const auto& item : value->as_array()) {
-                           if (!item.is_string()) {
-                               throw http::http_error{http::status::bad_request, "Invalid targets",
-                                                      "to must be an array of user ids"};
-                           }
-                           to.push_back(std::string{item.as_string()});
-                       }
-                   }
-                   const bool remote = co_await relay_call_signal(
-                       pool, actor, p.at("cid"), http::require_string(body, "blob"),
-                       http::require_string(body, "iv"), to,
-                       fed != nullptr ? fed->domain() : std::string{});
-                   if (remote && fed != nullptr) {
-                       fed->kick(); // ship the outbox rows now, not on the next poll
-                   }
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
-               });
+    routes.add(
+        http::verb::post, "/api/v1/conversations/{cid}/call-signal",
+        [&pool, fed, hub](const request& req, const params& p) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto body = http::require_object(req);
+            std::vector<std::string> to;
+            if (const auto* value = body.if_contains("to"); value != nullptr && value->is_array()) {
+                for (const auto& item : value->as_array()) {
+                    if (!item.is_string()) {
+                        throw http::http_error{http::status::bad_request, "Invalid targets",
+                                               "to must be an array of user ids"};
+                    }
+                    to.push_back(std::string{item.as_string()});
+                }
+            }
+            const auto report = co_await relay_call_signal(
+                pool, actor, p.at("cid"), http::require_string(body, "blob"),
+                http::require_string(body, "iv"), to,
+                fed != nullptr ? fed->domain() : std::string{}, hub);
+            if (report.federated && fed != nullptr) {
+                fed->kick(); // ship the outbox rows now, not on the next poll
+            }
+            // The delivery report lets the caller react right away —
+            // "offline" instead of a ring that times out unanswered.
+            json::array delivered;
+            json::array offline;
+            for (const auto& id : report.delivered) {
+                delivered.push_back(json::string{id});
+            }
+            for (const auto& id : report.offline) {
+                offline.push_back(json::string{id});
+            }
+            co_return http::make_json(
+                http::status::ok,
+                json::object{{"delivered", std::move(delivered)}, {"offline", std::move(offline)}});
+        });
 
     routes.add(http::verb::delete_, "/api/v1/messages/{cid}",
                [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {

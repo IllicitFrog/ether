@@ -111,7 +111,8 @@ struct web_stack {
         ether::sync::wire_client_routes(api, client_version);
         ether::http::serve_directory(api, web_root);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(
-            pool, [this](const std::string& ticket) { return tickets->consume(ticket); });
+            pool, nullptr,
+            [this](const std::string& ticket) { return tickets->consume(ticket); });
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
             &events_ws, 9 * 1024 * 1024);

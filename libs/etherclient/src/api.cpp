@@ -842,8 +842,14 @@ std::vector<chat_conversation> api_client::list_conversations() {
             members != nullptr && members->is_array()) {
             for (const auto& m : members->as_array()) {
                 const auto mo = m.as_object();
+                bool call_ready = false;
+                if (const auto* flag = mo.if_contains("call_ready");
+                    flag != nullptr && flag->is_bool()) {
+                    call_ready = flag->as_bool();
+                }
                 convo.members.push_back(chat_member{.id = opt_string(mo, "id"),
-                                                    .username = opt_string(mo, "username")});
+                                                    .username = opt_string(mo, "username"),
+                                                    .call_ready = call_ready});
             }
         }
         out.push_back(std::move(convo));
@@ -1086,8 +1092,10 @@ void api_client::delete_contact(std::string_view sid, std::string_view cid) {
     check(res);
 }
 
-void api_client::post_call_signal(std::string_view cid, const std::vector<std::string>& to,
-                                  std::string_view blob, std::string_view iv) {
+api_client::call_signal_report api_client::post_call_signal(std::string_view cid,
+                                                            const std::vector<std::string>& to,
+                                                            std::string_view blob,
+                                                            std::string_view iv) {
     json::array targets;
     for (const auto& id : to) {
         targets.push_back(json::string(id));
@@ -1097,6 +1105,20 @@ void api_client::post_call_signal(std::string_view cid, const std::vector<std::s
     const auto res = send_json("POST", "/api/v1/conversations/" + std::string{cid} + "/call-signal",
                                json::serialize(body));
     check(res);
+    call_signal_report report;
+    const auto obj = json::parse(res.body).as_object();
+    for (const auto* key : {"delivered", "offline"}) {
+        if (const auto* arr = obj.if_contains(key); arr != nullptr && arr->is_array()) {
+            for (const auto& id : arr->as_array()) {
+                if (key == std::string_view{"delivered"}) {
+                    report.delivered.push_back(std::string{id.as_string()});
+                } else {
+                    report.offline.push_back(std::string{id.as_string()});
+                }
+            }
+        }
+    }
+    return report;
 }
 
 std::vector<shared_entry> api_client::shared_with_me() {

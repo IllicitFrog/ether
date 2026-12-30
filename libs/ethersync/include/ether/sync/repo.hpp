@@ -17,6 +17,10 @@
 #include <ether/image/image.hpp>
 #include <ether/store/store.hpp>
 
+namespace ether::http {
+class ws_hub;
+}
+
 namespace ether::sync {
 
 namespace net = boost::asio;
@@ -633,6 +637,7 @@ struct conversation_member_summary {
     std::string username;
     std::string read_at;  // '' when the member never read
     std::string presence; // 'online' | 'away' | '' (offline)
+    bool call_ready{false}; // a call-capable client (tray, phone) is live
 };
 
 // SQL computing 'online' (active within 2 min) / 'away' (within 30 min) / ''
@@ -754,12 +759,20 @@ net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& a
                                              std::string_view my_domain = "");
 // WebRTC call signaling: relays one opaque sealed envelope (blob/iv under the
 // conversation's era, AAD ether-call:<cid>) to the named member targets —
-// pg_notify to local personal channels, the fed outbox for remote ones. True
-// when anything went out federated (the caller should kick the outbox loop).
-net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
-                                       std::string_view cid, std::string_view blob,
-                                       std::string_view iv, const std::vector<std::string>& targets,
-                                       std::string_view my_domain = "");
+// pg_notify to local call channels (only call-capable sockets subscribe to
+// those), the fed outbox for remote ones. The report splits local targets by
+// whether a capable socket was watching: offline targets will not answer
+// this ring. federated is true when anything went out federated (the caller
+// should kick the outbox loop). `hub` is the live socket registry; null skips
+// the delivery check and reports every local target offline.
+struct call_signal_report {
+    bool federated{false};
+    std::vector<std::string> delivered;
+    std::vector<std::string> offline;
+};
+net::awaitable<call_signal_report> relay_call_signal(
+    db::pool& pool, const auth::user& actor, std::string_view cid, std::string_view blob,
+    std::string_view iv, const std::vector<std::string>& targets, std::string_view my_domain = "", ether::http::ws_hub* hub = nullptr);
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);

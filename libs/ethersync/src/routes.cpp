@@ -8,7 +8,7 @@ namespace ether::sync {
 
 // Composes the domain route sets; each routes_*.cpp wires one area.
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
-                      fed::instance* fed) {
+                      fed::instance* fed, http::ws_hub* hub) {
     // The proxy gate runs before the routes: it short-circuits only for
     // spaces whose origin is a federation peer.
     routes.use(federation_proxy_gate(&pool, fed));
@@ -21,22 +21,24 @@ void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storag
     wire_calendar_routes(routes, pool);
     wire_recipes_routes(routes, pool, storage);
     wire_contacts_routes(routes, pool);
-    wire_chat_routes(routes, pool, fed);
+    wire_chat_routes(routes, pool, fed, hub);
     wire_social_routes(routes, pool, fed);
     wire_vault_routes(routes, pool, storage);
     wire_admin_routes(routes, pool, storage);
     wire_backup_routes(routes, pool, storage);
 }
 
-http::ws_config make_ws_config(
-    db::pool& pool,
-    std::function<std::optional<std::string>(const std::string& ticket)> consume_ticket) {
+http::ws_config
+make_ws_config(db::pool& pool, http::ws_hub* hub,
+               std::function<std::optional<std::pair<std::string, bool>>(const std::string& ticket)>
+                   consume_ticket) {
     http::ws_config config;
     config.path = "/api/v1/events";
     config.authorize =
         [&pool, consume_ticket](
-            const request& req) -> http::net::awaitable<std::optional<std::vector<std::string>>> {
+            const request& req) -> http::net::awaitable<std::optional<http::ws_grant>> {
         std::string user_id;
+        bool calls = false;
         // Tickets win: one-time, so a leaked URL carries nothing usable.
         if (const auto parsed = boost::urls::parse_origin_form(req.target());
             parsed.has_value() && consume_ticket != nullptr) {
@@ -45,7 +47,8 @@ http::ws_config make_ws_config(
                     if (auto id =
                             consume_ticket(std::string{param.value.begin(), param.value.end()});
                         id.has_value()) {
-                        user_id = *id;
+                        user_id = id->first;
+                        calls = id->second;
                     }
                     break;
                 }
@@ -72,10 +75,27 @@ http::ws_config make_ws_config(
                 space_id = std::string{param.value.begin(), param.value.end()};
             }
         }
+        if (calls) {
+            // A call-capable client (tray, phone) came online: contacts may
+            // ring this user again. Best effort — a stamp failure just means
+            // the user looks unavailable for a session.
+            try {
+                co_await pool.query("UPDATE users SET call_ready_at = now() WHERE id = $1::uuid",
+                                    {user_id});
+            } catch (const std::exception&) {
+                calls = false;
+            }
+        }
         if (space_id.empty()) {
             // No space requested: the socket rides the personal channel only
-            // (chat and notification pings).
-            co_return std::vector<std::string>{"user:" + user_id};
+            // (chat and notification pings, plus call rings when capable).
+            std::vector<std::string> channels{"user:" + user_id};
+            if (calls) {
+                // Call rings ride their own channel, so web sessions — never
+                // call-capable — are not woken by them.
+                channels.push_back("user:" + user_id + ":calls");
+            }
+            co_return http::ws_grant{std::move(channels), calls};
         }
         auto allowed = co_await pool.query(
             "SELECT 1 FROM spaces s WHERE s.id = $1::uuid AND s.deleted_at IS NULL AND ("
@@ -93,8 +113,34 @@ http::ws_config make_ws_config(
         }
         // Every socket also rides its personal channel: chat and notification
         // pings reach it regardless of which space view opened the socket.
-        co_return std::vector<std::string>{"user:" + user_id, space_id};
+        std::vector<std::string> channels{"user:" + user_id, space_id};
+        if (calls) {
+            channels.push_back("user:" + user_id + ":calls");
+        }
+        co_return http::ws_grant{std::move(channels), calls};
     };
+    if (hub != nullptr) {
+        // A call-capable socket leaving: when no other capable socket of the
+        // user remains, contacts can no longer reach them by call.
+        config.on_close = [&pool, hub](const std::vector<std::string>& spaces,
+                                       bool calls) -> http::net::awaitable<void> {
+            if (!calls || hub->any_capable(spaces)) {
+                co_return;
+            }
+            // Liveness bookkeeping: a failure here leaves a stale available
+            // flag, never a broken session.
+            for (const auto& channel : spaces) {
+                if (!channel.starts_with("user:")) {
+                    continue;
+                }
+                try {
+                    co_await pool.query("UPDATE users SET call_ready_at = NULL WHERE id = $1::uuid",
+                                        {channel.substr(5)});
+                } catch (const std::exception&) {
+                }
+            }
+        };
+    }
     return config;
 }
 

@@ -211,6 +211,8 @@ class ChatDialog : public QWidget {
     QToolButton* jump_btn_{nullptr};
     QLabel* header_{nullptr};
     QStackedWidget* call_stack_{nullptr};
+    QToolButton* phone_btn_{nullptr};
+    QToolButton* video_btn_{nullptr};
     QWidget* pending_row_{nullptr};
     QLabel* pending_label_{nullptr};
     bool jump_lit_{false};

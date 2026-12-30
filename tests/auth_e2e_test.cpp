@@ -548,11 +548,11 @@ TEST_CASE("auth end-to-end over TLS") {
 TEST_CASE("ws tickets are bounded and single-use") {
     etherd::ws_tickets tickets;
     std::vector<std::string> issued;
-    issued.push_back(tickets.issue("first"));
+    issued.push_back(tickets.issue("first", false));
     // Flood past the cap: the live set stays bounded even though eviction
     // order among unordered entries is arbitrary.
     for (int i = 0; i < 5000; ++i) {
-        issued.push_back(tickets.issue("u" + std::to_string(i)));
+        issued.push_back(tickets.issue("u" + std::to_string(i), false));
     }
     int alive = 0;
     for (const auto& t : issued) {

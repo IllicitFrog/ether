@@ -38,7 +38,8 @@ void wire_audio_routes(http::router& routes, db::pool& pool);
 void wire_calendar_routes(http::router& routes, db::pool& pool);
 void wire_recipes_routes(http::router& routes, db::pool& pool, store::store& storage);
 void wire_contacts_routes(http::router& routes, db::pool& pool);
-void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr);
+void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr,
+                      http::ws_hub* hub = nullptr);
 void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed = nullptr);
 // Cross-federation space proxy: intercepts requests for spaces whose origin
 // is a federation peer and forwards them over the signed channel.

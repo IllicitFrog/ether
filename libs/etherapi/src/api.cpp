@@ -134,7 +134,7 @@ const std::string& dummy_hash() {
 
 } // namespace
 
-std::string ws_tickets::issue(const std::string& user_id) {
+std::string ws_tickets::issue(const std::string& user_id, bool calls) {
     std::string ticket(32, '\0');
     std::generate(ticket.begin(), ticket.end(),
                   [] { return static_cast<char>(std::random_device{}()); });
@@ -151,23 +151,26 @@ std::string ws_tickets::issue(const std::string& user_id) {
     const auto now = std::chrono::steady_clock::now();
     if (open_.size() >= kMaxOpenTickets) {
         for (auto it = open_.begin(); it != open_.end();) {
-            it = it->second.second < now ? open_.erase(it) : std::next(it);
+            it = it->second.expires < now ? open_.erase(it) : std::next(it);
         }
     }
     while (open_.size() >= kMaxOpenTickets) {
         open_.erase(open_.begin());
     }
-    open_[hex] = {user_id, std::chrono::steady_clock::now() + std::chrono::seconds{30}};
+    open_[hex] = {
+        open_ticket{.user_id = user_id,
+                    .calls = calls,
+                    .expires = std::chrono::steady_clock::now() + std::chrono::seconds{30}}};
     return hex;
 }
 
-std::optional<std::string> ws_tickets::consume(const std::string& ticket) {
+std::optional<std::pair<std::string, bool>> ws_tickets::consume(const std::string& ticket) {
     const std::lock_guard lock{mu_};
     if (const auto it = open_.find(ticket); it != open_.end()) {
-        if (std::chrono::steady_clock::now() < it->second.second) {
-            std::string user_id = it->second.first;
+        if (std::chrono::steady_clock::now() < it->second.expires) {
+            const open_ticket entry = it->second;
             open_.erase(it);
-            return user_id;
+            return std::make_pair(entry.user_id, entry.calls);
         }
         open_.erase(it);
     }
@@ -408,8 +411,22 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                        co_return http::make_problem(http::status::service_unavailable,
                                                     "Tickets unavailable");
                    }
-                   co_return http::make_json(http::status::ok,
-                                             json::object{{"ticket", tickets->issue(actor->id)}});
+                   // Optional body: {"calls": true} declares a call-capable
+                   // client (tray, phone). Web sessions default to false.
+                   bool calls = false;
+                   if (!req.body().empty()) {
+                       boost::system::error_code ec;
+                       const auto parsed = json::parse(req.body(), ec);
+                       if (!ec && parsed.is_object()) {
+                           if (const auto* flag = parsed.as_object().if_contains("calls");
+                               flag != nullptr && flag->is_bool()) {
+                               calls = flag->as_bool();
+                           }
+                       }
+                   }
+                   co_return http::make_json(
+                       http::status::ok,
+                       json::object{{"ticket", tickets->issue(actor->id, calls)}});
                });
 
     routes.add(http::verb::post, "/api/v1/auth/password",

@@ -103,8 +103,8 @@ net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, con
 
     disable_idle_timeout(stream);
 
-    auto spaces = co_await ws.authorize(req);
-    if (!spaces.has_value()) {
+    const auto grant = co_await ws.authorize(req);
+    if (!grant.has_value()) {
         response res = make_problem(http::status::unauthorized, "Missing or invalid token");
         co_await http::async_write(stream, res.plain());
         co_return;
@@ -115,7 +115,7 @@ net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, con
     ws_stream.text(true);
 
     auto executor = co_await net::this_coro::executor;
-    auto chan = hub.subscribe(executor, std::move(*spaces));
+    auto chan = hub.subscribe(executor, grant->spaces, grant->calls);
 
     auto reader = [&ws_stream, chan]() -> net::awaitable<void> {
         try {
@@ -141,6 +141,9 @@ net::awaitable<void> run_ws(Stream& stream, const request& req, ws_hub& hub, con
         // channel cancelled (peer closed) or write failure: session ends
     }
     hub.unsubscribe(chan);
+    if (ws.on_close) {
+        co_await ws.on_close(grant->spaces, grant->calls);
+    }
 }
 
 template <typename Stream> net::awaitable<void> serve(Stream& stream, const session_ctx& ctx) {

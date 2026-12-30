@@ -674,7 +674,10 @@ TEST_CASE("federation applier mirrors conversations and resolves shadows", "[fed
     REQUIRE(bob_row.rows.size() == 1);
     const std::string bob_user_id{*bob_row.rows[0].cells[0]};
     net::io_context io;
-    auto chan = hub.subscribe(net::make_strand(io), {"user:" + bob_user_id});
+    // A call-capable socket (tray, phone) also subscribes to its user's call
+    // channel — rings ride it, so web sessions are never woken by them.
+    auto chan = hub.subscribe(net::make_strand(io),
+                              {"user:" + bob_user_id, "user:" + bob_user_id + ":calls"}, true);
     std::this_thread::sleep_for(std::chrono::milliseconds{100});
 
     const auto signal = boost::json::parse(R"([

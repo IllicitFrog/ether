@@ -222,7 +222,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
                          peer.fingerprint);
         }
     }
-    ether::sync::wire_sync_routes(api_routes, pool, storage, fed.has_value() ? &*fed : nullptr);
+    ether::sync::wire_sync_routes(api_routes, pool, storage, fed.has_value() ? &*fed : nullptr,
+                                  &hub);
     ether::sync::wire_dr_routes(api_routes, pool, storage);
     ether::sync::wire_client_routes(api_routes, ETHER_VERSION);
     ether::sync::wire_wopi_routes(api_routes, pool, storage, cfg.office_url, cfg.office_wopi_url,
@@ -287,8 +288,8 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         spdlog::info("web ui served from {}", cfg.web_root);
     }
     ether::http::ws_config events_ws = ether::sync::make_ws_config(
-        pool, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
-                  const std::string& ticket) { return tickets->consume(ticket); });
+        pool, &hub, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
+                        const std::string& ticket) { return tickets->consume(ticket); });
     // Boot prune: shadows of unpinned domains go (mirrors and grants with them) unless the
     // social graph or a conversation still references them; only the identity owner prunes.
     if (!cfg.server_domain.empty() && fed.has_value()) {

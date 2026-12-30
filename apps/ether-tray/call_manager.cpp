@@ -149,8 +149,23 @@ void CallManager::send_signal(const QJsonObject& fields, const std::vector<std::
             const auto sealed = ether::client::seal_call_bytes(
                 eras.rbegin()->second, cid,
                 std::vector<std::byte>{plain, plain + static_cast<std::size_t>(text.size())});
-            api_->post_call_signal(cid, to, sealed.blob, sealed.iv);
-            qWarning() << "call:" << t << "sent to" << to.size() << "peers";
+            const auto report = api_->post_call_signal(cid, to, sealed.blob, sealed.iv);
+            qWarning() << "call:" << t << "sent to" << to.size() << "peers ("
+                       << report.delivered.size() << " reached)";
+            // A ring nobody could receive must not hang for its full 45 s:
+            // honest, immediate feedback instead. Later signal types skip the
+            // message — mid-call delivery hiccups are the peer's reconnect.
+            if (t == QStringLiteral("ring") && report.delivered.empty() &&
+                state_ == State::RingingOut) {
+                const QString name =
+                    dialog_ != nullptr
+                        ? dialog_->conversation_name(cid).value_or(QString::fromStdString(cid))
+                        : QString::fromStdString(cid);
+                QMessageBox::information(dialog_, tr("Ether call"),
+                                         tr("%1 is not available for calls right now.").arg(name));
+                teardown();
+                return;
+            }
         } catch (const std::exception& e) {
             qWarning() << "call:" << t << "post failed:" << e.what();
         }
@@ -403,7 +418,11 @@ void CallManager::start(const std::string& cid, const QString& media) {
     state_ = State::RingingOut;
     show_ring(dialog_->conversation_name(cid).value_or(QString::fromStdString(cid)));
     send_signal({{"t", "ring"}, {"media", media_}}, targets, cid_, call_id_);
-    ring_timer_.start(45000);
+    // send_signal tears down synchronously when the report says every target
+    // is offline: don't rearm a timer for a call that no longer exists.
+    if (state_ == State::RingingOut) {
+        ring_timer_.start(45000);
+    }
 }
 
 // Accepting goes active immediately and announces with join: existing members

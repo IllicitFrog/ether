@@ -4,6 +4,7 @@
 #include "repo_shared.hpp"
 
 #include <ether/http/problem.hpp>
+#include <ether/http/ws_hub.hpp>
 #include <ether/sync/federation.hpp>
 
 #include <algorithm>
@@ -243,6 +244,7 @@ list_conversations(db::pool& pool, const auth::user& actor,
             "(u.username || '@' || u.domain)::text END AS shown, "
             "COALESCE(cm.last_read_at::text, ''), " +
                 presence_sql("u.id") +
+                ", (u.call_ready_at IS NOT NULL)::int::text"
                 " FROM conversation_members cm JOIN users u ON u.id = cm.user_id "
                 "WHERE cm.conversation_id = ANY($1::uuid[]) ORDER BY shown",
             params_of(list));
@@ -252,6 +254,7 @@ list_conversations(db::pool& pool, const auth::user& actor,
                 .username = *row.cells[2],
                 .read_at = *row.cells[3],
                 .presence = row.cells[4].value_or(""),
+                .call_ready = row.cells[5].value_or("0") == "1",
             });
         }
     }
@@ -613,10 +616,12 @@ bool is_uuid(std::string_view text) {
     return true;
 }
 
-net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
-                                       std::string_view cid, std::string_view blob,
-                                       std::string_view iv, const std::vector<std::string>& targets,
-                                       std::string_view my_domain) {
+net::awaitable<call_signal_report> relay_call_signal(db::pool& pool, const auth::user& actor,
+                                                     std::string_view cid, std::string_view blob,
+                                                     std::string_view iv,
+                                                     const std::vector<std::string>& targets,
+                                                     std::string_view my_domain,
+                                                     http::ws_hub* hub) {
     co_await require_member(pool, actor, cid);
     if (blob.empty() || blob.size() > kMaxCallSignalBase64 || iv.empty() || iv.size() > 64) {
         throw http::http_error{http::status::bad_request, "Invalid signal",
@@ -645,8 +650,9 @@ net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
         "JOIN users u ON u.id = m.user_id "
         "WHERE m.conversation_id = $1::uuid AND u.id = ANY($2::uuid[]) AND u.id <> $3::uuid",
         params_of(std::string{cid}, "{" + ids + "}", actor.id));
+    call_signal_report report;
     if (rows.rows.empty()) {
-        co_return false; // nothing to ring (self-only targets): not an error
+        co_return report; // nothing to ring (self-only targets): not an error
     }
     const json::object envelope{{"call", json::object{{"cid", std::string{cid}},
                                                       {"from", actor.id},
@@ -659,9 +665,21 @@ net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
     for (const auto& row : rows.rows) {
         const std::string domain = row.cells[2].value_or("");
         if (domain.empty()) {
+            // Rings ride the user's call channel, which only call-capable
+            // sockets (tray, phone) subscribe to — a live web session is
+            // never woken by a ring it cannot answer.
             co_await pool.query("SELECT pg_notify('ether_journal', $1)",
                                 {"call:" + *row.cells[0] + ":" + frame});
+            if (hub != nullptr &&
+                hub->any_capable({"user:" + std::string{*row.cells[0]} + ":calls"})) {
+                report.delivered.push_back(*row.cells[0]);
+            } else {
+                report.offline.push_back(*row.cells[0]);
+            }
         } else {
+            // Federated targets ship to their home server regardless: whether
+            // a capable client is connected there is the mirror's knowledge.
+            report.delivered.push_back(*row.cells[0]);
             remote[domain].push_back(json::string{fed_principal(*row.cells[1], domain, my_domain)});
         }
     }
@@ -681,7 +699,8 @@ net::awaitable<bool> relay_call_signal(db::pool& pool, const auth::user& actor,
             }
         }
     }
-    co_return has_remote;
+    report.federated = has_remote;
+    co_return report;
 }
 
 net::awaitable<void> add_conversation_member(db::pool& pool, const auth::user& actor,

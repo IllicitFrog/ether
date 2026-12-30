@@ -61,7 +61,8 @@ async function connect(): Promise<void> {
   try {
     const res = await fetch('/api/v1/ws-ticket', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${getToken()}` },
+      headers: { Authorization: `Bearer ${getToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ calls: false }), // voice and video are tray-only
     });
     if (res.ok) {
       const body = (await res.json()) as { ticket?: string };

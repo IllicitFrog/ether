@@ -42,6 +42,9 @@ struct native_stack {
     ether::http::registry metrics;
     ether::http::router api;
     ether::http::ws_hub hub;
+    // One-time ws tickets: tests connect call-capable sockets by trading a
+    // ticket with {"calls": true}.
+    std::shared_ptr<etherd::ws_tickets> tickets = std::make_shared<etherd::ws_tickets>();
     // Pumps pg_notify into the hub: without it, ws-targeted pushes (chat
     // pings, call signaling) never reach the sockets.
     ether::sync::notifier journal_notifier;
@@ -59,11 +62,15 @@ struct native_stack {
                                                .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
                   pool) {
         ether::test::run(storage.open());
-        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
-        ether::sync::wire_sync_routes(api, pool, storage);
+        etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1},
+                                {}, tickets);
+        ether::sync::wire_sync_routes(api, pool, storage, nullptr, &hub);
         ether::sync::wire_dr_routes(api, pool, storage);
         ether::sync::wire_wopi_routes(api, pool, storage, "", "", "");
-        ether::http::ws_config events_ws = ether::sync::make_ws_config(pool);
+        ether::http::ws_config events_ws = ether::sync::make_ws_config(
+            pool, &hub, [tickets = this->tickets](const std::string& ticket) {
+                return tickets->consume(ticket);
+            });
         const std::vector<std::pair<std::string, std::size_t>> body_caps = {
             {"/attachments", 16 * 1024 * 1024}};
         server = std::make_unique<ether::http::server>(

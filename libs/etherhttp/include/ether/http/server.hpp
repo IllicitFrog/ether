@@ -25,11 +25,19 @@ class context;
 namespace ether::http {
 
 // WebSocket upgrade policy: requests to `path` are upgraded after authorize
-// returns the list of watchable space ids (nullopt rejects with 401).
+// returns the watchable channels (nullopt rejects with 401) plus whether
+// this socket is call-capable. on_close fires once per accepted socket at
+// session end, so hosts can do liveness bookkeeping per capability.
+struct ws_grant {
+    std::vector<std::string> spaces;
+    bool calls{false};
+};
+
 struct ws_config {
     std::string path;
-    std::function<net::awaitable<std::optional<std::vector<std::string>>>(const request&)>
-        authorize;
+    std::function<net::awaitable<std::optional<ws_grant>>(const request&)> authorize;
+    std::function<net::awaitable<void>(const std::vector<std::string>& spaces, bool calls)>
+        on_close;
 };
 
 // HTTP/1.1 listener serving a router, with keep-alive, an idle timeout, a

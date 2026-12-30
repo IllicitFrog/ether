@@ -512,24 +512,24 @@ void ChatDialog::render_chat() {
         const auto header_row = new QHBoxLayout;
         header_row->addWidget(header_, 1);
         // Calls turn the open conversation into a live E2E voice/video mesh.
-        auto* phone_btn = new QToolButton;
-        phone_btn->setIcon(tray_icons::make(tray_icons::Icon::Phone, kIconInk));
-        phone_btn->setIconSize(QSize{18, 18});
-        phone_btn->setFixedSize(32, 32);
-        phone_btn->setProperty("role", "iconBtn");
-        phone_btn->setToolTip(tr("Start a voice call"));
-        connect(phone_btn, &QToolButton::clicked, this, [this] {
+        phone_btn_ = new QToolButton;
+        phone_btn_->setIcon(tray_icons::make(tray_icons::Icon::Phone, kIconInk));
+        phone_btn_->setIconSize(QSize{18, 18});
+        phone_btn_->setFixedSize(32, 32);
+        phone_btn_->setProperty("role", "iconBtn");
+        phone_btn_->setToolTip(tr("Start a voice call"));
+        connect(phone_btn_, &QToolButton::clicked, this, [this] {
             if (call_manager_ != nullptr && !open_convo_.empty()) {
                 call_manager_->start(open_convo_, QStringLiteral("audio"));
             }
         });
-        auto* video_btn = new QToolButton;
-        video_btn->setIcon(tray_icons::make(tray_icons::Icon::Video, kIconInk));
-        video_btn->setIconSize(QSize{18, 18});
-        video_btn->setFixedSize(32, 32);
-        video_btn->setProperty("role", "iconBtn");
-        video_btn->setToolTip(tr("Start a video call"));
-        connect(video_btn, &QToolButton::clicked, this, [this] {
+        video_btn_ = new QToolButton;
+        video_btn_->setIcon(tray_icons::make(tray_icons::Icon::Video, kIconInk));
+        video_btn_->setIconSize(QSize{18, 18});
+        video_btn_->setFixedSize(32, 32);
+        video_btn_->setProperty("role", "iconBtn");
+        video_btn_->setToolTip(tr("Start a video call"));
+        connect(video_btn_, &QToolButton::clicked, this, [this] {
             if (call_manager_ != nullptr && !open_convo_.empty()) {
                 call_manager_->start(open_convo_, QStringLiteral("video"));
             }
@@ -547,8 +547,8 @@ void ChatDialog::render_chat() {
                 call_manager_->start(open_convo_, QStringLiteral("screen"));
             }
         });
-        header_row->addWidget(phone_btn);
-        header_row->addWidget(video_btn);
+        header_row->addWidget(phone_btn_);
+        header_row->addWidget(video_btn_);
         header_row->addWidget(screen_btn);
         box->addLayout(header_row);
         box->addWidget(split, 1);
@@ -645,6 +645,26 @@ QString ChatDialog::members_line(const ether::client::chat_conversation& convo) 
 // DM, names for a group — falling back to the sign-in line when nothing is
 // open.
 void ChatDialog::update_header() {
+    // Calls are tray-only and reach only call-capable clients: the buttons
+    // live exactly while someone else in the open conversation could answer.
+    const bool any_ready =
+        std::any_of(conversations_.cbegin(), conversations_.cend(), [this](const auto& convo) {
+            return convo.id == open_convo_ &&
+                   std::any_of(convo.members.cbegin(), convo.members.cend(),
+                               [this](const auto& member) {
+                                   return member.id != me_id_ && member.call_ready;
+                               });
+        });
+    if (phone_btn_ != nullptr) {
+        phone_btn_->setEnabled(any_ready);
+        phone_btn_->setToolTip(any_ready ? tr("Start a voice call")
+                                         : tr("No call-capable app is running on their side"));
+    }
+    if (video_btn_ != nullptr) {
+        video_btn_->setEnabled(any_ready);
+        video_btn_->setToolTip(any_ready ? tr("Start a video call")
+                                         : tr("No call-capable app is running on their side"));
+    }
     for (const auto& convo : conversations_) {
         if (convo.id != open_convo_) {
             continue;

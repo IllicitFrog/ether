@@ -102,6 +102,7 @@ struct chat_key_bag {
 struct chat_member {
     std::string id;
     std::string username;
+    bool call_ready{false}; // a call-capable client (tray, phone) is live
     bool unread_member{false};
 };
 
@@ -420,8 +421,14 @@ class api_client {
     std::vector<shared_entry> shared_with_me();
 
     // Relays one sealed call-signal envelope to the named members; the
-    // server gates on membership and relays blind.
-    void post_call_signal(std::string_view cid, const std::vector<std::string>& to,
+    // server gates on membership, delivers only to call-capable sockets and
+    // reports which targets had one live (the rest are offline — a ring to
+    // them would hang unanswered).
+    struct call_signal_report {
+        std::vector<std::string> delivered;
+        std::vector<std::string> offline;
+    };
+    call_signal_report post_call_signal(std::string_view cid, const std::vector<std::string>& to,
                           std::string_view blob, std::string_view iv);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }

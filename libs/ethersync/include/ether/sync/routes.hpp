@@ -14,9 +14,10 @@
 namespace ether::sync {
 
 // Registers the sync API routes (spaces, nodes, versions, chunks, changes).
-// `fed` is null when federation is off (no server.domain configured).
+// `fed` is null when federation is off (no server.domain configured). `hub`
+// backs call availability (call-ready bookkeeping off events sockets).
 void wire_sync_routes(http::router& routes, db::pool& pool, store::store& storage,
-                      fed::instance* fed = nullptr);
+                      fed::instance* fed = nullptr, http::ws_hub* hub = nullptr);
 
 // Streams a node's bytes chunk-by-chunk: one chunk of memory per response
 // instead of the file's whole size (shared by node, share and WOPI routes).
@@ -61,11 +62,14 @@ void wire_client_routes(http::router& routes, std::string version);
 // Authorizer for the /api/v1/events WebSocket endpoint: ?token=&space= must
 // resolve to a session owning that space.
 // `consume_ticket` (optional) resolves a one-time ws-ticket issued by
-// POST /api/v1/ws-ticket into a user id — lets the SPA connect its events
-// websocket without the session token riding in the URL. The bearer token
-// query param keeps working for native clients.
+// POST /api/v1/ws-ticket into a user id plus its call capability — lets the
+// SPA connect its events websocket without the session token riding in the
+// URL. The bearer token query param keeps working for native clients.
+// Call-capable sockets (tray, phone) stamp and clear the user's
+// call_ready_at, which drives call availability for contacts.
 http::ws_config make_ws_config(
-    db::pool& pool,
-    std::function<std::optional<std::string>(const std::string& ticket)> consume_ticket = {});
+    db::pool& pool, http::ws_hub* hub = nullptr,
+    std::function<std::optional<std::pair<std::string, bool>>(const std::string& ticket)>
+        consume_ticket = {});
 
 } // namespace ether::sync

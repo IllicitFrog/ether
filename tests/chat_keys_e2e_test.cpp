@@ -461,7 +461,7 @@ TEST_CASE("native spaces: call-signal relay rings local members only") {
     native_stack& s = env.stack;
     for (const auto& [user, password] :
          std::array{std::pair{"csignal-a", "ring pass 1"}, std::pair{"csignal-b", "ring pass 2"},
-                    std::pair{"csignal-c", "ring pass 3"}}) {
+                    std::pair{"csignal-c", "ring pass 3"}, std::pair{"csignal-d", "ring pass 4"}}) {
         REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
                      json::serialize(json::object{{"username", user}, {"password", password}}))
                     .result_int() == 201);
@@ -477,21 +477,30 @@ TEST_CASE("native spaces: call-signal relay rings local members only") {
     const std::string alice_id = me_id(alice);
     const std::string bob_id = me_id(bob);
     const std::string carol_id = me_id(login_token(s.port, "csignal-c", "ring pass 3"));
+    const std::string dave_id = me_id(login_token(s.port, "csignal-d", "ring pass 4"));
 
     // Conversation rows go in directly: the relay gates on membership, not on
-    // chat identities.
+    // chat identities. Dave is a member with no call-capable client — the
+    // delivery report's offline case.
     const auto convo = ether::test::run(env.pool.query(
         "WITH c AS (INSERT INTO conversations (created_by) VALUES ($1::uuid) RETURNING id) "
         "INSERT INTO conversation_members (conversation_id, user_id) "
-        "SELECT c.id, m FROM c, unnest(ARRAY[$1::uuid, $2::uuid]) m RETURNING conversation_id",
-        {alice_id, bob_id}));
+        "SELECT c.id, m FROM c, unnest(ARRAY[$1::uuid, $2::uuid, $3::uuid]) m "
+        "RETURNING conversation_id",
+        {alice_id, bob_id, dave_id}));
     REQUIRE(convo.rows.size() >= 1);
     const std::string cid{*convo.rows[0].cells[0]};
 
-    // Bob watches his personal channel; alice's signal lands as one data
-    // frame. The "ready" write guards the subscribe race (see the ws push
-    // test in sync_e2e_test.cpp). The stream times out so a missing frame
-    // fails the test instead of hanging it.
+    // Bob declares call capability by trading a calls:true ticket, then
+    // watches his channels; alice's signal lands as one data frame. The
+    // "ready" write guards the subscribe race (see the ws push test in
+    // sync_e2e_test.cpp). The stream times out so a missing frame fails the
+    // test instead of hanging it.
+    const auto ticket_res =
+        send(s.port, http::verb::post, "/api/v1/ws-ticket", bob, R"({"calls": true})");
+    REQUIRE(ticket_res.result_int() == 200);
+    const std::string bob_ticket =
+        std::string{json::parse(ticket_res.body()).as_object().at("ticket").as_string()};
     std::string call_frame;
     net::io_context ws_io;
     std::thread watcher([&] {
@@ -501,7 +510,7 @@ TEST_CASE("native spaces: call-signal relay rings local members only") {
             beast::get_lowest_layer(stream).expires_after(std::chrono::seconds{5});
             beast::get_lowest_layer(stream).connect(resolver.resolve("127.0.0.1", s.port));
             beast::websocket::stream<beast::tcp_stream> ws{std::move(stream)};
-            ws.handshake("127.0.0.1:" + s.port, "/api/v1/events?token=" + bob);
+            ws.handshake("127.0.0.1:" + s.port, "/api/v1/events?ticket=" + bob_ticket);
             ws.write(net::buffer(std::string{"ready"}));
             beast::flat_buffer buffer;
             ws.read(buffer);
@@ -512,10 +521,20 @@ TEST_CASE("native spaces: call-signal relay rings local members only") {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds{150});
 
-    REQUIRE(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
-                 json::serialize(json::object{
-                     {"blob", "c2lnbmFs"}, {"iv", "aXY="}, {"to", json::array{bob_id}}}))
-                .result_int() == 204);
+    // The delivery report: bob's capable socket is watching (delivered), the
+    // member without one is named offline — no ring into the void.
+    const auto rung =
+        send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+             json::serialize(json::object{
+                 {"blob", "c2lnbmFs"}, {"iv", "aXY="}, {"to", json::array{bob_id, dave_id}}}));
+    REQUIRE(rung.result_int() == 200);
+    const auto report = json::parse(rung.body()).as_object();
+    const auto delivered = report.at("delivered").as_array();
+    REQUIRE(delivered.size() == 1);
+    CHECK(delivered.at(0).as_string() == bob_id);
+    const auto offline = report.at("offline").as_array();
+    REQUIRE(offline.size() == 1);
+    CHECK(offline.at(0).as_string() == dave_id);
     watcher.join();
     REQUIRE(call_frame != "error");
     const auto frame = json::parse(call_frame).as_object().at("call").as_object();
@@ -530,11 +549,16 @@ TEST_CASE("native spaces: call-signal relay rings local members only") {
                json::serialize(
                    json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{bob_id}}}))
               .result_int() == 404);
-    // A member cannot ring a non-member either: targets are membership-gated.
-    REQUIRE(send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
-                 json::serialize(
-                     json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{carol_id}}}))
-                .result_int() == 204);
+    // A member cannot ring a non-member either: targets are membership-gated
+    // and come back as an empty report, not an error.
+    const auto gated =
+        send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
+             json::serialize(
+                 json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{carol_id}}}));
+    REQUIRE(gated.result_int() == 200);
+    const auto gated_report = json::parse(gated.body()).as_object();
+    CHECK(gated_report.at("delivered").as_array().empty());
+    CHECK(gated_report.at("offline").as_array().empty());
     CHECK(
         send(s.port, http::verb::post, "/api/v1/conversations/" + cid + "/call-signal", alice,
              json::serialize(json::object{{"blob", "cg=="}, {"iv", "aXY="}, {"to", json::array{}}}))

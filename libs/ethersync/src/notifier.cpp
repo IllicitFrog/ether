@@ -38,14 +38,15 @@ void dispatch(http::ws_hub& hub, const char* payload) {
         return;
     }
     if (text.starts_with("call:")) {
-        // Call signaling rides one user's personal channel as a full JSON
-        // frame (the body is sealed ciphertext; this is a blind relay).
+        // Call signaling rides the user's CALL channel — subscribed only by
+        // call-capable sockets (tray, phone). The body is sealed ciphertext;
+        // this is a blind relay, and web sessions are never woken by rings.
         const auto rest = text.substr(5);
         const auto colon = rest.find(':');
         if (colon == std::string_view::npos) {
             return;
         }
-        hub.publish("user:" + std::string{rest.substr(0, colon)},
+        hub.publish("user:" + std::string{rest.substr(0, colon)} + ":calls",
                     std::string{rest.substr(colon + 1)});
         return;
     }
