@@ -20,7 +20,6 @@ import { fmtBytes } from '../format';
 import { icon } from '../icons';
 import { on, state } from '../state';
 import { watchUser } from '../ws';
-import { createCallManager, type CallManager } from './call';
 import { presenceDot } from './presence';
 import { toast } from './toast';
 
@@ -430,26 +429,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
 
   // ---- view ----------------------------------------------------------------------
 
-  // Calls: the manager needs the era keys and rosters this view owns.
-  const calls: CallManager = createCallManager({
-    me,
-    eraKey: async (cid) => {
-      await ensureConversationKey(cid);
-      const eras = eraKeys.get(cid);
-      return eras != null && eras.size > 0 ? eras.get(Math.max(...eras.keys())) ?? null : null;
-    },
-    memberIds: (cid) => conversations.find((c) => c.id === cid)?.members.map((m) => m.id) ?? [],
-    memberName: (id) =>
-      conversations.flatMap((c) => c.members).find((m) => m.id === id)?.username ?? id,
-  });
-
   const input = h('input', {
     type: 'text', placeholder: 'Type a message…',
   }) as HTMLInputElement;
   const jumpBtn = h('button', {
     class: 'dm-jump', type: 'button', title: 'Go to the latest message',
     'aria-label': 'Go to the latest message',
-  }, icon('chevron'));
+  }, icon('chevronDown'));
   jumpBtn.addEventListener('click', () => {
     if (scrollEl != null) scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
   });
@@ -580,6 +566,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   let scrollEl: HTMLElement | null = null;
 
   let paintedSig = '';
+  let paintedActive: string | null = null;
 
   const paintMessages = () => {
     if (scrollEl == null) return;
@@ -591,6 +578,10 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const lastMsg = messages[messages.length - 1];
     const sig = `${active}:${messages.length}:${lastMsg?.id ?? ''}:${texts.size}:${attUrls.size}:${convo.members.map((m) => m.read_at).join()}`;
     if (sig === paintedSig) return;
+    // Opening a conversation always lands on the latest message; arrivals
+    // only pin the bottom when the reader is already there.
+    const switched = paintedActive !== active;
+    paintedActive = active;
     paintedSig = sig;
     const grew = messages.length > paintedCount;
     paintedCount = messages.length;
@@ -680,8 +671,24 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         rows.push(messageRow(messages[i]));
       }
     }
-    scrollEl.replaceChildren(...rows);
-    if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
+    const el = scrollEl;
+    el.replaceChildren(...rows);
+    if (switched || nearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+    if (switched) {
+      // Font/emoji swaps and image decodes reflow a long transcript after
+      // the first paint, drifting the view off the end; keep pinning briefly
+      // so an opened chat ends at its latest, then manual scrolling wins.
+      const until = performance.now() + 400;
+      const pin = (): void => {
+        el.scrollTop = el.scrollHeight;
+        if (performance.now() < until) {
+          requestAnimationFrame(pin);
+        }
+      };
+      requestAnimationFrame(pin);
+    }
     updateJump();
   };
 
@@ -782,20 +789,6 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         }
       });
     }
-    // Calls ride every conversation head: voice and video both turn the
-    // existing chat into a live mesh call.
-    const callBtn = h('button', {
-      class: 'icon-btn', title: 'Start a voice call', 'aria-label': 'Start a voice call',
-    }, icon('phone'));
-    callBtn.addEventListener('click', () => {
-      void calls.start(convo.id, 'audio');
-    });
-    const videoCallBtn = h('button', {
-      class: 'icon-btn', title: 'Start a video call', 'aria-label': 'Start a video call',
-    }, icon('video'));
-    videoCallBtn.addEventListener('click', () => {
-      void calls.start(convo.id, 'video');
-    });
     // Key verification rides every conversation: fingerprints for out-of-band
     // comparison are how the E2EE stays honest against a swapping server.
     const verifyBtn = h('button', {
@@ -814,8 +807,6 @@ export async function messagesView(main: HTMLElement): Promise<void> {
             // A DM's dot belongs to the other person; a group speaks as a whole.
             presenceDot(otherMember(convo, me)?.presence ?? '')),
           isGroup ? membersLabel(convo, me) : ''),
-        callBtn,
-        videoCallBtn,
         verifyBtn,
         ...(addBtn != null ? [addBtn] : []),
         leave),
@@ -1073,18 +1064,10 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     // next poll or push retries.
     if (document.body.contains(body)) void refresh(true).catch(() => {});
   });
-  // Call signaling envelopes: the manager opens rings and drives live calls.
-  const offCall = on('call', (payload) => {
-    if (document.body.contains(body)) void calls.onEnvelope(payload);
-  });
   const offNav = on('nav-away', () => {
     offChat();
-    offCall();
     offNav();
     document.removeEventListener('click', awayClick);
-    // The overlay is body-level and its signals live in this view: leaving
-    // Messages hangs up rather than stranding a call nobody can see.
-    calls.hangupForNav();
   });
   // Poll for new messages only AFTER the view is attached: starting the
   // interval before the long identity setup let its first tick (2s, slow

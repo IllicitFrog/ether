@@ -170,11 +170,6 @@ export const chatApi = {
   async markConvoRead(convoId: string): Promise<void> {
     await req('POST', `/api/v1/messages/${convoId}/read`, {});
   },
-  // Relays one sealed call-signal envelope to the named members. The server
-  // is a blind transport: membership gates it, the body stays opaque.
-  async postCallSignal(convoId: string, to: string[], blob: string, iv: string): Promise<void> {
-    await req('POST', `/api/v1/conversations/${convoId}/call-signal`, { to, blob, iv });
-  },
   async addConversationMember(convoId: string, userId: string): Promise<void> {
     await req('POST', `/api/v1/messages/${convoId}/members`, { user_id: userId });
   },

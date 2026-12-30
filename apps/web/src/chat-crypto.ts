@@ -122,24 +122,6 @@ export async function openAttachment(
   return openBytes(conversationKey, sealed, messageAad(conversationId));
 }
 
-// Call signaling seals under its own AAD so a message body can never be
-// replayed as a signal (or vice versa) — the server relays the blob blind.
-function callAad(conversationId: string): Uint8Array<ArrayBuffer> {
-  return new TextEncoder().encode('ether-call:' + conversationId);
-}
-
-export async function sealCallSignal(
-  conversationKey: CryptoKey, conversationId: string, bytes: Uint8Array<ArrayBuffer>,
-): Promise<Sealed> {
-  return sealBytes(conversationKey, bytes, callAad(conversationId));
-}
-
-export async function openCallSignal(
-  conversationKey: CryptoKey, conversationId: string, sealed: Sealed,
-): Promise<Uint8Array<ArrayBuffer>> {
-  return openBytes(conversationKey, sealed, callAad(conversationId));
-}
-
 // Public SPKI belonging to a private key: the JWK export of an EC private
 // key carries its public point, so sessions can verify the server's row.
 export async function publicKeySpkiOf(privateKey: CryptoKey): Promise<string> {

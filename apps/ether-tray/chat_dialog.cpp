@@ -444,8 +444,7 @@ void ChatDialog::render_chat() {
         send_btn_ = new QPushButton;
         send_btn_->setProperty("variant", "primary");
         send_btn_->setProperty("shape", "pill");
-        send_btn_->setIcon(
-            tray_icons::make(tray_icons::Icon::Send, QColor{0xff, 0xff, 0xff}, true));
+        send_btn_->setIcon(tray_icons::make(tray_icons::Icon::Send, QColor{0xff, 0xff, 0xff}));
         send_btn_->setIconSize(QSize{18, 18});
         // Radius 18 squares out unless the height is exactly twice it (Qt QSS
         // clamps past-half radii to square corners).

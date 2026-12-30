@@ -96,10 +96,8 @@ async function connect(): Promise<void> {
       if (message.playlists != null) {
         emit('playlists');
       }
-      // Call signaling envelopes ride the personal channel as sealed blobs.
-      if (message.call != null) {
-        emit('call', message.call);
-      }
+      // Call signaling envelopes are ignored here: voice/video is a
+      // tray-only feature, and replying at all would ring-side effects.
     } catch {
       /* ignore malformed frames */
     }
