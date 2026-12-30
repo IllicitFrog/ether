@@ -277,6 +277,14 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
             QMessageBox::information(nullptr, tr("Ether call"), tr("%1 is busy.").arg(name));
         }
     } else if (type == "join") {
+        // Answered from another client of ours (the hosted web app shares the
+        // account): our ring is obsolete — drop it instead of ringing past it.
+        if (state_ == State::RingingIn && from == me_id_) {
+            dismiss_ring();
+            state_ = State::Idle;
+            caller_.clear();
+            return;
+        }
         // The ringing-out caller goes active on the first accept; everyone
         // already active (that caller included) then offers to the newcomer.
         if (state_ == State::RingingOut) {

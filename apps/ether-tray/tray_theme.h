@@ -213,14 +213,16 @@ QToolButton[role="callCtl"][kind="danger"] {
 }
 QToolButton[role="callCtl"][kind="danger"]:hover { background: #c74126; }
 QToolButton[role="callCtl"][kind="danger"]:pressed { background: #a83417; }
-/* The incoming-call popup card (web toasts: white, orange left edge). */
+/* The incoming-call popup card (web toasts: white, orange left edge).
+   Labels clear themselves via the global QLabel rule; never add a blanket
+   child-background rule here — its ID beats the callCtl selectors and
+   wipes the accept/decline buttons' fills. */
 QFrame#ringCard {
   background: #ffffff;
   border: 1px solid #f0e2d6;
   border-left: 4px solid #ff8340;
   border-radius: 12px;
 }
-QFrame#ringCard > QWidget { background: transparent; }
 QLabel[role="badge"] { background: #fdeee6; border-radius: 21px; }
 )QSS";
 }
