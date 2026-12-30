@@ -219,9 +219,13 @@ TEST_CASE("native spaces: export and import bundles") {
                       .starts_with("/api/v1/spaces"));
             bool carbs = false;
             for (const auto& n : r.as_object().at("nutrition").as_array()) {
-                if (n.as_object().at("label").as_string() == "carbohydrates") {
+                // "carbohydrateContent" folds onto the canonical "carbs"
+                // label — never the plural dialect the old importer wrote.
+                if (n.as_object().at("label").as_string() == "carbs") {
                     carbs = true;
                 }
+                CHECK(std::string_view{n.as_object().at("label").as_string().c_str()} !=
+                      "carbohydrates");
             }
             CHECK(carbs);
         }

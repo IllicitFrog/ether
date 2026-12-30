@@ -69,18 +69,39 @@ function recipeMeta(r: Recipe): string {
 }
 
 // The nutrient set every recipe shows, in display order; unknown values
-// display as 0. Scraped rows outside the set are kept and appended.
+// display as 0. Stored rows fold onto a canonical nutrient (case/plural
+// folded, import aliases included) so "Fats" never doubles "fat"; rows
+// outside the set are kept and appended.
 const NUTRIENTS = [
   'calories', 'protein', 'fat', 'saturated fat', 'carbs', 'fiber',
   'sugar', 'sodium', 'cholesterol',
 ] as const;
 
+const NUTRIENT_ALIASES: Record<string, string> = {
+  calorie: 'calories', protein: 'protein', fat: 'fat', 'total fat': 'fat',
+  'saturated fat': 'saturated fat', carb: 'carbs', carbohydrate: 'carbs',
+  fiber: 'fiber', fibre: 'fiber', sugar: 'sugar', sodium: 'sodium',
+  cholesterol: 'cholesterol', 'serving size': 'serving size',
+};
+
+function canonicalNutrient(label: string): string | null {
+  const fold = label.trim().toLowerCase().replace(/s$/, '');
+  return NUTRIENT_ALIASES[fold] ?? null;
+}
+
 function nutritionDisplay(rows: NutritionRow[]): { label: string; value: string }[] {
-  const known = new Map<string, string>(rows.map((row) => [row.label, row.value]));
   const out: { label: string; value: string }[] =
-    NUTRIENTS.map((label) => ({ label, value: known.get(label) ?? '0' }));
+    NUTRIENTS.map((label) => ({ label, value: '0' }));
+  const slot = new Map(out.map((row, i) => [row.label, i] as const));
   for (const row of rows) {
-    if (!(NUTRIENTS as readonly string[]).includes(row.label)) {
+    const i = slot.get(canonicalNutrient(row.label) ?? '');
+    if (i != null) {
+      // The known set shows every nutrient; the first real value wins over
+      // the zero (legacy rows may carry "Fats" next to canonical "fat").
+      if (out[i].value === '0' && row.value) {
+        out[i].value = row.value;
+      }
+    } else {
       out.push({ label: row.label, value: row.value || '0' });
     }
   }
@@ -719,17 +740,24 @@ function itemsEditor(label: string, initial: string[], placeholder: string): { b
 // scraped extras) with its value input; unset values sit at 0 and are not
 // saved.
 function nutriEditor(initial: NutritionRow[]): { box: HTMLElement; values: () => NutritionRow[] } {
-  const stored = new Map(initial.map((row) => [row.label, row.value]));
+  // Legacy labels ("Fats", "carbohydrates") fold onto the canonical rows, so
+  // a nutrient never edits twice; saving writes the canonical labels back.
+  const value = new Map<string, string>();
+  for (const row of initial) {
+    const target = canonicalNutrient(row.label) ?? row.label;
+    if (row.value && !value.has(target)) {
+      value.set(target, row.value);
+    }
+  }
   const labels = [
     ...NUTRIENTS,
-    ...initial.map((row) => row.label)
-      .filter((label) => !(NUTRIENTS as readonly string[]).includes(label)),
+    ...initial.map((row) => row.label).filter((label) => canonicalNutrient(label) == null),
   ];
   const rows: { label: string; input: HTMLInputElement }[] = [];
   const grid = h('div', { class: 'nutri-editor' });
   for (const label of labels) {
     const input = h('input', {
-      class: 'input', type: 'text', value: stored.get(label) ?? '0',
+      class: 'input', type: 'text', value: value.get(label) ?? '0',
       'aria-label': `${label} value`,
     }) as HTMLInputElement;
     rows.push({ label, input });

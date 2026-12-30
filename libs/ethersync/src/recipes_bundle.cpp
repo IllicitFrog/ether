@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <format>
 #include <functional>
@@ -124,13 +125,43 @@ std::string slugify(std::string_view title, int index) {
     return std::format("{:04}-{}", index, slug);
 }
 
-// "carbohydrateContent" -> "carbohydrates"-style readable labels.
+// Imported keys arrive in dialects ("fatContent", "Fats", "carbohydrates");
+// fold case, a trailing s and the common aliases onto the app's canonical
+// nutrient set (the scraper's labels) so one nutrient never lands as two
+// rows. Unknown keys keep their readable Content-stripped label.
 std::string nutrition_label(std::string_view key) {
     std::string out{key};
     if (out.size() > 7 && out.ends_with("Content")) {
         out.resize(out.size() - 7);
-        if (!out.empty() && out != "sugar" && out != "calories") {
-            out += 's';
+    }
+    std::string fold;
+    for (const char c : out) {
+        fold += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    while (!fold.empty() && fold.back() == ' ') {
+        fold.pop_back();
+    }
+    if (!fold.empty() && fold.back() == 's') {
+        fold.pop_back();
+    }
+    static constexpr std::pair<std::string_view, std::string_view> kCanonical[] = {
+        {"calorie", "calories"},
+        {"protein", "protein"},
+        {"fat", "fat"},
+        {"total fat", "fat"},
+        {"saturated fat", "saturated fat"},
+        {"carb", "carbs"},
+        {"carbohydrate", "carbs"},
+        {"fiber", "fiber"},
+        {"fibre", "fiber"},
+        {"sugar", "sugar"},
+        {"sodium", "sodium"},
+        {"cholesterol", "cholesterol"},
+        {"serving size", "serving size"},
+    };
+    for (const auto& [from, to] : kCanonical) {
+        if (fold == from) {
+            return std::string{to};
         }
     }
     return out;
