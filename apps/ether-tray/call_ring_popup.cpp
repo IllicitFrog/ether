@@ -36,6 +36,9 @@ QToolButton* ring_button(tray_icons::Icon icon, const QColor& color, const char*
 
 CallRingPopup::CallRingPopup(QWidget* parent)
     : QWidget{parent, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint} {
+    // Matchable by window rules: without a title, compositors see an empty
+    // xdg_toplevel.title and the popup can't be pinned/positioned by name.
+    setWindowTitle(tr("Ether call"));
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_TranslucentBackground);
 
