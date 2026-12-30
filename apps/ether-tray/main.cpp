@@ -145,11 +145,12 @@ QString pin_key(const Connection& conn) {
     return "pin." + conn.host + ":" + conn.port;
 }
 
-// Builds a client for conn, applying the stored certificate pin when one is
-// known (verification then means "this exact certificate", not a CA chain).
+// Builds a client for conn. With a stored pin, verification means "this
+// exact certificate" (the transport switches to pin matching); without one,
+// the system trust store vouches for CA-signed servers at sign-in time.
 std::unique_ptr<ether::client::api_client> make_api(const Connection& conn, QSettings& settings) {
-    auto api = std::make_unique<ether::client::api_client>(
-        conn.host.toStdString(), conn.port.toStdString(), conn.tls, false);
+    auto api = std::make_unique<ether::client::api_client>(conn.host.toStdString(),
+                                                           conn.port.toStdString(), conn.tls, true);
     const QString pin = settings.value(pin_key(conn)).toString();
     if (!pin.isEmpty()) {
         api->set_pinned_cert(pin.toStdString());
@@ -209,11 +210,17 @@ std::unique_ptr<QLocalServer> claim_single_instance() {
 
 bool sign_in(QWidget* parent, Connection& conn) {
     QSettings settings;
-    // Fail closed: without a pin TLS is unverified, so a stored token would
-    // ride a MitM-readable channel. Fresh sign-in recaptures the pin.
+    // Fail closed for servers no one has vouched for: without a pin, the
+    // stored token may only ride a certificate the system trust store
+    // accepts (CA-signed, hostname-matched). An unreachable server leaves
+    // the session alone — the dialog below is the retry.
     if (conn.tls && !conn.token.isEmpty() && settings.value(pin_key(conn)).toString().isEmpty()) {
-        conn.token.clear();
-        settings.remove("token");
+        const auto probe = std::make_unique<ether::client::api_client>(
+            conn.host.toStdString(), conn.port.toStdString(), true, true);
+        if (!probe->ping()) {
+            conn.token.clear();
+            settings.remove("token");
+        }
     }
     // Stored session first: no dialog when the token still works.
     if (!conn.token.isEmpty()) {
@@ -262,45 +269,63 @@ bool sign_in(QWidget* parent, Connection& conn) {
         conn.host = url.host();
         conn.port = QString::number(url.port(conn.tls ? 443 : 80));
         auto api = make_api(conn, settings);
-        if (conn.tls && settings.value(pin_key(conn)).toString().isEmpty()) {
-            // Fingerprint before credentials, so a present attacker
-            // harvests nothing and cannot pin their own key.
-            const std::string served = api->ping() ? api->fingerprint() : std::string{};
-            QString fingerprint;
-            for (std::size_t i = 0; i + 1 < served.size(); i += 2) {
-                if (!fingerprint.isEmpty()) {
-                    fingerprint += QLatin1Char(':');
+        // A certificate the system trust store vouches for (CA-signed,
+        // hostname-matched) needs no manual pin — pinning it would only
+        // break on certificate renewal. Only untrusted (self-signed)
+        // certificates get the fingerprint flow, so one probe dials with
+        // verification off to read it while a second verifies like a
+        // browser would.
+        bool pin_needed = conn.tls && settings.value(pin_key(conn)).toString().isEmpty();
+        if (pin_needed) {
+            const auto raw = std::make_unique<ether::client::api_client>(
+                conn.host.toStdString(), conn.port.toStdString(), true, false);
+            const std::string served = raw->ping() ? raw->fingerprint() : std::string{};
+            const auto verifier = std::make_unique<ether::client::api_client>(
+                conn.host.toStdString(), conn.port.toStdString(), true, true);
+            if (!served.empty() && verifier->ping()) {
+                pin_needed = false; // system-trusted: nothing to prompt, nothing to pin
+            } else {
+                // Fingerprint before credentials, so a present attacker
+                // harvests nothing and cannot pin their own key.
+                QString fingerprint;
+                for (std::size_t i = 0; i + 1 < served.size(); i += 2) {
+                    if (!fingerprint.isEmpty()) {
+                        fingerprint += QLatin1Char(':');
+                    }
+                    fingerprint += QString::fromStdString(served.substr(i, 2));
                 }
-                fingerprint += QString::fromStdString(served.substr(i, 2));
-            }
-            const auto trust = QMessageBox::question(
-                &dialog, QApplication::tr("Trust this server?"),
-                fingerprint.isEmpty()
-                    ? QApplication::tr("First connection to %1 — the server did not "
-                                       "present a certificate. Continue?")
-                          .arg(conn.host + QLatin1Char(':') + conn.port)
-                    : QApplication::tr("First connection to %1.\n\n"
-                                       "Certificate SHA-256:\n%2\n\n"
-                                       "Trust it and sign in? Later connections refuse "
-                                       "anything but this exact certificate.")
-                          .arg(conn.host + QLatin1Char(':') + conn.port, fingerprint),
-                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-            if (trust != QMessageBox::Yes) {
-                continue; // back to the form; nothing was sent but the probe
-            }
-            if (!served.empty()) {
-                settings.setValue(pin_key(conn), QString::fromStdString(served));
-                api = make_api(conn, settings); // rebuild with the pin active
+                const auto trust = QMessageBox::question(
+                    &dialog, QApplication::tr("Trust this server?"),
+                    fingerprint.isEmpty()
+                        ? QApplication::tr("First connection to %1 — the server did not "
+                                           "present a certificate. Continue?")
+                              .arg(conn.host + QLatin1Char(':') + conn.port)
+                        : QApplication::tr("First connection to %1.\n\n"
+                                           "Certificate SHA-256:\n%2\n\n"
+                                           "Trust it and sign in? Later connections refuse "
+                                           "anything but this exact certificate.")
+                              .arg(conn.host + QLatin1Char(':') + conn.port, fingerprint),
+                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+                if (trust != QMessageBox::Yes) {
+                    pin_needed = false; // declined: nothing stored
+                    continue;           // back to the form; nothing was sent but the probe
+                }
+                if (!served.empty()) {
+                    settings.setValue(pin_key(conn), QString::fromStdString(served));
+                    api = make_api(conn, settings); // rebuild with the pin active
+                }
             }
         }
         try {
             api->login(username->text().toStdString(), password->text().toStdString());
             conn.token = QString::fromStdString(api->token());
             conn.username = QString::fromStdString(api->username());
-            // Capture the served certificate once (TOFU); later connections
-            // refuse anything but this exact certificate.
+            // Capture the served certificate once (TOFU) for untrusted
+            // servers only; later connections refuse anything but this exact
+            // certificate. System-trusted ones keep no pin, so certificate
+            // renewals never lock the user out.
             const std::string fingerprint = api->fingerprint();
-            if (conn.tls && !fingerprint.empty()) {
+            if (conn.tls && pin_needed && !fingerprint.empty()) {
                 settings.setValue(pin_key(conn), QString::fromStdString(fingerprint));
             }
             // Remember the server in the recents list (most recent first).

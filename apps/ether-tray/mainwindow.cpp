@@ -151,15 +151,22 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
         page_loaded_ = ok && !page_loaded_; // loadStarted already cleared it
     });
     // Seeds the web app's token; profile-wide, so it origin-gates itself —
-    // the token must never land in another origin's localStorage.
+    // the token must never land in another origin's localStorage. Browsers
+    // omit the default port from location.origin, so the comparison origin
+    // must too: "https://host" would otherwise never equal "https://host:443"
+    // and the webview would show its login on every launch.
     QWebEngineScript sso;
     sso.setName(QStringLiteral("ether-tray-sso"));
     sso.setInjectionPoint(QWebEngineScript::InjectionPoint::DocumentCreation);
     sso.setWorldId(QWebEngineScript::MainWorld);
     sso.setRunsOnSubFrames(false);
     const int sso_port = server_.port(server_.scheme() == "https" ? 443 : 80);
-    const QString origin = QStringLiteral("%1://%2:%3")
-                               .arg(server_.scheme(), server_.host(), QString::number(sso_port));
+    const bool sso_default_port =
+        server_.scheme() == QStringLiteral("https") ? sso_port == 443 : sso_port == 80;
+    const QString origin =
+        sso_default_port
+            ? QStringLiteral("%1://%2").arg(server_.scheme(), server_.host())
+            : QStringLiteral("%1://%2:%3").arg(server_.scheme(), server_.host()).arg(sso_port);
     QString escaped = token_;
     escaped.replace('\\', "\\\\").replace('\'', "\\'");
     QString origin_escaped = origin;
@@ -177,7 +184,7 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
     const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
     auto call_api = std::make_unique<ether::client::api_client>(server_.host().toStdString(),
                                                                 QString::number(port).toStdString(),
-                                                                server_.scheme() == "https", false);
+                                                                server_.scheme() == "https", true);
     call_api->set_token(token_.toStdString());
     const QSettings call_settings;
     const QString call_pin =
@@ -215,7 +222,7 @@ ether::client::api_client* MainWindow::make_dialog_client() {
     const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
     auto client = std::make_unique<ether::client::api_client>(server_.host().toStdString(),
                                                               QString::number(port).toStdString(),
-                                                              server_.scheme() == "https", false);
+                                                              server_.scheme() == "https", true);
     client->set_token(token_.toStdString());
     const QSettings settings;
     const QString pin =
@@ -301,7 +308,7 @@ void MainWindow::ensure_chat_dialog() {
     const int port = server_.port(server_.scheme() == "https" ? 443 : 80);
     chat_api_ = std::make_unique<ether::client::api_client>(server_.host().toStdString(),
                                                             QString::number(port).toStdString(),
-                                                            server_.scheme() == "https", false);
+                                                            server_.scheme() == "https", true);
     chat_api_->set_token(token_.toStdString());
     const QSettings settings;
     const QString pin =
@@ -312,7 +319,7 @@ void MainWindow::ensure_chat_dialog() {
     }
     chat_bg_api_ = std::make_unique<ether::client::api_client>(server_.host().toStdString(),
                                                                QString::number(port).toStdString(),
-                                                               server_.scheme() == "https", false);
+                                                               server_.scheme() == "https", true);
     chat_bg_api_->set_token(token_.toStdString());
     if (!pin.isEmpty()) {
         chat_bg_api_->set_pinned_cert(pin.toStdString());

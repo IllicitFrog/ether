@@ -171,7 +171,7 @@ void SyncDialog::refresh_bindings(const QJsonObject& state) {
 }
 
 void SyncDialog::add_binding() {
-    ether::client::api_client api{host_.toStdString(), port_.toStdString(), tls_, false};
+    ether::client::api_client api{host_.toStdString(), port_.toStdString(), tls_, true};
     // Honor the certificate pin captured at sign-in, like every other
     // client this app builds.
     QSettings settings;

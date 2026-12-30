@@ -49,7 +49,7 @@ SyncWorker::SyncWorker(QString host, QString port, QString token, bool tls, QStr
     : QObject{parent}, host_{std::move(host)}, port_{std::move(port)}, token_{std::move(token)},
       ticker_{this}, debounce_{this}, notify_timer_{this} {
     api_ = std::make_unique<ether::client::api_client>(host_.toStdString(), port_.toStdString(),
-                                                       tls, false);
+                                                       tls, true);
     api_->set_token(token_.toStdString());
     if (!pin.isEmpty()) {
         // Trust-on-first-use: only the certificate captured at sign-in is
