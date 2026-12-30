@@ -2,15 +2,54 @@
 // search, scraping recipes straight from popular sites, a per-recipe page at
 // #/s/:space/r/:recipe and a full-page editor (also used for creating).
 
+import DOMPurify from 'dompurify';
 import { api, recipeThumbSrc, safeUrl, saveAs, type NutritionRow, type Recipe, type RecipeBook, type RecipeTag } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { go, sharedTag } from './app-shell';
 import { confirmDialog, promptDialog } from './dialog';
+import { authorizeBoardImages, createRichEditor } from './rich-editor';
 import { toast } from './toast';
 
 const mins = (n: number | null): string | null =>
   n == null ? null : `${n} min`;
+
+// Notes are rich text (the board's editor). Anything without a markup tag is
+// a legacy plain-text note: escape it and keep its line breaks visible.
+const NOTES_TAG = /<(p|br|div|strong|em|b|i|u|s|strike|del|code|pre|blockquote|ul|ol|li|a|h[123]|img|table|thead|tbody|tr|th|td|hr)\b/i;
+
+function notesToHtml(description: string): string {
+  if (NOTES_TAG.test(description)) {
+    return description;
+  }
+  return description
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\n/g, '<br>');
+}
+
+function renderNotes(description: string): HTMLElement | null {
+  if (!description.trim()) {
+    return null;
+  }
+  const box = h('div', { class: 'recipe-notes board-md' });
+  // Same contract as board bodies: sanitize before the DOM, restrictive
+  // allowlist (synced with rich-editor's RICH_SANITIZE — defaults keep
+  // class/style, enough to fake app chrome), then harden links and
+  // authorize embedded node images for this viewer.
+  box.innerHTML = DOMPurify.sanitize(notesToHtml(description), {
+    ALLOWED_TAGS: ['p', 'br', 'div', 'strong', 'em', 'b', 'i', 'u', 's', 'strike', 'del',
+                   'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'img', 'h1', 'h2',
+                   'h3', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr'],
+    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'target', 'rel'],
+    ADD_ATTR: ['target'],
+  });
+  box.querySelectorAll('a[href]').forEach(a => {
+    (a as HTMLAnchorElement).target = '_blank';
+    (a as HTMLAnchorElement).rel = 'noopener noreferrer';
+  });
+  authorizeBoardImages(box);
+  return box;
+}
 
 // Durations over an hour read in h/min ("1 h 15 min") on the card line.
 const duration = (n: number): string =>
@@ -560,7 +599,7 @@ export async function recipePageView(main: HTMLElement, spaceId: string, recipeI
               h('div', { class: 'nutri-row' },
                 h('span', { class: 'nutri-label' }, row.label),
                 h('span', { class: 'nutri-value' }, row.value)))),
-          r.description ? h('p', { class: 'p-muted recipe-notes' }, r.description) : null),
+          renderNotes(r.description)),
         h('div', { class: 'recipe-layout-ingredients' },
           r.source_url
             ? h('a', { class: 'recipe-source', href: safeUrl(r.source_url), target: '_blank', rel: 'noopener noreferrer' },
@@ -752,10 +791,10 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
       type: 'number', min: '0', placeholder: '20',
       value: r?.cook_minutes != null ? String(r.cook_minutes) : '',
     }) as HTMLInputElement;
-    const description = h('textarea', {
-      rows: '2', placeholder: 'Personal notes (not scraped)…',
-    }) as HTMLTextAreaElement;
-    description.value = r?.description ?? '';
+    // Notes ride the board's rich text editor; legacy plain-text notes keep
+    // their line breaks via notesToHtml. Sanitized on save by getBody().
+    const description = createRichEditor(spaceId, 'Personal notes (not scraped)…');
+    description.setBody(notesToHtml(r?.description ?? ''));
     const ingredients = itemsEditor('Ingredients', r?.ingredients ?? [], 'Ingredient');
     const steps = itemsEditor('Steps', r?.steps ?? [], 'Step');
     const sourceUrl = h('input', {
@@ -887,7 +926,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         const payload = {
           title: title.value.trim(),
           book_ids: [...picked],
-          description: description.value.trim(),
+          description: description.getBody(),
           ingredients: ingredients.values(),
           steps: steps.values(),
           tags: tags.value.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
@@ -928,7 +967,7 @@ export async function recipeEditView(main: HTMLElement, spaceId: string, recipeI
         steps.box),
       nutrition.box,
       h('div', { class: 'field' }, h('label', null, 'Source URL'), sourceUrl),
-      h('div', { class: 'field' }, h('label', null, 'Notes'), description),
+      h('div', { class: 'field' }, h('label', null, 'Notes'), description.el),
       errorBox);
 
     const back = h('button', { class: 'btn ghost' }, icon('chevronLeft'),

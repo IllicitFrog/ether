@@ -229,9 +229,11 @@ const recipe_input& validate_recipe(const recipe_input& input) {
         throw http::http_error{http::status::bad_request, "Invalid recipe",
                                "title must be 1..200 characters"};
     }
-    if (input.description.size() > 8 * 1024) {
+    // Notes are rich text (the board editor's HTML); verbose markup gets the
+    // same 32 KB ceiling as board post bodies.
+    if (input.description.size() > 32 * 1024) {
         throw http::http_error{http::status::bad_request, "Invalid recipe",
-                               "description must be at most 8192 characters"};
+                               "description must be at most 32768 characters"};
     }
     if (input.ingredients.size() > kMaxIngredients) {
         throw http::http_error{http::status::bad_request, "Invalid recipe",
@@ -393,8 +395,10 @@ net::awaitable<std::vector<recipe>> list_recipes(db::pool& pool, const auth::use
     auto rows = co_await pool.query(
         std::string{kRecipeSelect} +
             "WHERE r.space_id = $1::uuid "
-            "AND ($2 = '' OR r.title ILIKE '%' || $2 || '%' OR r.description ILIKE '%' || $2 || "
-            "'%') "
+            // Notes are HTML: match on the stripped text so markup never
+            // satisfies (or clutters) a plain-word search.
+            "AND ($2 = '' OR r.title ILIKE '%' || $2 || '%' OR regexp_replace(r.description, "
+            "'<[^>]*>', ' ', 'g') ILIKE '%' || $2 || '%') "
             "AND ($3 = '' OR $3 = ANY(r.tags)) "
             "AND ($4 = 'all' OR ($4 = 'none' AND NOT EXISTS (SELECT 1 FROM recipe_book_members m "
             "WHERE m.recipe_id = r.id)) OR EXISTS (SELECT 1 FROM recipe_book_members m WHERE "
