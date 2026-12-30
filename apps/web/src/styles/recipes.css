@@ -221,12 +221,14 @@
   grid-row: 2;
 }
 
-/* Notes span the full card width as their own band below both columns. */
+/* Notes span the full card width as their own band below both columns,
+   in the same soft ink as the ingredients/steps text. */
 .recipe-layout-notes {
   grid-column: 1 / -1;
   grid-row: 3;
   border-top: 1px solid var(--c-line);
   padding-top: 14px;
+  color: var(--c-ink-soft);
 }
 
 .recipe-slideshow {

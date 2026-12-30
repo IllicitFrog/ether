@@ -78,14 +78,17 @@ const NUTRIENTS = [
 ] as const;
 
 const NUTRIENT_ALIASES: Record<string, string> = {
-  calorie: 'calories', protein: 'protein', fat: 'fat', 'total fat': 'fat',
-  'saturated fat': 'saturated fat', carb: 'carbs', carbohydrate: 'carbs',
-  fiber: 'fiber', fibre: 'fiber', sugar: 'sugar', sodium: 'sodium',
-  cholesterol: 'cholesterol', 'serving size': 'serving size',
+  calorie: 'calories', protein: 'protein', fat: 'fat', totalfat: 'fat',
+  saturatedfat: 'saturated fat', unsaturatedfat: 'unsaturated fat',
+  carb: 'carbs', carbohydrate: 'carbs', fiber: 'fiber', fibre: 'fiber',
+  dietaryfiber: 'fiber', dietaryfibre: 'fiber', sugar: 'sugar', sodium: 'sodium',
+  cholesterol: 'cholesterol', servingsize: 'serving size',
 };
 
+// Fold ignores separators too, so camelCase imports ("saturatedFats") land
+// on the canonical label instead of slipping through as a duplicate row.
 function canonicalNutrient(label: string): string | null {
-  const fold = label.trim().toLowerCase().replace(/s$/, '');
+  const fold = label.trim().toLowerCase().replace(/[^a-z0-9]/g, '').replace(/s$/, '');
   return NUTRIENT_ALIASES[fold] ?? null;
 }
 
@@ -94,7 +97,8 @@ function nutritionDisplay(rows: NutritionRow[]): { label: string; value: string 
     NUTRIENTS.map((label) => ({ label, value: '0' }));
   const slot = new Map(out.map((row, i) => [row.label, i] as const));
   for (const row of rows) {
-    const i = slot.get(canonicalNutrient(row.label) ?? '');
+    const canonical = canonicalNutrient(row.label);
+    const i = canonical != null ? slot.get(canonical) : undefined;
     if (i != null) {
       // The known set shows every nutrient; the first real value wins over
       // the zero (legacy rows may carry "Fats" next to canonical "fat").
@@ -102,7 +106,9 @@ function nutritionDisplay(rows: NutritionRow[]): { label: string; value: string 
         out[i].value = row.value;
       }
     } else {
-      out.push({ label: row.label, value: row.value || '0' });
+      // Extra nutrients keep their own row, under the cleaned label when
+      // one exists ("unsaturatedFats" -> "unsaturated fat").
+      out.push({ label: canonical ?? row.label, value: row.value || '0' });
     }
   }
   return out;
@@ -751,10 +757,13 @@ function nutriEditor(initial: NutritionRow[]): { box: HTMLElement; values: () =>
       value.set(target, row.value);
     }
   }
-  const labels = [
-    ...NUTRIENTS,
-    ...initial.map((row) => row.label).filter((label) => canonicalNutrient(label) == null),
-  ];
+  const labels: string[] = [...NUTRIENTS];
+  for (const row of initial) {
+    const target = canonicalNutrient(row.label) ?? row.label;
+    if (!labels.includes(target)) {
+      labels.push(target); // extra nutrients keep an editable row
+    }
+  }
   const rows: { label: string; input: HTMLInputElement }[] = [];
   const grid = h('div', { class: 'nutri-editor' });
   for (const label of labels) {

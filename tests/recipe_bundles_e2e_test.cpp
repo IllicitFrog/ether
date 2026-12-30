@@ -197,6 +197,7 @@ TEST_CASE("native spaces: export and import bundles") {
             "recipeCuisine": "French",
             "recipeYield": 24, "url": "Janine's Teacher",
             "nutrition": {"calories": "124", "carbohydrateContent": "22",
+                          "saturatedFatContent": "3",
                           "servingSize": "24"},
             "image": "http://0.0.0.0:8085/data/images/x.webp",
             "recipeIngredient": ["flour"], "recipeInstructions": [{"text": "braid"}]})json";
@@ -218,16 +219,25 @@ TEST_CASE("native spaces: export and import bundles") {
                 r.as_object().at("image_urls").as_array().at(0).as_string().c_str()}
                       .starts_with("/api/v1/spaces"));
             bool carbs = false;
+            bool saturated = false;
             for (const auto& n : r.as_object().at("nutrition").as_array()) {
                 // "carbohydrateContent" folds onto the canonical "carbs"
                 // label — never the plural dialect the old importer wrote.
-                if (n.as_object().at("label").as_string() == "carbs") {
+                // CamelCase folds too: "saturatedFatContent" lands on
+                // "saturated fat", not on a raw "saturatedFat" row.
+                const auto label = n.as_object().at("label").as_string();
+                if (label == "carbs") {
                     carbs = true;
                 }
-                CHECK(std::string_view{n.as_object().at("label").as_string().c_str()} !=
-                      "carbohydrates");
+                if (label == "saturated fat") {
+                    saturated = true;
+                }
+                CHECK(std::string_view{label.c_str()} != "carbohydrates");
+                CHECK(std::string_view{label.c_str()} != "saturatedFat");
+                CHECK(std::string_view{label.c_str()} != "saturatedFats");
             }
             CHECK(carbs);
+            CHECK(saturated);
         }
     }
 

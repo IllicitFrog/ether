@@ -125,10 +125,11 @@ std::string slugify(std::string_view title, int index) {
     return std::format("{:04}-{}", index, slug);
 }
 
-// Imported keys arrive in dialects ("fatContent", "Fats", "carbohydrates");
-// fold case, a trailing s and the common aliases onto the app's canonical
-// nutrient set (the scraper's labels) so one nutrient never lands as two
-// rows. Unknown keys keep their readable Content-stripped label.
+// Imported keys arrive in dialects ("fatContent", "saturatedFats",
+// "carbohydrates"): fold case, separators, a trailing s and the common
+// aliases onto the app's canonical nutrient set (the scraper's labels) so
+// one nutrient never lands as two rows. Unknown keys keep their readable
+// Content-stripped label.
 std::string nutrition_label(std::string_view key) {
     std::string out{key};
     if (out.size() > 7 && out.ends_with("Content")) {
@@ -136,10 +137,9 @@ std::string nutrition_label(std::string_view key) {
     }
     std::string fold;
     for (const char c : out) {
-        fold += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    while (!fold.empty() && fold.back() == ' ') {
-        fold.pop_back();
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+            fold += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
     }
     if (!fold.empty() && fold.back() == 's') {
         fold.pop_back();
@@ -148,16 +148,19 @@ std::string nutrition_label(std::string_view key) {
         {"calorie", "calories"},
         {"protein", "protein"},
         {"fat", "fat"},
-        {"total fat", "fat"},
-        {"saturated fat", "saturated fat"},
+        {"totalfat", "fat"},
+        {"saturatedfat", "saturated fat"},
+        {"unsaturatedfat", "unsaturated fat"},
         {"carb", "carbs"},
         {"carbohydrate", "carbs"},
         {"fiber", "fiber"},
         {"fibre", "fiber"},
+        {"dietaryfiber", "fiber"},
+        {"dietaryfibre", "fiber"},
         {"sugar", "sugar"},
         {"sodium", "sodium"},
         {"cholesterol", "cholesterol"},
-        {"serving size", "serving size"},
+        {"servingsize", "serving size"},
     };
     for (const auto& [from, to] : kCanonical) {
         if (fold == from) {
