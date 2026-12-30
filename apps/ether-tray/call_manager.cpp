@@ -14,6 +14,7 @@
 #include <QMessageBox>
 #include <QScreen>
 #include <QTimer>
+#include <QToolTip>
 #include <QVideoFrame>
 #include <QVideoSink>
 
@@ -31,7 +32,8 @@
 #include <cstdlib>
 
 #include "audio_codec.hpp"
-#include "call_window.hpp"
+#include "call_ring_popup.hpp"
+#include "call_view.hpp"
 #include "chat_dialog.hpp"
 #include "video_codec.hpp"
 #include "vp8_rtp.hpp"
@@ -281,9 +283,9 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
             ring_timer_.stop();
             busy_peers_.clear();
             state_ = State::Active;
-            if (window_ != nullptr) {
-                window_->set_status(tr("Connected"));
-                window_->start_duration();
+            if (view_ != nullptr) {
+                view_->set_status(tr("Connected"));
+                view_->start_duration();
             }
         }
         if (state_ == State::Active) {
@@ -373,14 +375,23 @@ void CallManager::start(const std::string& cid, const QString& media) {
         QMessageBox::information(dialog_, tr("Ether call"), tr("No one to call yet"));
         return;
     }
-    qWarning() << "call: starting" << media << "call in" << cid.c_str() << "with" << targets.size()
-               << "targets";
+    // A screen-first call is a video call whose camera stays lazily off until
+    // the user asks for it; the ring advertises "video" so callees see the
+    // same invite either way.
+    const bool share_from_start = media == QStringLiteral("screen");
     cid_ = cid;
     call_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-    media_ = media;
+    media_ = share_from_start ? QStringLiteral("video") : media;
+    qWarning() << "call: starting" << media_ << "call in" << cid.c_str() << "with" << targets.size()
+               << "targets";
     advance_epoch();
     busy_peers_.clear();
-    acquire_media(media == QStringLiteral("video"));
+    acquire_media(media_ == QStringLiteral("video") && !share_from_start);
+    if (share_from_start) {
+        camera_off_ = true;
+        screen_sharing_ = true;
+        screen_timer_.start(125);
+    }
     state_ = State::RingingOut;
     show_ring(dialog_->conversation_name(cid).value_or(QString::fromStdString(cid)));
     send_signal({{"t", "ring"}, {"media", media_}}, targets, cid_, call_id_);
@@ -394,69 +405,142 @@ void CallManager::accept_call() {
         return;
     }
     ring_timer_.stop();
+    dismiss_ring();
     advance_epoch();
     busy_peers_.clear();
     acquire_media(media_ == QStringLiteral("video"));
     state_ = State::Active;
     caller_.clear();
-    if (window_ != nullptr) {
-        window_->show_incoming(false);
-        window_->set_status(tr("Connected"));
-        window_->start_duration();
+    ensure_view();
+    set_stage_context();
+    // The ring may have been answered with chat closed: surface the window
+    // inside the calling conversation (its pane carries the stage).
+    if (dialog_ != nullptr) {
+        dialog_->present_call(cid_);
     }
+    view_->show_incoming(false);
+    view_->set_status(tr("Connected"));
+    view_->start_duration();
     send_signal({{"t", "join"}}, others(cid_), cid_, call_id_);
 }
 
-void CallManager::show_ring(const QString& name) {
-    if (window_ == nullptr) {
-        window_ = new CallWindow;
-        connect(window_, &CallWindow::hangup_requested, this, [this] {
-            if (state_ == State::Active || state_ == State::RingingOut) {
-                send_signal({{"t", "leave"}}, others(cid_), cid_, call_id_);
-            } else if (state_ == State::RingingIn) {
-                // Declining tells the caller right away instead of ringing
-                // them out.
-                send_signal({{"t", "busy"}}, {caller_}, cid_, call_id_);
-            }
-            if (state_ == State::RingingIn) {
-                dismiss_ring();
-                state_ = State::Idle;
-                caller_.clear();
-                return;
-            }
-            teardown();
-        });
-        connect(window_, &CallWindow::accept_requested, this, &CallManager::accept_call);
-        connect(window_, &QObject::destroyed, this, [this] { window_ = nullptr; });
-        window_->mic_toggled = [this](bool on) { mic_muted_ = on; };
-        window_->camera_toggled = [this](bool on) { camera_off_ = on; };
-        window_->screen_toggled = [this](bool on) {
-            screen_sharing_ = on;
-            if (on) {
-                screen_timer_.start(125);
-            } else {
-                screen_timer_.stop();
-                screen_encoder_.reset();
-                camera_encoder_.reset(); // the camera resumes on a fresh keyframe
-            }
-        };
+void CallManager::ensure_view() {
+    if (view_ != nullptr) {
+        return;
     }
+    view_ = new CallView;
+    connect(view_, &CallView::hangup_requested, this, &CallManager::hangup);
+    connect(view_, &CallView::accept_requested, this, &CallManager::accept_call);
+    connect(view_, &QObject::destroyed, this, [this] { view_ = nullptr; });
+    view_->mic_toggled = [this](bool on) { mic_muted_ = on; };
+    view_->camera_toggled = [this](bool on) {
+        camera_off_ = on;
+        // A screen-first call opened no camera: acquire it on first use.
+        if (!on && camera_ == nullptr) {
+            ensure_camera();
+        }
+    };
+    view_->screen_toggled = [this](bool on) {
+        screen_sharing_ = on;
+        if (on) {
+            // Voice calls carry no video m-line: renegotiate one in for every
+            // audio-only peer (their existing offer path answers it).
+            media_ = QStringLiteral("video");
+            std::vector<std::string> audio_only;
+            for (const auto& [id, peer] : peers_) {
+                if (peer.video_track == nullptr) {
+                    audio_only.push_back(id);
+                }
+            }
+            for (const auto& id : audio_only) {
+                offer_to(id);
+            }
+            screen_timer_.start(125);
+        } else {
+            screen_timer_.stop();
+            screen_encoder_.reset();
+            camera_encoder_.reset(); // the camera resumes on a fresh keyframe
+        }
+    };
+    if (dialog_ != nullptr) {
+        dialog_->attach_call_view(view_);
+    }
+}
+
+// The stage's context line, camera control and placeholder from the live
+// call's kind; shared by the outgoing ring and an accepted incoming one.
+void CallManager::set_stage_context() {
+    if (view_ == nullptr) {
+        return;
+    }
+    const QString name =
+        dialog_ != nullptr ? dialog_->conversation_name(cid_).value_or(QString::fromStdString(cid_))
+                           : QString::fromStdString(cid_);
     const QString kind = media_ == QStringLiteral("video") ? tr("video") : tr("voice");
-    window_->set_info(tr("%1 · %2 call · E2E encrypted").arg(name, kind));
-    window_->set_status(state_ == State::RingingOut ? tr("Calling…") : tr("Incoming call"));
-    window_->show_incoming(state_ == State::RingingIn);
-    window_->set_video_enabled(media_ == QStringLiteral("video"));
-    window_->show();
-    window_->raise();
-    window_->activateWindow();
+    view_->set_info(tr("%1 · %2 call · E2E encrypted").arg(name, kind));
+    view_->set_camera_available(media_ == QStringLiteral("video"));
+    view_->set_camera_on(!camera_off_);
+    view_->set_placeholder(media_ == QStringLiteral("video") ? tr("Waiting for video…")
+                                                             : tr("Voice call"));
+}
+
+void CallManager::ensure_popup() {
+    if (popup_ != nullptr) {
+        return;
+    }
+    popup_ = new CallRingPopup; // top-level: rings even with every window closed
+    connect(popup_, &CallRingPopup::accept_requested, this, &CallManager::accept_call);
+    connect(popup_, &CallRingPopup::decline_requested, this, &CallManager::hangup);
+    connect(popup_, &QObject::destroyed, this, [this] { popup_ = nullptr; });
+}
+
+// Outgoing rings show the embedded call stage right away (Calling…);
+// incoming rings only pop the small corner card — the stage appears once the
+// call is joined.
+void CallManager::show_ring(const QString& name) {
+    const QString kind = media_ == QStringLiteral("video") ? tr("video") : tr("voice");
+    if (state_ == State::RingingIn) {
+        ensure_popup();
+        popup_->set_call(name, tr("%1 call · E2E encrypted").arg(kind));
+        popup_->show(); // shown without activation on purpose
+        return;
+    }
+    ensure_view();
+    set_stage_context();
+    view_->set_status(state_ == State::RingingOut ? tr("Calling…") : tr("Connected"));
+    view_->show_incoming(false);
+    if (dialog_ != nullptr) {
+        dialog_->update_call_pane(); // the stage shows only for this convo
+    }
 }
 
 void CallManager::dismiss_ring() {
     ring_timer_.stop();
-    if (window_ != nullptr) {
-        window_->deleteLater();
-        window_ = nullptr;
+    if (popup_ != nullptr) {
+        QToolTip::hideText(); // a hovered popup dies with the ring
+        popup_->deleteLater();
+        popup_ = nullptr;
     }
+}
+
+// One exit path for the stage's hang-up button, the ring popup's decline,
+// and closing the chat window mid-call.
+void CallManager::hangup() {
+    if (state_ == State::Active || state_ == State::RingingOut) {
+        send_signal({{"t", "leave"}}, others(cid_), cid_, call_id_);
+    } else if (state_ == State::RingingIn) {
+        // Declining tells the caller right away instead of ringing them out.
+        send_signal({{"t", "busy"}}, {caller_}, cid_, call_id_);
+    } else {
+        return; // idle: nothing to tear down
+    }
+    if (state_ == State::RingingIn) {
+        dismiss_ring();
+        state_ = State::Idle;
+        caller_.clear();
+        return;
+    }
+    teardown();
 }
 
 void CallManager::teardown() {
@@ -470,9 +554,16 @@ void CallManager::teardown() {
     }
     peers_.clear();
     release_media();
-    if (window_ != nullptr) {
-        window_->deleteLater();
-        window_ = nullptr;
+    dismiss_ring();
+    // The stage is rebuilt per call: drop it and hand the pane back to the
+    // open conversation (which was never the caller's stage if they switched
+    // away mid-call).
+    if (dialog_ != nullptr) {
+        dialog_->update_call_pane();
+    }
+    if (view_ != nullptr) {
+        view_->deleteLater();
+        view_ = nullptr;
     }
     state_ = State::Idle;
     cid_.clear();
@@ -663,8 +754,8 @@ void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<r
 
 void CallManager::offer_to(const std::string& peer_id) {
     Peer& peer = peers_.contains(peer_id) ? peers_.at(peer_id) : make_peer(peer_id, true);
-    // Video rides the track negotiated at call setup — camera and screen share
-    // alike — so there is never anything to renegotiate.
+    // Video rides the m-line negotiated at call setup when present; a voice
+    // call sharing its screen later gains it through this same path.
     if (peer.video_track == nullptr && media_ == QStringLiteral("video")) {
         rtc::Description::Video video_desc("video", rtc::Description::Direction::SendRecv);
         video_desc.addVP8Codec(96);
@@ -706,10 +797,10 @@ void CallManager::drop_peer(const std::string& peer_id) {
     peer->second.pc->resetCallbacks();
     peer->second.pc->close();
     peers_.erase(peer);
-    if (window_ != nullptr) {
+    if (view_ != nullptr) {
         // A peer can own several tiles (camera mid plus a renegotiated screen
         // share mid): drop by prefix, not exact id.
-        window_->drop_tiles_prefix(QString::fromStdString(peer_id) + QLatin1Char(':'));
+        view_->drop_tiles_prefix(QString::fromStdString(peer_id) + QLatin1Char(':'));
     }
     if (peers_.empty() && state_ == State::Active) {
         // Everyone left: the call ends by itself.
@@ -894,8 +985,8 @@ void CallManager::encode_camera_frame() {
     }
     push_video_frame(vp8);
     // Self preview every few frames keeps the paint cost trivial.
-    if (window_ != nullptr && preview_counter_++ % 5 == 0) {
-        window_->set_tile(QStringLiteral("self"), tr("you"), image);
+    if (view_ != nullptr && preview_counter_++ % 5 == 0) {
+        view_->set_tile(QStringLiteral("self"), tr("you"), image);
     }
 }
 
@@ -924,8 +1015,8 @@ void CallManager::send_screen_frame() {
         return;
     }
     push_video_frame(vp8);
-    if (window_ != nullptr && preview_counter_++ % 5 == 0) {
-        window_->set_tile(QStringLiteral("self"), tr("sharing"), image);
+    if (view_ != nullptr && preview_counter_++ % 5 == 0) {
+        view_->set_tile(QStringLiteral("self"), tr("sharing"), image);
     }
 }
 
@@ -969,7 +1060,7 @@ void CallManager::on_remote_audio(const std::string& peer_id, const rtc::binary&
 void CallManager::on_remote_video(const std::string& peer_id, const std::string& mid,
                                   const rtc::binary& frame) {
     const auto peer = peers_.find(peer_id);
-    if (peer == peers_.end() || window_ == nullptr) {
+    if (peer == peers_.end() || view_ == nullptr) {
         return;
     }
     auto decoder = peer->second.video_decoders.find(mid);
@@ -990,7 +1081,7 @@ void CallManager::on_remote_video(const std::string& peer_id, const std::string&
     peer->second.tile_shown_ms = now;
     const QString label =
         dialog_ != nullptr ? dialog_->member_name(cid_, peer_id) : QString::fromStdString(peer_id);
-    window_->set_tile(QString::fromStdString(peer_id + ":" + mid), label, image);
+    view_->set_tile(QString::fromStdString(peer_id + ":" + mid), label, image);
 }
 
 void CallManager::release_media() {

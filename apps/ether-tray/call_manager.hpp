@@ -26,7 +26,8 @@
 #include <string>
 #include <vector>
 
-class CallWindow;
+class CallRingPopup;
+class CallView;
 class ChatDialog;
 class QAudioSink;
 class QAudioSource;
@@ -56,10 +57,18 @@ class CallManager : public QObject {
 
     // Era keys and rosters live in the chat dialog (created lazily).
     void set_dialog(ChatDialog* dialog);
+    // Whether the live call belongs to this conversation — the chat pane
+    // shows the call stage only for it, other chats stay conversational.
+    bool in_conversation(const std::string& cid) const {
+        return state_ != State::Idle && cid_ == cid;
+    }
     // One events-socket call envelope: {"call": {cid, from, blob, iv}}.
     void on_frame(const QJsonObject& envelope);
     // The chat dialog's header buttons.
     void start(const std::string& cid, const QString& media);
+    // One exit path for the stage's hang-up button, the ring popup's
+    // decline, and closing the chat window mid-call. No-op when idle.
+    void hangup();
 
   private:
     enum class State { Idle, RingingOut, RingingIn, Active };
@@ -96,6 +105,12 @@ class CallManager : public QObject {
     std::uint32_t next_ssrc();
     void show_ring(const QString& name);
     void dismiss_ring();
+    // The call stage is built per call and handed to the chat dialog; the
+    // ring popup exists only while an incoming call rings.
+    void ensure_view();
+    void ensure_popup();
+    // Info line, camera control and placeholder for the live call's kind.
+    void set_stage_context();
     // Incoming ring accepted: go active, announce with join; existing members
     // answer with offers.
     void accept_call();
@@ -132,7 +147,8 @@ class CallManager : public QObject {
     std::atomic<std::uint32_t> ssrc_{0x45544843}; // onTrack runs off the GUI thread
     QTimer ring_timer_;
 
-    CallWindow* window_{nullptr};
+    CallView* view_{nullptr};
+    CallRingPopup* popup_{nullptr};
     QTimer audio_timer_;
     QTimer camera_timer_;
     QTimer screen_timer_;

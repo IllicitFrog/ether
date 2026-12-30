@@ -52,6 +52,8 @@ QPushButton[variant="primary"]:hover { background: #c74126; }
 QPushButton[variant="primary"]:pressed { background: #a83417; }
 QPushButton[variant="primary"]:disabled { background: #f0d9d0; color: #ffffff; }
 QPushButton[variant="danger"] { color: #d92b2b; }
+/* The composer's send button (web .dm-send): a fully round primary pill. */
+QPushButton[shape="pill"] { border-radius: 18px; padding: 9px 13px; }
 QListWidget, QTreeWidget {
   background: #ffffff;
   border: 1px solid #f0e2d6;
@@ -162,10 +164,12 @@ QToolTip {
   border: none;
   padding: 4px 8px;
 }
+/* Qt QSS turns any radius past half the box into square corners, so pills
+   and circles spell out exact half-size radii instead of 999px. */
 QToolButton[role="jump"] {
   background: #ffffff;
   border: 1px solid #f0e2d6;
-  border-radius: 999px;
+  border-radius: 13px;
   padding: 4px 12px;
   color: #8a7365;
   font-weight: 600;
@@ -179,6 +183,45 @@ QToolButton[role="jump"][lit="true"] {
   border-color: #ff8340;
   color: #ffffff;
 }
+/* Transparent icon buttons (web .icon-btn): header and composer controls. */
+QToolButton[role="iconBtn"] {
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 0;
+}
+QToolButton[role="iconBtn"]:hover { background: #f5ece4; }
+QToolButton[role="iconBtn"][on="true"] { background: #fdeee6; }
+/* Round call controls (web .call-ctl); [on] is the muted/off state and
+   [kind="danger"] the filled hang-up. */
+QToolButton[role="callCtl"] {
+  background: #ffffff;
+  border: 1px solid #f0e2d6;
+  border-radius: 19px;
+  padding: 0;
+}
+QToolButton[role="callCtl"]:hover { background: #f5ece4; border-color: #ff8340; }
+QToolButton[role="callCtl"]:pressed { background: #efe4da; }
+QToolButton[role="callCtl"][on="true"] {
+  background: #fdeee6;
+  border-color: #e8b99a;
+}
+QToolButton[role="callCtl"]:disabled { border-color: #f5ece4; }
+QToolButton[role="callCtl"][kind="danger"] {
+  background: #e35336;
+  border: none;
+}
+QToolButton[role="callCtl"][kind="danger"]:hover { background: #c74126; }
+QToolButton[role="callCtl"][kind="danger"]:pressed { background: #a83417; }
+/* The incoming-call popup card (web toasts: white, orange left edge). */
+QFrame#ringCard {
+  background: #ffffff;
+  border: 1px solid #f0e2d6;
+  border-left: 4px solid #ff8340;
+  border-radius: 12px;
+}
+QFrame#ringCard > QWidget { background: transparent; }
+QLabel[role="badge"] { background: #fdeee6; border-radius: 21px; }
 )QSS";
 }
 

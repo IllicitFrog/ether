@@ -33,6 +33,7 @@ class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QScrollArea;
+class QStackedWidget;
 class QToolButton;
 class QVBoxLayout;
 class QLabel;
@@ -63,9 +64,22 @@ class ChatDialog : public QWidget {
     // A member's username within one conversation (video tile labels).
     QString member_name(const std::string& cid, const std::string& user_id) const;
     void set_call_manager(CallManager* manager);
+    // The call stage rides as the right pane's second page; the manager
+    // builds it and hands it over (the stack takes ownership).
+    void attach_call_view(QWidget* view);
+    // The stage is local to its conversation: the pane shows it only while
+    // the open conversation is the one being called, so other chats stay
+    // readable (and answerable) mid-call.
+    void update_call_pane();
+    // An accepted incoming ring lands here even if chat was closed at ring
+    // time: surface the window and land inside the calling conversation.
+    void present_call(const std::string& cid);
 
   protected:
     void showEvent(QShowEvent* event) override;
+    // Closing chat mid-call hangs up (web parity: leaving messages ends the
+    // call) so no live mic or camera hides behind a closed window.
+    void closeEvent(QCloseEvent* event) override;
     // Paste on the message input: a clipboard image or copied file becomes
     // the pending attachment instead of text.
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -107,6 +121,10 @@ class ChatDialog : public QWidget {
     void arm_poll();
     void check_chat_state();
     void show_send_error(const std::string& what);
+    void show_call_page(bool call);
+    // Pin the message list to its latest after the layout settles (twice:
+    // word-wrapped bubbles reflow over two layout flushes).
+    void scroll_to_latest_soon();
     // New chat: domain → people → (resolve handles) → create → wrap a fresh
     // conversation key for every member.
     void create_chat();
@@ -157,6 +175,9 @@ class ChatDialog : public QWidget {
     // Signature of the last rendered message set: identical rows are skipped
     // so the five-second poll does not reset bubble scrolling.
     QString rendered_key_;
+    // Opening a conversation (or the dialog) always lands on the latest
+    // message; apply_messages consumes this once per open.
+    bool open_at_bottom_{false};
     QTimer poll_;
     // background fetch plumbing
     std::thread bg_thread_;
@@ -183,6 +204,7 @@ class ChatDialog : public QWidget {
     QPushButton* send_btn_{nullptr};
     QToolButton* jump_btn_{nullptr};
     QLabel* header_{nullptr};
+    QStackedWidget* call_stack_{nullptr};
     QWidget* pending_row_{nullptr};
     QLabel* pending_label_{nullptr};
     bool jump_lit_{false};

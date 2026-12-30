@@ -24,8 +24,11 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QProxyStyle>
 #include <QPushButton>
 #include <QSettings>
+#include <QStyleHintReturn>
+#include <QStyleOption>
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QTimer>
@@ -113,6 +116,20 @@ constexpr const char* kPalette =
     "  border-radius: 8px; padding: 7px 10px; }"
     "QComboBox:focus { border-color: #FF8340; }"
     "QComboBox::drop-down { border: none; width: 26px; }";
+
+// The stock tooltip wake-up (platform default, ~0.7s on Linux) reads as
+// laggy across a window of small buttons; only the delay changes here.
+class SnappyTips final : public QProxyStyle {
+  public:
+    int styleHint(StyleHint hint, const QStyleOption* option = nullptr,
+                  const QWidget* widget = nullptr,
+                  QStyleHintReturn* return_data = nullptr) const override {
+        if (hint == SH_ToolTip_WakeUpDelay) {
+            return 250;
+        }
+        return QProxyStyle::styleHint(hint, option, widget, return_data);
+    }
+};
 
 struct Connection {
     QString host{"127.0.0.1"};
@@ -340,6 +357,7 @@ int main(int argc, char** argv) {
     QApplication app{argc, argv};
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setWindowIcon(tray_icon(false));
+    app.setStyle(new SnappyTips);
     app.setStyleSheet(kPalette);
 
     // One tray per user: a second launch hands over to the running one (and

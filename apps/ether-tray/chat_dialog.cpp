@@ -5,6 +5,7 @@
 #include "call_manager.hpp"
 #include <QBuffer>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QDate>
 #include <QDialog>
 #include <QFile>
@@ -29,7 +30,9 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QToolButton>
+#include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -38,6 +41,7 @@
 
 #include <ether/client/vault_crypto.hpp>
 
+#include "tray_icons.h"
 #include "tray_theme.h"
 
 namespace {
@@ -97,6 +101,9 @@ std::vector<std::byte> random_conversation_key() {
     QRandomGenerator::system()->fillRange(reinterpret_cast<quint32*>(key.data()), 8);
     return key;
 }
+
+// The web's --c-ink-soft: the idle stroke of every header/composer icon.
+const QColor kIconInk{0x8a, 0x73, 0x65};
 
 } // namespace
 
@@ -158,11 +165,85 @@ void ChatDialog::bg_post(std::function<void()> job) {
 void ChatDialog::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
     if (identity_loaded_) {
+        // Reopening always lands on the latest message of the open chat.
+        open_at_bottom_ = true;
         arm_poll();
         refresh();
+    } else {
+        check_chat_state();
+    }
+    update_call_pane();
+}
+
+void ChatDialog::closeEvent(QCloseEvent* event) {
+    // A tooltip left on a closing window lingers over whatever is behind it.
+    QToolTip::hideText();
+    // Mirrors the web: leaving the messages view ends the call, so no live
+    // mic or camera hides behind a closed window. No-op when idle.
+    if (call_manager_ != nullptr) {
+        call_manager_->hangup();
+    }
+    QWidget::closeEvent(event);
+}
+
+// The call stage rides as the right pane's second page; the manager builds
+// it per call and hands it over (the stack takes ownership). A locked chat
+// can neither ring nor call — the stack only exists after render_chat().
+void ChatDialog::attach_call_view(QWidget* view) {
+    if (call_stack_ == nullptr) {
         return;
     }
-    check_chat_state();
+    call_stack_->addWidget(view);
+}
+
+void ChatDialog::show_call_page(bool call) {
+    if (call_stack_ == nullptr || call_stack_->count() < 2) {
+        return;
+    }
+    if (call_stack_->currentIndex() == (call ? 1 : 0)) {
+        return;
+    }
+    // The hidden page's buttons can leave a live tooltip behind them.
+    QToolTip::hideText();
+    call_stack_->setCurrentIndex(call ? 1 : 0);
+}
+
+// The stage is local to its conversation: visible only while the open
+// conversation is the one being called, so other chats stay answerable
+// mid-call and switching back returns to the live call.
+void ChatDialog::update_call_pane() {
+    show_call_page(call_manager_ != nullptr && call_manager_->in_conversation(open_convo_));
+}
+
+void ChatDialog::present_call(const std::string& cid) {
+    show();
+    raise();
+    activateWindow();
+    // Land inside the calling conversation; selecting it swaps the pane to
+    // its stage (and later to its history once the call ends).
+    for (std::size_t i = 0; i < conversations_.size(); i += 1) {
+        if (conversations_[i].id != cid) {
+            continue;
+        }
+        if (convo_list_->currentRow() == static_cast<int>(i)) {
+            update_call_pane(); // already open: just surface the stage
+        } else {
+            convo_list_->setCurrentRow(static_cast<int>(i));
+        }
+        return;
+    }
+}
+
+void ChatDialog::scroll_to_latest_soon() {
+    QTimer::singleShot(0, this, [this] {
+        auto* bar = messages_scroll_->verticalScrollBar();
+        bar->setValue(bar->maximum());
+        QTimer::singleShot(0, this, [this] {
+            auto* settled = messages_scroll_->verticalScrollBar();
+            settled->setValue(settled->maximum());
+            update_jump_btn();
+        });
+    });
 }
 
 void ChatDialog::arm_poll() {
@@ -314,22 +395,34 @@ void ChatDialog::render_chat() {
         input_ = new QLineEdit;
         input_->setPlaceholderText(tr("Type a message…"));
         input_->installEventFilter(this);
+        // The composer mirrors the web: emoji button keeps its 😀, attach is
+        // a paperclip icon, send an icon-only primary pill.
         emoji_btn_ = new QToolButton;
         emoji_btn_->setText(QStringLiteral("😀"));
         emoji_btn_->setToolTip(tr("Emoji"));
-        emoji_btn_->setAutoRaise(true);
+        emoji_btn_->setProperty("role", "iconBtn");
         attach_btn_ = new QToolButton;
-        attach_btn_->setText(QStringLiteral("📎"));
+        attach_btn_->setIcon(tray_icons::make(tray_icons::Icon::Paperclip, kIconInk));
+        attach_btn_->setIconSize(QSize{18, 18});
+        attach_btn_->setFixedSize(32, 32);
         attach_btn_->setToolTip(tr("Attach a file"));
-        attach_btn_->setAutoRaise(true);
+        attach_btn_->setProperty("role", "iconBtn");
         connect(attach_btn_, &QToolButton::clicked, this, [this] {
             const QString path = QFileDialog::getOpenFileName(this, tr("Attach a file"));
             if (!path.isEmpty()) {
                 set_pending_file(path);
             }
         });
-        send_btn_ = new QPushButton{tr("Send")};
+        send_btn_ = new QPushButton;
         send_btn_->setProperty("variant", "primary");
+        send_btn_->setProperty("shape", "pill");
+        send_btn_->setIcon(
+            tray_icons::make(tray_icons::Icon::Send, QColor{0xff, 0xff, 0xff}, true));
+        send_btn_->setIconSize(QSize{18, 18});
+        // Radius 18 squares out unless the height is exactly twice it (Qt QSS
+        // clamps past-half radii to square corners).
+        send_btn_->setFixedHeight(36);
+        send_btn_->setToolTip(tr("Send"));
         const auto input_row = new QHBoxLayout;
         input_row->addWidget(emoji_btn_);
         input_row->addWidget(attach_btn_);
@@ -356,9 +449,11 @@ void ChatDialog::render_chat() {
         pending_label_ = new QLabel;
         pending_label_->setProperty("role", "muted");
         auto* pending_remove = new QToolButton;
-        pending_remove->setText(QStringLiteral("✕"));
+        pending_remove->setIcon(tray_icons::make(tray_icons::Icon::Close, kIconInk));
+        pending_remove->setIconSize(QSize{14, 14});
+        pending_remove->setFixedSize(24, 24);
         pending_remove->setToolTip(tr("Remove attachment"));
-        pending_remove->setAutoRaise(true);
+        pending_remove->setProperty("role", "iconBtn");
         connect(pending_remove, &QToolButton::clicked, this, [this] {
             pending_att_.reset();
             render_pending();
@@ -378,8 +473,12 @@ void ChatDialog::render_chat() {
         connect(messages_scroll_->verticalScrollBar(), &QScrollBar::valueChanged, this,
                 [this](int) { update_jump_btn(); });
 
+        // The right pane swaps between the conversation and the call stage
+        // (page 1, attached by the manager when a call starts).
+        call_stack_ = new QStackedWidget;
+        call_stack_->addWidget(right);
         split->addWidget(left);
-        split->addWidget(right);
+        split->addWidget(call_stack_);
         split->setStretchFactor(0, 0);
         split->setStretchFactor(1, 1);
         split->setSizes({260, 600});
@@ -387,25 +486,43 @@ void ChatDialog::render_chat() {
         header_row->addWidget(header_, 1);
         // Calls turn the open conversation into a live E2E voice/video mesh.
         auto* phone_btn = new QToolButton;
-        phone_btn->setText(QStringLiteral("\U0001F4DE"));
+        phone_btn->setIcon(tray_icons::make(tray_icons::Icon::Phone, kIconInk));
+        phone_btn->setIconSize(QSize{18, 18});
+        phone_btn->setFixedSize(32, 32);
+        phone_btn->setProperty("role", "iconBtn");
         phone_btn->setToolTip(tr("Start a voice call"));
-        phone_btn->setAutoRaise(true);
         connect(phone_btn, &QToolButton::clicked, this, [this] {
             if (call_manager_ != nullptr && !open_convo_.empty()) {
                 call_manager_->start(open_convo_, QStringLiteral("audio"));
             }
         });
         auto* video_btn = new QToolButton;
-        video_btn->setText(QStringLiteral("\U0001F3A5"));
+        video_btn->setIcon(tray_icons::make(tray_icons::Icon::Video, kIconInk));
+        video_btn->setIconSize(QSize{18, 18});
+        video_btn->setFixedSize(32, 32);
+        video_btn->setProperty("role", "iconBtn");
         video_btn->setToolTip(tr("Start a video call"));
-        video_btn->setAutoRaise(true);
         connect(video_btn, &QToolButton::clicked, this, [this] {
             if (call_manager_ != nullptr && !open_convo_.empty()) {
                 call_manager_->start(open_convo_, QStringLiteral("video"));
             }
         });
+        // Screen-first: rings as a video call with the share already live and
+        // the camera lazily off until asked for.
+        auto* screen_btn = new QToolButton;
+        screen_btn->setIcon(tray_icons::make(tray_icons::Icon::Screen, kIconInk));
+        screen_btn->setIconSize(QSize{18, 18});
+        screen_btn->setFixedSize(32, 32);
+        screen_btn->setProperty("role", "iconBtn");
+        screen_btn->setToolTip(tr("Start a call sharing your screen"));
+        connect(screen_btn, &QToolButton::clicked, this, [this] {
+            if (call_manager_ != nullptr && !open_convo_.empty()) {
+                call_manager_->start(open_convo_, QStringLiteral("screen"));
+            }
+        });
         header_row->addWidget(phone_btn);
         header_row->addWidget(video_btn);
+        header_row->addWidget(screen_btn);
         box->addLayout(header_row);
         box->addWidget(split, 1);
 
@@ -449,6 +566,8 @@ void ChatDialog::render_chat() {
                     if (row >= 0 && row < static_cast<int>(conversations_.size())) {
                         open_convo_ = conversations_[static_cast<std::size_t>(row)].id;
                         rendered_key_.clear();
+                        open_at_bottom_ = true;
+                        update_call_pane();
                         refresh();
                     }
                 });
@@ -660,6 +779,11 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
             convo_list_->setCurrentRow(selected_row);
         }
         convo_list_->blockSignals(false);
+        // Fresh unlock with nothing open: land in the newest conversation
+        // through the normal selection path (which pins the pane to latest).
+        if (open_convo_.empty() && !conversations_.empty()) {
+            convo_list_->setCurrentRow(0);
+        }
     }
     update_header();
     // Bubbles only for the conversation still open; a switched selection
@@ -678,7 +802,10 @@ void ChatDialog::apply_refresh(const RefreshResult& result) {
 void ChatDialog::apply_messages(
     const std::string& cid, const std::vector<ether::client::chat_message>& rows,
     const std::map<std::string, ether::client::chat_attachment_data>& attachments) {
-    const bool was_at_bottom = at_bottom();
+    // Opening pins to latest even when the rows are unchanged from the cache;
+    // otherwise follow the reader's position like arrivals do.
+    const bool open_jump = std::exchange(open_at_bottom_, false);
+    const bool follow = open_jump || at_bottom();
     const bool grew = rows.size() > message_rows_.size();
     message_rows_ = rows;
     const auto era_keys = conversation_keys_.find(cid);
@@ -723,6 +850,9 @@ void ChatDialog::apply_messages(
                       .arg(static_cast<qulonglong>(attachment_bytes_.size()))
                       .arg(static_cast<qulonglong>(attachment_failed_.size()));
     if (render_key == rendered_key_) {
+        if (open_jump) {
+            scroll_to_latest_soon(); // same history, reopened: still pin
+        }
         return; // nothing new: keep scroll position and text selection
     }
     rendered_key_ = render_key;
@@ -797,16 +927,25 @@ void ChatDialog::apply_messages(
         messages_layout_->addWidget(row);
     }
     messages_layout_->addStretch(1);
-    // Follow the bottom only when the reader is already there; an arrival
-    // while they are scrolled up lights the jump button instead.
-    QTimer::singleShot(0, this, [this, was_at_bottom, grew]() {
+    // Follow the bottom when the reader is already there or the conversation
+    // was just opened; an arrival while scrolled up lights the jump button.
+    QTimer::singleShot(0, this, [this, follow, grew]() {
         auto* scroll_bar = messages_scroll_->verticalScrollBar();
-        if (was_at_bottom) {
+        if (follow) {
             scroll_bar->setValue(scroll_bar->maximum());
         } else if (grew) {
             jump_lit_ = true;
         }
         update_jump_btn();
+        // Second pass: word-wrapped bubbles reflow once more after the first
+        // flush; pin again so the bottom really is the bottom.
+        QTimer::singleShot(0, this, [this, follow]() {
+            if (follow) {
+                auto* settled = messages_scroll_->verticalScrollBar();
+                settled->setValue(settled->maximum());
+            }
+            update_jump_btn();
+        });
     });
 }
 
@@ -822,6 +961,10 @@ void ChatDialog::update_jump_btn() {
     const bool bottom = at_bottom();
     if (bottom) {
         jump_lit_ = false;
+    }
+    // A hovered button that hides mid-hover leaves its tooltip on screen.
+    if (bottom && jump_btn_->isVisible()) {
+        QToolTip::hideText();
     }
     jump_btn_->setVisible(!bottom);
     jump_btn_->setText(jump_lit_ ? tr("\u2193 new messages") : tr("\u2193 jump to latest"));
@@ -1109,6 +1252,7 @@ void ChatDialog::create_chat() {
             ensure_seeded_era(convo);
             open_convo_ = convo.id;
             rendered_key_.clear();
+            open_at_bottom_ = true;
             dialog.accept();
             refresh();
             input_->setFocus();
@@ -1156,6 +1300,7 @@ void ChatDialog::open_dm_with(const std::string& user_id) {
         ensure_seeded_era(convo);
         open_convo_ = convo.id;
         rendered_key_.clear();
+        open_at_bottom_ = true;
         refresh();
     } catch (const std::exception& err) {
         show_send_error(err.what());
