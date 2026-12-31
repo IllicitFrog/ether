@@ -509,47 +509,25 @@ void ChatDialog::render_chat() {
         split->setStretchFactor(0, 0);
         split->setStretchFactor(1, 1);
         split->setSizes({260, 600});
+        // The roster pane is draggable but never collapsible: a hidden list
+        // reads as broken margins on the call stage's left side.
+        left->setMinimumWidth(190);
         const auto header_row = new QHBoxLayout;
         header_row->addWidget(header_, 1);
-        // Calls turn the open conversation into a live E2E voice/video mesh.
+        // Calls turn the open conversation into a live E2E voice mesh; the
+        // camera and screen share engage from the stage once connected.
         phone_btn_ = new QToolButton;
         phone_btn_->setIcon(tray_icons::make(tray_icons::Icon::Phone, kIconInk));
         phone_btn_->setIconSize(QSize{18, 18});
         phone_btn_->setFixedSize(32, 32);
         phone_btn_->setProperty("role", "iconBtn");
-        phone_btn_->setToolTip(tr("Start a voice call"));
+        phone_btn_->setToolTip(tr("Start a call"));
         connect(phone_btn_, &QToolButton::clicked, this, [this] {
             if (call_manager_ != nullptr && !open_convo_.empty()) {
-                call_manager_->start(open_convo_, QStringLiteral("audio"));
-            }
-        });
-        video_btn_ = new QToolButton;
-        video_btn_->setIcon(tray_icons::make(tray_icons::Icon::Video, kIconInk));
-        video_btn_->setIconSize(QSize{18, 18});
-        video_btn_->setFixedSize(32, 32);
-        video_btn_->setProperty("role", "iconBtn");
-        video_btn_->setToolTip(tr("Start a video call"));
-        connect(video_btn_, &QToolButton::clicked, this, [this] {
-            if (call_manager_ != nullptr && !open_convo_.empty()) {
-                call_manager_->start(open_convo_, QStringLiteral("video"));
-            }
-        });
-        // Screen-first: rings as a video call with the share already live and
-        // the camera lazily off until asked for.
-        auto* screen_btn = new QToolButton;
-        screen_btn->setIcon(tray_icons::make(tray_icons::Icon::Screen, kIconInk));
-        screen_btn->setIconSize(QSize{18, 18});
-        screen_btn->setFixedSize(32, 32);
-        screen_btn->setProperty("role", "iconBtn");
-        screen_btn->setToolTip(tr("Start a call sharing your screen"));
-        connect(screen_btn, &QToolButton::clicked, this, [this] {
-            if (call_manager_ != nullptr && !open_convo_.empty()) {
-                call_manager_->start(open_convo_, QStringLiteral("screen"));
+                call_manager_->start(open_convo_);
             }
         });
         header_row->addWidget(phone_btn_);
-        header_row->addWidget(video_btn_);
-        header_row->addWidget(screen_btn);
         box->addLayout(header_row);
         box->addWidget(split, 1);
 
@@ -657,12 +635,7 @@ void ChatDialog::update_header() {
         });
     if (phone_btn_ != nullptr) {
         phone_btn_->setEnabled(any_ready);
-        phone_btn_->setToolTip(any_ready ? tr("Start a voice call")
-                                         : tr("No call-capable app is running on their side"));
-    }
-    if (video_btn_ != nullptr) {
-        video_btn_->setEnabled(any_ready);
-        video_btn_->setToolTip(any_ready ? tr("Start a video call")
+        phone_btn_->setToolTip(any_ready ? tr("Start a call")
                                          : tr("No call-capable app is running on their side"));
     }
     for (const auto& convo : conversations_) {

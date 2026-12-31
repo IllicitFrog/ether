@@ -34,7 +34,11 @@ class QAudioSource;
 class QCamera;
 class QIODevice;
 class QMediaCaptureSession;
+class QScreenCapture;
 class QVideoSink;
+class QWindowCapture;
+
+struct ShareChoice;
 
 namespace rtc {
 class Track;
@@ -64,8 +68,9 @@ class CallManager : public QObject {
     }
     // One events-socket call envelope: {"call": {cid, from, blob, iv}}.
     void on_frame(const QJsonObject& envelope);
-    // The chat dialog's header buttons.
-    void start(const std::string& cid, const QString& media);
+    // The chat dialog's header button. Calls ring as voice: the camera and
+    // screen share engage from the stage and renegotiate their m-line in.
+    void start(const std::string& cid);
     // One exit path for the stage's hang-up button, the ring popup's
     // decline, and closing the chat window mid-call. No-op when idle.
     void hangup();
@@ -124,6 +129,20 @@ class CallManager : public QObject {
     void encode_camera_frame();
     void send_screen_frame();
     void push_video_frame(const std::vector<uint8_t>& vp8);
+    // Video rides no m-line on a voice call: this offers one to every
+    // audio-only peer (their answer path reciprocates) when the camera or
+    // the screen share engages mid-call.
+    void ensure_video_mline();
+    // The stage's share toggle resolved to a source: open the platform
+    // capture, renegotiate video in, and start encoding.
+    void begin_share(const ShareChoice& choice);
+    void stop_share();
+    // Capture backends report failures asynchronously; fall back to the
+    // desktop grab when no frame ever arrived, else end the share.
+    void on_share_error(const QString& message);
+    // The far side keeps the last frame forever without an explicit stop:
+    // tell peers when our video goes dark so their tiles blank too.
+    void maybe_notify_video_off();
     // RTP decode and playback, on the GUI thread (queued from the tracks).
     void on_remote_audio(const std::string& peer_id, const rtc::binary& packet);
     void on_remote_video(const std::string& peer_id, const std::string& mid,
@@ -168,6 +187,10 @@ class CallManager : public QObject {
     int preview_counter_{0};
     bool logged_audio_send_{false}; // one stderr line per call, per direction
     bool logged_audio_recv_{false};
+    bool logged_camera_frame_{false};
+    bool logged_video_send_{false};
+    bool logged_video_recv_{false};
+    int video_frames_sent_{0};
     bool logged_mic_{false};
     int mic_silent_reads_{0};
     int audio_frames_sent_{0};
@@ -181,4 +204,15 @@ class CallManager : public QObject {
     int screen_encoder_width_{0};
     int screen_encoder_height_{0};
     bool screen_sharing_{false};
+    // The platform share capture: one session, the chosen source attached
+    // per share. A backend that errors before its first frame demotes to
+    // desktop grabbing (QScreen::grabWindow), which covers bare X11.
+    QScreenCapture* screen_capture_{nullptr};
+    QWindowCapture* window_capture_{nullptr};
+    QMediaCaptureSession* share_session_{nullptr};
+    QVideoSink* share_sink_{nullptr};
+    QImage screen_frame_;
+    bool share_frame_seen_{false};
+    bool share_fallback_{false};
+    bool screen_picker_open_{false};
 };

@@ -13,10 +13,12 @@
 #include <QMediaDevices>
 #include <QMessageBox>
 #include <QScreen>
+#include <QScreenCapture>
 #include <QTimer>
 #include <QToolTip>
 #include <QVideoFrame>
 #include <QVideoSink>
+#include <QWindowCapture>
 
 #include <rtc/configuration.hpp>
 #include <rtc/peerconnection.hpp>
@@ -31,10 +33,15 @@
 #include <algorithm>
 #include <cstdlib>
 
+#ifdef Q_OS_MACOS
+#include <CoreGraphics/CoreGraphics.h>
+#endif
+
 #include "audio_codec.hpp"
 #include "call_ring_popup.hpp"
 #include "call_view.hpp"
 #include "chat_dialog.hpp"
+#include "share_picker.hpp"
 #include "video_codec.hpp"
 #include "vp8_rtp.hpp"
 
@@ -375,6 +382,13 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
                 peer->second.pending_ice.push_back(candidate);
             }
         }
+    } else if (type == "video-off") {
+        // The sender's camera and share are both off: blank their tiles so
+        // the stage returns to its placeholder instead of a frozen frame.
+        // Older builds never send this; they simply keep the last frame.
+        if (state_ == State::Active && view_ != nullptr && peers_.contains(from)) {
+            view_->drop_tiles_prefix(QString::fromStdString(from) + QLatin1Char(':'));
+        }
     } else if (type == "leave") {
         if (state_ == State::Active) {
             drop_peer(from);
@@ -388,7 +402,7 @@ void CallManager::handle_signal(const QJsonObject& s, const std::string& signal_
 
 // ---- lifecycle ------------------------------------------------------------------
 
-void CallManager::start(const std::string& cid, const QString& media) {
+void CallManager::start(const std::string& cid) {
     if (state_ != State::Idle || dialog_ == nullptr) {
         return;
     }
@@ -398,23 +412,15 @@ void CallManager::start(const std::string& cid, const QString& media) {
         QMessageBox::information(dialog_, tr("Ether call"), tr("No one to call yet"));
         return;
     }
-    // A screen-first call is a video call whose camera stays lazily off until
-    // the user asks for it; the ring advertises "video" so callees see the
-    // same invite either way.
-    const bool share_from_start = media == QStringLiteral("screen");
     cid_ = cid;
     call_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
-    media_ = share_from_start ? QStringLiteral("video") : media;
+    media_ = QStringLiteral("audio");
     qWarning() << "call: starting" << media_ << "call in" << cid.c_str() << "with" << targets.size()
                << "targets";
     advance_epoch();
     busy_peers_.clear();
-    acquire_media(media_ == QStringLiteral("video") && !share_from_start);
-    if (share_from_start) {
-        camera_off_ = true;
-        screen_sharing_ = true;
-        screen_timer_.start(125);
-    }
+    acquire_media(false); // audio only: camera and share engage from the stage
+    camera_off_ = true;
     state_ = State::RingingOut;
     show_ring(dialog_->conversation_name(cid).value_or(QString::fromStdString(cid)));
     send_signal({{"t", "ring"}, {"media", media_}}, targets, cid_, call_id_);
@@ -461,32 +467,59 @@ void CallManager::ensure_view() {
     connect(view_, &QObject::destroyed, this, [this] { view_ = nullptr; });
     view_->mic_toggled = [this](bool on) { mic_muted_ = on; };
     view_->camera_toggled = [this](bool on) {
-        camera_off_ = on;
-        // A screen-first call opened no camera: acquire it on first use.
-        if (!on && camera_ == nullptr) {
+        // on = camera live, matching the button's lit state. Camera and
+        // share are exclusive: whichever engages second yields.
+        camera_off_ = !on;
+        if (!on) {
+            if (!screen_sharing_ && view_ != nullptr) {
+                view_->drop_tile(QStringLiteral("self"));
+            }
+            maybe_notify_video_off();
+            return;
+        }
+        if (screen_sharing_) {
+            view_->set_screen_on(false); // fires stop_share through the toggle
+        }
+        // First engagement on a voice call: acquire the camera, then give
+        // every audio-only peer a video m-line to receive it on. A machine
+        // without a camera stays voice-only (ensure_camera flips the flag).
+        if (camera_ == nullptr) {
             ensure_camera();
+        }
+        if (camera_ != nullptr) {
+            ensure_video_mline();
+            set_stage_context(); // the info line flips to "video call"
+        } else if (view_ != nullptr) {
+            view_->set_camera_on(false); // no camera: snap the toggle back
         }
     };
     view_->screen_toggled = [this](bool on) {
-        screen_sharing_ = on;
         if (on) {
-            // Voice calls carry no video m-line: renegotiate one in for every
-            // audio-only peer (their existing offer path answers it).
-            media_ = QStringLiteral("video");
-            std::vector<std::string> audio_only;
-            for (const auto& [id, peer] : peers_) {
-                if (peer.video_track == nullptr) {
-                    audio_only.push_back(id);
-                }
+            if (screen_sharing_ || screen_picker_open_) {
+                return;
             }
-            for (const auto& id : audio_only) {
-                offer_to(id);
+            // A live camera yields to the share (one outbound video each).
+            camera_off_ = true;
+            view_->set_camera_on(false); // fires camera_toggled(false)
+#ifdef Q_OS_LINUX
+            // The portal is the source picker on Linux: its own dialog lists
+            // monitors and windows, so a Qt picker here would ask twice.
+            ShareChoice choice;
+            choice.is_screen = true;
+            choice.screen = QGuiApplication::primaryScreen();
+            begin_share(choice);
+#else
+            screen_picker_open_ = true;
+            const auto choice = SharePicker::pick(view_);
+            screen_picker_open_ = false;
+            if (!choice.has_value()) {
+                view_->set_screen_on(false); // revert; stop_share is a no-op here
+                return;
             }
-            screen_timer_.start(125);
+            begin_share(*choice);
+#endif
         } else {
-            screen_timer_.stop();
-            screen_encoder_.reset();
-            camera_encoder_.reset(); // the camera resumes on a fresh keyframe
+            stop_share();
         }
     };
     if (dialog_ != nullptr) {
@@ -505,10 +538,161 @@ void CallManager::set_stage_context() {
                            : QString::fromStdString(cid_);
     const QString kind = media_ == QStringLiteral("video") ? tr("video") : tr("voice");
     view_->set_info(tr("%1 · %2 call · E2E encrypted").arg(name, kind));
-    view_->set_camera_available(media_ == QStringLiteral("video"));
     view_->set_camera_on(!camera_off_);
     view_->set_placeholder(media_ == QStringLiteral("video") ? tr("Waiting for video…")
                                                              : tr("Voice call"));
+}
+
+// Calls ring as voice; the camera or screen share turning on mid-call offers
+// a video m-line to every peer still on audio-only (their answer path
+// reciprocates, and their track arrives via onTrack).
+void CallManager::ensure_video_mline() {
+    media_ = QStringLiteral("video");
+    std::vector<std::string> audio_only;
+    for (const auto& [id, peer] : peers_) {
+        if (peer.video_track == nullptr) {
+            audio_only.push_back(id);
+        }
+    }
+    for (const auto& id : audio_only) {
+        offer_to(id);
+    }
+}
+
+void CallManager::begin_share(const ShareChoice& choice) {
+#ifdef Q_OS_MACOS
+    // Screen recording is a TCC grant, not a runtime prompt: preflight, ask
+    // once, and point at System Settings when it stays off.
+    if (!CGPreflightScreenCaptureAccess()) {
+        CGRequestScreenCaptureAccess();
+        if (!CGPreflightScreenCaptureAccess()) {
+            QMessageBox::information(
+                dialog_, tr("Ether call"),
+                tr("Screen sharing needs Screen Recording permission — grant it "
+                   "to Ether in System Settings → Privacy & Security, then try "
+                   "again."));
+            view_->set_screen_on(false);
+            return;
+        }
+    }
+#endif
+    if (share_sink_ == nullptr) {
+        share_sink_ = new QVideoSink(this);
+        share_session_ = new QMediaCaptureSession(this);
+        share_session_->setVideoSink(share_sink_);
+        connect(share_sink_, &QVideoSink::videoFrameChanged, this,
+                [this](const QVideoFrame& frame) {
+                    if (!frame.isValid()) {
+                        return;
+                    }
+                    const QImage image = frame.toImage();
+                    if (image.isNull()) {
+                        return;
+                    }
+                    if (!share_frame_seen_) {
+                        share_frame_seen_ = true;
+                        qWarning()
+                            << "call: first share frame" << image.width() << "x" << image.height();
+                    }
+                    screen_frame_ = image.convertToFormat(QImage::Format_RGBA8888);
+                });
+    }
+    if (choice.is_screen) {
+        if (screen_capture_ == nullptr) {
+            screen_capture_ = new QScreenCapture(this);
+            connect(
+                screen_capture_, &QScreenCapture::errorOccurred, this,
+                [this](QScreenCapture::Error, const QString& message) { on_share_error(message); });
+        }
+        share_session_->setScreenCapture(screen_capture_);
+        share_session_->setWindowCapture(nullptr);
+        screen_capture_->setScreen(choice.screen != nullptr ? choice.screen
+                                                            : QGuiApplication::primaryScreen());
+        screen_capture_->start();
+    } else {
+        if (window_capture_ == nullptr) {
+            window_capture_ = new QWindowCapture(this);
+            connect(
+                window_capture_, &QWindowCapture::errorOccurred, this,
+                [this](QWindowCapture::Error, const QString& message) { on_share_error(message); });
+        }
+        share_session_->setWindowCapture(window_capture_);
+        share_session_->setScreenCapture(nullptr);
+        window_capture_->setWindow(choice.window);
+        window_capture_->start();
+    }
+    screen_sharing_ = true;
+    qWarning() << "call: share started on" << (choice.is_screen ? "screen" : "window");
+    // Audio-only peers still need the m-line; peers that have one (from a
+    // camera already engaged) receive the share on it as a resolution jump.
+    ensure_video_mline();
+    screen_timer_.start(100); // ~10 fps encoded share
+}
+
+void CallManager::stop_share() {
+    if (!screen_sharing_ && screen_capture_ == nullptr && window_capture_ == nullptr) {
+        return; // the picker cancel's revert: nothing was ever running
+    }
+    if (screen_capture_ != nullptr) {
+        screen_capture_->stop();
+        share_session_->setScreenCapture(nullptr);
+    }
+    if (window_capture_ != nullptr) {
+        window_capture_->stop();
+        share_session_->setWindowCapture(nullptr);
+    }
+    screen_sharing_ = false;
+    screen_timer_.stop();
+    screen_encoder_.reset();
+    camera_encoder_.reset(); // the camera resumes on a fresh keyframe
+    screen_frame_ = QImage();
+    share_frame_seen_ = false;
+    share_fallback_ = false;
+    // The strip tile showed the share; without a camera still running,
+    // nothing feeds it anymore.
+    if (view_ != nullptr && (camera_ == nullptr || camera_off_)) {
+        view_->drop_tile(QStringLiteral("self"));
+    }
+    maybe_notify_video_off();
+}
+
+// Video went from sending to dark: peers would otherwise freeze on the last
+// decoded frame — nothing in RTP says "stream stopped".
+void CallManager::maybe_notify_video_off() {
+    if (state_ != State::Active) {
+        return;
+    }
+    const bool sending = screen_sharing_ || (!camera_off_ && camera_ != nullptr);
+    if (!sending) {
+        send_signal({{"t", "video-off"}}, others(cid_), cid_, call_id_);
+    }
+}
+
+void CallManager::on_share_error(const QString& message) {
+    qWarning() << "call: share capture failed:" << message;
+    // One cause dominates: the platform backend (portal, DXGI,
+    // ScreenCaptureKit) refused before producing a frame. The old desktop
+    // grab covers bare X11, where no portal is running to capture through.
+    if (!share_frame_seen_) {
+        if (screen_capture_ != nullptr) {
+            screen_capture_->stop();
+            share_session_->setScreenCapture(nullptr);
+        }
+        if (window_capture_ != nullptr) {
+            window_capture_->stop();
+            share_session_->setWindowCapture(nullptr);
+        }
+        share_fallback_ = true;
+        if (view_ != nullptr) {
+            view_->set_status(tr("Sharing via the desktop fallback: %1").arg(message));
+        }
+        return;
+    }
+    stop_share();
+    if (view_ != nullptr) {
+        view_->set_status(tr("Screen share stopped: %1").arg(message));
+        view_->set_screen_on(false); // fires stop_share again — idempotent
+    }
 }
 
 void CallManager::ensure_popup() {
@@ -865,17 +1049,39 @@ void CallManager::ensure_camera() {
         return;
     }
     camera_ = new QCamera(device, this);
+    // Cap the encode cost: camera defaults can be 4K, and VP8 runs on the
+    // GUI thread. First format at or under 720p that still moves wins.
+    for (const QCameraFormat& format : device.videoFormats()) {
+        if (format.resolution().width() <= 1280 && format.resolution().height() <= 720 &&
+            format.maxFrameRate() >= 24.0F) {
+            camera_->setCameraFormat(format);
+            break;
+        }
+    }
+    connect(camera_, &QCamera::errorOccurred, this, [this](QCamera::Error, const QString& message) {
+        qWarning() << "call: camera error:" << message;
+        camera_off_ = true; // the encode path stays idle; the call stays voice
+        if (view_ != nullptr) {
+            view_->set_camera_on(false); // unchecked reads as "camera off"
+        }
+    });
     session_ = new QMediaCaptureSession(this);
     video_sink_ = new QVideoSink(this);
     session_->setCamera(camera_);
     session_->setVideoSink(video_sink_);
     connect(video_sink_, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame& frame) {
-        if (frame.isValid()) {
-            const QImage image = frame.toImage();
-            if (!image.isNull()) {
-                camera_frame_ = image.convertToFormat(QImage::Format_RGBA8888);
-            }
+        if (!frame.isValid()) {
+            return;
         }
+        const QImage image = frame.toImage();
+        if (image.isNull()) {
+            return;
+        }
+        if (!logged_camera_frame_) {
+            logged_camera_frame_ = true;
+            qWarning() << "call: first camera frame" << image.width() << "x" << image.height();
+        }
+        camera_frame_ = image.convertToFormat(QImage::Format_RGBA8888);
     });
     camera_timer_.start(33); // ~30 fps of encoded video
     camera_->start();
@@ -1021,11 +1227,22 @@ void CallManager::send_screen_frame() {
     if (!screen_sharing_) {
         return;
     }
-    QScreen* screen = QGuiApplication::primaryScreen();
-    if (screen == nullptr) {
+    // The native capture caches its latest frame; the desktop fallback grabs
+    // on the tick (GDI/X11 only — the reason the native path exists).
+    QImage image;
+    if (share_fallback_) {
+        QScreen* screen = QGuiApplication::primaryScreen();
+        if (screen == nullptr) {
+            return;
+        }
+        image = screen->grabWindow(0).toImage();
+    } else {
+        image = screen_frame_;
+    }
+    if (image.isNull()) {
         return;
     }
-    QImage image = screen->grabWindow(0).toImage().convertToFormat(QImage::Format_RGBA8888);
+    image = image.convertToFormat(QImage::Format_RGBA8888);
     if (image.width() > 1280) {
         image = image.scaledToWidth(1280, Qt::SmoothTransformation);
     }
@@ -1050,6 +1267,12 @@ void CallManager::send_screen_frame() {
 // One video track per peer carries camera and screen share alike; the
 // timestamp rides the wall clock so content switches stay paced.
 void CallManager::push_video_frame(const std::vector<uint8_t>& vp8) {
+    if (!logged_video_send_) {
+        logged_video_send_ = true;
+        qWarning() << "call: first video frame sent," << vp8.size() << "bytes";
+    } else if (video_frames_sent_ += 1, video_frames_sent_ % 250 == 0) {
+        qWarning() << "call: video frames sent so far:" << video_frames_sent_;
+    }
     const auto timestamp = static_cast<std::uint32_t>(video_clock_.elapsed() * 90); // 90 kHz clock
     for (auto& [id, peer] : peers_) {
         if (peer.video_track == nullptr || peer.video_config == nullptr ||
@@ -1101,6 +1324,10 @@ void CallManager::on_remote_video(const std::string& peer_id, const std::string&
     if (image.isNull()) {
         return;
     }
+    if (!logged_video_recv_) {
+        logged_video_recv_ = true;
+        qWarning() << "call: first video frame decoded," << image.width() << "x" << image.height();
+    }
     const qint64 now = video_clock_.elapsed();
     if (now - peer->second.tile_shown_ms < 66) {
         return; // ~15 fps repaints; decoding stays continuous
@@ -1136,6 +1363,23 @@ void CallManager::release_media() {
         camera_ = nullptr;
         video_sink_ = nullptr;
     }
+    if (screen_capture_ != nullptr) {
+        screen_capture_->stop();
+        delete screen_capture_;
+        screen_capture_ = nullptr;
+    }
+    if (window_capture_ != nullptr) {
+        window_capture_->stop();
+        delete window_capture_;
+        window_capture_ = nullptr;
+    }
+    delete share_session_;
+    delete share_sink_;
+    share_session_ = nullptr;
+    share_sink_ = nullptr;
+    screen_frame_ = QImage();
+    share_frame_seen_ = false;
+    share_fallback_ = false;
     audio_codec_.reset();
     camera_encoder_.reset();
     screen_encoder_.reset();
@@ -1143,6 +1387,10 @@ void CallManager::release_media() {
     preview_counter_ = 0;
     logged_audio_send_ = false;
     logged_audio_recv_ = false;
+    logged_camera_frame_ = false;
+    logged_video_send_ = false;
+    logged_video_recv_ = false;
+    video_frames_sent_ = 0;
     logged_mic_ = false;
     mic_silent_reads_ = 0;
     audio_frames_sent_ = 0;

@@ -223,9 +223,22 @@ Calls are peer-to-peer WebRTC: media flows directly between clients over
 DTLS-SRTP and the server only relays sealed signaling envelopes it cannot
 read. Group calls are a mesh — fine to roughly eight participants.
 
-**Browsers require a secure context for microphone and camera access.** Over
-plain HTTP on a LAN IP, a normal browser will block capture, so calls need
-`https` (the self-signed setup plus the tray's pin flow works). The tray's
-native call window has no such restriction, and the tray marks its own
-HTTP origin secure for the embedded web UI. Web and tray interoperate
-directly; calls inside federated conversations ride the pairing link.
+**Calls are tray-only.** The web app declares itself not call-capable and
+never receives rings; the tray declares capability on its events socket and
+the server stamps `call_ready_at` while such a socket is live, so the tray's
+call button only lights when someone on the other side could actually
+answer. Rings carry a delivery report — a ring nobody can receive fails
+immediately instead of ringing out.
+
+The tray rings as a voice call; the camera and screen share engage from the
+in-call stage and negotiate their video m-line mid-call. Screen capture
+rides the platform backend (DXGI on Windows, ScreenCaptureKit on macOS,
+the ScreenCast portal → PipeWire on Linux, where the desktop's own chooser
+picks the monitor or window). macOS gates sharing behind Screen Recording
+permission and ships camera/microphone usage strings in the bundle; without
+them the OS refuses capture outright.
+
+Federated conversations ring across the pairing link: the mirror re-stamps
+and delivers the sealed envelope to its local members (reported as
+delivered — whether a capable client is live there is the mirror's
+knowledge).

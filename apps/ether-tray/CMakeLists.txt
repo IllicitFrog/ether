@@ -15,6 +15,8 @@ qt_add_executable(ether_tray
   mainwindow.hpp
   notes_dialog.cpp
   notes_dialog.hpp
+  share_picker.cpp
+  share_picker.hpp
   sync_dialog.cpp
   sync_dialog.hpp
   vault_dialog.cpp
@@ -36,13 +38,17 @@ if(APPLE)
     target_sources(ether_tray PRIVATE ${icns})
     set_source_files_properties(${icns} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   endif()
+  # Camera and mic capture is TCC-gated on macOS 10.14+: without usage
+  # strings the OS kills the process at first access, so calls need them.
   set_target_properties(ether_tray PROPERTIES
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_BUNDLE_NAME "Ether Tray"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.ether.ether-tray"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-    MACOSX_BUNDLE_ICON_FILE "ether.icns")
+    MACOSX_BUNDLE_ICON_FILE "ether.icns"
+    MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/mac-Info.plist.in)
+  target_link_libraries(ether_tray PRIVATE "-framework CoreGraphics") # TCC preflight
 endif()
 if(WIN32)
   # GUI subsystem (no console window behind the tray) plus the embedded icon.

@@ -14,7 +14,19 @@
 
 namespace tray_icons {
 
-enum class Icon { Send, Close, Paperclip, Video, Phone, PhoneOff, Mic, MicOff, Screen };
+enum class Icon {
+    Send,
+    Close,
+    Paperclip,
+    Video,
+    VideoOff,
+    Phone,
+    PhoneOff,
+    Mic,
+    MicOff,
+    Screen,
+    Expand
+};
 
 // Path bodies only; the stroke wrapper is shared and filled below.
 inline QString icon_paths(Icon icon) {
@@ -30,6 +42,11 @@ inline QString icon_paths(Icon icon) {
     case Icon::Video:
         return QStringLiteral(
             R"(<rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3"/>)");
+    case Icon::VideoOff:
+        return QStringLiteral(R"(<path d="m10.5 6 5.5 0a2 2 0 0 1 2 2v8a2 2 0 0 1-.7 1.5"/>)"
+                              R"(<path d="m16 13 5-3v8l-3.5-2.1"/>)"
+                              R"(<path d="m3 5 18 16"/>)"
+                              R"(<path d="M3 13v-5a2 2 0 0 1 2-2h.5"/>)");
     case Icon::Phone:
         return QStringLiteral(
             R"(<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1)"
@@ -54,6 +71,9 @@ inline QString icon_paths(Icon icon) {
         return QStringLiteral(
             R"(<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/>)"
             R"(<path d="m9 10 3-3 3 3"/><path d="M12 7v6"/>)");
+    case Icon::Expand:
+        return QStringLiteral(R"(<path d="M15 3h6v6"/><path d="M9 21H3v-6"/>)"
+                              R"(<path d="M21 3l-7 7"/><path d="M3 21l7-7"/>)");
     }
     return {};
 }

@@ -16,6 +16,7 @@
 #include <functional>
 
 class QGridLayout;
+class QHBoxLayout;
 class QLabel;
 class QStackedWidget;
 class QToolButton;
@@ -38,11 +39,11 @@ class CallView : public QWidget {
     void start_duration();
     // Incoming rings show accept/decline; joining swaps in the call controls.
     void show_incoming(bool incoming);
-    // Audio calls carry no camera control at all; screen share stays
-    // available everywhere (voice calls renegotiate a video m-line on use).
-    void set_camera_available(bool available);
-    // Reflects the manager's camera state (a screen-first call starts off).
+    // Reflects the manager's camera state (a call starts with it off).
     void set_camera_on(bool on);
+    // Reflects the share toggle when a picker is cancelled or a capture
+    // error ends the share programmatically.
+    void set_screen_on(bool on);
     // Toggle hooks the manager wires; toggled(true) means muted/off/sharing.
     std::function<void(bool)> mic_toggled;
     std::function<void(bool)> camera_toggled;
@@ -53,7 +54,23 @@ class CallView : public QWidget {
     void hangup_requested();
 
   private:
-    QMap<QString, QLabel*> tiles_;
+    // One rescaled copy per tile: frames keep their full image, the pixmap
+    // tracks the label's size (resizeEvent included).
+    void rescale_tile(const QString& id);
+    // Reflows the remote tiles into a ceil(sqrt(n)) column grid, so any
+    // count divides the video area evenly.
+    void reflow_grid();
+    // The local camera/share video: a fixed-height tile in the bottom
+    // strip, docked to the right of the controls. The received feeds own
+    // the space above.
+    void render_self();
+    void resizeEvent(QResizeEvent* event) override;
+
+    QMap<QString, QLabel*> tiles_;      // remote tiles only
+    QMap<QString, QImage> tile_images_; // remote frames
+    QHBoxLayout* strip_{nullptr};
+    QLabel* self_pip_{nullptr};
+    QImage self_image_;
     QGridLayout* grid_{nullptr};
     QStackedWidget* stack_{nullptr};
     QLabel* placeholder_{nullptr};
@@ -62,6 +79,7 @@ class CallView : public QWidget {
     QToolButton* mic_btn_{nullptr};
     QToolButton* cam_btn_{nullptr};
     QToolButton* screen_btn_{nullptr};
+    QToolButton* full_btn_{nullptr};
     QToolButton* accept_btn_{nullptr};
     QTimer duration_timer_;
     QElapsedTimer elapsed_;

@@ -202,10 +202,14 @@ QToolButton[role="callCtl"] {
 }
 QToolButton[role="callCtl"]:hover { background: #f5ece4; border-color: #ff8340; }
 QToolButton[role="callCtl"]:pressed { background: #efe4da; }
+/* Lit media controls fill with the accent so the state reads at a glance;
+   idle stays a white circle with a soft-ink glyph. */
 QToolButton[role="callCtl"][on="true"] {
-  background: #fdeee6;
-  border-color: #e8b99a;
+  background: #e35336;
+  border-color: #e35336;
 }
+QToolButton[role="callCtl"][on="true"]:hover { background: #c74126; }
+QToolButton[role="callCtl"][on="true"]:pressed { background: #a83417; }
 QToolButton[role="callCtl"]:disabled { border-color: #f5ece4; }
 QToolButton[role="callCtl"][kind="danger"] {
   background: #e35336;
