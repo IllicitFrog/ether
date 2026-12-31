@@ -197,12 +197,11 @@ net::awaitable<void> record_chunk_uploads(db::pool& pool, const std::string& use
                         "SELECT $1::uuid, decode(h, 'hex') FROM unnest($2::text[]) AS h "
                         "ON CONFLICT DO NOTHING",
                         {user_id, "{" + joined + "}"});
-    // The 7-day TTL covers in-flight uploads; the 512-row cap bounds how
-    // many stored bytes one user can keep hostage in pending state.
-    co_await pool.query("DELETE FROM chunk_uploads WHERE user_id = $1 AND ("
-                        "  created_at < now() - interval '7 days'"
-                        "  OR hash NOT IN (SELECT hash FROM chunk_uploads WHERE user_id = $1 "
-                        "                  ORDER BY created_at DESC LIMIT 512))",
+    // Rows outlive their commit (a re-sync references them again), so the
+    // table is bounded by age alone. A per-user row cap would strand the tail
+    // of any file larger than the cap: commit demands every hash be staged.
+    co_await pool.query("DELETE FROM chunk_uploads WHERE user_id = $1 "
+                        "AND created_at < now() - interval '7 days'",
                         {user_id});
 }
 

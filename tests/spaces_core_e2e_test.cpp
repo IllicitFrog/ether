@@ -424,3 +424,45 @@ TEST_CASE("native spaces: commits demand chunk possession") {
                commit_body(hash))
               .result_int() == 201);
 }
+
+TEST_CASE("native spaces: staging keeps every chunk of a large file") {
+    native_env env;
+    native_stack& s = env.stack;
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "wide"}, {"password", "wide pass 1"}}))
+                .result_int() == 201);
+    const std::string owner = login_token(s.port, "wide", "wide pass 1");
+    REQUIRE(!owner.empty());
+    const std::string sid = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/spaces", owner,
+                         json::serialize(json::object{{"name", "Wide"}, {"kind", "files"}}))
+                        .body())
+            .as_object()
+            .at("id")
+            .as_string()};
+
+    // A large file is many chunks staged before its one commit. The possession
+    // record must keep all of them: a recent-only window failed the commit
+    // with a 412 that re-uploading could never repair.
+    constexpr int kChunks = 600;
+    json::array chunks;
+    std::uint64_t offset = 0;
+    for (int i = 0; i < kChunks; i += 1) {
+        const std::string plain = "wide chunk " + std::to_string(i);
+        const std::string hash = std::string{
+            json::parse(send(s.port, http::verb::post, "/api/v1/chunks", owner, plain).body())
+                .as_object()
+                .at("hash")
+                .as_string()};
+        chunks.emplace_back(json::object{
+            {"hash", hash}, {"size", static_cast<std::int64_t>(plain.size())}, {"offset", offset}});
+        offset += plain.size();
+    }
+    const auto committed =
+        send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", owner,
+             json::serialize(json::object{{"name", "big.bin"},
+                                          {"kind", "file"},
+                                          {"size", static_cast<std::int64_t>(offset)},
+                                          {"chunks", std::move(chunks)}}));
+    CHECK(committed.result_int() == 201);
+}
