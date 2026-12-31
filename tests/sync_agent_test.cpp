@@ -350,4 +350,33 @@ TEST_CASE("sync agent pushes a folder and another agent converges") {
         CHECK(pulled.pulled_files >= 1);
         CHECK(std::filesystem::exists(dir_b.path / "seed.txt"));
     }
+
+    SECTION("a file another account already holds is re-staged, not refused") {
+        const auto shared = make_random(200 * 1024, 99);
+        write_file(dir_a.path / "shared.bin", shared);
+        ether::client::api_client api_a = make_client(stack);
+        api_a.login("agent", "correct horse battery");
+        ether::client::sync_engine engine_a{
+            api_a, {.root = dir_a.path, .space_id = space_id, .state_dir = state_a}};
+        REQUIRE(engine_a.sync_once().pushed_files == 1);
+
+        // A second account syncs the same bytes into its own space. The server
+        // holds every chunk already, so the probe reports nothing missing and
+        // the first commit is refused for want of possession. The pass must
+        // then re-send the chunks under this account and commit.
+        ether::client::api_client api_c = make_client(stack);
+        api_c.register_account("agent-c", "correct horse battery");
+        api_c.login("agent-c", "correct horse battery");
+        const auto own = api_c.create_space("own space");
+        temp_dir dir_c{"ether-agent-c-"};
+        write_file(dir_c.path / "shared.bin", shared);
+        ether::client::sync_engine engine_c{
+            api_c,
+            {.root = dir_c.path,
+             .space_id = own.id,
+             .state_dir = ether::client::state_dir_for(dir_c.path)}};
+        const auto pushed = engine_c.sync_once();
+        CHECK(pushed.pushed_files == 1);
+        CHECK(pushed.errors.empty());
+    }
 }

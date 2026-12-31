@@ -135,6 +135,7 @@ class chunk_uploader {
         failed_.clear();
         pending_.clear();
         queue_.clear();
+        restage_.clear();
         queued_bytes_ = 0;
         first_error_.clear();
     }
@@ -148,6 +149,14 @@ class chunk_uploader {
         queue_.push_back(item{file_id, std::move(hash_hex), std::move(chunk)});
         lock.unlock();
         cv_.notify_all();
+    }
+
+    // Every chunk of file_id is sent, probe or no probe. The probe only reports
+    // store-wide absence: a chunk the server already holds for someone else is
+    // "present", so a dedup-skipping upload never stages it for this account.
+    void restage(std::uint64_t file_id) {
+        std::lock_guard lock{m_};
+        restage_.insert(file_id);
     }
 
     // nullopt while the file's chunks are still in flight; true when all
@@ -259,6 +268,11 @@ class chunk_uploader {
         for (const auto& entry : batch) {
             hashes.push_back(entry.hash);
         }
+        std::set<std::uint64_t> restage;
+        {
+            std::lock_guard lock{m_};
+            restage = restage_;
+        }
         try {
             const auto missing = api.missing_chunks(hashes);
             const std::set<std::string> wanted{missing.begin(), missing.end()};
@@ -266,7 +280,7 @@ class chunk_uploader {
             std::uint64_t uploaded = 0;
             std::uint64_t deduped = 0;
             for (auto& entry : batch) {
-                if (wanted.count(entry.hash) != 0) {
+                if (restage.count(entry.file) != 0 || wanted.count(entry.hash) != 0) {
                     upload.emplace_back(entry.hash, std::move(entry.payload));
                     ++uploaded;
                 } else {
@@ -324,6 +338,7 @@ class chunk_uploader {
     std::size_t inflight_batches_{0};
     std::map<std::uint64_t, std::size_t> pending_;
     std::set<std::uint64_t> failed_;
+    std::set<std::uint64_t> restage_; // file ids whose chunks skip the probe
     std::set<std::string> uploaded_hashes_;
     std::uint64_t uploaded_total_{0};
     std::uint64_t deduped_total_{0};
@@ -740,12 +755,14 @@ void sync_engine::push_local(state_map& state) {
             } catch (const client_error& err) {
                 if (err.status() == 412 && attempt == 0) {
                     // The cached chunk set lied — the server collected some
-                    // of those chunks meanwhile. Re-upload what is actually
-                    // missing and retry once.
+                    // of those chunks, or never staged them for this account
+                    // (another user's dedup hit). Re-upload what this pass
+                    // skipped, probe or no probe, and retry once.
                     for (const auto& c : rec.manifest) {
                         known_chunks_.erase(c.hash_hex);
                     }
                     rec.manifest.clear();
+                    uploader_->restage(next_upload_id);
                     upload_file_chunks(rec.path, rec.manifest, next_upload_id);
                     if (!uploader_->wait_complete(next_upload_id)) {
                         throw std::runtime_error("chunk re-upload failed: " +
