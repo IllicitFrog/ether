@@ -1690,6 +1690,28 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
     co_return res.body().empty() ? http::json::value{} : http::json::parse(res.body());
 }
 
+introduce_answer parse_introduce_answer(const http::json::object& answer) {
+    // A peer still on the pre-uniform format says outright whether it found
+    // anyone. A miss names nobody, so there is no key to pin.
+    if (const auto* found = answer.if_contains("found"); found != nullptr && found->is_bool()) {
+        if (!found->as_bool()) {
+            return introduce_answer{.found = false, .public_key = {}, .fingerprint = {}};
+        }
+    }
+    const auto text = [&answer](const char* key) {
+        const auto* value = answer.if_contains(key);
+        if (value == nullptr || !value->is_string() || value->get_string().empty()) {
+            throw http::http_error{http::status::bad_gateway, "Peer lookup failed",
+                                   std::string{"the peer's introduce answer lacks "} + key};
+        }
+        return std::string{value->as_string()};
+    };
+    introduce_answer out;
+    out.public_key = text("public_key");
+    out.fingerprint = text("fingerprint");
+    return out;
+}
+
 net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
                                                 std::string_view peer_domain,
                                                 std::string_view requester_handle,
@@ -1709,10 +1731,7 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
     const http::json::object obj = answer.as_object();
     // The answer is uniform ({"queued":true} + the peer's public identity):
     // whether the target exists is learned through the directory afterwards.
-    introduce_answer out;
-    out.public_key = std::string{obj.at("public_key").as_string()};
-    out.fingerprint = std::string{obj.at("fingerprint").as_string()};
-    co_return out;
+    co_return parse_introduce_answer(obj);
 }
 
 // Signed raw call: upstream status, content type and body pass through untouched — the

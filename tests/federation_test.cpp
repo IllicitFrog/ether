@@ -9,6 +9,7 @@
 
 #include <boost/json.hpp>
 #include <ether/auth/sessions.hpp>
+#include <ether/http/problem.hpp>
 #include <ether/http/server.hpp>
 #include <ether/sync/federation.hpp>
 #include <ether/sync/notifier.hpp>
@@ -157,6 +158,36 @@ TEST_CASE("federation instance keys and signatures", "[fed]") {
         res.prepare_payload();
         CHECK(b.verify_response(res, *a_pin, "thenonce") == false);
     }
+}
+
+TEST_CASE("introduce answers parse on both wire formats", "[fed]") {
+    // The uniform answer: whether the target exists is the directory's business.
+    const auto uniform = ether::fed::parse_introduce_answer(boost::json::parse(R"({"queued":true,
+        "domain":"b.ca","public_key":"rOA=","fingerprint":"cafe01"})")
+                                                                .as_object());
+    CHECK(uniform.found);
+    CHECK(uniform.public_key == "rOA=");
+    CHECK(uniform.fingerprint == "cafe01");
+
+    // A peer on the older format states a miss outright: nobody to pin, a clean 404.
+    const auto miss =
+        ether::fed::parse_introduce_answer(boost::json::parse(R"({"found":false})").as_object());
+    CHECK_FALSE(miss.found);
+
+    // Its hit carries the same two fields under the extras.
+    const auto hit = ether::fed::parse_introduce_answer(
+        boost::json::parse(R"({"found":true,"domain":"b.ca","public_key":"rOA=",
+            "fingerprint":"cafe01","target":"bob","target_chat_key":"BC=="})")
+            .as_object());
+    CHECK(hit.found);
+    CHECK(hit.public_key == "rOA=");
+    CHECK(hit.fingerprint == "cafe01");
+
+    // An answer with no key to pin is a peer problem (502), never a 500 from a
+    // thrown JSON lookup.
+    CHECK_THROWS_AS(
+        ether::fed::parse_introduce_answer(boost::json::parse(R"({"queued":true})").as_object()),
+        ether::http::http_error);
 }
 
 TEST_CASE("federation middleware on a live server", "[fed]") {

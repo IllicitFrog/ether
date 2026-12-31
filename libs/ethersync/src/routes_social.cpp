@@ -114,6 +114,16 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                     key_rows.rows.empty() ? std::string{} : key_rows.rows[0].cells[0].value_or("")};
                 const auto answer = co_await fed::introduce_call(
                     ex, *fed, domain, actor.username + "@" + my_domain, username, chat_key);
+                const auto unknown = [&] {
+                    return http::http_error{http::status::not_found, "Unknown user",
+                                            "nobody called " + username + " is reachable on " +
+                                                domain};
+                };
+                // An older peer answers a miss outright and, like the uniform
+                // path, pinned nothing for us.
+                if (!answer.found) {
+                    throw unknown();
+                }
                 const std::string pair_role = my_domain < domain ? "client" : "server";
                 co_await pool.query("INSERT INTO federation_peers (domain, public_key, pair, mode) "
                                     "VALUES ($1, $2, $3, 'social') "
@@ -131,9 +141,12 @@ void wire_social_routes(http::router& routes, db::pool& pool, fed::instance* fed
                     co_await fed::raw_call(ex, *fed, *fed->friend_by_domain(domain), "GET",
                                            "/federation/v1/directory/" + username, "");
                 if (probe.status == 404) {
-                    throw http::http_error{http::status::not_found, "Unknown user",
-                                           "nobody called " + username + " is reachable on " +
-                                               domain};
+                    // The peer queued nothing and pinned nothing for us: drop the
+                    // one-sided pin too, or the federation loop dials a peer that
+                    // rejects our key on every tick.
+                    co_await pool.query("DELETE FROM federation_peers WHERE domain = $1", {domain});
+                    fed->unpin_peer(domain);
+                    throw unknown();
                 }
                 if (probe.status != 200) {
                     throw http::http_error{http::status::bad_gateway, "Peer lookup failed",

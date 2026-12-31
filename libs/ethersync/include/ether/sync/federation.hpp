@@ -168,9 +168,14 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
 // First-contact friend request to an unpinned server (TOFU): carries our instance key
 // plus the requester's chat key; the uniform answer never reveals whether the target exists.
 struct introduce_answer {
+    // false only from a peer on the older wire format, whose miss said so outright.
+    bool found{true};
     std::string public_key;  // the peer's instance key (raw base64)
     std::string fingerprint; // short sha256 hex of that key
 };
+// Reads either wire format: the uniform {"queued", "public_key", "fingerprint"} and the
+// older {"found": bool, ...}. Throws http_error(502) for an answer with no key to pin.
+introduce_answer parse_introduce_answer(const http::json::object& answer);
 net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
                                                 std::string_view peer_domain,
                                                 std::string_view requester_handle,
