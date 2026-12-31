@@ -18,12 +18,21 @@ const MONTHS = [
 const dayKey = (d: Date): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-// All-day events are UTC calendar dates (`…T00:00:00Z`): taking a local Date
-// apart would shift them a day for anyone west of UTC. Timed events stay local.
-const eventDayKey = (ev: CalendarEvent, iso: string): string =>
-  ev.all_day ? iso.slice(0, 10) : dayKey(new Date(iso));
+// All-day events are stored as UTC midnight (`…T00:00:00Z`), but the server
+// renders timestamps in the DATABASE session's zone: at -06 that midnight
+// comes back as `2026-12-12 18:00:00-06`, so the text's own date is a day
+// early. The calendar date is the UTC date of the instant, never the text.
+const allDayKey = (iso: string): string => {
+  const at = new Date(iso);
+  return Number.isNaN(at.getTime()) ? iso.slice(0, 10) : at.toISOString().slice(0, 10);
+};
 
-const utcDate = (iso: string): Date => new Date(`${iso.slice(0, 10)}T00:00:00`);
+// Timed events stay local: they are real instants shown in the viewer's zone.
+const eventDayKey = (ev: CalendarEvent, iso: string): string =>
+  ev.all_day ? allDayKey(iso) : dayKey(new Date(iso));
+
+// Local midnight on the all-day date, so toLocaleDateString prints that day.
+const allDayDate = (iso: string): Date => new Date(`${allDayKey(iso)}T00:00:00`);
 
 const clock = (iso: string): string =>
   new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -40,13 +49,13 @@ function eventTime(ev: CalendarEvent): string {
 }
 
 function eventWhen(ev: CalendarEvent): string {
-  const start = ev.all_day ? utcDate(ev.starts_at) : new Date(ev.starts_at);
+  const start = ev.all_day ? allDayDate(ev.starts_at) : new Date(ev.starts_at);
   const day = (d: Date): string => d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   if (!ev.ends_at || !spansDays(ev)) {
     const when = start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
     return ev.all_day ? when : `${when} · ${eventTime(ev)}`;
   }
-  const end = ev.all_day ? utcDate(ev.ends_at) : new Date(ev.ends_at);
+  const end = ev.all_day ? allDayDate(ev.ends_at) : new Date(ev.ends_at);
   return ev.all_day
     ? `${day(start)} – ${day(end)}`
     : `${day(start)}, ${clock(ev.starts_at)} – ${day(end)}, ${clock(ev.ends_at)}`;
