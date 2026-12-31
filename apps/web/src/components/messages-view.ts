@@ -1008,18 +1008,22 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const eras = eraKeys.get(cid) ?? new Map<number, CryptoKey>();
     let missingEra = false;
     for (const message of messages) {
-      if (texts.has(message.id)) continue;
-      const ck = eras.get(message.key_generation);
-      if (ck == null) {
-        missingEra = true;
-        continue;
+      if (!texts.has(message.id)) {
+        const ck = eras.get(message.key_generation);
+        if (ck == null) {
+          missingEra = true;
+          continue;
+        }
+        try {
+          texts.set(message.id,
+            await openMessage(ck, cid, { blob: message.body, iv: message.iv }));
+        } catch {
+          texts.delete(message.id);
+        }
       }
-      try {
-        texts.set(message.id,
-          await openMessage(ck, cid, { blob: message.body, iv: message.iv }));
-      } catch {
-        texts.delete(message.id);
-      }
+      // Independent of `texts`: revokeAttachments() drops every URL on a
+      // conversation switch while the decrypted bodies stay cached, and the
+      // images must come back on the next refresh regardless.
       const att = message.attachment;
       if (att == null || attUrls.has(att.id)) continue;
       // Attachments record the era they were sealed under (null is legacy —

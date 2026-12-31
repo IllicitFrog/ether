@@ -118,9 +118,9 @@ export const chatApi = {
         iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
         key_generation: Number(o.key_generation ?? 0),
-        attachment_key_generation: o.attachment_key_generation == null
+        attachment_key_generation: attachment.attachment_key_generation == null
           ? null
-          : Number(o.attachment_key_generation),
+          : Number(attachment.attachment_key_generation),
         attachment: o.attachment != null
           ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
               mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
@@ -143,9 +143,9 @@ export const chatApi = {
       iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
       key_generation: Number(o.key_generation ?? keyGeneration),
-      attachment_key_generation: o.attachment_key_generation == null
+      attachment_key_generation: attachment.attachment_key_generation == null
         ? null
-        : Number(o.attachment_key_generation),
+        : Number(attachment.attachment_key_generation),
       attachment: o.attachment != null
         ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
             mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
