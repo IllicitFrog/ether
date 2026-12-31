@@ -24,6 +24,7 @@
 #include <ether/client/vault_crypto.hpp>
 
 #include "tray_theme.h"
+#include "unlock_prompt.hpp"
 
 namespace {
 
@@ -137,7 +138,6 @@ void VaultDialog::check_vault_state() {
     password_->setEnabled(false);
     unlock_btn_->setEnabled(false);
     error_->setText(tr("No vault on this account yet — create one in the web app."));
-    error_->show();
 }
 
 void VaultDialog::render_locked() {
@@ -147,27 +147,25 @@ void VaultDialog::render_locked() {
     meta_.reset();
     auto_lock_.stop();
     setWindowTitle(tr("Ether vault — %1 (locked)").arg(username_));
-    resize(420, 170);
+    resize(440, 200);
     if (locked_view_ == nullptr) {
         locked_view_ = new QWidget;
-        const auto box = new QVBoxLayout{locked_view_};
-        password_ = new QLineEdit;
-        password_->setEchoMode(QLineEdit::Password);
-        password_->setPlaceholderText(tr("Vault password"));
-        error_ = new QLabel;
-        error_->setStyleSheet(QStringLiteral("color: #991b1b;"));
-        error_->setWordWrap(true);
-        error_->hide();
-        unlock_btn_ = new QPushButton{tr("Unlock")};
-        unlock_btn_->setDefault(true);
-        const auto row = new QHBoxLayout;
-        row->addWidget(password_, 1);
-        row->addWidget(unlock_btn_);
-        box->addLayout(row);
-        box->addWidget(error_);
+        // Same prompt shape as the chat unlock: intro, password + confirm
+        // row, and an error line whose height never reflows on a retry.
+        UnlockPrompt prompt;
+        auto* content = build_unlock_prompt(
+            locked_view_, tr("Your vault is locked — unlock it to decrypt your passwords."),
+            tr("Unlock"), QString(), prompt);
+        password_ = prompt.password;
+        unlock_btn_ = prompt.unlock;
+        error_ = prompt.error;
         connect(unlock_btn_, &QPushButton::clicked, this, [this]() { unlock(password_->text()); });
         connect(password_, &QLineEdit::returnPressed, this,
                 [this]() { unlock(password_->text()); });
+        const auto box = new QVBoxLayout{locked_view_};
+        box->setContentsMargins(16, 14, 16, 14);
+        box->addWidget(content);
+        box->addStretch(1);
         layout()->addWidget(locked_view_);
     }
     if (unlocked_view_ != nullptr) {
@@ -175,18 +173,17 @@ void VaultDialog::render_locked() {
     }
     locked_view_->show();
     password_->clear();
-    error_->hide();
+    error_->clear();
     password_->setFocus();
 }
 
 void VaultDialog::unlock(const QString& password) {
-    error_->hide();
+    error_->clear();
     try {
         if (!meta_.has_value()) {
             meta_ = api_.vault();
             if (!meta_.has_value()) {
                 error_->setText(tr("No vault on this account yet — create one in the web app."));
-                error_->show();
                 return;
             }
         }
@@ -197,7 +194,6 @@ void VaultDialog::unlock(const QString& password) {
         const auto check = parse_sealed(meta_->check_blob);
         if (ether::client::open_sealed_text(key_, check.blob, check.iv) != kCheckText) {
             error_->setText(tr("Wrong vault password."));
-            error_->show();
             return;
         }
         load_vault_data();
@@ -206,11 +202,9 @@ void VaultDialog::unlock(const QString& password) {
         // of the blanket wrong-password text.
         error_->setText(
             tr("Could not reach the vault: %1").arg(QString::fromStdString(err.title())));
-        error_->show();
         return;
     } catch (const std::exception& err) {
         error_->setText(QString::fromUtf8(err.what()));
-        error_->show();
         return;
     }
     render_unlocked();

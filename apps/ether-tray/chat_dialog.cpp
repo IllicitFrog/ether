@@ -3,6 +3,7 @@
 #include <QApplication>
 
 #include "call_manager.hpp"
+#include "unlock_prompt.hpp"
 #include <QBuffer>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -305,44 +306,29 @@ bool ChatDialog::prompt_unlock() {
     QDialog dialog{this};
     dialog.setWindowTitle(tr("Unlock chat"));
     dialog.setStyleSheet(tray_theme::style_sheet());
-    auto* intro = new QLabel{tr("Chat is end-to-end encrypted — unlock your vault key to "
-                                "receive calls and messages in the tray.")};
-    intro->setWordWrap(true);
-    auto* password = new QLineEdit{&dialog};
-    password->setEchoMode(QLineEdit::Password);
-    password->setPlaceholderText(tr("Vault password"));
-    auto* unlock = new QPushButton{tr("Unlock"), &dialog};
-    unlock->setProperty("variant", "primary");
-    unlock->setDefault(true);
-    auto* later = new QPushButton{tr("Not now"), &dialog};
-    auto* row = new QHBoxLayout;
-    row->setSpacing(8);
-    row->addWidget(password, 1);
-    row->addWidget(unlock);
-    row->addWidget(later);
-    auto* error = new QLabel{&dialog};
-    error->setProperty("role", "error");
-    error->setWordWrap(true);
-    error->hide();
+    UnlockPrompt prompt;
+    auto* content =
+        build_unlock_prompt(&dialog,
+                            tr("Chat is end-to-end encrypted — unlock your vault key to "
+                               "receive calls and messages in the tray."),
+                            tr("Unlock"), tr("Not now"), prompt);
+    QObject::connect(prompt.dismiss, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(prompt.unlock, &QPushButton::clicked, &dialog, &QDialog::accept);
+    QObject::connect(prompt.password, &QLineEdit::returnPressed, &dialog, &QDialog::accept);
 
     const auto box = new QVBoxLayout{&dialog};
     box->setContentsMargins(16, 14, 16, 14);
-    box->setSpacing(10);
-    box->addWidget(intro);
-    box->addLayout(row);
-    box->addWidget(error);
+    box->addWidget(content);
+    // The error line's height is reserved by the builder: the sizeHint holds
+    // through wrong attempts instead of reflowing on the first failure.
     dialog.resize(440, dialog.sizeHint().height());
-    QObject::connect(later, &QPushButton::clicked, &dialog, &QDialog::reject);
-    QObject::connect(unlock, &QPushButton::clicked, &dialog, &QDialog::accept);
-    QObject::connect(password, &QLineEdit::returnPressed, &dialog, &QDialog::accept);
 
     while (dialog.exec() == QDialog::Accepted) {
         QString error_text;
-        if (unlock_with(password->text(), &error_text)) {
+        if (unlock_with(prompt.password->text(), &error_text)) {
             return true;
         }
-        error->setText(error_text);
-        error->show();
+        prompt.error->setText(error_text);
     }
     return false;
 }

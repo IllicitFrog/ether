@@ -19,6 +19,7 @@ qt_add_executable(ether_tray
   share_picker.hpp
   sync_dialog.cpp
   sync_dialog.hpp
+  unlock_prompt.hpp
   vault_dialog.cpp
   vault_dialog.hpp
   video_codec.hpp
