@@ -51,6 +51,21 @@ QUuid signal_id() {
     return QUuid::createUuid();
 }
 
+// rtc's packetization-config construction instantiates std templates MSVC
+// nags about internally (C4242 conversions inside <xutility>); one wrapper
+// keeps that vendored-header noise out of every call site.
+std::shared_ptr<rtc::RtpPacketizationConfig> make_rtp_config(std::uint32_t ssrc, const char* cname,
+                                                             int payload, int clockrate) {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4242)
+#endif
+    return std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, payload, clockrate);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+}
+
 } // namespace
 
 CallManager::CallManager(std::unique_ptr<ether::client::api_client> api, QObject* parent)
@@ -865,8 +880,7 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
         const auto audio_ssrc = next_ssrc();
         audio_desc.addSSRC(audio_ssrc, "ether");
         peer.audio_track = pc->addTrack(audio_desc);
-        peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(audio_ssrc, "ether", 111,
-                                                                          ether_call::kSampleRate);
+        peer.audio_config = make_rtp_config(audio_ssrc, "ether", 111, ether_call::kSampleRate);
         auto audio_packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
         // Incoming deepest-first: RTCP swallowed, then headers stripped.
         auto audio_depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
@@ -889,8 +903,7 @@ CallManager::Peer& CallManager::make_peer(const std::string& peer_id, bool offer
             const auto video_ssrc = next_ssrc();
             video_desc.addSSRC(video_ssrc, "ether");
             peer.video_track = pc->addTrack(video_desc);
-            peer.video_config =
-                std::make_shared<rtc::RtpPacketizationConfig>(video_ssrc, "ether", 96, 90000);
+            peer.video_config = make_rtp_config(video_ssrc, "ether", 96, 90000);
             peer.video_track->setMediaHandler(
                 std::make_shared<ether_call::Vp8RtpHandler>(peer.video_config));
             peer.video_track->onMessage(
@@ -919,8 +932,7 @@ void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<r
     const std::string kind = track->description().type();
     if (kind == "audio") {
         peer.audio_track = track;
-        peer.audio_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "ether", 111,
-                                                                          ether_call::kSampleRate);
+        peer.audio_config = make_rtp_config(ssrc, "ether", 111, ether_call::kSampleRate);
         auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(peer.audio_config);
         auto depacketizer = std::make_shared<rtc::RtpDepacketizer>(ether_call::kSampleRate);
         packetizer->addToChain(depacketizer);
@@ -941,7 +953,7 @@ void CallManager::wire_track(const std::string& peer_id, const std::shared_ptr<r
         const auto mid = track->description().mid();
         const bool primary = peer.video_track == nullptr;
         peer.video_decoders[mid] = std::make_unique<ether_call::Vp8Decoder>();
-        auto config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "ether", 96, 90000);
+        auto config = make_rtp_config(ssrc, "ether", 96, 90000);
         track->setMediaHandler(std::make_shared<ether_call::Vp8RtpHandler>(config));
         track->onMessage(
             [this, peer_id, mid](rtc::message_variant data) {
@@ -973,8 +985,7 @@ void CallManager::offer_to(const std::string& peer_id) {
         const auto video_ssrc = next_ssrc();
         video_desc.addSSRC(video_ssrc, "ether");
         peer.video_track = peer.pc->addTrack(video_desc);
-        peer.video_config =
-            std::make_shared<rtc::RtpPacketizationConfig>(video_ssrc, "ether", 96, 90000);
+        peer.video_config = make_rtp_config(video_ssrc, "ether", 96, 90000);
         peer.video_track->setMediaHandler(
             std::make_shared<ether_call::Vp8RtpHandler>(peer.video_config));
         peer.video_track->onMessage(

@@ -3,9 +3,6 @@ name: tray-macos
 # The macOS tray ships ad-hoc signed (no Developer ID): downloaded copies hit
 # Gatekeeper's "unidentified developer" — recipients right-click → Open once.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -24,10 +21,10 @@ jobs:
       # Homebrew covers the tray's own link closure (openssl, boost_json,
       # zstd — bundled by packaging/macos/fix-bundle.sh) plus every lib the
       # root configure wants: libpq, spdlog, pugixml, taglib, yaml-cpp, webp,
-      # argon2. Without a brew formula for each, configure either FetchContents
-      # (flaky upstream clones from runners) or hard-fails (libargon2).
+      # argon2. libdatachannel has no brew formula — the root configure's
+      # FetchContent fallback builds it from source, same as fresh Linux boxes.
       - name: Install build dependencies
-        run: brew install ninja openssl@3 boost zstd tomlplusplus libpq spdlog pugixml taglib yaml-cpp webp argon2 libdatachannel opus libvpx
+        run: brew install ninja openssl@3 boost zstd tomlplusplus libpq spdlog pugixml taglib yaml-cpp webp argon2 opus libvpx
       - name: Install Qt 6 (arm64, WebEngine)
         uses: jurplel/install-qt-action@v4
         with:

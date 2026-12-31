@@ -1,0 +1,23 @@
+{
+  "name": "ether-tray",
+  "version-semver": "0.1.0",
+  "description": "The tray CI's vcpkg install plan: the tray's real link closure only. The root manifest covers a future server-side Windows build and drags the whole ethercore/content tree (libpq, taglib, webp, yaml-cpp, catch2, ...) the tray never links.",
+  "dependencies": [
+    "boost-asio",
+    "boost-beast",
+    "boost-json",
+    "boost-system",
+    "boost-url",
+    {
+      "name": "libdatachannel",
+      "features": ["srtp"]
+    },
+    "libvpx",
+    "openssl",
+    "opus",
+    "spdlog",
+    "tomlplusplus",
+    "zlib",
+    "zstd"
+  ]
+}

@@ -268,16 +268,22 @@ void http_transport::impl::connect() {
     secure.emplace(io, ctx);
     // The OpenSSL macros carry C-style casts and 4.0 deprecates set1_host
     // (the portable hostname-check API across 3.x); silence both here.
+    // GCC/clang take the diagnostic pragmas; MSVC has no equivalents for
+    // these specific warnings and warns about the unknown pragmas instead.
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
     SSL_set_tlsext_host_name(secure->native_handle(), host.c_str());
     if (verify && !pinned_mode) {
         // Hostname checking is NOT implied by verify_peer: without this,
         // any valid certificate for any name passes.
         SSL_set1_host(secure->native_handle(), host.c_str());
     }
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
     const auto cancel = [&] { secure->next_layer().cancel(); };
     run_bounded(
         io,

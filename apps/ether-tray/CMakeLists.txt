@@ -57,6 +57,11 @@ if(WIN32)
   target_sources(ether_tray PRIVATE ether_tray.rc)
   target_link_libraries(ether_tray PRIVATE dbghelp) # crash minidumps
 endif()
+if(MSVC)
+  # The call stack pulls in rtc + Asio headers heavy enough to hit the same
+  # COFF section limit etherclient's http.cpp did.
+  target_compile_options(ether_tray PRIVATE /bigobj)
+endif()
 target_link_libraries(ether_tray PRIVATE ether::client Qt6::Widgets Qt6::WebEngineWidgets
                                          Qt6::WebSockets Qt6::Multimedia Qt6::Svg
                                          ${ETHER_RTC_TARGET} ${ETHER_OPUS_TARGET}

@@ -15,3 +15,12 @@ target_link_libraries(ether_client
   PUBLIC ether::content Boost::headers Boost::json OpenSSL::SSL OpenSSL::Crypto
          tomlplusplus::tomlplusplus)
 ether_enable_warnings(ether_client)
+
+# http.cpp instantiates enough Asio templates to blow MSVC's COFF section
+# limit; /bigobj raises the ceiling. C4996 is the "unsafe CRT" nag on
+# getenv/_wopen — the alternatives (_dupenv_s) are allocation-prone and
+# strictly worse here, so the pedantry is scoped off for this target.
+if(MSVC)
+  target_compile_options(ether_client PRIVATE /bigobj)
+  target_compile_definitions(ether_client PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()

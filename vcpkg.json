@@ -9,7 +9,10 @@
     "boost-system",
     "boost-url",
     "catch2",
-    "libdatachannel",
+    {
+      "name": "libdatachannel",
+      "features": ["srtp"]
+    },
     "libpq",
     "libvpx",
     "libwebp",

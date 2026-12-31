@@ -1,9 +1,6 @@
 name: tray-windows
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -22,6 +19,9 @@ jobs:
       # the files backend plus actions/cache is dependency-free and verified
       # to write and restore; vcpkg keys every zip by ABI hash itself.
       VCPKG_BINARY_SOURCES: 'clear;files,C:/vcpkg-bincache,readwrite'
+      # The tray's own TUs (Asio/JSON-heavy) are the recurring per-push cost;
+      # sccache turns repeat pushes into delta compiles.
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,10 +30,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:/vcpkg-bincache
-          key: vcpkg-bincache-x64-windows-${{ hashFiles('vcpkg.json') }}-${{ github.run_number }}
+          key: vcpkg-bincache-x64-ether-${{ hashFiles('apps/ether-tray/vcpkg.json') }}-${{ github.run_number }}
           restore-keys: |
-            vcpkg-bincache-x64-windows-${{ hashFiles('vcpkg.json') }}-
-            vcpkg-bincache-x64-windows-
+            vcpkg-bincache-x64-ether-${{ hashFiles('apps/ether-tray/vcpkg.json') }}-
+            vcpkg-bincache-x64-ether-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Set up MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
       - name: Install Ninja and Inno Setup
@@ -77,7 +79,11 @@ jobs:
           cmake -S $probe -B "$probe\build" -G Ninja "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd"
           if ($LASTEXITCODE -ne 0) { throw "Qt6 probe failed — see the lines above for the missing module" }
           cmake --preset ci-release "-DCMAKE_PREFIX_PATH=$prefixFwd" "-DQt6_DIR=$qtFwd" `
-            "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo" `
+            "-DVCPKG_TARGET_TRIPLET=x64-ether" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$env:GITHUB_WORKSPACE\packaging\triplets" `
+            "-DVCPKG_MANIFEST_DIR=$env:GITHUB_WORKSPACE\apps\ether-tray" `
+            "-DETHER_BUILD_SERVER=OFF" "-DETHER_BUILD_TESTS=OFF"
       - name: Build the tray target
         run: cmake --build --preset ci-release --target ether_tray
       - name: Stage the deployed bundle
@@ -87,11 +93,14 @@ jobs:
           New-Item -ItemType Directory -Force $dist | Out-Null
           Copy-Item $app $dist
           Copy-Item build\ci-release\apps\ether-tray\ether_tray.pdb $dist
-          # windeployqt only knows Qt's own binaries — the vcpkg runtime DLLs
-          # (openssl, boost_json, zstd, ...) must come along too. The preset's
-          # toolchain installs the manifest into the build dir, not the source
-          # root (round 11: path not found).
-          Copy-Item build\ci-release\vcpkg_installed\x64-windows\bin\*.dll $dist
+          # windeployqt only knows Qt's own binaries — any vcpkg runtime DLLs
+          # must come along too (the x64-ether triplet is all-static, so the
+          # bin dir usually does not exist). The preset's toolchain installs
+          # the manifest into the build dir, not the source root (round 11:
+          # path not found).
+          if (Test-Path "build\ci-release\vcpkg_installed\x64-ether\bin") {
+            Copy-Item build\ci-release\vcpkg_installed\x64-ether\bin\*.dll $dist
+          }
           windeployqt --release --compiler-runtime "$dist\ether_tray.exe"
       - name: Build the installer
         run: >
