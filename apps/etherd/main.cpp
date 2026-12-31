@@ -185,9 +185,10 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     }
 
     co_await storage.open();
-    spdlog::info("storage ready (encryption {}, chunks {}-{} KiB, {})",
-                 storage.encrypted() ? "on" : "off", cfg.chunk_min_kib, cfg.chunk_max_kib,
-                 cfg.storage_root.string());
+    spdlog::info(
+        "storage ready (encryption {}, chunks {}-{} KiB, {}, {} chunk(s) verified on disk)",
+        storage.encrypted() ? "on" : "off", cfg.chunk_min_kib, cfg.chunk_max_kib,
+        cfg.storage_root.string(), storage.verified_chunks());
 
     ether::http::router api_routes;
     const auto ws_tickets = std::make_shared<etherd::ws_tickets>();
@@ -490,5 +491,12 @@ int main(int argc, char* argv[]) {
                                     asio::use_future);
     io.run();
     journal_notifier.stop();
-    return exit_code.get();
+    try {
+        return exit_code.get();
+    } catch (const std::exception& err) {
+        // A refusal at startup (storage that does not match the database) is a
+        // clean exit carrying the reason, not an abort that buries it.
+        spdlog::error("startup failed: {}", err.what());
+        return 1;
+    }
 }
