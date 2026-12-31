@@ -4,7 +4,7 @@
 // TOFU pin are machine-managed by `etherctl login`/`logout`; host/port and
 // username/password are hand-edited (saves never clear the credentials).
 // Saves rewrite only the known connection keys — anything else in the file
-// ([[sync] pairs, hand-written comments) survives. Precedence everywhere:
+// ([[sync]] pairs, hand-written comments) survives. Precedence everywhere:
 // explicit command flags > environment > this file > built-in defaults.
 
 #include <filesystem>
@@ -38,7 +38,7 @@ std::filesystem::path ctl_config_path();
 ctl_config load_ctl_config(const std::filesystem::path& path);
 
 // Rewrite of the connection keys (parent dirs created; tmp + rename; 0600 on
-// POSIX). Everything else in the file — [[sync] pairs, comments, unknown
+// POSIX). Everything else in the file — [[sync]] pairs, comments, unknown
 // keys — is preserved through the rewrite.
 void save_ctl_config(const std::filesystem::path& path, const ctl_config& config);
 

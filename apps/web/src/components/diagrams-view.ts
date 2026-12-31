@@ -152,8 +152,8 @@ export async function diagramsDocView(main: HTMLElement, spaceId: string,
     }
     if (msg?.event === 'init') {
       void (async () => {
-        // No sanitizing here: the editor parses the mxfile in its own
-        // sandboxed frame and hands back exactly what it will re-open.
+        // No sanitizing: the frame is same-origin, unsandboxed — isolation is
+        // draw.io being bundled code we ship, not a browser guarantee.
         const xml = await (await api.download(nodeId)).text();
         const load: Record<string, unknown> = { action: 'load', xml, autosave: 1 };
         if (viewing) load.readOnly = true;

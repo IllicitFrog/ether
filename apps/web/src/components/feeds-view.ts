@@ -2,7 +2,7 @@
 // the merged news timeline on the right. Links out mark items read.
 
 import DOMPurify from 'dompurify';
-import { api, type FeedInfo, type FeedItem } from '../api';
+import { api, safeUrl, type FeedInfo, type FeedItem } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
 import { confirmDialog } from './dialog';
@@ -252,7 +252,8 @@ export async function feedsView(main: HTMLElement, spaceId: string): Promise<voi
     for (const item of shown) {
       const title = h('a', {
         class: `feed-card-title${item.read ? '' : ' unread'}`,
-        href: item.link || '#',
+        // Feed links are attacker-controlled input, like every other href.
+        href: safeUrl(item.link) || '#',
         target: '_blank',
         rel: 'noopener noreferrer',
         onClick: () => {

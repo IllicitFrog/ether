@@ -5,7 +5,7 @@
 //
 //   etherbench [ops=N] [size_mib=N] [threads=N] [dsn]
 //
-// Budgets (see docs/book/performance.md):
+// Budgets (see docs/performance.md):
 //   p95 < 50 ms for small API ops (list, mkdir) — login is excluded since
 //   argon2id dominates it by design
 //   sustained chunk pipeline throughput >= 125 MiB/s (1 Gbps-class) on loopback

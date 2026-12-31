@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <stdexcept>
 #include <zlib.h>
 
 namespace ether::sync::zip {
@@ -13,6 +14,11 @@ constexpr std::uint32_t kLocalHeaderSig = 0x04034b50;
 constexpr std::uint32_t kCentralSig = 0x02014b50;
 constexpr std::uint32_t kEocdSig = 0x06054b50;
 constexpr std::uint64_t kMaxEntrySize = 256ull * 1024 * 1024; // deflate-bomb guard
+// A hostile EOCD can declare a central directory of ~4 GiB, which read()
+// would happily allocate in one piece.
+constexpr std::uint64_t kMaxCentralBytes = 64ull * 1024 * 1024;
+// No ZIP64: every size/offset field the writer emits is 32-bit.
+constexpr std::uint64_t kNonZip64Limit = 0xFFFF'FFFFull;
 
 void put16(std::vector<std::byte>& out, std::uint16_t v) {
     out.push_back(static_cast<std::byte>(v & 0xFF));
@@ -104,6 +110,12 @@ std::string safe_name(std::string_view raw) {
 
 std::vector<std::byte> writer::add(std::string_view name, std::span<const std::byte> data) {
     const std::string clean = safe_name(name);
+    // Sizes and the running offset go into 32-bit fields; past 4 GiB they
+    // would silently wrap into an unreadable archive — fail loudly instead.
+    if (data.size() > kNonZip64Limit ||
+        offset_ + 30 + clean.size() + data.size() > kNonZip64Limit) {
+        throw std::runtime_error("zip writer: entry or archive exceeds the 4 GiB non-ZIP64 limit");
+    }
     const std::uint32_t crc = crc32(data);
 
     std::vector<std::byte> out;
@@ -158,6 +170,10 @@ std::vector<std::byte> writer::finish() {
     }
     const std::uint64_t dir_offset = offset_;
     const std::uint64_t dir_size = out.size();
+    if (dir_offset + dir_size > kNonZip64Limit || entries_.size() > 0xFFFF) {
+        throw std::runtime_error("zip writer: archive exceeds the 4 GiB / 65535-entry non-ZIP64 "
+                                 "limit");
+    }
     put32(out, kEocdSig);
     put16(out, 0); // disk
     put16(out, 0); // cd disk
@@ -205,6 +221,9 @@ net::awaitable<std::expected<reader, std::string>> reader::parse(read_at fetch,
     const std::uint32_t cd_offset = get32(rec + 16);
     if (static_cast<std::uint64_t>(cd_offset) + cd_size > archive_size) {
         co_return std::unexpected("central directory out of bounds");
+    }
+    if (cd_size > kMaxCentralBytes) {
+        co_return std::unexpected("central directory too large");
     }
     auto dir = co_await r.read(cd_offset, cd_size);
     if (!dir.has_value()) {

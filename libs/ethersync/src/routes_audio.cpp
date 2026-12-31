@@ -6,7 +6,11 @@
 #include <ether/http/json.hpp>
 #include <ether/http/problem.hpp>
 
+#include <array>
+#include <cstddef>
 #include <optional>
+#include <string_view>
+#include <vector>
 
 namespace ether::sync {
 
@@ -84,6 +88,43 @@ json::object playlist_json(const audio_playlist& playlist) {
                         {"updated_at", playlist.updated_at}};
 }
 
+// The stored mime column is whatever the tag library read at commit; cover bytes
+// feed <img> tags — trust only the magic, unknown leaves as an inert octet stream.
+std::string_view sniff_cover_mime(const std::vector<std::byte>& bytes) {
+    const auto leads = [&bytes](const auto& magic) {
+        if (bytes.size() < magic.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < magic.size(); i += 1) {
+            if (static_cast<unsigned char>(magic[i]) != std::to_integer<unsigned char>(bytes[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (leads(std::array<unsigned char, 3>{0xFF, 0xD8, 0xFF})) {
+        return "image/jpeg";
+    }
+    if (leads(std::array<unsigned char, 8>{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})) {
+        return "image/png";
+    }
+    if (leads(std::array<unsigned char, 6>{'G', 'I', 'F', '8', '7', 'a'}) ||
+        leads(std::array<unsigned char, 6>{'G', 'I', 'F', '8', '9', 'a'})) {
+        return "image/gif";
+    }
+    static constexpr std::array<unsigned char, 4> kWebp{'W', 'E', 'B', 'P'};
+    if (leads(std::array<unsigned char, 4>{'R', 'I', 'F', 'F'}) && bytes.size() >= 12 &&
+        std::equal(
+            bytes.begin() + 8, bytes.begin() + 12, kWebp.begin(),
+            [](std::byte b, unsigned char m) { return std::to_integer<unsigned char>(b) == m; })) {
+        return "image/webp";
+    }
+    if (leads(std::array<unsigned char, 2>{'B', 'M'})) {
+        return "image/bmp";
+    }
+    return "application/octet-stream";
+}
+
 } // namespace
 
 void wire_audio_routes(http::router& routes, db::pool& pool) {
@@ -124,7 +165,9 @@ void wire_audio_routes(http::router& routes, db::pool& pool) {
             }
             const auto bytes = decode_hex(*rows.rows[0].cells[1]);
             response res{http::status::ok, 11};
-            res.set(http::field::content_type, *rows.rows[0].cells[2]);
+            // The mime column is advisory only: sniffed bytes decide the
+            // content type a browser will act on.
+            res.set(http::field::content_type, sniff_cover_mime(bytes));
             // The hash is the cover's content address: an updated cover gets a
             // fresh ETag, so browser caches revalidate without a repull.
             res.set(http::field::etag, "\"" + *rows.rows[0].cells[0] + "\"");

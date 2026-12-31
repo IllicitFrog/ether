@@ -1,7 +1,9 @@
 #include "ether/auth/sessions.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <mutex>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdexcept>
@@ -93,7 +95,26 @@ net::awaitable<std::optional<user_record>> find_user_by_username(db::pool& pool,
         .u = std::move(found), .pass_hash = *res.rows[0].cells.at(5), .approved = approved};
 }
 
+namespace {
+
+// 30s cache behind read_session_policy. The writers (repo.cpp settings
+// domain) invalidate via invalidate_session_policy_cache on write.
+std::mutex policy_mu;
+std::optional<session_policy> policy_cache;
+std::chrono::steady_clock::time_point policy_fetched_at{};
+
+} // namespace
+
 net::awaitable<session_policy> read_session_policy(db::pool& pool) {
+    // Every authenticated request reads this; the cache caps it at one
+    // settings query per 30s, and writers invalidate to keep changes instant.
+    {
+        const std::lock_guard lock{policy_mu};
+        if (policy_cache.has_value() &&
+            std::chrono::steady_clock::now() - policy_fetched_at < std::chrono::seconds{30}) {
+            co_return *policy_cache;
+        }
+    }
     session_policy policy;
     auto rows = co_await pool.query("SELECT key, value #>> '{}' FROM settings "
                                     "WHERE key IN ('session_ttl_days', 'session_sliding')");
@@ -115,7 +136,17 @@ net::awaitable<session_policy> read_session_policy(db::pool& pool) {
             policy.sliding = val == "true";
         }
     }
+    {
+        const std::lock_guard lock{policy_mu};
+        policy_cache = policy;
+        policy_fetched_at = std::chrono::steady_clock::now();
+    }
     co_return policy;
+}
+
+void invalidate_session_policy_cache() {
+    const std::lock_guard lock{policy_mu};
+    policy_cache.reset();
 }
 
 net::awaitable<std::string> issue_session(db::pool& pool, std::string_view user_id,

@@ -866,6 +866,12 @@ export function measureUploadedAudio(nodeId: string, file: File): void {
     },
     { once: true },
   );
+  // A file the browser cannot play never fires loadedmetadata: clean up on
+  // the error path too, or the probe and its object URL leak.
+  probe.addEventListener('error', () => {
+    URL.revokeObjectURL(probe.src);
+    liveProbes.delete(probe);
+  }, { once: true });
   probe.load();
 }
 

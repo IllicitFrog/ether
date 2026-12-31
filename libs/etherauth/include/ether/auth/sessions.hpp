@@ -39,6 +39,10 @@ struct session_policy {
 
 net::awaitable<session_policy> read_session_policy(db::pool& pool);
 
+// read_session_policy caches for 30s; settings writers call this so a fresh
+// admin dial applies on the next request instead of half a minute later.
+void invalidate_session_policy_cache();
+
 // 32 random bytes, hex-encoded. Bearer form for the client; only the
 // SHA-256 of this value is stored server-side.
 std::string new_session_token();

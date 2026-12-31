@@ -111,8 +111,7 @@ struct web_stack {
         ether::sync::wire_client_routes(api, client_version);
         ether::http::serve_directory(api, web_root);
         ether::http::ws_config events_ws = ether::sync::make_ws_config(
-            pool, nullptr,
-            [this](const std::string& ticket) { return tickets->consume(ticket); });
+            pool, nullptr, [this](const std::string& ticket) { return tickets->consume(ticket); });
         server = std::make_unique<ether::http::server>(
             io, ether::http::server::endpoint{"127.0.0.1", 0}, api, metrics, std::nullopt, &hub,
             &events_ws, 9 * 1024 * 1024);
@@ -143,14 +142,19 @@ struct temp_dir {
     }
 };
 
-std::string upload_plain(web_stack& s, const std::vector<std::byte>& data) {
+std::string upload_plain(web_stack& s, const std::vector<std::byte>& data,
+                         const std::string& token) {
     body_request up = make_request(http::verb::post, "/api/v1/chunks");
-    up.set(http::field::authorization, "Bearer " + s.token);
+    up.set(http::field::authorization, "Bearer " + token);
     up.body().assign(reinterpret_cast<const char*>(data.data()), data.size());
     up.prepare_payload();
     const auto res = request(s.port, up);
     REQUIRE(res.result_int() == 200);
     return std::string{body_json(res).at("hash").as_string()};
+}
+
+std::string upload_plain(web_stack& s, const std::vector<std::byte>& data) {
+    return upload_plain(s, data, s.token);
 }
 
 std::string create_file(web_stack& s, const std::string& name, const std::string& hash,
@@ -497,7 +501,7 @@ TEST_CASE("trigram search finds files by fuzzy name") {
                                    json::serialize(json::object{{"name", "peer secrets"}})));
     const std::string peer_space_id = std::string{body_json(peer_space).at("id").as_string()};
     const auto peer_data = make_random(512, 7);
-    const std::string peer_hash = upload_plain(s, peer_data);
+    const std::string peer_hash = upload_plain(s, peer_data, peer_token);
     const auto peer_file = request(
         s.port,
         authorized(
@@ -686,7 +690,9 @@ TEST_CASE("grants let groups and friends share spaces") {
                                "/api/v1/spaces/" + s.space_id + "/nodes?parent_id=root", bob));
         CHECK(listed.result_int() == 200);
 
-        const std::string hash = upload_plain(s, make_random(4096, 11));
+        // Bob stages and commits his own bytes: committing a chunk another
+        // user staged is refused by the possession gate.
+        const std::string hash = upload_plain(s, make_random(4096, 11), bob);
         s.token = bob;
         const std::string bob_file = create_file(s, "bob.bin", hash, 4096);
         s.token = alice;
@@ -1660,6 +1666,8 @@ TEST_CASE("session ttl and sliding follow the admin dial") {
     // clear them first or a rerun inherits the previous run's dial values.
     ether::test::run(
         pool.exec("DELETE FROM settings WHERE key IN ('session_sliding', 'session_ttl_days')"));
+    // Raw settings writes bypass the writers, so drop the policy cache too.
+    ether::auth::invalidate_session_policy_cache();
 
     const std::string token = register_and_login(s, "dial");
     const std::string hash = ether::auth::sha256_hex(token);
@@ -1691,6 +1699,7 @@ TEST_CASE("session ttl and sliding follow the admin dial") {
     ether::test::run(pool.exec("INSERT INTO settings (key, value) "
                                "VALUES ('session_sliding', 'true'::jsonb) "
                                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    ether::auth::invalidate_session_policy_cache();
     set_expiry("interval '5 seconds'");
     CHECK(request(s.port, authorized(http::verb::get, "/api/v1/me", token)).result_int() == 200);
     CHECK(seconds_left() > 7 * 24 * 3600 - 60);
@@ -1699,6 +1708,7 @@ TEST_CASE("session ttl and sliding follow the admin dial") {
     ether::test::run(pool.exec("INSERT INTO settings (key, value) "
                                "VALUES ('session_ttl_days', '1'::jsonb) "
                                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"));
+    ether::auth::invalidate_session_policy_cache();
     const std::string token2 = register_and_login(s, "dial2");
     auto rows = ether::test::run(
         pool.query("SELECT extract(epoch FROM expires_at - now())::bigint FROM sessions "
@@ -2015,7 +2025,7 @@ TEST_CASE("feed spaces: server-fetched rss with per-user reads") {
                                        "/api/v1/spaces/" + s.space_id + "/feed-items", bob));
         CHECK(json::parse(bobs.body()).as_array().at(0).as_object().at("read").as_bool() == false);
 
-        // unread -> read transition 404s: nothing to delete.
+        // Unread is idempotent: an item that was never read unreads silently.
         CHECK(request(s.port, authorized(http::verb::post,
                                          "/api/v1/spaces/" + s.space_id + "/feed-items/" +
                                              first_id + "/read",
@@ -2025,7 +2035,7 @@ TEST_CASE("feed spaces: server-fetched rss with per-user reads") {
                                          "/api/v1/spaces/" + s.space_id + "/feed-items/" +
                                              first_id + "/read",
                                          alice, json::serialize(json::object{{"read", false}})))
-                  .result_int() == 404);
+                  .result_int() == 204);
 
         // read-all is per user too.
         CHECK(request(s.port,

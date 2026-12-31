@@ -126,11 +126,26 @@ net::awaitable<store::put_result> store::put(std::span<const std::byte> data) {
 // Unreferenced chunks are half-finished uploads: cap them so a flood
 // cannot own the disk before the one-day gc pass.
 net::awaitable<std::uint64_t> store::pending_bytes() {
+    // check_pending_room runs a full aggregate per upload; a 5s-stale total
+    // keeps the cap approximate but bounded — fine for a flood guard.
+    {
+        const std::lock_guard lock{pending_mu_};
+        if (pending_cache_.has_value() &&
+            std::chrono::steady_clock::now() - pending_cached_at_ < std::chrono::seconds{5}) {
+            co_return *pending_cache_;
+        }
+    }
     const auto rows = co_await database_.query(
         "SELECT COALESCE(sum(stored_size), 0)::text FROM chunks WHERE refcount <= 0");
-    co_return rows.rows.empty() || !rows.rows[0].cells[0].has_value()
-        ? 0
-        : std::strtoull((*rows.rows[0].cells[0]).c_str(), nullptr, 10);
+    const std::uint64_t total = rows.rows.empty() || !rows.rows[0].cells[0].has_value()
+                                    ? 0
+                                    : std::strtoull((*rows.rows[0].cells[0]).c_str(), nullptr, 10);
+    {
+        const std::lock_guard lock{pending_mu_};
+        pending_cache_ = total;
+        pending_cached_at_ = std::chrono::steady_clock::now();
+    }
+    co_return total;
 }
 
 net::awaitable<void> store::check_pending_room(std::uint64_t incoming) {
@@ -394,6 +409,11 @@ net::awaitable<std::uint64_t> store::gc() {
             net::use_awaitable);
         ++removed;
     }
+    {
+        // The aggregate just shrank; drop the cache so the next upload sees it.
+        const std::lock_guard lock{pending_mu_};
+        pending_cache_.reset();
+    }
     co_return removed;
 }
 
@@ -412,6 +432,14 @@ net::awaitable<std::uint64_t> store::sweep_orphans() {
     std::uint64_t removed = 0;
     for (const auto& hex : files) {
         if (known.contains(hex)) {
+            continue;
+        }
+        // Grace: ingest writes the object file before its chunks row lands, so a
+        // row-less object may be ms from referenced — sweep only past gc's 1 day.
+        std::error_code ec;
+        const auto written = std::filesystem::last_write_time(objects_.object_path(hex), ec);
+        if (ec ||
+            written + std::chrono::hours{24} > std::filesystem::file_time_type::clock::now()) {
             continue;
         }
         co_await net::co_spawn(

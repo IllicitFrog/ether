@@ -28,38 +28,6 @@ namespace etherd {
 namespace http = ether::http;
 namespace db = ether::db;
 namespace auth = ether::auth;
-namespace {
-
-namespace json = boost::json;
-using request = http::request;
-using response = http::response;
-
-json::value user_json(const auth::user& user) {
-    return json::object{{"id", user.id},
-                        {"username", user.username},
-                        {"email", user.email},
-                        {"role", user.role},
-                        {"must_change_password", user.must_change_password}};
-}
-
-std::optional<std::string> bearer_token(const request& req) {
-    return auth::bearer_token(req);
-}
-
-// Case-fold for throttle keys: usernames are citext, so Admin/admin/ADMIN
-// are one account and must be one budget, not three.
-std::string throttle_key(std::string_view username) {
-    std::string out{username};
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
-
-// Wrong-current-password budget for /api/v1/auth/password, per user.
-constexpr std::size_t kPasswordAttemptsPerMin = 5;
-// Live ws tickets at once; issue() prunes expired then drops oldest.
-constexpr std::size_t kMaxOpenTickets = 4096;
 
 // Small denylist of passwords every cracking rig tries first; checked
 // case-insensitively at set time (register, change). Deliberately tiny —
@@ -100,6 +68,39 @@ void validate_new_password(const std::string& password, unsigned min_len) {
     }
 }
 
+namespace {
+
+namespace json = boost::json;
+using request = http::request;
+using response = http::response;
+
+json::value user_json(const auth::user& user) {
+    return json::object{{"id", user.id},
+                        {"username", user.username},
+                        {"email", user.email},
+                        {"role", user.role},
+                        {"must_change_password", user.must_change_password}};
+}
+
+std::optional<std::string> bearer_token(const request& req) {
+    return auth::bearer_token(req);
+}
+
+// Case-fold for throttle keys: usernames are citext, so Admin/admin/ADMIN
+// are one account and must be one budget, not three.
+std::string throttle_key(std::string_view username) {
+    std::string out{username};
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// Wrong-current-password budget for /api/v1/auth/password, per user.
+constexpr std::size_t kPasswordAttemptsPerMin = 5;
+// Live ws tickets at once; issue() prunes expired then drops oldest.
+constexpr std::size_t kMaxOpenTickets = 4096;
+
 void validate_signup(const std::string& username, const std::optional<std::string>& email,
                      const std::string& password) {
     const bool name_ok = username.size() >= 3 && username.size() <= 32 &&
@@ -135,9 +136,11 @@ const std::string& dummy_hash() {
 } // namespace
 
 std::string ws_tickets::issue(const std::string& user_id, bool calls) {
+    // One device for all draws: a per-call random_device can reopen the
+    // entropy source each time. operator() is non-const, so it stays mutable.
+    static std::random_device device;
     std::string ticket(32, '\0');
-    std::generate(ticket.begin(), ticket.end(),
-                  [] { return static_cast<char>(std::random_device{}()); });
+    std::generate(ticket.begin(), ticket.end(), [] { return static_cast<char>(device()); });
     std::string hex;
     hex.reserve(ticket.size() * 2);
     static constexpr char kHex[] = "0123456789abcdef";
@@ -453,10 +456,6 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
                        validate_new_password(next, limits.min_password_len);
                    } catch (const http::http_error& err) {
                        co_return http::make_problem(err);
-                   }
-                   if (next.size() > 1024) {
-                       co_return http::make_problem(http::status::bad_request, "Invalid password",
-                                                    "password must be 8..1024 characters");
                    }
                    const auto record = co_await auth::find_user_by_username(pool, actor->username);
                    const bool verified =

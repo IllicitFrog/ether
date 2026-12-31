@@ -362,11 +362,20 @@ std::optional<photo_meta> extract_meta(std::span<const std::byte> bytes) {
             } else if (const ifd_entry* dt = find(sub, 0x0132); dt != nullptr) {
                 meta.taken_at = exif->ascii(dt->value_off, dt->count);
             }
+            // Dimension tags are attacker-controlled u32s: past a real sensor's
+            // size they would narrow to a negative int — treat them as absent.
+            constexpr std::uint32_t kMaxPlausibleDim = 1'000'000;
             if (const ifd_entry* w_tag = find(sub, 0xA002); w_tag != nullptr) {
-                meta.width = static_cast<int>(exif->u32_at(w_tag->value_off));
+                const std::uint32_t raw = exif->u32_at(w_tag->value_off);
+                if (raw <= kMaxPlausibleDim) {
+                    meta.width = static_cast<int>(raw);
+                }
             }
             if (const ifd_entry* h_tag = find(sub, 0xA003); h_tag != nullptr) {
-                meta.height = static_cast<int>(exif->u32_at(h_tag->value_off));
+                const std::uint32_t raw = exif->u32_at(h_tag->value_off);
+                if (raw <= kMaxPlausibleDim) {
+                    meta.height = static_cast<int>(raw);
+                }
             }
         }
         if (const ifd_entry* gps_ptr = find(root, 0x8825); gps_ptr != nullptr) {

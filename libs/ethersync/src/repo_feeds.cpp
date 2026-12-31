@@ -265,30 +265,27 @@ net::awaitable<std::vector<feed_item>> list_feed_items(db::pool& pool, const aut
 net::awaitable<void> mark_feed_item_read(db::pool& pool, const auth::user& actor,
                                          std::string_view sid, std::string_view iid, bool read) {
     co_await require_role(pool, actor, sid, access_role::viewer);
+    // Verify the item first: the unread path must not 404 an unreadable item,
+    // and the read path must not swallow a bogus id into a silent 204.
+    const auto known =
+        co_await pool.query("SELECT 1 FROM feed_items fi JOIN feeds f ON f.id = fi.feed_id "
+                            "WHERE fi.id = $1::uuid AND f.space_id = $2::uuid",
+                            {std::string{iid}, std::string{sid}});
+    if (known.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Feed item not found"};
+    }
     if (read) {
-        // Verify the item first: ON CONFLICT DO NOTHING would also swallow a
-        // bogus item id and turn it into a silent 204, while the unread path
-        // below 404s the same request.
-        const auto known =
-            co_await pool.query("SELECT 1 FROM feed_items fi JOIN feeds f ON f.id = fi.feed_id "
-                                "WHERE fi.id = $1::uuid AND f.space_id = $2::uuid",
-                                {std::string{iid}, std::string{sid}});
-        if (known.rows.empty()) {
-            throw http::http_error{http::status::not_found, "Feed item not found"};
-        }
         co_await pool.query("INSERT INTO feed_reads (user_id, item_id) VALUES ($1::uuid, $2::uuid) "
                             "ON CONFLICT (user_id, item_id) DO NOTHING",
                             {actor.id, std::string{iid}});
         co_return;
     }
-    const auto gone = co_await pool.query(
+    // Unmarking an item with no read row is fine: nothing to delete, 204.
+    co_await pool.query(
         "DELETE FROM feed_reads r USING feed_items fi JOIN feeds f ON f.id = fi.feed_id "
         "WHERE r.item_id = fi.id AND r.user_id = $1::uuid AND fi.id = $2::uuid "
         "AND f.space_id = $3::uuid",
         {actor.id, std::string{iid}, std::string{sid}});
-    if (gone.affected == 0) {
-        throw http::http_error{http::status::not_found, "Feed item not found"};
-    }
 }
 
 net::awaitable<void> mark_all_feed_items_read(db::pool& pool, const auth::user& actor,

@@ -329,6 +329,9 @@ net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor,
     }
     auto billing = co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid",
                                        {node.space_id});
+    if (billing.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
     const std::string billing_id = *billing.rows[0].cells[0];
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
@@ -366,6 +369,9 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
     }
     auto billing = co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid",
                                        {node.space_id});
+    if (billing.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
     const std::string billing_id = *billing.rows[0].cells[0];
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", {node.space_id});
@@ -394,7 +400,7 @@ net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
 }
 
 net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
-                                      const auth::user& actor, std::string_view nid) {
+                                      const auth::user& actor, std::string_view nid, bool run_gc) {
     node_info node = co_await fetch_node(pool, nid);
     if (!node.trashed) {
         throw http::http_error{http::status::conflict, "Node is not trashed",
@@ -418,7 +424,11 @@ net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
                                 node.current_version_id, node.is_dir, node.size, actor.id);
         co_return;
     });
-    co_await storage.gc();
+    // Bulk purge defers this to its caller: one gc pass after the loop beats
+    // a full pass per deleted node.
+    if (run_gc) {
+        co_await storage.gc();
+    }
     co_return;
 }
 
@@ -442,12 +452,13 @@ net::awaitable<bulk_trash_result> purge_trashed_bulk(db::pool& pool, store::stor
     bulk_trash_result out;
     for (const auto& id : ids) {
         try {
-            co_await hard_delete_node(pool, storage, actor, id);
+            co_await hard_delete_node(pool, storage, actor, id, false);
             out.ok += 1;
         } catch (const std::exception& err) {
             out.failed.push_back({id, err.what()});
         }
     }
+    co_await storage.gc();
     co_return out;
 }
 
@@ -521,7 +532,24 @@ net::awaitable<commit_result> commit(db::pool& pool, const auth::user& actor, st
     // Grantees upload into the owner's quota, not their own.
     auto billing =
         co_await pool.query("SELECT owner_id::text FROM spaces WHERE id = $1::uuid", {space_id});
+    if (billing.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Space not found"};
+    }
     const std::string billing_id = *billing.rows[0].cells[0];
+
+    // Possession gate: a hash that merely leaked (another tenant's manifest, a
+    // shared log) must not be referenced — the commit would expose foreign content.
+    {
+        std::vector<std::string> hashes;
+        hashes.reserve(request.chunks.size());
+        for (const auto& chunk : request.chunks) {
+            hashes.push_back(chunk.hash_hex);
+        }
+        if (!(co_await may_reference_chunks(pool, actor.id, hashes))) {
+            throw http::http_error{http::status::precondition_failed, "Unknown chunk",
+                                   "upload all chunks before committing"};
+        }
+    }
 
     commit_result result;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
@@ -827,13 +855,14 @@ net::awaitable<std::uint64_t> enforce_retention_all(db::pool& pool, store::store
             {sid, std::to_string(keep)});
         for (const auto& row : stale.rows) {
             const std::string vid = *row.cells[0];
-            auto refs = co_await pool.query(
-                "SELECT encode(chunk_id, 'hex') FROM chunk_refs WHERE version_id = $1::uuid",
+            // One batched decrement over the version's chunk_refs (mirror of commit's
+            // bump): it must land BEFORE the delete whose cascade drops the refs.
+            co_await pool.query(
+                "UPDATE chunks c SET refcount = c.refcount - sub.n FROM "
+                "(SELECT chunk_id, count(*) AS n FROM chunk_refs WHERE version_id = $1::uuid "
+                "GROUP BY chunk_id) sub WHERE c.hash = sub.chunk_id",
                 {vid});
             co_await pool.query("DELETE FROM versions WHERE id = $1::uuid", {vid});
-            for (const auto& ref : refs.rows) {
-                co_await storage.dec_ref(*ref.cells[0]);
-            }
             ++removed;
         }
     }

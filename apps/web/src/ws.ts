@@ -10,6 +10,19 @@ let userOnly = false;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let attempts = 0;
 
+// One retry cadence for every failure: the backoff the socket's onclose
+// uses, so a closed ticket endpoint reconnects on the same schedule.
+function retryLater(): void {
+  if (retryTimer) return;
+  const delay = Math.min(15_000, 500 * 2 ** attempts);
+  attempts += 1;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (socket != null) return; // a newer connect already succeeded
+    connect();
+  }, delay);
+}
+
 // Personal channel only (chat and notification pings) — for routes with no
 // space context, like messages. Every socket carries the personal channel
 // server-side; this just opens one without a space subscription.
@@ -51,13 +64,12 @@ export function watchedSpace(): string {
   return spaceId;
 }
 
-// Connect via a one-time ticket so the session token never rides in the
-// URL (access logs, browser history). Falls back to the token param only
-// if the ticket endpoint is unavailable (older server).
+// One-time ticket so the session token never rides in the URL (logs, history);
+// the token param is the 404-only fallback — other failures stay closed, retry.
 async function connect(): Promise<void> {
   if ((!spaceId && !userOnly) || !getToken()) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  let query = `token=${encodeURIComponent(getToken())}`;
+  let query = '';
   try {
     const res = await fetch('/api/v1/ws-ticket', {
       method: 'POST',
@@ -67,9 +79,15 @@ async function connect(): Promise<void> {
     if (res.ok) {
       const body = (await res.json()) as { ticket?: string };
       if (body.ticket) query = `ticket=${encodeURIComponent(body.ticket)}`;
+    } else if (res.status === 404) {
+      query = `token=${encodeURIComponent(getToken())}`;
     }
   } catch {
-    // ticketing unavailable — the token fallback still connects
+    // ticketing unreachable — stay closed; the retry below reconnects
+  }
+  if (query === '') {
+    retryLater();
+    return;
   }
   const space = spaceId ? `&space=${encodeURIComponent(spaceId)}` : '';
   const url = `${proto}://${location.host}/api/v1/events?${query}${space}`;
@@ -109,11 +127,6 @@ async function connect(): Promise<void> {
   socket.onclose = () => {
     socket = null;
     if ((!spaceId && !userOnly) || !getToken()) return;
-    const delay = Math.min(15_000, 500 * 2 ** attempts);
-    attempts += 1;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      connect();
-    }, delay);
+    retryLater();
   };
 }

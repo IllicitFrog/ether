@@ -4,6 +4,7 @@
 import { api, type Note, type NoteLine } from '../api';
 import { clear, h } from '../dom';
 import { icon } from '../icons';
+import { on, state } from '../state';
 import { confirmDialog, promptDialog } from './dialog';
 import { sharedTag } from './app-shell';
 import { toast } from './toast';
@@ -17,6 +18,11 @@ function when(created: string): string {
   if (secs < 86400) return `${Math.floor(secs / 3600)} h ago`;
   return new Date(ts).toLocaleDateString();
 }
+
+// Pinned cards first, then most recently edited.
+const byPin = (a: Note, b: Note): number =>
+  Number(b.pinned) - Number(a.pinned) ||
+  Date.parse(b.updated_at) - Date.parse(a.updated_at);
 
 export async function notesView(main: HTMLElement, spaceId: string): Promise<void> {
   const body = h('div', { class: 'notes' });
@@ -34,6 +40,13 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
 
   let notes: Note[] = [];
   let selected: string | null = null; // survives refreshes; null = first note
+  // Concurrent-edit guard: a save posts the whole line array, so a stale card
+  // would silently delete lines other editors added. Folds server lines in first.
+  let lastTypingAt = 0; // last input on the open card
+  let openStamp = ''; // server updated_at the open card's inputs were built from
+  let openBusy = false; // a save for the open card is in flight
+  let pendingFresh: Note | null = null; // server copy newer than the open card
+  let adoptTimer = 0;
 
   const refresh = async (): Promise<void> => {
     notes = await api.listNotes(spaceId);
@@ -44,9 +57,6 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
   const handOf = (n: Note): string => n.edited_by ?? n.author;
 
   const render = async (): Promise<void> => {
-    const byPin = (a: Note, b: Note): number =>
-      Number(b.pinned) - Number(a.pinned) ||
-      Date.parse(b.updated_at) - Date.parse(a.updated_at);
     const ordered = [...notes].sort(byPin);
     if (selected == null || !ordered.some((n) => n.id === selected)) {
       selected = ordered[0]?.id ?? null;
@@ -129,7 +139,16 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
     for (const n of rest) addRow(n);
   };
 
-  const renderPane = (): void => {
+  const renderPane = (preserveDraft = false): void => {
+    // A refresh-driven rebuild must not eat what the user had in flight:
+    // carry the composer draft and the focused line across the rebuild.
+    const priorFocus = document.activeElement;
+    const priorDraft = preserveDraft
+      ? (pane.querySelector('.note-composer') as HTMLInputElement | null)?.value ?? ''
+      : '';
+    const priorLine = preserveDraft && priorFocus instanceof HTMLInputElement
+      ? [...pane.querySelectorAll('.note-line-row input')].indexOf(priorFocus)
+      : -1;
     clear(pane);
     const n = notes.find((x) => x.id === selected);
     if (n == null) {
@@ -138,6 +157,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         h('span', { class: 'drop-hint' }, 'Create the first card to get started.')));
       return;
     }
+    openStamp = n.updated_at;
 
     // The note name is not editable — cards are named at creation.
     const title = h('h2', { class: 'notes-pane-title' }, n.title);
@@ -146,9 +166,6 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
     const saveTimer: { id: number } = { id: 0 };
     const refreshListOnly = async (): Promise<void> => {
       notes = await api.listNotes(spaceId);
-      const byPin = (a: Note, b: Note): number =>
-        Number(b.pinned) - Number(a.pinned) ||
-        Date.parse(b.updated_at) - Date.parse(a.updated_at);
       renderList([...notes].sort(byPin));
     };
     // Single-flight: overlapping saves fold into one rerun, so a line edited
@@ -164,7 +181,29 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         return;
       }
       saving = true;
+      openBusy = true;
       const seq = ++saveSeq;
+      // The save posts the whole line array: fold the server's newer lines in
+      // first, or additions made since render are silently deleted on save.
+      try {
+        const fresh = (await api.listNotes(spaceId)).find((x) => x.id === n.id);
+        if (fresh != null && Date.parse(fresh.updated_at) > Date.parse(openStamp)) {
+          const known = new Set<string>();
+          for (const lineInput of lineInputs) {
+            known.add(lineInput.value);
+            const original = originalOf.get(lineInput);
+            if (original != null) known.add(original);
+          }
+          for (const line of fresh.lines) {
+            if (known.has(line.t) || dropped.has(line.t)) continue;
+            addLineInput(line);
+            known.add(line.t);
+          }
+          openStamp = fresh.updated_at;
+        }
+      } catch {
+        // Best-effort: the save proceeds on the local lines.
+      }
       const composerText = composer.value;
       const text = [...lineInputs.map((l) => l.value),
                     ...(commitComposer && composerText ? [composerText] : [])].join('\n');
@@ -172,6 +211,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         const updated = await api.updateNote(spaceId, n.id, n.title, text);
         if (seq !== saveSeq) return; // superseded: the newer save owns the view
         Object.assign(n, updated);
+        openStamp = updated.updated_at;
         // Inputs keep their values; only foreign classes and "- name" tags
         // refresh from the response.
         lineInputs.forEach((input, i) => {
@@ -204,6 +244,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         toast((err as Error).message, 'error');
       } finally {
         saving = false;
+        openBusy = false;
         if (resave) {
           const again = resaveCommit;
           resave = false;
@@ -213,6 +254,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       }
     };
     const scheduleSave = (): void => {
+      lastTypingAt = Date.now();
       window.clearTimeout(saveTimer.id);
       status.textContent = 'saving…';
       saveTimer.id = window.setTimeout(() => void save(false), 600);
@@ -220,6 +262,10 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
 
     const lineInputs: HTMLInputElement[] = [];
     const rowTags: HTMLSpanElement[] = [];
+    // Original text and locally removed texts: save()'s merge needs both to
+    // tell another editor's new line from a locally edited or deleted one.
+    const originalOf = new WeakMap<HTMLInputElement, string>();
+    const dropped = new Set<string>();
     const linesBox = h('div', { class: 'notes-lines' });
 
     const addLineInput = (line: NoteLine): void => {
@@ -230,6 +276,7 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         placeholder: 'a line…',
         class: `note-line${foreign ? ' foreign' : ''}`,
       }) as HTMLInputElement;
+      originalOf.set(input, line.t);
       input.disabled = !n.can_edit;
       input.addEventListener('input', scheduleSave);
       input.addEventListener('keydown', (ev) => {
@@ -243,6 +290,8 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
       const del = h('button', {
         type: 'button', class: 'note-line-del', title: 'Remove line',
         onClick: () => {
+          dropped.add(originalOf.get(input) ?? input.value);
+          dropped.add(input.value);
           const at = lineInputs.indexOf(input);
           lineInputs.splice(at, 1);
           rowTags.splice(at, 1);
@@ -279,6 +328,10 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         h('span', { class: 'note-pane-author', title: 'created by' }, n.author), status),
       linesBox,
       composer));
+    composer.value = priorDraft;
+    if (priorLine >= 0 && lineInputs[priorLine] != null) {
+      lineInputs[priorLine].focus();
+    }
   };
 
   newBtn.addEventListener('click', () => {
@@ -295,6 +348,44 @@ export async function notesView(main: HTMLElement, spaceId: string): Promise<voi
         toast((err as Error).message, 'error');
       }
     })();
+  });
+
+  // Journal pings: rebuild the open card from the server copy only once the
+  // user has been idle and no save is in flight; typing keeps deferring it.
+  const adoptWhenIdle = (): void => {
+    window.clearTimeout(adoptTimer);
+    if (pendingFresh == null) return;
+    if (openBusy || Date.now() - lastTypingAt < 2000) {
+      adoptTimer = window.setTimeout(adoptWhenIdle, 500);
+      return;
+    }
+    const fresh = pendingFresh;
+    pendingFresh = null;
+    openStamp = fresh.updated_at;
+    if (fresh.id === selected) renderPane(true);
+    renderList([...notes].sort(byPin));
+  };
+  const offRefresh = on('refresh', () => {
+    if (state.spaceId !== spaceId) return;
+    void (async () => {
+      try {
+        notes = await api.listNotes(spaceId);
+        const open = notes.find((x) => x.id === selected);
+        if (open == null || Date.parse(open.updated_at) <= Date.parse(openStamp)) {
+          renderList([...notes].sort(byPin));
+          return;
+        }
+        pendingFresh = open;
+        adoptWhenIdle();
+      } catch {
+        /* transient — the next ping retries */
+      }
+    })();
+  });
+  const offNav = on('nav-away', () => {
+    offRefresh();
+    offNav();
+    window.clearTimeout(adoptTimer);
   });
 
   await refresh();

@@ -63,6 +63,14 @@ std::vector<std::byte> make_random(std::size_t size, std::uint64_t seed) {
 sync::commit_request upload_and_manifest(env& e, const std::vector<std::byte>& data,
                                          std::uint64_t seed) {
     const auto put = ether::test::run(e.storage.put(data));
+    // The routes stage possession at ingest (migration 067); a direct store
+    // write must stage too, or commit's gate refuses the manifest.
+    for (const auto& chunk : put.chunks) {
+        ether::test::run(e.pool.query(
+            "INSERT INTO chunk_uploads (user_id, hash) VALUES ($1::uuid, decode($2, 'hex')) "
+            "ON CONFLICT DO NOTHING",
+            {e.actor.id, chunk.hash_hex}));
+    }
     sync::commit_request request;
     request.name = "file-" + std::to_string(seed) + ".bin";
     std::uint64_t offset = 0;
@@ -210,6 +218,13 @@ TEST_CASE("commit rejects manifests that lie about chunk sizes") {
     const auto data = make_random(30 * 1024, 120); // comfortably one chunk
     const auto put = ether::test::run(e.storage.put(data));
     REQUIRE(put.chunks.size() == 1);
+    // Direct store writes stage possession like the routes do at ingest.
+    for (const auto& chunk : put.chunks) {
+        ether::test::run(e.pool.query(
+            "INSERT INTO chunk_uploads (user_id, hash) VALUES ($1::uuid, decode($2, 'hex')) "
+            "ON CONFLICT DO NOTHING",
+            {e.actor.id, chunk.hash_hex}));
+    }
 
     // Internally consistent manifest (offsets tile, sizes sum to size), but
     // the declared chunk size differs from the stored chunk: billing must
@@ -378,6 +393,14 @@ TEST_CASE("purging a user with versions in other spaces survives") {
     ether::test::run(sync::create_grant(e.pool, e.actor, std::nullopt, e.space.id, "user",
                                         "grantee-purge", "editor"));
     auto request = upload_and_manifest(e, make_random(64 * 1024, 90), 90);
+    // upload_and_manifest stages for the owner; the grantee commits here, so
+    // stage for them too — committing another user's staged chunk is refused.
+    for (const auto& chunk : request.chunks) {
+        ether::test::run(e.pool.query(
+            "INSERT INTO chunk_uploads (user_id, hash) VALUES ($1::uuid, decode($2, 'hex')) "
+            "ON CONFLICT DO NOTHING",
+            {grantee.id, chunk.hash_hex}));
+    }
     ether::test::run(sync::commit(e.pool, grantee, e.space.id, request));
 
     // Soft-delete the grantee and backdate past any grace window.

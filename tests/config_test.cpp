@@ -209,6 +209,15 @@ TEST_CASE("office.proxy gates on a plain-http upstream") {
     CHECK_FALSE(unset->office_proxy);
 }
 
+TEST_CASE("office.proxy rejects an unparseable office.url") {
+    // The proxy dials the parsed host/port at boot: a URL boost.url cannot
+    // parse would be dereferenced as an empty optional there.
+    CHECK_FALSE(ether::core::parse_config("[office]\nurl = \"http://not a url\"\nproxy = true\n")
+                    .has_value());
+    // The same URL without the proxy stays valid: parsing is proxy-scoped.
+    CHECK(ether::core::parse_config("[office]\nurl = \"http://not a url\"\n").has_value());
+}
+
 TEST_CASE("web paths parse with defaults") {
     const auto defaults = ether::core::parse_config("[storage]\nroot = \"/tmp/e\"\n");
     REQUIRE(defaults.has_value());

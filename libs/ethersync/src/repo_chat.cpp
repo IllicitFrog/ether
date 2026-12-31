@@ -288,22 +288,31 @@ net::awaitable<void> require_member(db::pool& pool, const auth::user& actor, std
 } // namespace
 
 net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
-                                                       std::string_view cid) {
+                                                       std::string_view cid,
+                                                       const std::optional<std::string>& before) {
     co_await require_member(pool, actor, cid);
-    auto rows = co_await pool.query("SELECT m.id::text, m.sender_id::text, "
-                                    "CASE WHEN u.domain = '' THEN u.username::text ELSE "
-                                    "(u.username || '@' || u.domain)::text END AS shown, "
-                                    "m.body, m.iv, m.created_at::text, m.key_generation, "
-                                    "COALESCE(a.id::text, ''), COALESCE(a.name, ''), "
-                                    "COALESCE(a.mime, ''), COALESCE(a.size::text, '0'), "
-                                    "COALESCE(a.iv, '') "
-                                    "FROM messages m JOIN users u ON u.id = m.sender_id "
-                                    "LEFT JOIN chat_attachments a ON a.id = m.attachment_id "
-                                    "WHERE m.conversation_id = $1::uuid "
-                                    "ORDER BY m.created_at LIMIT 500",
-                                    params_of(std::string{cid}));
+    // Newest 500, fetched DESC and reversed: an ascending LIMIT would serve only
+    // the oldest page forever. `before` (a created_at timestamp) pages further back.
+    auto rows =
+        co_await pool.query("SELECT m.id::text, m.sender_id::text, "
+                            "CASE WHEN u.domain = '' THEN u.username::text ELSE "
+                            "(u.username || '@' || u.domain)::text END AS shown, "
+                            "m.body, m.iv, m.created_at::text, m.key_generation, "
+                            "COALESCE(a.id::text, ''), COALESCE(a.name, ''), "
+                            "COALESCE(a.mime, ''), COALESCE(a.size::text, '0'), "
+                            "COALESCE(a.iv, ''), a.key_generation::text "
+                            "FROM messages m JOIN users u ON u.id = m.sender_id "
+                            "LEFT JOIN chat_attachments a ON a.id = m.attachment_id "
+                            "WHERE m.conversation_id = $1::uuid "
+                            "AND ($2::timestamptz IS NULL OR m.created_at < $2::timestamptz) "
+                            "ORDER BY m.created_at DESC LIMIT 500",
+                            params_of(std::string{cid}, before));
     std::vector<message_row> out;
     for (const auto& row : rows.rows) {
+        std::optional<int> attachment_era;
+        if (row.cells[12].has_value()) {
+            attachment_era = std::stoi(*row.cells[12]);
+        }
         out.push_back(message_row{.id = *row.cells[0],
                                   .sender_id = *row.cells[1],
                                   .sender_username = *row.cells[2],
@@ -315,8 +324,10 @@ net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const aut
                                   .attachment_name = *row.cells[8],
                                   .attachment_mime = *row.cells[9],
                                   .attachment_size = std::stoll(*row.cells[10]),
-                                  .attachment_iv = *row.cells[11]});
+                                  .attachment_iv = *row.cells[11],
+                                  .attachment_key_generation = attachment_era});
     }
+    std::reverse(out.begin(), out.end());
     co_return out;
 }
 
@@ -342,7 +353,8 @@ std::size_t decoded_payload_size(std::string_view data_b64) {
 net::awaitable<std::string> send_chat_attachment(db::pool& pool, const auth::user& actor,
                                                  std::string_view cid, std::string_view name,
                                                  std::string_view mime, std::string_view iv,
-                                                 std::string_view data) {
+                                                 std::string_view data,
+                                                 std::optional<int> key_generation) {
     co_await require_member(pool, actor, cid);
     if (data.empty() || data.size() > kMaxChatAttachmentBase64 || iv.empty() || iv.size() > 64) {
         throw http::http_error{http::status::payload_too_large, "Attachment too large",
@@ -351,11 +363,16 @@ net::awaitable<std::string> send_chat_attachment(db::pool& pool, const auth::use
     if (mime.empty() || mime.size() > 120 || name.size() > 200) {
         throw http::http_error{http::status::bad_request, "Invalid attachment metadata"};
     }
+    std::optional<std::string> era_param;
+    if (key_generation.has_value()) {
+        era_param = std::to_string(*key_generation);
+    }
     auto rows = co_await pool.query(
-        "INSERT INTO chat_attachments (conversation_id, sender_id, name, mime, size, iv, data) "
-        "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7) RETURNING id::text",
+        "INSERT INTO chat_attachments (conversation_id, sender_id, name, mime, size, iv, data, "
+        "key_generation) VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8) RETURNING id::text",
         params_of(std::string{cid}, actor.id, std::string{name}, std::string{mime},
-                  std::to_string(decoded_payload_size(data)), std::string{iv}, std::string{data}));
+                  std::to_string(decoded_payload_size(data)), std::string{iv}, std::string{data},
+                  std::move(era_param)));
     co_return *rows.rows[0].cells[0];
 }
 
@@ -402,6 +419,7 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
     std::string attachment_mime_text;
     std::string attachment_size_text;
     std::string attachment_iv_text;
+    std::optional<std::string> attachment_era_text;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         co_await tx.query("SELECT id FROM conversations WHERE id = $1::uuid FOR UPDATE",
                           params_of(std::string{cid}));
@@ -459,7 +477,8 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
         }
         if (attachment_param.has_value()) {
             const auto owned =
-                co_await tx.query("SELECT name, mime, iv, size FROM chat_attachments c "
+                co_await tx.query("SELECT name, mime, iv, size, key_generation FROM "
+                                  "chat_attachments c "
                                   "WHERE c.id = $1::uuid "
                                   "AND c.conversation_id = $2::uuid AND c.sender_id = $3::uuid "
                                   "AND NOT EXISTS (SELECT 1 FROM messages m "
@@ -470,10 +489,17 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
                                        "attachment_id does not match this conversation"};
             }
             const auto& owned_cells = owned.rows[0].cells;
+            // A chat-key replace cut every prior era: a sealed-under-cut-era
+            // attachment can never decrypt, so refuse now — NULL-era stays accepted.
+            if (owned_cells[4].has_value() && std::stoi(*owned_cells[4]) != era) {
+                throw http::http_error{http::status::bad_request, "Wrong key era",
+                                       "attachment sealed under a different key era"};
+            }
             attachment_name_text = owned_cells[0].value_or("");
             attachment_mime_text = owned_cells[1].value_or("");
             attachment_iv_text = owned_cells[2].value_or("");
             attachment_size_text = owned_cells[3].value_or("0");
+            attachment_era_text = owned_cells[4];
         }
         auto rows = co_await tx.query(
             "INSERT INTO messages (conversation_id, sender_id, body, iv, key_generation, "
@@ -511,19 +537,22 @@ net::awaitable<message_row> send_message(db::pool& pool, const auth::user& actor
             }
         }
     }
-    co_return message_row{.id = message_id,
-                          .sender_id = actor.id,
-                          .sender_username = actor.username,
-                          .body = blob_text,
-                          .iv = iv_text,
-                          .created_at = created_at,
-                          .key_generation = era,
-                          .attachment_id = attachment_param.value_or(""),
-                          .attachment_name = attachment_name_text,
-                          .attachment_mime = attachment_mime_text,
-                          .attachment_size =
-                              attachment_size_text.empty() ? 0 : std::stoll(attachment_size_text),
-                          .attachment_iv = attachment_iv_text};
+    co_return message_row{
+        .id = message_id,
+        .sender_id = actor.id,
+        .sender_username = actor.username,
+        .body = blob_text,
+        .iv = iv_text,
+        .created_at = created_at,
+        .key_generation = era,
+        .attachment_id = attachment_param.value_or(""),
+        .attachment_name = attachment_name_text,
+        .attachment_mime = attachment_mime_text,
+        .attachment_size = attachment_size_text.empty() ? 0 : std::stoll(attachment_size_text),
+        .attachment_iv = attachment_iv_text,
+        .attachment_key_generation = attachment_era_text.has_value()
+                                         ? std::optional<int>{std::stoi(*attachment_era_text)}
+                                         : std::nullopt};
 }
 
 net::awaitable<void> mark_conversation_read(db::pool& pool, const auth::user& actor,

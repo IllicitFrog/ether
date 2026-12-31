@@ -18,11 +18,18 @@ const MONTHS = [
 const dayKey = (d: Date): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
+// All-day events are UTC calendar dates (`…T00:00:00Z`): taking a local Date
+// apart would shift them a day for anyone west of UTC. Timed events stay local.
+const eventDayKey = (ev: CalendarEvent, iso: string): string =>
+  ev.all_day ? iso.slice(0, 10) : dayKey(new Date(iso));
+
+const utcDate = (iso: string): Date => new Date(`${iso.slice(0, 10)}T00:00:00`);
+
 const clock = (iso: string): string =>
   new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 function spansDays(ev: CalendarEvent): boolean {
-  return ev.ends_at != null && dayKey(new Date(ev.ends_at)) > dayKey(new Date(ev.starts_at));
+  return ev.ends_at != null && eventDayKey(ev, ev.ends_at) > eventDayKey(ev, ev.starts_at);
 }
 
 // Same-day timed events show a range (9:00–12:00); spanning ones save space.
@@ -33,13 +40,13 @@ function eventTime(ev: CalendarEvent): string {
 }
 
 function eventWhen(ev: CalendarEvent): string {
-  const start = new Date(ev.starts_at);
+  const start = ev.all_day ? utcDate(ev.starts_at) : new Date(ev.starts_at);
   const day = (d: Date): string => d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   if (!ev.ends_at || !spansDays(ev)) {
     const when = start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
     return ev.all_day ? when : `${when} · ${eventTime(ev)}`;
   }
-  const end = new Date(ev.ends_at);
+  const end = ev.all_day ? utcDate(ev.ends_at) : new Date(ev.ends_at);
   return ev.all_day
     ? `${day(start)} – ${day(end)}`
     : `${day(start)}, ${clock(ev.starts_at)} – ${day(end)}, ${clock(ev.ends_at)}`;
@@ -48,10 +55,10 @@ function eventWhen(ev: CalendarEvent): string {
 // Multi-day spans appear on every day they cover.
 function eventsOnDay(events: CalendarEvent[], key: string): CalendarEvent[] {
   return events.filter((ev) => {
-    const start = dayKey(new Date(ev.starts_at));
+    const start = eventDayKey(ev, ev.starts_at);
     if (start > key) return false;
     if (!ev.ends_at) return start === key;
-    return key <= dayKey(new Date(ev.ends_at));
+    return key <= eventDayKey(ev, ev.ends_at);
   });
 }
 
@@ -249,13 +256,17 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
 
   const submitEvent = async (picked: NewEventInput): Promise<void> => {
     try {
+      // Send real UTC instants: a naive wall-clock string is cast by the
+      // server's session timezone, shifting events for users on other machines.
       await api.createEvent(spaceId, {
         title: picked.title,
-        starts_at: picked.allDay ? `${picked.date}T00:00:00` : `${picked.date}T${picked.time}:00`,
+        starts_at: picked.allDay
+          ? `${picked.date}T00:00:00Z`
+          : new Date(`${picked.date}T${picked.time}:00`).toISOString(),
         // A single all-day day needs no end; a timed event or a span does.
         ends_at: !picked.allDay
-          ? `${picked.endDate}T${picked.endTime}:00`
-          : picked.endDate > picked.date ? `${picked.endDate}T00:00:00` : undefined,
+          ? new Date(`${picked.endDate}T${picked.endTime}:00`).toISOString()
+          : picked.endDate > picked.date ? `${picked.endDate}T00:00:00Z` : undefined,
         all_day: picked.allDay,
         description: picked.description,
       });
@@ -382,7 +393,7 @@ export async function calendarView(main: HTMLElement, spaceId: string): Promise<
       },
         h('span', { class: 'cal-day-num' }, String(day)),
         ...dayEvents.map((ev) => {
-          const firstDay = dayKey(new Date(ev.starts_at)) === key;
+          const firstDay = eventDayKey(ev, ev.starts_at) === key;
           const continuing = spansDays(ev) && !firstDay;
           const chip = h('button', {
             class: `cal-chip${ev.all_day ? ' all-day' : ''}${continuing ? ' cont' : ''}`,

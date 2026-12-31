@@ -354,3 +354,73 @@ TEST_CASE("native spaces: chunk reads and probes are access-scoped") {
     CHECK(send(s.port, http::verb::head, "/api/v1/chunks/deadbeef", owner).result_int() == 404);
     CHECK(send(s.port, http::verb::get, "/api/v1/chunks/deadbeef", owner).result_int() == 404);
 }
+
+TEST_CASE("native spaces: commits demand chunk possession") {
+    native_env env;
+    native_stack& s = env.stack;
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "poss-a"}, {"password", "poss pass 1"}}))
+                .result_int() == 201);
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(json::object{{"username", "poss-b"}, {"password", "poss pass 2"}}))
+                .result_int() == 201);
+    const std::string owner = login_token(s.port, "poss-a", "poss pass 1");
+    const std::string stranger = login_token(s.port, "poss-b", "poss pass 2");
+    REQUIRE(!owner.empty());
+    REQUIRE(!stranger.empty());
+    const std::string sid = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/spaces", owner,
+                         json::serialize(json::object{{"name", "Mine"}, {"kind", "files"}}))
+                        .body())
+            .as_object()
+            .at("id")
+            .as_string()};
+    const std::string stranger_sid = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/spaces", stranger,
+                         json::serialize(json::object{{"name", "Theirs"}, {"kind", "files"}}))
+                        .body())
+            .as_object()
+            .at("id")
+            .as_string()};
+    const auto commit_body = [&](const std::string& hash) {
+        return json::serialize(json::object{
+            {"name", "content.txt"},
+            {"kind", "file"},
+            {"size", 5},
+            {"chunks", json::array{json::object{{"hash", hash}, {"size", 5}, {"offset", 0}}}}});
+    };
+
+    // The owner stages the bytes and commits them.
+    const std::string hash = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/chunks", owner, "ether").body())
+            .as_object()
+            .at("hash")
+            .as_string()};
+    REQUIRE(
+        send(s.port, http::verb::post, "/api/v1/spaces/" + sid + "/nodes", owner, commit_body(hash))
+            .result_int() == 201);
+
+    // A stranger who merely learned the hash cannot reference it — the
+    // commit would hand their readers a window into foreign content.
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + stranger_sid + "/nodes", stranger,
+               commit_body(hash))
+              .result_int() == 412);
+
+    // The restore manifest is gated the same way, before any chunk fetch.
+    const auto restore = send(
+        s.port, http::verb::post, "/api/v1/me/backup/restore", stranger,
+        json::serialize(json::object{
+            {"size", 5},
+            {"chunks", json::array{json::object{{"hash", hash}, {"size", 5}, {"offset", 0}}}}}));
+    REQUIRE(restore.result_int() == 400);
+    CHECK(std::string{json::parse(restore.body()).as_object().at("detail").as_string()}.find(
+              "does not hold") != std::string::npos);
+
+    // Ingesting the same bytes makes the chunk the stranger's own (BLAKE3 is
+    // content-addressed): the commit now passes in their own space.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/chunks", stranger, "ether").result_int() ==
+            200);
+    CHECK(send(s.port, http::verb::post, "/api/v1/spaces/" + stranger_sid + "/nodes", stranger,
+               commit_body(hash))
+              .result_int() == 201);
+}

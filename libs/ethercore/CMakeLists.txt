@@ -9,7 +9,7 @@ target_compile_features(ether_core PUBLIC cxx_std_23)
 target_compile_definitions(ether_core PUBLIC ETHER_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(ether_core
-  PUBLIC tomlplusplus::tomlplusplus
+  PUBLIC tomlplusplus::tomlplusplus Boost::url
   PRIVATE spdlog::spdlog)
 
 ether_enable_warnings(ether_core)

@@ -148,7 +148,6 @@ TEST_CASE("disaster recovery: dump, wipe, restore-mode rebuild") {
         object_hash = hash;
     }
 
-    // Malformed hashes are path-traversal attempts, not chunks.
     // Malformed hashes are path-traversal attempts: the router or the route
     // must refuse them before any filesystem path is built.
     {

@@ -97,7 +97,43 @@ VaultDialog::VaultDialog(ether::client::api_client& api, const QString& username
     connect(&auto_lock_, &QTimer::timeout, this, [this]() { render_locked(); });
     installEventFilter(this);
     new QVBoxLayout{this};
+    bg_thread_ = std::thread{[this] { bg_run(); }};
     render_locked();
+}
+
+VaultDialog::~VaultDialog() {
+    {
+        const std::lock_guard lock{bg_mu_};
+        bg_stop_ = true;
+    }
+    bg_cv_.notify_all();
+    if (bg_thread_.joinable()) {
+        bg_thread_.join();
+    }
+}
+
+void VaultDialog::bg_run() {
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock lock{bg_mu_};
+            bg_cv_.wait(lock, [this] { return bg_stop_ || bg_job_ != nullptr; });
+            if (bg_stop_ && bg_job_ == nullptr) {
+                return;
+            }
+            job = std::move(bg_job_);
+            bg_job_ = nullptr;
+        }
+        job();
+    }
+}
+
+void VaultDialog::bg_post(std::function<void()> job) {
+    {
+        const std::lock_guard lock{bg_mu_};
+        bg_job_ = std::move(job);
+    }
+    bg_cv_.notify_all();
 }
 
 // Any input re-arms the five-minute lock, like the web's behavior.
@@ -141,6 +177,9 @@ void VaultDialog::check_vault_state() {
 }
 
 void VaultDialog::render_locked() {
+    // vector::clear() drops the ownership, not the bytes: scrub the key
+    // material before release.
+    std::fill(key_.begin(), key_.end(), std::byte{0});
     key_.clear();
     entries_.clear();
     folders_.clear();
@@ -187,27 +226,57 @@ void VaultDialog::unlock(const QString& password) {
                 return;
             }
         }
-        key_ =
-            ether::client::derive_vault_key(password.toStdString(), meta_->salt, meta_->iterations);
-        // Prove the derived key before touching the items: the check blob
-        // decrypts to a constant only under the right key.
-        const auto check = parse_sealed(meta_->check_blob);
-        if (ether::client::open_sealed_text(key_, check.blob, check.iv) != kCheckText) {
-            error_->setText(tr("Wrong vault password."));
-            return;
-        }
-        load_vault_data();
     } catch (const ether::client::client_error& err) {
         // Server/network trouble is not a password problem — say so instead
         // of the blanket wrong-password text.
         error_->setText(
             tr("Could not reach the vault: %1").arg(QString::fromStdString(err.title())));
         return;
-    } catch (const std::exception& err) {
-        error_->setText(QString::fromUtf8(err.what()));
-        return;
     }
-    render_unlocked();
+    // PBKDF2 at 600k iterations is seconds of CPU: derive on the bg worker
+    // and finish the unlock on the GUI thread via a queued invocation.
+    unlock_btn_->setEnabled(false);
+    password_->setEnabled(false);
+    error_->setText(tr("Deriving key…"));
+    bg_post([this, password = password.toStdString(), salt = meta_->salt,
+             iterations = meta_->iterations, check_blob = meta_->check_blob] {
+        std::vector<std::byte> key;
+        std::string derive_error;
+        try {
+            key = ether::client::derive_vault_key(password, salt, iterations);
+        } catch (const std::exception& err) {
+            derive_error = err.what();
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, key = std::move(key), derive_error, password, check_blob]() mutable {
+                password_->setEnabled(true);
+                unlock_btn_->setEnabled(true);
+                try {
+                    if (!derive_error.empty()) {
+                        error_->setText(QString::fromStdString(derive_error));
+                    } else {
+                        // Prove the derived key before touching the items: the
+                        // check blob decrypts to a constant only under the right key.
+                        const auto check = parse_sealed(check_blob);
+                        if (ether::client::open_sealed_text(key, check.blob, check.iv) !=
+                            kCheckText) {
+                            error_->setText(tr("Wrong vault password."));
+                        } else {
+                            key_ = std::move(key);
+                            load_vault_data();
+                            render_unlocked();
+                        }
+                    }
+                } catch (const std::exception& err) {
+                    error_->setText(QString::fromUtf8(err.what()));
+                }
+                // The password copy dies here; scrub it instead of waiting
+                // for the allocator to hand the bytes out again.
+                password.assign(password.size(), '\0');
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 // Fetches and decrypts under the verified key; commits only when both
@@ -508,6 +577,13 @@ void VaultDialog::rebuild_rows() {
 }
 
 void VaultDialog::create_folder() {
+    if (key_.empty()) {
+        // The auto-lock fired under the modal form: say so instead of
+        // silently discarding the user's input.
+        status_->setText(tr("The vault locked itself — unlock it, then try again."));
+        status_->show();
+        return;
+    }
     bool ok = false;
     const QString name = QInputDialog::getText(this, tr("New folder"), tr("Folder name:"),
                                                QLineEdit::Normal, QString{}, &ok);
@@ -591,6 +667,9 @@ void VaultDialog::delete_folder() {
 // cancel; the chosen folder rides back in folder_id ('' = unfiled).
 std::optional<VaultEntry> VaultDialog::entry_form(const VaultEntry* existing) {
     QDialog dialog{this};
+    // The auto-lock filter only sees this dialog's events; the modal child
+    // types through it, so its input must re-arm the lock too.
+    dialog.installEventFilter(this);
     dialog.setWindowTitle(existing == nullptr ? tr("New entry") : tr("Edit entry"));
     dialog.setMinimumWidth(420);
     auto* box = new QVBoxLayout{&dialog};
@@ -696,6 +775,10 @@ std::optional<VaultEntry> VaultDialog::entry_form(const VaultEntry* existing) {
 // a new entry, the item PUT (which owns blob/iv/folder) for an edit.
 void VaultDialog::create_entry() {
     if (key_.empty()) {
+        // The auto-lock fired under the modal form: say so instead of
+        // silently discarding the user's input.
+        status_->setText(tr("The vault locked itself — unlock it, then try again."));
+        status_->show();
         return;
     }
     const auto entry = entry_form(nullptr);

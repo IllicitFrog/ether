@@ -29,6 +29,8 @@
 #include <ether/sync/jwt.hpp>
 #include <ether/sync/repo.hpp>
 
+#include "repo_shared.hpp"
+
 namespace ether::sync {
 
 namespace http = ether::http;
@@ -99,6 +101,9 @@ net::awaitable<response> put_file(db::pool& pool, store::store& storage, const w
     }
     const auto bytes = store::as_bytes(std::string_view{req.body().data(), req.body().size()});
     const auto hash = co_await storage.ingest_plain(bytes);
+    // The editor's PUT rode through us; commit's possession gate still needs
+    // the bytes staged as the grant user's upload.
+    co_await record_chunk_uploads(pool, grant.user.id, {hash});
     commit_request commit_req;
     commit_req.node_id = nid;
     commit_req.chunks.push_back(
@@ -525,6 +530,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                 }
                 // Read-modify-write under a per-node advisory lock.
                 bool conflict = false;
+                std::optional<wopi_lock> holder;
                 co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
                     co_await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))",
                                       {std::string{p.at("nid")}});
@@ -537,6 +543,9 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                                              .user_id = *locked.rows[0].cells[1]};
                         if (held.user_id != grant.user.id && held.lock_value != lock_header) {
                             conflict = true;
+                            // Echo the CURRENT holder: the pre-transaction
+                            // snapshot may name a lock that already expired.
+                            holder = held;
                             co_return;
                         }
                     }
@@ -548,7 +557,7 @@ void wire_wopi_routes(http::router& routes, db::pool& pool, store::store& storag
                         {std::string{p.at("nid")}, lock_header, grant.user.id});
                 });
                 if (conflict) {
-                    co_return lock_conflict(current);
+                    co_return lock_conflict(holder);
                 }
                 co_return empty_ok();
             }

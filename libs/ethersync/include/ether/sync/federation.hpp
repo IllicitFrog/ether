@@ -165,12 +165,11 @@ net::awaitable<http::json::value> pair_call(const net::any_io_executor& ex, cons
                                             std::string_view target,
                                             const http::json::value& body = {});
 
-// First-contact friend request to an unpinned server (TOFU): carries our instance key plus the
-// requester's chat key so the new shadow is wrappable; the answer is the ONLY disclosure. Throws.
+// First-contact friend request to an unpinned server (TOFU): carries our instance key
+// plus the requester's chat key; the uniform answer never reveals whether the target exists.
 struct introduce_answer {
-    bool found{false};
-    std::string public_key;      // the peer's instance key (raw base64)
-    std::string target_chat_key; // the named user's ECDH public key
+    std::string public_key;  // the peer's instance key (raw base64)
+    std::string fingerprint; // short sha256 hex of that key
 };
 net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, const instance& fed,
                                                 std::string_view peer_domain,
@@ -180,6 +179,10 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
 
 // Short sha256 hex of a raw-key base64 string — the pairing fingerprint.
 std::string peer_fingerprint(const std::string& public_key_b64);
+
+// Hostname-alphabet shape check for peer domains; dial-out paths must call it
+// before any round trip so user-supplied handles cannot point at arbitrary hosts.
+bool plausible_domain(std::string_view domain);
 
 // ---- admin federation API (request/approve/deny/peers/revoke) ------------------
 void wire_federation_admin(http::router& routes, db::pool& pool, instance& fed);

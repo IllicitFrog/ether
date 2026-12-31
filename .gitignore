@@ -11,5 +11,5 @@ run/
 .zcode/
 Testing/
 
-# draw.io editor webapp pulled by scripts/sync-drawio.sh
+# draw.io editor webapp, operator-provided (see web.drawio_dir in config.hpp)
 external/drawio/

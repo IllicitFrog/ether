@@ -37,6 +37,8 @@ export interface ChatMessage {
   iv: string;
   created_at: string;
   key_generation: number; // key era the body is sealed under
+  /** Era the attachment is sealed under; null = legacy, use key_generation. */
+  attachment_key_generation: number | null;
   attachment?: ChatAttachmentMeta | null;
 }
 
@@ -116,6 +118,9 @@ export const chatApi = {
         iv: String(o.iv ?? ''),
         created_at: String(o.created_at ?? ''),
         key_generation: Number(o.key_generation ?? 0),
+        attachment_key_generation: o.attachment_key_generation == null
+          ? null
+          : Number(o.attachment_key_generation),
         attachment: o.attachment != null
           ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
               mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
@@ -138,6 +143,9 @@ export const chatApi = {
       iv: String(o.iv ?? ''),
       created_at: String(o.created_at ?? ''),
       key_generation: Number(o.key_generation ?? keyGeneration),
+      attachment_key_generation: o.attachment_key_generation == null
+        ? null
+        : Number(o.attachment_key_generation),
       attachment: o.attachment != null
         ? { id: String(attachment.id ?? ''), name: String(attachment.name ?? ''),
             mime: String(attachment.mime ?? ''), size: Number(attachment.size ?? 0),
@@ -145,10 +153,10 @@ export const chatApi = {
         : null,
     };
   },
-  // Uploads client-encrypted attachment bytes; the returned id rides the
-  // message that claims it.
+  // Uploads client-encrypted attachment bytes; the returned id rides the message
+  // that claims it. key_generation is the sealing era, so rotations stay readable.
   async uploadChatAttachment(convoId: string, body: {
-    name: string; mime: string; iv: string; data: string;
+    name: string; mime: string; iv: string; data: string; key_generation?: number;
   }): Promise<string> {
     const o = asObj(await req('POST', `/api/v1/chat/${convoId}/attachments`, body));
     return String(o.id ?? '');

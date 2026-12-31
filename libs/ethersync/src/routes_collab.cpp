@@ -17,34 +17,9 @@
 #include <ether/sync/repo.hpp>
 #include <ether/sync/scraper.hpp>
 
+#include "repo_shared.hpp" // readable_chunk: the chunk-route gate lives with commit's
+
 namespace ether::sync {
-
-namespace {
-
-// Both chunk probes answer for content the caller can read: some live version of a viewable
-// node references the chunk — an unscoped answer would be a server-wide "who holds this" oracle.
-net::awaitable<bool> readable_chunk(db::pool& pool, const std::string& actor_id,
-                                    const std::string& hash_hex) {
-    auto known = co_await pool.query(
-        "SELECT 1 FROM chunk_refs cr "
-        "JOIN versions v ON v.id = cr.version_id "
-        "JOIN nodes n ON n.id = v.node_id "
-        "JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
-        "WHERE cr.chunk_id = decode($1, 'hex') "
-        "AND (s.owner_id = $2::uuid "
-        "  OR EXISTS (SELECT 1 FROM grants g "
-        "             WHERE g.space_id = s.id "
-        "               AND (g.node_id IS NULL OR g.node_id = n.id) "
-        "               AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid) "
-        "                 OR (g.principal_type = 'group' AND g.principal_id IN "
-        "                     (SELECT group_id FROM group_members "
-        "                      WHERE user_id = $2::uuid))))) "
-        "LIMIT 1",
-        {hash_hex, actor_id});
-    co_return !known.rows.empty();
-}
-
-} // namespace
 
 void wire_collab_routes(http::router& routes, db::pool& pool, store::store& storage) {
     // ---- collaboration ---------------------------------------------------------

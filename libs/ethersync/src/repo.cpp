@@ -198,6 +198,7 @@ net::awaitable<void> write_session_ttl_days(db::pool& pool, int days) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_ttl_days', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {std::to_string(days)});
+    auth::invalidate_session_policy_cache();
     co_return;
 }
 
@@ -205,6 +206,7 @@ net::awaitable<void> write_session_sliding(db::pool& pool, bool sliding) {
     co_await pool.query("INSERT INTO settings (key, value) VALUES ('session_sliding', $1::jsonb) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                         {sliding ? std::string{"true"} : std::string{"false"}});
+    auth::invalidate_session_policy_cache();
     co_return;
 }
 
@@ -701,16 +703,6 @@ net::awaitable<node_info> share_node(db::pool& pool, std::string_view token, std
     (void)co_await require_in_subtree(pool, root_id, nid);
     co_await require_not_trashed(pool, nid);
     co_return co_await fetch_node(pool, nid);
-}
-
-net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
-                                                     std::string_view token, std::string_view nid,
-                                                     const std::optional<std::string>& password) {
-    const node_info node = co_await share_node(pool, token, nid, password);
-    if (node.is_dir || !node.current_version_id.has_value()) {
-        throw http::http_error{http::status::conflict, "No content"};
-    }
-    co_return co_await content_of(pool, storage, node);
 }
 
 namespace {

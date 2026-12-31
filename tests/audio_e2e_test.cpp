@@ -991,6 +991,13 @@ TEST_CASE("audio spaces: shared transport, durations and ranged streaming") {
         const auto suffix = fetch(node_a, "bytes=-50");
         check_slice(suffix, bytes_a, 1150, 1200);
 
+        // A suffix longer than the file serves the whole file (RFC 7233),
+        // reported as 206 over the full range — not a one-byte slice.
+        const auto big_suffix = fetch(node_a, "bytes=-5000");
+        REQUIRE(big_suffix.result_int() == 206);
+        CHECK(big_suffix.body().size() == bytes_a.size());
+        CHECK(std::string{big_suffix[http::field::content_range]} == "bytes 0-1199/1200");
+
         CHECK(fetch(node_a, "bytes=5000-").result_int() == 416);
         // Multi-range and malformed headers fall back to the full body.
         CHECK(fetch(node_a, "bytes=0-1,5-6").result_int() == 200);

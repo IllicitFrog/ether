@@ -1,6 +1,5 @@
-// Account backup/restore round-trip — carved out of the monolithic
-// spaces_native_e2e_test.cpp (kept verbatim; it truncates a fuller
-// table list than native_env does).
+// Account backup/restore round-trip: an in-process etherd builds an archive
+// from a lived-in instance and rebuilds it elsewhere (see scripts/restore.sh).
 
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -174,4 +173,55 @@ TEST_CASE("user backup archives and restores an account") {
                                       {"size", static_cast<std::int64_t>(archive_text.size()) + 1},
                                       {"offset", 0}}}}}));
     CHECK(mismatch.result_int() == 400);
+}
+
+TEST_CASE("user backup exports recipe spaces with book membership") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
+                               "chunk_refs, shares, grants, groups, group_members, "
+                               "board_posts, photo_meta, photo_thumbnails, audit_log, "
+                               "wopi_tokens, wopi_locks, settings, recipe_books, "
+                               "recipe_book_members, recipe_images, recipes CASCADE"));
+    temp_dir store{"ether-native-backup-recipe-"};
+    native_stack s{pool, store.path};
+
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                 json::serialize(
+                     json::object{{"username", "recipe-backup"}, {"password", "recipe pass 1"}}))
+                .result_int() == 201);
+    const std::string token = login_token(s.port, "recipe-backup", "recipe pass 1");
+    REQUIRE(!token.empty());
+    const std::string uid =
+        std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", token).body())
+                        .as_object()
+                        .at("id")
+                        .as_string()};
+    const std::string sid = std::string{
+        json::parse(send(s.port, http::verb::post, "/api/v1/spaces", token,
+                         json::serialize(json::object{{"name", "Kitchen"}, {"kind", "recipe"}}))
+                        .body())
+            .as_object()
+            .at("id")
+            .as_string()};
+
+    // Books are a membership table since migration 021: the export used to
+    // join the dropped recipes.book_id column and 500 every recipe space.
+    const ether::auth::user actor{.id = uid, .username = "recipe-backup"};
+    const auto book =
+        ether::test::run(ether::sync::create_recipe_book(pool, actor, sid, "Dinners"));
+    ether::sync::recipe_input input;
+    input.title = "Pancakes";
+    input.book_ids = {book.id};
+    input.ingredients = {"flour", "milk"};
+    input.steps = {"mix", "fry"};
+    input.servings = "4";
+    const auto made = ether::test::run(ether::sync::create_recipe(pool, actor, sid, input));
+    CHECK(made.book_ids == std::vector<std::string>{book.id});
+
+    const auto archive_res = send(s.port, http::verb::get, "/api/v1/me/backup", token);
+    REQUIRE(archive_res.result_int() == 200);
+    const std::string archive_text = archive_res.body();
+    CHECK(archive_text.find("Pancakes") != std::string::npos);
+    CHECK(archive_text.find(book.id) != std::string::npos);
 }

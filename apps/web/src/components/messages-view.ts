@@ -38,6 +38,10 @@ const EMOJIS = [
 
 const SNIPPETS_KEY = 'ether-chat-snippets';
 
+// TOFU pins for member chat keys, per conversation: the first SPKI seen is
+// remembered; a different one is flagged until the user accepts the new key.
+const KEY_PIN_PREFIX = 'ether.chatkeypin.';
+
 function readSnippets(): Record<string, string> {
   try {
     return JSON.parse(sessionStorage.getItem(SNIPPETS_KEY) ?? '{}') as Record<string, string>;
@@ -277,6 +281,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
   // Sealed eras leave their attachment as a locked chip, like bodies do.
   const attUrls = new Map<string, string>();
   const attBlobs = new Map<string, { blob: Blob; name: string; mime: string }>();
+  // Object URLs live only as long as the conversation they belong to:
+  // revoked on switch and on unmount, or they accumulate for the tab's life.
+  const revokeAttachments = (): void => {
+    for (const url of attUrls.values()) URL.revokeObjectURL(url);
+    attUrls.clear();
+    attBlobs.clear();
+  };
   // Jump-to-latest: the arrow shows when the reader scrolled up, and lights
   // when a message lands while they are away. Following the bottom only
   // happens when they are already there.
@@ -449,28 +460,32 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     const era = Math.max(...eras.keys());
     const ck = eras.get(era);
     if (ck == null) return;
+    // One owner per attachment: pendingAtt is captured and released
+    // synchronously, or a second Enter mid-upload would upload the file twice.
+    const att = pendingAtt;
+    pendingAtt = null;
     // Clear the input only once the send landed: a failed request must not
     // eat the user's text.
     void (async () => {
+      let landed = false;
       const land = async (key: CryptoKey, gen: number): Promise<boolean> => {
         try {
           let attachmentId: string | undefined;
-          if (pendingAtt != null) {
-            const bytes = new Uint8Array(await pendingAtt.arrayBuffer());
+          if (att != null) {
+            const bytes = new Uint8Array(await att.arrayBuffer());
             const sealedAtt = await sealAttachment(key, cid, bytes);
             attachmentId = await api.uploadChatAttachment(cid, {
-              name: pendingAtt.name,
-              mime: pendingAtt.type || 'application/octet-stream',
+              name: att.name,
+              mime: att.type || 'application/octet-stream',
               iv: sealedAtt.iv,
               data: sealedAtt.blob,
+              key_generation: gen,
             });
           }
           const sealed = await sealMessage(key, cid, text);
           await api.sendMessage(cid, sealed.blob, sealed.iv, gen, attachmentId);
-          if (attachmentId != null) {
-            pendingAtt = null;
-            renderPending();
-          }
+          if (att != null) renderPending(); // the chip now shows any newer pick
+          landed = true;
           return true;
         } catch (err) {
           if (!(err instanceof ApiError && err.status === 400)) throw err;
@@ -498,6 +513,12 @@ export async function messagesView(main: HTMLElement): Promise<void> {
         toast('The chat key changed — try again', 'error');
       } catch (err) {
         toast((err as Error).message, 'error');
+      } finally {
+        // Nothing landed: hand the file back so the user can retry.
+        if (!landed && att != null && pendingAtt == null) {
+          pendingAtt = att;
+          renderPending();
+        }
       }
     })();
   };
@@ -703,9 +724,28 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       } catch {
         /* the server stored junk: show it as unreadable */
       }
-      rows.push(h('div', { class: 'field' },
+      const row = h('div', { class: 'field' },
         h('strong', null, member.user_id === me ? `${member.username} (you)` : member.username),
-        h('code', { class: 'p-muted' }, code)));
+        h('code', { class: 'p-muted' }, code));
+      // TOFU pin: remember the first key seen per member. A different one is
+      // shown loud; only an explicit click re-pins it.
+      const pinKey = `${KEY_PIN_PREFIX}${cid}.${member.user_id}`;
+      const pinned = localStorage.getItem(pinKey);
+      if (pinned == null) {
+        if (member.public_key) localStorage.setItem(pinKey, member.public_key);
+      } else if (pinned !== member.public_key) {
+        const accept = h('button', { class: 'btn danger', type: 'button' },
+          'I verified this key in person');
+        const warning = h('div', { class: 'form-error' },
+          '⚠ Key changed since first seen — verify out-of-band before trusting it. ', accept);
+        accept.addEventListener('click', () => {
+          localStorage.setItem(pinKey, member.public_key);
+          accept.disabled = true;
+          warning.textContent = 'New key pinned.';
+        });
+        row.append(warning);
+      }
+      rows.push(row);
     }
     const backdrop = h('div', { class: 'modal-backdrop' });
     const done = (): void => {
@@ -736,6 +776,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       try {
         await api.leaveConversation(convo.id);
         eraKeys.delete(convo.id);
+        revokeAttachments();
         toast('Left the conversation', 'success');
         active = null;
         refreshEpoch += 1;
@@ -855,6 +896,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           }
         }
         active = convo.id;
+        revokeAttachments();
         refreshEpoch += 1;
         await refresh();
       } catch (err) {
@@ -909,6 +951,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
           ? `Members: ${convo.members.map((m) => (m.id === me ? 'you' : m.username)).join(', ')}`
           : undefined,
         onClick: () => {
+          if (convo.id !== active) revokeAttachments();
           active = convo.id;
           refreshEpoch += 1;
           void refresh();
@@ -979,9 +1022,13 @@ export async function messagesView(main: HTMLElement): Promise<void> {
       }
       const att = message.attachment;
       if (att == null || attUrls.has(att.id)) continue;
+      // Attachments record the era they were sealed under (null is legacy —
+      // the body's era); unwrap with that key, not the body's.
+      const attKey = eras.get(message.attachment_key_generation ?? message.key_generation);
+      if (attKey == null) continue; // no wrap for it: stays a locked chip
       try {
         const raw = await api.getChatAttachment(att.id);
-        const bytes = await openAttachment(ck, cid, { blob: raw.data, iv: raw.iv });
+        const bytes = await openAttachment(attKey, cid, { blob: raw.data, iv: raw.iv });
         const blob = new Blob([bytes], { type: att.mime || raw.mime || 'application/octet-stream' });
         attUrls.set(att.id, URL.createObjectURL(blob));
         attBlobs.set(att.id, { blob, name: att.name || raw.name, mime: blob.type });
@@ -1068,6 +1115,7 @@ export async function messagesView(main: HTMLElement): Promise<void> {
     offChat();
     offNav();
     document.removeEventListener('click', awayClick);
+    revokeAttachments();
   });
   // Poll for new messages only AFTER the view is attached: starting the
   // interval before the long identity setup let its first tick (2s, slow

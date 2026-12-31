@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <span>
 #include <stdexcept>
 
@@ -654,27 +655,51 @@ net::awaitable<recipe_image> upload_recipe_image(db::pool& pool, store::store& s
         throw http::http_error{http::status::bad_request, "Invalid image",
                                "image must be between 1 byte and 8 MiB"};
     }
-    // Recipe pictures share the space owner's quota like any other content:
-    // unbilled, they were an uncapped storage side door.
-    const auto billing = co_await pool.query(
-        "SELECT owner_id::text FROM spaces WHERE id = $1::uuid", {std::string{sid}});
-    const auto charged = co_await pool.query(
-        "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid "
-        "AND (quota_bytes = 0 OR used_bytes + $1::bigint <= quota_bytes) RETURNING 1",
-        {std::to_string(bytes.size()), *billing.rows[0].cells[0]});
-    if (charged.rows.empty()) {
-        throw http::http_error{http::status::payload_too_large, "Quota exceeded",
-                               "image would exceed the storage quota"};
-    }
+    // Recipe pictures share the owner's quota — unbilled they were an uncapped
+    // storage side door; any failure after inc_ref releases the ref again.
     const std::string hash = co_await storage.ingest_plain(bytes);
     co_await storage.inc_ref(hash);
-    auto rows = co_await pool.query(
-        "INSERT INTO recipe_images (space_id, mime, size, chunk_hash, uploaded_by) "
-        "VALUES ($1::uuid, $2, $3, decode($4, 'hex'), $5) "
-        "RETURNING id::text, mime, size::text",
-        {std::string{sid}, std::string{mime}, std::to_string(bytes.size()), hash, actor.username});
-    const auto& r = rows.rows[0].cells;
-    co_return recipe_image{.id = *r[0], .mime = *r[1], .size = std::stoll(*r[2])};
+    std::string image_id;
+    std::string size_text;
+    std::exception_ptr failure;
+    try {
+        const auto billing = co_await pool.query(
+            "SELECT owner_id::text FROM spaces WHERE id = $1::uuid", {std::string{sid}});
+        if (billing.rows.empty()) {
+            throw http::http_error{http::status::not_found, "Space not found"};
+        }
+        const std::string billing_id = *billing.rows[0].cells[0];
+        co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
+            // Same atomic conditional charge commits use: concurrent uploads
+            // cannot both squeeze past a nearly-full budget.
+            const auto charged = co_await tx.query(
+                "UPDATE users SET used_bytes = used_bytes + $1 WHERE id = $2::uuid "
+                "AND (quota_bytes = 0 OR used_bytes + $1::bigint <= quota_bytes) RETURNING 1",
+                {std::to_string(bytes.size()), billing_id});
+            if (charged.rows.empty()) {
+                throw http::http_error{http::status::payload_too_large, "Quota exceeded",
+                                       "image would exceed the storage quota"};
+            }
+            const auto inserted = co_await tx.query(
+                "INSERT INTO recipe_images (space_id, mime, size, chunk_hash, uploaded_by) "
+                "VALUES ($1::uuid, $2, $3, decode($4, 'hex'), $5) "
+                "RETURNING id::text, size::text",
+                {std::string{sid}, std::string{mime}, std::to_string(bytes.size()), hash,
+                 actor.username});
+            image_id = *inserted.rows[0].cells[0];
+            size_text = *inserted.rows[0].cells[1];
+        });
+    } catch (...) {
+        // A coroutine may not co_await inside a catch handler: park the
+        // failure, release the ref, then rethrow.
+        failure = std::current_exception();
+    }
+    if (failure != nullptr) {
+        co_await storage.dec_ref(hash);
+        std::rethrow_exception(failure);
+    }
+    co_return recipe_image{
+        .id = image_id, .mime = std::string{mime}, .size = std::stoll(size_text)};
 }
 
 net::awaitable<std::vector<tag_usage>> list_recipe_tags(db::pool& pool, const auth::user& actor,

@@ -560,6 +560,9 @@ export async function vaultView(main: HTMLElement): Promise<void> {
             key = newKey;
             items = loaded;
             folders = loadedFolders;
+            // Recovery bypasses loadItems: rebuild rawRows from the same fetch —
+            // a stale map would send items: [] and strand sealed-under-key entries.
+            rawRows = new Map(rows.map(r => [r.id, { blob: r.blob, iv: r.iv }]));
             // The chat identity is sealed under the vault key: follow the
             // rekey so the next session can still unlock it. Best-effort — a
             // missing identity must not block vault recovery.

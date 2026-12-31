@@ -288,8 +288,10 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
         spdlog::info("web ui served from {}", cfg.web_root);
     }
     ether::http::ws_config events_ws = ether::sync::make_ws_config(
-        pool, &hub, [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](
-                        const std::string& ticket) { return tickets->consume(ticket); });
+        pool, &hub,
+        [tickets = std::shared_ptr<etherd::ws_tickets>(ws_tickets)](const std::string& ticket) {
+            return tickets->consume(ticket);
+        });
     // Boot prune: shadows of unpinned domains go (mirrors and grants with them) unless the
     // social graph or a conversation still references them; only the identity owner prunes.
     if (!cfg.server_domain.empty() && fed.has_value()) {
@@ -313,14 +315,20 @@ asio::awaitable<int> amain(asio::io_context& io, const ether::core::config& cfg,
     // so the editor rides this listener's TLS with no external front.
     std::optional<ether::http::proxy::target> office_proxy;
     if (cfg.office_proxy) {
-        const auto parsed = boost::urls::parse_uri(cfg.office_url);
-        office_proxy.emplace(ether::http::proxy::target{
-            .prefix = "/office/",
-            .host = std::string{parsed->host()},
-            .port = static_cast<std::uint16_t>(
-                parsed->port_number() != 0
-                    ? parsed->port_number()
-                    : (parsed->scheme_id() == boost::urls::scheme::https ? 443u : 80u))});
+        if (const auto parsed = boost::urls::parse_uri(cfg.office_url); parsed.has_value()) {
+            office_proxy.emplace(ether::http::proxy::target{
+                .prefix = "/office/",
+                .host = std::string{parsed->host()},
+                .port = static_cast<std::uint16_t>(
+                    parsed->port_number() != 0
+                        ? parsed->port_number()
+                        : (parsed->scheme_id() == boost::urls::scheme::https ? 443u : 80u))});
+        } else {
+            // config validate() rejects this; skipping with a loud error
+            // beats dereferencing an empty optional at startup.
+            spdlog::error("office.proxy set but office.url is not a parseable URL: {}",
+                          cfg.office_url);
+        }
     }
 
     // Chunk uploads carry one compressed chunk (<= max chunk + envelope slack).

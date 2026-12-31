@@ -63,6 +63,10 @@ void read_attachment(const json::object& obj, chat_message& message) {
     if (const auto* size = a.if_contains("size"); size != nullptr && size->is_number()) {
         message.attachment_size = size->as_int64();
     }
+    if (const auto* era = a.if_contains("attachment_key_generation");
+        era != nullptr && era->is_number()) {
+        message.attachment_key_generation = static_cast<int>(era->as_int64());
+    }
 }
 
 std::vector<std::string> string_list(const json::object& obj, std::string_view key) {
@@ -666,12 +670,6 @@ std::string api_client::admin_send(std::string_view method, std::string_view pat
     return res.body;
 }
 
-void api_client::set_presence(std::string_view status) {
-    const json::object body{{"status", std::string{status}}};
-    const auto res = send_json("/api/v1/presence", json::serialize(body));
-    check(res);
-}
-
 std::vector<notification> api_client::notifications() {
     const auto res = send("GET", "/api/v1/notifications", {}, "");
     check(res);
@@ -967,11 +965,15 @@ chat_message api_client::send_chat_message(std::string_view cid, std::string_vie
 
 std::string api_client::send_chat_attachment(std::string_view cid, std::string_view name,
                                              std::string_view mime, std::string_view iv,
-                                             std::string_view data) {
-    const json::object body{{"name", std::string{name}},
-                            {"mime", std::string{mime}},
-                            {"iv", std::string{iv}},
-                            {"data", std::string{data}}};
+                                             std::string_view data,
+                                             const std::optional<int>& key_generation) {
+    json::object body{{"name", std::string{name}},
+                      {"mime", std::string{mime}},
+                      {"iv", std::string{iv}},
+                      {"data", std::string{data}}};
+    if (key_generation.has_value()) {
+        body["key_generation"] = *key_generation;
+    }
     const auto res =
         send_json("/api/v1/chat/" + std::string{cid} + "/attachments", json::serialize(body));
     check(res);

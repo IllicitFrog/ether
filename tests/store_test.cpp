@@ -228,6 +228,9 @@ TEST_CASE("orphan object files are swept") {
     std::ofstream out{orphan};
     out << "no db row points here";
     out.close();
+    // sweep grace: only files older than 1 day are candidates
+    std::filesystem::last_write_time(orphan, std::filesystem::file_time_type::clock::now() -
+                                                 std::chrono::hours{25});
 
     CHECK(ether::test::run(storage.sweep_orphans()) == 1);
     CHECK_FALSE(std::filesystem::exists(orphan));

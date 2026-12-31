@@ -3,6 +3,8 @@
 #include "ether/http/problem.hpp"
 
 #include <boost/url.hpp>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <map>
 #include <spdlog/spdlog.h>
@@ -103,16 +105,49 @@ bool inside_root(const std::filesystem::path& root, const std::filesystem::path&
     return s == rs || (s.starts_with(rs) && (rs.back() == '/' || s[rs.size()] == '/'));
 }
 
+// Quoted "size-mtime" validator: cheap to derive, and precise enough for a
+// revalidation handshake (clients keep the file while it has this etag).
+std::optional<std::string> etag_for(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    return std::format("\"{}-{}\"", size, mtime.time_since_epoch().count());
+}
+
 // Builds the response for bytes already read (the read itself hops to the
 // file pool in the handlers — etherd runs its io_context single-threaded).
+// if_none_match carries the request's If-None-Match value; a match answers
+// 304 (security headers kept) without the body.
 response file_response(const std::filesystem::path& path, const std::string& route_prefix,
                        const std::string& frame_origin,
                        const std::optional<std::vector<std::byte>>& bytes, bool head = false,
-                       bool frameable = false, bool style_inline = false) {
+                       bool frameable = false, bool style_inline = false,
+                       std::string_view if_none_match = {}) {
+    const auto etag = etag_for(path);
+    const bool cacheable_assets = route_prefix.rfind("/assets/", 0) == 0;
+    if (etag.has_value() && !if_none_match.empty() && if_none_match == *etag) {
+        response res{http::status::not_modified, 11};
+        res.set(http::field::etag, *etag);
+        res.set(http::field::content_type, mime_for(path));
+        // Hashed build assets are immutable; everything else revalidates.
+        res.set(http::field::cache_control,
+                cacheable_assets ? "public, max-age=31536000, immutable" : "no-cache");
+        apply_security_headers(res, frame_origin, frameable, style_inline);
+        res.prepare_payload();
+        return res;
+    }
     response res{http::status::ok, 11};
     res.set(http::field::content_type, mime_for(path));
-    // Hashed build assets are immutable; everything else revalidates.
-    if (route_prefix.rfind("/assets/", 0) == 0) {
+    if (etag.has_value()) {
+        res.set(http::field::etag, *etag);
+    }
+    if (cacheable_assets) {
         res.set(http::field::cache_control, "public, max-age=31536000, immutable");
     } else {
         res.set(http::field::cache_control, "no-cache");
@@ -152,7 +187,8 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
                   throw http_error{http::status::not_found, "No web UI installed"};
               }
               co_return file_response(index, "/", origin, co_await read(index),
-                                      req.method() == http::verb::head);
+                                      req.method() == http::verb::head, false, false,
+                                      std::string{req["If-None-Match"]});
           });
 
     serve("/{a}",
@@ -172,14 +208,17 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
               if (ec || !inside_root(root, resolved) || a.find("..") != std::string::npos) {
                   co_return make_problem(http::status::bad_request, "Invalid path");
               }
+              const std::string if_none_match{req["If-None-Match"]};
               if (std::filesystem::is_regular_file(candidate)) {
                   co_return file_response(candidate, "/" + a, origin, co_await read(candidate),
-                                          req.method() == http::verb::head);
+                                          req.method() == http::verb::head, false, false,
+                                          if_none_match);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
                   co_return file_response(index, "/" + a, origin, co_await read(index),
-                                          req.method() == http::verb::head); // SPA fallback
+                                          req.method() == http::verb::head, false, false,
+                                          if_none_match); // SPA fallback
               }
               co_return make_problem(http::status::not_found, "Not Found");
           });
@@ -199,14 +238,17 @@ void serve_directory(router& routes, const std::filesystem::path& web_root,
               const auto resolved = std::filesystem::weakly_canonical(candidate, ec);
               const bool safe =
                   !ec && (rel.find("..") == std::string::npos) && inside_root(root, resolved);
+              const std::string if_none_match{req["If-None-Match"]};
               if (safe && std::filesystem::is_regular_file(candidate)) {
                   co_return file_response(candidate, "/" + rel, origin, co_await read(candidate),
-                                          req.method() == http::verb::head);
+                                          req.method() == http::verb::head, false, false,
+                                          if_none_match);
               }
               const auto index = root / "index.html";
               if (std::filesystem::is_regular_file(index)) {
                   co_return file_response(index, "/" + rel, origin, co_await read(index),
-                                          req.method() == http::verb::head);
+                                          req.method() == http::verb::head, false, false,
+                                          if_none_match);
               }
               co_return make_problem(http::status::not_found, "Not Found");
           });
@@ -257,7 +299,8 @@ void serve_subtree(router& routes, const std::string& prefix, const std::filesys
                   // script; under style-src 'self' those are blocked, which
                   // kills the whole bundle at load ("m is undefined").
                   co_return file_response(candidate, prefix, {}, co_await read(candidate),
-                                          req.method() == http::verb::head, true, true);
+                                          req.method() == http::verb::head, true, true,
+                                          std::string{req["If-None-Match"]});
               });
         if (depth < static_cast<int>(segs.size())) {
             pattern += std::string{"/{"} + static_cast<char>('a' + depth) + "}";
@@ -275,7 +318,8 @@ void serve_file(router& routes, const std::string& url, const std::filesystem::p
             co_return make_problem(http::status::not_found, "Not Found");
         }
         co_return file_response(path, url, {}, co_await read(path),
-                                req.method() == http::verb::head);
+                                req.method() == http::verb::head, false, false,
+                                std::string{req["If-None-Match"]});
     };
     routes.add(http::verb::get, url, handle);
     routes.add(http::verb::head, url, handle);

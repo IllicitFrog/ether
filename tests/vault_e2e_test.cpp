@@ -138,33 +138,27 @@ TEST_CASE("native spaces: zero-knowledge storage and master rules") {
                json::serialize(json::object{{"blob", "eA=="}, {"iv", "aXZ2"}}))
               .result_int() == 404);
 
-    // Rekey swaps the KDF params and item blobs atomically — and folder
-    // names, sealed under the same key, travel in the same shot (a
-    // foreign folder id in the array is a no-op, not an error).
+    // Rekey swaps KDF params and item blobs atomically, folder names riding the
+    // same shot; the request must cover every entry or it stays sealed for good.
     const auto folder2 =
         send(s.port, http::verb::post, "/api/v1/vault/folders", vid,
              json::serialize(json::object{{"name_blob", "Rm9sZDE="}, {"name_iv", "ZnY="}}));
     REQUIRE(folder2.result_int() == 201);
     const std::string folder2_id =
         std::string{json::parse(folder2.body()).as_object().at("id").as_string()};
-    REQUIRE(
-        send(
-            s.port, http::verb::post, "/api/v1/vault/rekey", vid,
-            json::serialize(json::object{
-                {"salt", "1122"},
-                {"iterations", 600000},
-                {"check_blob", "new"},
-                {"recovery_salt", "44556677"},
-                {"recovery_blob", R"({"blob":"cjI=","iv":"cnI="})"},
-                {"items",
-                 json::array{json::object{{"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}},
-                {"folders", json::array{json::object{{"id", folder2_id},
-                                                     {"name_blob", "Rm9sZDI="},
-                                                     {"name_iv", "ZnYy"}},
-                                        json::object{{"id", "00000000-0000-0000-0000-000000000000"},
-                                                     {"name_blob", "eA=="},
-                                                     {"name_iv", "eXk="}}}}}))
-            .result_int() == 200);
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                 json::serialize(json::object{
+                     {"salt", "1122"},
+                     {"iterations", 600000},
+                     {"check_blob", "new"},
+                     {"recovery_salt", "44556677"},
+                     {"recovery_blob", R"({"blob":"cjI=","iv":"cnI="})"},
+                     {"items", json::array{json::object{
+                                   {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}},
+                     {"folders",
+                      json::array{json::object{
+                          {"id", folder2_id}, {"name_blob", "Rm9sZDI="}, {"name_iv", "ZnYy"}}}}}))
+                .result_int() == 200);
     {
         const auto folders_after =
             json::parse(send(s.port, http::verb::get, "/api/v1/vault/folders", vid).body())
@@ -199,10 +193,12 @@ TEST_CASE("native spaces: zero-knowledge storage and master rules") {
     // A rekey without recovery fields clears them rather than leaving a
     // wrap that no longer matches any live key.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
-                 json::serialize(json::object{{"salt", "7788"},
-                                              {"iterations", 600000},
-                                              {"check_blob", "n2"},
-                                              {"items", json::array{}}}))
+                 json::serialize(json::object{
+                     {"salt", "7788"},
+                     {"iterations", 600000},
+                     {"check_blob", "n2"},
+                     {"items", json::array{json::object{
+                                   {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}}}))
                 .result_int() == 200);
     CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
               .as_object()
@@ -212,10 +208,12 @@ TEST_CASE("native spaces: zero-knowledge storage and master rules") {
     // The KDF floor: a client asking for fewer iterations is clamped up
     // to the 600k default — no account can be talked into a cheap KDF.
     REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
-                 json::serialize(json::object{{"salt", "aabb"},
-                                              {"iterations", 100000},
-                                              {"check_blob", "n3"},
-                                              {"items", json::array{}}}))
+                 json::serialize(json::object{
+                     {"salt", "aabb"},
+                     {"iterations", 100000},
+                     {"check_blob", "n3"},
+                     {"items", json::array{json::object{
+                                   {"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}}}}}))
                 .result_int() == 200);
     CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
               .as_object()
@@ -225,6 +223,26 @@ TEST_CASE("native spaces: zero-knowledge storage and master rules") {
         json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body()).as_array();
     REQUIRE(rekeyed.size() == 1);
     CHECK(rekeyed.at(0).as_object().at("blob").as_string() == "YmxvYjM=");
+
+    // Coverage: a missed entry would stay sealed under the dead key — refused with
+    // rollback, so the OLD password (salt and check_blob untouched) still unlocks.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                 json::serialize(json::object{{"salt", "9999"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "n4"},
+                                              {"items", json::array{}}}))
+                .result_int() == 400);
+    {
+        const auto rolled_back =
+            json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body()).as_object();
+        CHECK(rolled_back.at("salt").as_string() == "aabb");
+        CHECK(rolled_back.at("check_blob").as_string() == "n3");
+        const auto items_after =
+            json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
+                .as_array();
+        REQUIRE(items_after.size() == 1);
+        CHECK(items_after.at(0).as_object().at("blob").as_string() == "YmxvYjM=");
+    }
 
     REQUIRE(send(s.port, http::verb::delete_, "/api/v1/vault/items/" + item_id, vid).result_int() ==
             204);

@@ -22,6 +22,9 @@ struct pool_conn {
     bool busy{false};
     bool session_ready{false}; // session pragma applied to the live socket
     bool synchronous_commit_off{false};
+    // Set when a conn is released with a possibly-open transaction (a
+    // cancelled with_transaction): ensure_connected then PQresets the session.
+    bool needs_reset{false};
 };
 
 struct pool_impl {
@@ -30,6 +33,9 @@ struct pool_impl {
         conns.reserve(connections);
     }
     ~pool_impl() {
+        // In-flight jobs legally use the conns until they finish: join the
+        // workers before PQfinish, or member destruction frees in-use PGconns.
+        workers.join();
         for (auto& conn : conns) {
             if (conn->pg != nullptr) {
                 PQfinish(conn->pg);
@@ -124,6 +130,16 @@ result collect(PGresult* res) {
 void exec_sql(PGconn* pg, const std::string& sql);
 
 void ensure_connected(detail::pool_conn& conn) {
+    // A cancelled with_transaction hands the conn back mid-transaction: PQreset
+    // also clears any open BEGIN server-side, so the next borrower starts clean.
+    if (conn.needs_reset) {
+        conn.needs_reset = false;
+        conn.session_ready = false;
+        PQreset(conn.pg);
+        if (PQstatus(conn.pg) != CONNECTION_OK) {
+            fail(nullptr, conn.pg);
+        }
+    }
     if (PQstatus(conn.pg) == CONNECTION_OK && conn.session_ready) {
         return;
     }
@@ -138,6 +154,9 @@ void ensure_connected(detail::pool_conn& conn) {
         if (conn.synchronous_commit_off) {
             exec_sql(conn.pg, "SET synchronous_commit TO OFF");
         }
+        // One wedged query must not hold a conn forever; 5 min is generous even
+        // for gc-sized aggregates, and short statements never come near it.
+        exec_sql(conn.pg, "SET statement_timeout TO '5min'");
         conn.session_ready = true;
     }
 }
@@ -235,6 +254,30 @@ void migrate_blocking(detail::pool_conn& conn, std::span<const migration> migrat
 
 } // namespace
 
+namespace {
+
+// Cancelling with_transaction (awaiter destroyed mid-fn, shutdown only) would
+// leak the busy conn forever: this releases it and flags a reset unless COMMIT ran.
+struct tx_conn_lease {
+    detail::pool_impl& pool;
+    detail::pool_conn& conn;
+    bool armed{true};
+
+    void disarm() { armed = false; }
+    ~tx_conn_lease() {
+        if (!armed) {
+            return;
+        }
+        {
+            const std::lock_guard lock{conn.mu};
+            conn.needs_reset = true;
+        }
+        pool.release(conn);
+    }
+};
+
+} // namespace
+
 session::session(detail::pool_conn& conn) : conn_(conn) {}
 
 net::awaitable<result> session::query(std::string_view sql,
@@ -312,6 +355,7 @@ pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) 
         impl_->workers,
         [this, &fn]() -> net::awaitable<void> {
             auto& conn = impl_->acquire();
+            tx_conn_lease lease{.pool = *impl_, .conn = conn};
             try {
                 const std::lock_guard lock{conn.mu};
                 ensure_connected(conn);
@@ -319,6 +363,7 @@ pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) 
             } catch (...) {
                 // BEGIN failed: the connection was never opened for business,
                 // but it must go back to the pool or acquire() wedges forever.
+                lease.disarm();
                 impl_->release(conn);
                 throw;
             }
@@ -335,9 +380,11 @@ pool::with_transaction(const std::function<net::awaitable<void>(session&)>& fn) 
                     exec_sql(conn.pg, "ROLLBACK");
                 } catch (const std::exception&) {
                 }
+                lease.disarm();
                 impl_->release(conn);
                 throw;
             }
+            lease.disarm();
             impl_->release(conn);
             co_return;
         },

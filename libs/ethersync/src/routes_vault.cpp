@@ -291,8 +291,8 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
 
     // Master-password change: swap KDF params and every item blob in one shot.
     // Folder names are sealed under the same key, so they travel here too
-    // (optional `folders` array) — otherwise they would be unreadable after
-    // the rotation.
+    // (optional `folders` array). Every item (and every folder when the array
+    // is given) must be covered — stragglers stay sealed under the dead key.
     routes.add(
         http::verb::post, "/api/v1/vault/rekey",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -347,6 +347,15 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                         "WHERE id = $1::uuid AND vault_id = $2::uuid",
                         item_params);
                 }
+                // Updates are vault-scoped, so a stale id just no-ops; the count
+                // catches anything left sealed under the dead key (400 rolls back).
+                const auto kept = co_await tx.query(
+                    "SELECT count(*) FROM vault_items WHERE vault_id = $1::uuid", {vault_id});
+                if (std::stoll(*kept.rows[0].cells[0]) !=
+                    static_cast<std::int64_t>(items->as_array().size())) {
+                    throw http::http_error{http::status::bad_request, "Invalid request",
+                                           "rekey must cover every entry"};
+                }
                 if (folders != nullptr) {
                     for (const auto& folder : folders->as_array()) {
                         if (!folder.is_object()) {
@@ -360,6 +369,15 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                         co_await tx.query("UPDATE vault_folders SET name_blob = $3, name_iv = $4 "
                                           "WHERE id = $1::uuid AND vault_id = $2::uuid",
                                           folder_params);
+                    }
+                    // Absent array means "no folders to rename"; a present one
+                    // must cover every folder, or a sealed name outlives the key.
+                    const auto folder_count = co_await tx.query(
+                        "SELECT count(*) FROM vault_folders WHERE vault_id = $1::uuid", {vault_id});
+                    if (std::stoll(*folder_count.rows[0].cells[0]) !=
+                        static_cast<std::int64_t>(folders->as_array().size())) {
+                        throw http::http_error{http::status::bad_request, "Invalid request",
+                                               "rekey must cover every folder"};
                     }
                 }
                 co_return;
@@ -397,9 +415,15 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
             auto meta = co_await read_photo_meta(pool, node.id);
             if (!meta.has_value() && !node.is_dir && node.size <= kMaxThumbSourceBytes) {
                 // Photos uploaded before commit-time indexing existed (or whose
-                // extraction failed) are backfilled on first view.
-                const auto content = co_await node_content(pool, storage, actor, node.id);
-                const auto extracted = image::extract_meta(content);
+                // extraction failed) are backfilled on first view. Decode is CPU
+                // work: hop to the worker pool so the io loop keeps serving.
+                const auto extracted = co_await net::co_spawn(
+                    pool.worker_executor(),
+                    [&]() -> net::awaitable<std::optional<image::photo_meta>> {
+                        const auto content = co_await node_content(pool, storage, actor, node.id);
+                        co_return image::extract_meta(content);
+                    },
+                    net::use_awaitable);
                 if (extracted.has_value()) {
                     co_await upsert_photo_meta(pool, node.id, node.space_id, *extracted);
                     meta = std::optional<stored_photo_meta>{{.taken_at = extracted->taken_at,
@@ -452,8 +476,15 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                 res.prepare_payload();
                 co_return res;
             }
-            const auto content = co_await node_content(pool, storage, *actor, node.id);
-            const auto thumb = image::make_thumbnail(content, size);
+            // Decode + JPEG re-encode is CPU work on up to 32 MiB: hop to the
+            // worker pool so the io loop keeps serving other connections.
+            const auto thumb = co_await net::co_spawn(
+                pool.worker_executor(),
+                [&]() -> net::awaitable<std::optional<std::vector<std::byte>>> {
+                    const auto content = co_await node_content(pool, storage, *actor, node.id);
+                    co_return image::make_thumbnail(content, size);
+                },
+                net::use_awaitable);
             if (!thumb.has_value()) {
                 co_return http::make_problem(http::status::not_found, "Not an image");
             }

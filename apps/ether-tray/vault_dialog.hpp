@@ -16,8 +16,12 @@
 
 #include <ether/client/api.hpp>
 
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 class QLineEdit;
@@ -47,6 +51,7 @@ class VaultDialog : public QWidget {
 
   public:
     VaultDialog(ether::client::api_client& api, const QString& username, QWidget* parent = nullptr);
+    ~VaultDialog() override;
 
   protected:
     void showEvent(QShowEvent* event) override;
@@ -75,6 +80,10 @@ class VaultDialog : public QWidget {
     void copy(const QString& text, const QString& what);
     void arm_auto_lock();
     void check_vault_state();
+    // One bg worker keeps PBKDF2 off the GUI thread; the single-slot shape of
+    // ChatDialog's job queue, minus the deque this dialog doesn't need.
+    void bg_run();
+    void bg_post(std::function<void()> job);
 
     ether::client::api_client& api_;
     QString username_;
@@ -83,6 +92,11 @@ class VaultDialog : public QWidget {
     std::vector<VaultFolder> folders_;
     std::vector<VaultEntry> entries_;
     QTimer auto_lock_;
+    std::thread bg_thread_;
+    std::mutex bg_mu_;
+    std::condition_variable bg_cv_;
+    std::function<void()> bg_job_;
+    bool bg_stop_{false};
     // widgets
     QWidget* locked_view_{nullptr};
     QWidget* unlocked_view_{nullptr};

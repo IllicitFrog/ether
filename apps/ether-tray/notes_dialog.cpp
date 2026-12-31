@@ -1,7 +1,6 @@
 #include "notes_dialog.hpp"
 
 #include <QComboBox>
-#include <QDate>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -12,25 +11,8 @@
 
 #include <algorithm>
 
+#include "db_time.hpp"
 #include "tray_theme.h"
-
-namespace {
-
-// Same semantics as the chat dialog's short_time: "21:04" today, "12-11
-// 21:04" older, from the server's "2026-12-13 21:04:55.123-06".
-QString short_time(const std::string& created_at) {
-    const QString raw = QString::fromStdString(created_at);
-    const QString date = raw.section(' ', 0, 0);
-    const QString time = raw.section(' ', 1, 1).section(':', 0, 1);
-    const QDate today = QDate::currentDate();
-    if (date == today.toString(QStringLiteral("yyyy-MM-dd"))) {
-        return time;
-    }
-    const QStringList yearless = date.split('-').mid(1);
-    return QStringLiteral("%1 %2").arg(yearless.join('-'), time);
-}
-
-} // namespace
 
 NotesDialog::NotesDialog(ether::client::api_client& api, QWidget* parent)
     : QWidget{parent, Qt::Window}, api_{api} {
@@ -63,9 +45,11 @@ NotesDialog::NotesDialog(ether::client::api_client& api, QWidget* parent)
     // The card pane carries the white rounded-card look, like the web's
     // note card and the chat's message card.
     title_ = new QLabel;
+    title_->setTextFormat(Qt::PlainText); // card titles and editors are peer text
     title_->setProperty("role", "cardTitle");
     title_->setWordWrap(true);
     meta_ = new QLabel;
+    meta_->setTextFormat(Qt::PlainText);
     meta_->setProperty("role", "muted");
     hint_ = new QLabel;
     hint_->setProperty("role", "muted");
@@ -248,7 +232,8 @@ void NotesDialog::show_card() {
     title_->show();
     const std::string editor = card->edited_by.has_value() ? *card->edited_by : card->author;
     meta_->setText(
-        tr("edited by %1 · %2").arg(QString::fromStdString(editor), short_time(card->updated_at)));
+        tr("edited by %1 · %2")
+            .arg(QString::fromStdString(editor), ether_tray::short_time(card->updated_at)));
     meta_->show();
     // The teardown above also removed the closing stretch; restore it before
     // the rows so they hug the top (and insertWidget's before-the-stretch
@@ -264,6 +249,7 @@ void NotesDialog::show_card() {
         row_layout->setContentsMargins(0, 0, 0, 0);
         row_layout->setSpacing(8);
         auto* text = new QLabel{QString::fromStdString(line.text)};
+        text->setTextFormat(Qt::PlainText); // AutoText would render markup
         text->setWordWrap(true);
         text->setTextInteractionFlags(Qt::TextSelectableByMouse);
         row_layout->addWidget(text, 1);
@@ -272,6 +258,7 @@ void NotesDialog::show_card() {
             // Lines keep whoever wrote them — mark the ones the card author
             // did not write, like the web's foreign lines.
             auto* tag = new QLabel{tr("- %1").arg(author)};
+            tag->setTextFormat(Qt::PlainText);
             tag->setProperty("role", "muted");
             row_layout->addWidget(tag);
         }

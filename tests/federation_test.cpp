@@ -456,37 +456,43 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
     }
 
     // TOFU: a friend request from an unpinned server. The introduce is verified inline, pins
-    // the sender 'social', stores the pending friendship and answers with the ONE person asked.
-    SECTION("social introduce pins the sender and discloses one person") {
+    // the sender 'social', stores the pending friendship, and answers uniformly — the body
+    // never says whether the target exists, so the endpoint is no username oracle.
+    SECTION("social introduce pins the sender and answers uniformly") {
         ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) "
                                     "VALUES ('alice', '', 'x')"));
         ether::test::run(pool.query(
             "INSERT INTO chat_identities (user_id, public_key) "
             "SELECT id, 'alice-ecdh-public' FROM users WHERE username = 'alice' AND domain = ''"));
 
+        // Fresh signature per send: the nonce cache would rightly refuse a replay.
+        const auto introduce = [&](const std::string& body) {
+            const auto headers =
+                b.sign_request("POST", "/federation/v1/social/introduce", body, "a.ca");
+            http::request<http::string_body> req{http::verb::post,
+                                                 "/federation/v1/social/introduce", 11};
+            req.set("X-Ether-Key", headers.key);
+            req.set("X-Ether-Timestamp", headers.timestamp);
+            req.set("X-Ether-Nonce", headers.nonce);
+            req.set("X-Ether-Signature", headers.signature);
+            req.set(http::field::host, "127.0.0.1");
+            req.body() = body;
+            req.prepare_payload();
+            return req;
+        };
+
         // The requester's chat key rides the introduce: the shadow must be wrappable from the
         // moment the friendship lands, or every conversation wedges on key coverage.
         const std::string body = R"({"requester":"bob@b.ca","target":"alice","public_key":")" +
                                  b.public_key_b64() + R"(","chat_key":")" +
                                  std::string{ether::test::kSpkiA} + R"("})";
-        const auto headers =
-            b.sign_request("POST", "/federation/v1/social/introduce", body, "a.ca");
-        http::request<http::string_body> req{http::verb::post, "/federation/v1/social/introduce",
-                                             11};
-        req.set("X-Ether-Key", headers.key);
-        req.set("X-Ether-Timestamp", headers.timestamp);
-        req.set("X-Ether-Nonce", headers.nonce);
-        req.set("X-Ether-Signature", headers.signature);
-        req.set(http::field::host, "127.0.0.1");
-        req.body() = body;
-        req.prepare_payload();
-        const auto res = fetch(port, req);
+        const auto res = fetch(port, introduce(body));
         REQUIRE(res.result_int() == 200);
         const auto answer = boost::json::parse(res.body()).as_object();
-        REQUIRE(answer.at("found").as_bool() == true);
+        CHECK(answer.at("queued").as_bool() == true);
         CHECK(answer.at("domain").as_string() == "a.ca");
         CHECK(answer.at("public_key").as_string() == pinned.public_key_b64());
-        CHECK(answer.at("target_chat_key").as_string() == "alice-ecdh-public");
+        CHECK(answer.at("fingerprint").as_string() == pinned.fingerprint());
         auto bob_key = ether::test::run(
             pool.query("SELECT i.public_key FROM chat_identities i JOIN users u ON u.id = "
                        "i.user_id WHERE u.username = 'bob' AND u.domain = 'b.ca'"));
@@ -536,28 +542,37 @@ TEST_CASE("federation middleware on a live server", "[fed]") {
         REQUIRE(notes.rows.size() == 1);
         CHECK(*notes.rows[0].cells[0] == "bob sent you a friend request");
 
-        // Asking for somebody absent answers found:false — and must not litter a shadow for
-        // the PROBE's sender either (count shadows of a fresh probe domain).
+        // An identical re-send changes nothing: same uniform answer, and the
+        // bell must not ring a second time.
+        REQUIRE(fetch(port, introduce(body)).result_int() == 200);
+        notes = ether::test::run(pool.query("SELECT title FROM notifications WHERE kind = "
+                                            "'friend'"));
+        REQUIRE(notes.rows.size() == 1);
+
+        // Asking for somebody absent answers the SAME body — found and not-found
+        // indistinguishable — and leaves nothing behind: no shadow, no pin, no bell.
         const std::string nobody_body =
             R"({"requester":"mallory@d.ca","target":"nobody","public_key":")" + b.public_key_b64() +
             R"("})";
-        const auto nobody_headers =
-            b.sign_request("POST", "/federation/v1/social/introduce", nobody_body, "a.ca");
-        http::request<http::string_body> probe{http::verb::post, "/federation/v1/social/introduce",
-                                               11};
-        probe.set("X-Ether-Key", nobody_headers.key);
-        probe.set("X-Ether-Timestamp", nobody_headers.timestamp);
-        probe.set("X-Ether-Nonce", nobody_headers.nonce);
-        probe.set("X-Ether-Signature", nobody_headers.signature);
-        probe.set(http::field::host, "127.0.0.1");
-        probe.body() = nobody_body;
-        probe.prepare_payload();
-        const auto probe_res = fetch(port, probe);
+        const auto probe_res = fetch(port, introduce(nobody_body));
         REQUIRE(probe_res.result_int() == 200);
-        CHECK(boost::json::parse(probe_res.body()).as_object().at("found").as_bool() == false);
+        const auto probe_answer = boost::json::parse(probe_res.body()).as_object();
+        CHECK(probe_answer.at("queued").as_bool() == true);
+        CHECK(probe_answer.at("domain").as_string() == "a.ca");
+        CHECK(probe_answer.at("public_key").as_string() == pinned.public_key_b64());
+        CHECK(probe_answer.if_contains("found") == nullptr);
+        CHECK(probe_answer.if_contains("target") == nullptr);
         auto shadows = ether::test::run(pool.query(
             "SELECT count(*) FROM users WHERE username = 'mallory' AND domain = 'd.ca'"));
         CHECK(std::stoi(*shadows.rows[0].cells[0]) == 0);
+        auto probe_pin = ether::test::run(
+            pool.query("SELECT count(*) FROM federation_peers WHERE domain = 'd.ca'"));
+        CHECK(std::stoi(*probe_pin.rows[0].cells[0]) == 0);
+        rows = ether::test::run(pool.query("SELECT count(*) FROM friendships"));
+        CHECK(std::stoi(*rows.rows[0].cells[0]) == 1);
+        notes = ether::test::run(
+            pool.query("SELECT count(*) FROM notifications WHERE kind = 'friend'"));
+        CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
     }
 
     guard.reset();
@@ -1096,4 +1111,95 @@ TEST_CASE("federation keep-list preserves space-access domains", "[fed]") {
     CHECK(std::find(kept.begin(), kept.end(), "gone.ca") != kept.end());
     const auto pruned = ether::test::run(ether::sync::prune_federation_shadows(pool, kept));
     CHECK(pruned == 0);
+}
+
+// Messages, receipts and call signals are always emitted by the actor's own server,
+// so the citizenship check must hold on MIRRORS too or bare senders resolve locally.
+TEST_CASE("federation applier rejects mirror-side forgeries and blocked pairs", "[fed]") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(ether::db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE users, conversations, conversation_members, "
+                               "messages, chat_identities, conversation_keys, notifications, "
+                               "user_blocks, federation_outbox, federation_state CASCADE"));
+
+    // The receiver is b.ca; events come from a.ca. Local bob mirrors the
+    // emitter's conversation; local eve exists but is NOT a member.
+    ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
+                                "('bob', '', 'x'), ('eve', '', 'x')"));
+    ether::test::run(pool.query("INSERT INTO users (username, domain, pass_hash) VALUES "
+                                "('alice', 'a.ca', '!fed-shadow')"));
+    ether::test::run(
+        pool.query("INSERT INTO conversations (id, kind, title, origin_domain, origin_uuid) "
+                   "VALUES ('11111111-1111-4111-8111-111111111111', 'dm', '', 'a.ca', "
+                   "'11111111-1111-4111-8111-111111111111')"));
+    ether::test::run(
+        pool.query("INSERT INTO conversation_members (conversation_id, user_id) "
+                   "SELECT '11111111-1111-4111-8111-111111111111'::uuid, id FROM users "
+                   "WHERE (username, domain) IN (('bob', ''), ('alice', 'a.ca'))"));
+
+    // A bare-name sender on a mirror resolves to our LOCAL bob: the citizen
+    // check must refuse it before any principal resolution.
+    const auto forged = boost::json::parse(R"([
+      {"kind": "message",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "uuid": "22222222-2222-4222-8222-222222222222",
+                   "sender": "bob", "body": "spoofed-as-local", "iv": "iv",
+                   "created_at": "2026-12-11 10:00:00+00",
+                   "title": "pretend", "preview": ""}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", forged));
+    auto spoofed = ether::test::run(pool.query(
+        "SELECT count(*) FROM messages WHERE id = '22222222-2222-4222-8222-222222222222'"));
+    CHECK(std::stoi(*spoofed.rows[0].cells[0]) == 0);
+
+    // A bare-name membership add must not pull our local user into the mirror
+    // either — bare principals are forgeries on every locus.
+    const auto bare_join = boost::json::parse(R"([
+      {"kind": "membership",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "principal": "eve", "action": "add"}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", bare_join));
+    auto eve_member = ether::test::run(
+        pool.query("SELECT count(*) FROM conversation_members WHERE user_id = "
+                   "(SELECT id FROM users WHERE username = 'eve' AND domain = '')"));
+    CHECK(std::stoi(*eve_member.rows[0].cells[0]) == 0);
+
+    // The friend's own citizen still gets through on the mirror.
+    const auto legit = boost::json::parse(R"([
+      {"kind": "message",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "uuid": "33333333-3333-4333-8333-333333333333",
+                   "sender": "alice@a.ca", "body": "ciphertext", "iv": "iv",
+                   "created_at": "2026-12-11 10:01:00+00",
+                   "title": "from friend", "preview": ""}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", legit));
+    auto stored = ether::test::run(pool.query(
+        "SELECT count(*) FROM messages WHERE id = '33333333-3333-4333-8333-333333333333'"));
+    CHECK(std::stoi(*stored.rows[0].cells[0]) == 1);
+    // The mirror fanned out bob's unread bell exactly once.
+    auto notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
+    CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
+
+    // A block between the sender and any member drops the message on ingest —
+    // the mirror must not store it or ring bells for a blocked sender.
+    ether::test::run(pool.query("INSERT INTO user_blocks (blocker, blocked) "
+                                "SELECT blocker.id, blocked.id FROM users blocker, users blocked "
+                                "WHERE (blocker.username, blocker.domain) = ('bob', '') "
+                                "AND (blocked.username, blocked.domain) = ('alice', 'a.ca')"));
+    const auto blocked_msg = boost::json::parse(R"([
+      {"kind": "message",
+       "payload": {"origin_uuid": "11111111-1111-4111-8111-111111111111",
+                   "uuid": "44444444-4444-4444-8444-444444444444",
+                   "sender": "alice@a.ca", "body": "blocked", "iv": "iv",
+                   "created_at": "2026-12-11 10:02:00+00",
+                   "title": "should drop", "preview": ""}}
+    ])");
+    ether::test::run(ether::fed::apply_events(pool, "b.ca", "a.ca", blocked_msg));
+    auto dropped = ether::test::run(pool.query(
+        "SELECT count(*) FROM messages WHERE id = '44444444-4444-4444-8444-444444444444'"));
+    CHECK(std::stoi(*dropped.rows[0].cells[0]) == 0);
+    notes = ether::test::run(pool.query("SELECT count(*) FROM notifications"));
+    CHECK(std::stoi(*notes.rows[0].cells[0]) == 1);
 }

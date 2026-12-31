@@ -65,7 +65,7 @@ class pool {
     // Opens all connections synchronously; throws db::error on failure.
     // synchronous_commit=false puts every session in SET synchronous_commit
     // TO OFF (re-applied after each reconnect): commits stop waiting for the
-    // WAL fsync, trading the last ~write_flush window of durability on an OS
+    // WAL fsync, trading the last flush window of durability on an OS
     // crash for throughput on fsync-bound disks.
     pool(std::string dsn, unsigned connections, bool synchronous_commit = true);
     ~pool();

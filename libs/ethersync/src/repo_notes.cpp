@@ -207,6 +207,11 @@ net::awaitable<note> update_note(db::pool& pool, const auth::user& actor, std::s
         "WHERE id = $1::uuid AND space_id = $2::uuid RETURNING " +
             std::string{kNoteColumns},
         {std::string{nid}, std::string{sid}, title_text, store_lines(lines), actor.username});
+    // Racing delete between the existence check and the UPDATE would return
+    // no rows — indexing rows[0] then would be UB.
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Note not found"};
+    }
     auto n = parse_note(rows.rows[0]);
     n.can_delete = true; // the updater just proved editor rights
     n.can_edit = true;

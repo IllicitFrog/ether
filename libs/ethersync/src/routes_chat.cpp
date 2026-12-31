@@ -42,6 +42,20 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, 
                             {"members", std::move(members)}};
     };
 
+    // The history and the send response carry the same attachment block; a
+    // null era marks legacy rows uploaded before eras were recorded.
+    const auto attachment_json = [](const message_row& m) {
+        return json::object{
+            {"id", m.attachment_id},
+            {"name", m.attachment_name},
+            {"mime", m.attachment_mime},
+            {"size", json::value{m.attachment_size}},
+            {"iv", m.attachment_iv},
+            {"attachment_key_generation", m.attachment_key_generation.has_value()
+                                              ? json::value{*m.attachment_key_generation}
+                                              : json::value{}}};
+    };
+
     routes.add(
         http::verb::get, "/api/v1/messages",
         [&pool, convo_json](const request& req, const params&) -> http::net::awaitable<response> {
@@ -85,10 +99,25 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, 
                });
 
     routes.add(http::verb::get, "/api/v1/messages/{cid}",
-               [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, attachment_json](const request& req,
+                                        const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
+                   // `before` reaches the query as a timestamptz param: a garbage
+                   // cursor would 500 on the cast — shape check keeps it a clean 400.
+                   std::optional<std::string> before;
+                   if (const auto value = query_param(req, "before"); value.has_value()) {
+                       const bool shaped =
+                           !value->empty() && value->size() <= 40 &&
+                           value->find_first_not_of("0123456789-:.+TZ ") == std::string::npos;
+                       if (!shaped) {
+                           co_return http::make_problem(http::status::bad_request, "Invalid cursor",
+                                                        "before must be an ISO timestamp");
+                       }
+                       before = *value;
+                   }
                    json::array out;
-                   for (const auto& message : co_await list_messages(pool, actor, p.at("cid"))) {
+                   for (const auto& message :
+                        co_await list_messages(pool, actor, p.at("cid"), before)) {
                        json::object item{{"id", message.id},
                                          {"sender_id", message.sender_id},
                                          {"sender_username", message.sender_username},
@@ -97,12 +126,7 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, 
                                          {"key_generation", message.key_generation},
                                          {"created_at", message.created_at}};
                        if (message.has_attachment()) {
-                           item["attachment"] =
-                               json::object{{"id", message.attachment_id},
-                                            {"name", message.attachment_name},
-                                            {"mime", message.attachment_mime},
-                                            {"size", json::value{message.attachment_size}},
-                                            {"iv", message.attachment_iv}};
+                           item["attachment"] = attachment_json(message);
                        }
                        out.push_back(std::move(item));
                    }
@@ -110,7 +134,8 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, 
                });
 
     routes.add(http::verb::post, "/api/v1/messages/{cid}",
-               [&pool, fed](const request& req, const params& p) -> http::net::awaitable<response> {
+               [&pool, fed, attachment_json](const request& req,
+                                             const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
                    // Omitted key_generation (the tray) lands on the current era.
@@ -137,26 +162,26 @@ void wire_chat_routes(http::router& routes, db::pool& pool, fed::instance* fed, 
                                     {"key_generation", message.key_generation},
                                     {"created_at", message.created_at}};
                    if (message.has_attachment()) {
-                       out["attachment"] =
-                           json::object{{"id", message.attachment_id},
-                                        {"name", message.attachment_name},
-                                        {"mime", message.attachment_mime},
-                                        {"size", json::value{message.attachment_size}},
-                                        {"iv", message.attachment_iv}};
+                       out["attachment"] = attachment_json(message);
                    }
                    co_return http::make_json(http::status::created, std::move(out));
                });
 
-    // Chat attachments: the client uploads opaque ciphertext before sending
-    // the message that claims it; download re-checks membership.
+    // Chat attachments: the client uploads opaque ciphertext before the send
+    // that claims it; the body may name the sealing era (the send re-checks it).
     routes.add(http::verb::post, "/api/v1/chat/{cid}/attachments",
                [&pool](const request& req, const params& p) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
                    const auto body = http::require_object(req);
+                   std::optional<int> key_generation;
+                   if (const auto* value = body.if_contains("key_generation");
+                       value != nullptr && value->is_number()) {
+                       key_generation = static_cast<int>(value->as_int64());
+                   }
                    const auto id = co_await send_chat_attachment(
                        pool, actor, p.at("cid"), http::require_string(body, "name"),
                        http::require_string(body, "mime"), http::require_string(body, "iv"),
-                       http::require_string(body, "data"));
+                       http::require_string(body, "data"), key_generation);
                    co_return http::make_json(http::status::created, json::object{{"id", id}});
                });
 

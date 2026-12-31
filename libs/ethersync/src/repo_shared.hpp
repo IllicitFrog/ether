@@ -80,4 +80,19 @@ net::awaitable<bool> under_trashed_ancestor(ether::db::pool& pool, const node_in
 // run the board/calendar/recipe management endpoints.
 bool can_manage(access_role role, const auth::user& actor);
 
+// True when some live version of a viewable node references the chunk — the
+// gate behind GET/HEAD /api/v1/chunks/{hash}; unscoped it is a who-holds oracle.
+net::awaitable<bool> readable_chunk(ether::db::pool& pool, const std::string& actor_id,
+                                    const std::string& hash_hex);
+
+// True iff EVERY hash is staged by this user or readable via a grant — the
+// possession gate for client-supplied commit/restore manifests (no size checks).
+net::awaitable<bool> may_reference_chunks(ether::db::pool& pool, const std::string& actor_id,
+                                          const std::vector<std::string>& hash_hexes);
+
+// Stages hashes as possessed by the user (chunk_uploads, migration 067) and
+// prunes. Every flow storing bytes outside the ingest routes must call it too.
+net::awaitable<void> record_chunk_uploads(ether::db::pool& pool, const std::string& user_id,
+                                          const std::vector<std::string>& hash_hexes);
+
 } // namespace ether::sync

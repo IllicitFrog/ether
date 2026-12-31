@@ -533,13 +533,14 @@ int main(int argc, char** argv) {
             settings.beginGroup(id);
             const QString name = settings.value("name").toString();
             const QString folder = settings.value("folder").toString();
+            const QString direction = settings.value("direction").toString();
             settings.endGroup();
             if (name.isEmpty() || folder.isEmpty()) {
                 continue;
             }
             QMetaObject::invokeMethod(worker, "bind_folder", Q_ARG(QString, id),
                                       Q_ARG(QString, name), Q_ARG(QString, folder),
-                                      Q_ARG(QString, settings.value("direction").toString()));
+                                      Q_ARG(QString, direction));
         }
         settings.endGroup();
     };

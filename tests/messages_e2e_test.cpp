@@ -3,6 +3,8 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <set>
+
 #include "native_support.hpp"
 
 namespace {
@@ -324,4 +326,186 @@ TEST_CASE("native spaces: messages, notifications and blocks") {
     CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/notifications", bob).body())
               .as_array()
               .empty());
+}
+
+// Direct repo-call harness for history/era tests: two users, chat identities and
+// a DM conversation (send_message refuses bagless conversations — an era is seeded).
+struct chat_fixture {
+    native_env env;
+    std::string alice;
+    std::string bob;
+    std::string alice_id;
+    std::string bob_id;
+    ether::auth::user actor;
+    std::string cid;
+
+    chat_fixture(const char* suffix) {
+        auto& pool = env.pool;
+        native_stack& s = env.stack;
+        const std::string name_a = std::string{"hist-a-"} + suffix;
+        const std::string name_b = std::string{"hist-b-"} + suffix;
+        const std::string pass_a = std::string{"hist pass "} + suffix + " a";
+        const std::string pass_b = std::string{"hist pass "} + suffix + " b";
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(json::object{{"username", name_a}, {"password", pass_a}}))
+                    .result_int() == 201);
+        REQUIRE(send(s.port, http::verb::post, "/api/v1/auth/register", "",
+                     json::serialize(json::object{{"username", name_b}, {"password", pass_b}}))
+                    .result_int() == 201);
+        alice = login_token(s.port, name_a, pass_a);
+        bob = login_token(s.port, name_b, pass_b);
+        REQUIRE(!alice.empty());
+        REQUIRE(!bob.empty());
+        alice_id =
+            std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", alice).body())
+                            .as_object()
+                            .at("id")
+                            .as_string()};
+        bob_id = std::string{json::parse(send(s.port, http::verb::get, "/api/v1/me", bob).body())
+                                 .as_object()
+                                 .at("id")
+                                 .as_string()};
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", alice,
+                     json::serialize(json::object{
+                         {"public_key", json::string(kSpkiA)}, {"blob", "YQ=="}, {"iv", "aTE="}}))
+                    .result_int() == 200);
+        REQUIRE(send(s.port, http::verb::put, "/api/v1/chat/identity", bob,
+                     json::serialize(json::object{
+                         {"public_key", json::string(kSpkiB)}, {"blob", "Yg=="}, {"iv", "aTI="}}))
+                    .result_int() == 200);
+        actor = ether::auth::user{.id = alice_id, .username = name_a};
+        bool existing = false;
+        const auto convo = ether::test::run(
+            ether::sync::create_conversation(pool, actor, {bob_id}, "", &existing));
+        cid = convo.id;
+        seed_era();
+    }
+
+    // Wraps both members for a fresh era; replace cuts prior eras.
+    int seed_era() {
+        ether::sync::key_bag bag_a{.user_id = alice_id,
+                                   .wrapped_by = alice_id,
+                                   .wrapped_by_key = "",
+                                   .blob = "QQ==",
+                                   .iv = "MQ=="};
+        ether::sync::key_bag bag_b{.user_id = bob_id,
+                                   .wrapped_by = alice_id,
+                                   .wrapped_by_key = "",
+                                   .blob = "Qg==",
+                                   .iv = "Mg=="};
+        return ether::test::run(ether::sync::put_conversation_keys(
+            env.pool, actor, cid, {{alice_id, bag_a}, {bob_id, bag_b}}, "replace"));
+    }
+};
+
+TEST_CASE("native spaces: chat history serves the newest 500 with a before cursor") {
+    chat_fixture fx{"1"};
+    auto& pool = fx.env.pool;
+    // Direct repo sends: HTTP round trips would dominate a 505-message loop.
+    for (int i = 0; i < 505; ++i) {
+        (void)ether::test::run(
+            ether::sync::send_message(pool, fx.actor, fx.cid, "m" + std::to_string(i), "aXY="));
+    }
+    // Distinct, ordered timestamps: rapid sends can share a microsecond, making the
+    // LIMIT-500 boundary non-deterministic; rn 0 takes the backdated floor (+, not -).
+    ether::test::run(
+        pool.exec("WITH numbered AS (SELECT id, row_number() OVER (ORDER BY created_at) - 1 AS rn "
+                  "FROM messages WHERE conversation_id = '" +
+                  fx.cid +
+                  "') UPDATE messages m SET created_at = now() - interval '2 hours' "
+                  "+ (n.rn * interval '1 second') FROM numbered n WHERE m.id = n.id"));
+
+    const auto page1 = ether::test::run(ether::sync::list_messages(pool, fx.actor, fx.cid));
+    REQUIRE(page1.size() == 500);
+    // Newest 500, ascending: m5 (the boundary) opens and m504 closes.
+    CHECK(page1.front().body == "m5");
+    CHECK(page1.back().body == "m504");
+    for (std::size_t i = 1; i < page1.size(); ++i) {
+        REQUIRE(page1[i - 1].created_at <= page1[i].created_at);
+    }
+
+    // `before` pages the older ones back in, still ascending.
+    const auto page2 = ether::test::run(
+        ether::sync::list_messages(pool, fx.actor, fx.cid, page1.front().created_at));
+    REQUIRE(page2.size() == 5);
+    CHECK(page2.front().body == "m0");
+    CHECK(page2.back().body == "m4");
+    for (std::size_t i = 1; i < page2.size(); ++i) {
+        REQUIRE(page2[i - 1].created_at <= page2[i].created_at);
+    }
+    // The two pages tile the history without overlap.
+    std::set<std::string> ids;
+    for (const auto& m : page1) {
+        ids.insert(m.id);
+    }
+    for (const auto& m : page2) {
+        REQUIRE(ids.insert(m.id).second);
+    }
+    CHECK(ids.size() == 505);
+}
+
+TEST_CASE("native spaces: attachments remember their key era") {
+    chat_fixture fx{"2"};
+    native_stack& s = fx.env.stack;
+    const auto upload = [&](const char* suffix, const json::value& era) {
+        json::object body{{"name", std::string{"f"} + suffix},
+                          {"mime", "application/octet-stream"},
+                          {"iv", "aXY="},
+                          {"data", "AA=="}};
+        if (!era.is_null()) {
+            body["key_generation"] = era;
+        }
+        return send(s.port, http::verb::post, "/api/v1/chat/" + fx.cid + "/attachments", fx.alice,
+                    json::serialize(body));
+    };
+    // Sealed under era 0; the keys are then replaced with a hard cut to era 1.
+    const auto sealed_old = upload("-era0", json::value{0});
+    REQUIRE(sealed_old.result_int() == 201);
+    const int new_era = fx.seed_era();
+    REQUIRE(new_era == 1);
+
+    // The cut era's bags are gone: claiming the attachment would ship a file
+    // nobody can ever decrypt, so the send is refused.
+    const std::string old_id =
+        std::string{json::parse(sealed_old.body()).as_object().at("id").as_string()};
+    const auto refused =
+        send(s.port, http::verb::post, "/api/v1/messages/" + fx.cid, fx.alice,
+             json::serialize(
+                 json::object{{"body", "Ym9keQ=="}, {"iv", "aXY="}, {"attachment_id", old_id}}));
+    REQUIRE(refused.result_int() == 400);
+    CHECK(std::string{json::parse(refused.body()).as_object().at("detail").as_string()}.find(
+              "key era") != std::string::npos);
+
+    // A legacy NULL-era attachment (uploaded before eras were recorded) and
+    // a current-era attachment both send fine, exposing their era (null / 1).
+    const auto legacy = upload("-legacy", json::value{});
+    REQUIRE(legacy.result_int() == 201);
+    const auto current = upload("-era1", json::value{new_era});
+    REQUIRE(current.result_int() == 201);
+    const std::string legacy_id =
+        std::string{json::parse(legacy.body()).as_object().at("id").as_string()};
+    const std::string current_id =
+        std::string{json::parse(current.body()).as_object().at("id").as_string()};
+    for (const std::string& aid : {legacy_id, current_id}) {
+        const auto sent = send(s.port, http::verb::post, "/api/v1/messages/" + fx.cid, fx.alice,
+                               json::serialize(json::object{
+                                   {"body", "Ym9keQ=="}, {"iv", "aXY="}, {"attachment_id", aid}}));
+        REQUIRE(sent.result_int() == 201);
+    }
+    const auto history =
+        json::parse(send(s.port, http::verb::get, "/api/v1/messages/" + fx.cid, fx.alice).body())
+            .as_array();
+    REQUIRE(history.size() == 2);
+    CHECK(history.at(0)
+              .as_object()
+              .at("attachment")
+              .as_object()
+              .at("attachment_key_generation")
+              .is_null());
+    CHECK(history.at(1)
+              .as_object()
+              .at("attachment")
+              .as_object()
+              .at("attachment_key_generation")
+              .as_int64() == new_era);
 }

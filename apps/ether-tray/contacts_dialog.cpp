@@ -280,13 +280,17 @@ void ContactsDialog::render_rows() {
                                 ? presence_dot(QString::fromStdString(contact.linked->presence))
                                 : QString{};
         auto* name_label =
-            new QLabel{dot.isEmpty() ? name : QStringLiteral("%1 %2").arg(dot, name)};
+            new QLabel{dot.isEmpty() ? name.toHtmlEscaped()
+                                     : QStringLiteral("%1 %2").arg(dot, name.toHtmlEscaped())};
+        // RichText exists only for the presence dot (a span we author); the
+        // contact's own name is escaped so it cannot carry markup in.
         name_label->setTextFormat(Qt::RichText);
         name_label->setProperty("role", "rowName");
         row_layout->addWidget(name_label);
         const QString info = contact_info(contact);
         if (!info.isEmpty()) {
             auto* info_label = new QLabel{info};
+            info_label->setTextFormat(Qt::PlainText);
             info_label->setProperty("role", "muted");
             row_layout->addWidget(info_label);
         }

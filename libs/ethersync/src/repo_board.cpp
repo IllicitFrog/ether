@@ -309,6 +309,11 @@ net::awaitable<board_post> lock_post(db::pool& pool, const auth::user& actor, st
         std::string{kPostColumns};
     const std::string lock_value = locked ? "true" : "false";
     auto rows = co_await pool.query(lock_sql, {std::string{pid}, std::string{sid}, lock_value});
+    // Racing delete between the check above and the UPDATE: no row came
+    // back, and indexing rows[0] then would be UB.
+    if (rows.rows.empty()) {
+        throw http::http_error{http::status::not_found, "Post not found"};
+    }
     auto post = parse_post(rows.rows[0]);
     post.can_delete = space_owner || post.author == actor.username;
     post.can_edit = post.author == actor.username;

@@ -8,6 +8,34 @@
 
 namespace ether::http {
 
+namespace {
+
+// Segment comparison shared by match(), the 405 scan and path_matches: callers
+// hand in both segment lists so the request path is split once, not per route.
+bool segments_match(const std::vector<std::string>& want, const std::vector<std::string>& have,
+                    router::params* out) {
+    if (want.size() != have.size()) {
+        return false;
+    }
+    router::params collected;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        const std::string_view pattern_seg{want[i]};
+        if (pattern_seg.size() >= 2 && pattern_seg.front() == '{' && pattern_seg.back() == '}') {
+            collected.emplace(std::string{pattern_seg.substr(1, pattern_seg.size() - 2)}, have[i]);
+            continue;
+        }
+        if (pattern_seg != have[i]) {
+            return false;
+        }
+    }
+    if (out != nullptr) {
+        *out = std::move(collected);
+    }
+    return true;
+}
+
+} // namespace
+
 std::vector<std::string> router::split_segments(std::string_view path) {
     std::vector<std::string> segments;
     std::size_t i = 0;
@@ -28,26 +56,7 @@ std::vector<std::string> router::split_segments(std::string_view path) {
 }
 
 bool router::path_matches(const route& candidate, std::string_view path, params* out) {
-    const auto want = candidate.segments;
-    const auto have = split_segments(path);
-    if (want.size() != have.size()) {
-        return false;
-    }
-    params collected;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-        const std::string_view pattern_seg{want[i]};
-        if (pattern_seg.size() >= 2 && pattern_seg.front() == '{' && pattern_seg.back() == '}') {
-            collected.emplace(std::string{pattern_seg.substr(1, pattern_seg.size() - 2)}, have[i]);
-            continue;
-        }
-        if (pattern_seg != have[i]) {
-            return false;
-        }
-    }
-    if (out != nullptr) {
-        *out = std::move(collected);
-    }
-    return true;
+    return segments_match(candidate.segments, split_segments(path), out);
 }
 
 std::string router::normalized_path(const request& req) {
@@ -64,8 +73,11 @@ std::string router::normalized_path(const request& req) {
 }
 
 const router::route* router::match(http::verb method, std::string_view path, params* out) const {
+    // Split once for the whole scan: match() used to re-split the same
+    // request path for every registered route.
+    const auto have = split_segments(path);
     for (const auto& entry : routes_) {
-        if (entry.method == method && path_matches(entry, path, out)) {
+        if (entry.method == method && segments_match(entry.segments, have, out)) {
             return &entry;
         }
     }
@@ -101,8 +113,9 @@ net::awaitable<response> router::dispatch(const request& req, std::string* match
         co_return co_await found->handle(req, route_params);
     }
 
+    const auto have = split_segments(path);
     for (const auto& entry : routes_) {
-        if (path_matches(entry, path, nullptr)) {
+        if (segments_match(entry.segments, have, nullptr)) {
             co_return make_problem(
                 http::status::method_not_allowed, "Method Not Allowed",
                 std::format("method {} not supported on {}", req.method_string(), path));

@@ -41,13 +41,25 @@ std::string lower(std::string_view s) {
     return out;
 }
 
-// Finds `needle` case-insensitively starting at `from`.
+// Finds `needle` case-insensitively starting at `from`. Compares in place:
+// a per-position substring copy allocates once per offset on long pages.
 std::size_t ifind(std::string_view haystack, std::string_view needle, std::size_t from = 0) {
     if (needle.empty() || haystack.size() < needle.size()) {
         return std::string_view::npos;
     }
+    const auto same = [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) ==
+               std::tolower(static_cast<unsigned char>(b));
+    };
     for (std::size_t i = from; i <= haystack.size() - needle.size(); i++) {
-        if (lower(haystack.substr(i, needle.size())) == needle) {
+        bool matched = true;
+        for (std::size_t j = 0; j < needle.size(); j++) {
+            if (!same(haystack[i + j], needle[j])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
             return i;
         }
     }
@@ -138,6 +150,25 @@ bool address_public(const asio::ip::address& address) {
         // instead of sailing through on its v6 form.
         return v4_public(asio::ip::address_v4(
             std::array<unsigned char, 4>{bytes[12], bytes[13], bytes[14], bytes[15]}));
+    }
+    // The v6 transition/discard ranges tunnel to an embedded v4 (or nowhere):
+    // judge by that address or refuse, so the v4 rules have no v6-shaped bypass.
+    if (bytes[0] == 0x20 && bytes[1] == 0x02) {
+        // 6to4 2002::/16: the relay's v4 rides bits 16..47, plain.
+        return v4_public(asio::ip::address_v4(
+            std::array<unsigned char, 4>{bytes[2], bytes[3], bytes[4], bytes[5]}));
+    }
+    if (bytes[0] == 0x64 && bytes[1] == 0xff && bytes[2] == 0x9b && bytes[3] == 0x00) {
+        return false; // NAT64 64:ff9b::/32 — a translate-to-v4 prefix
+    }
+    const auto zeros = [](auto first, auto last) {
+        return std::all_of(first, last, [](unsigned char b) { return b == 0; });
+    };
+    if (bytes[0] == 0x01 && bytes[1] == 0x00 && zeros(bytes.begin() + 2, bytes.begin() + 8)) {
+        return false; // discard-only 100::/64
+    }
+    if (zeros(bytes.begin(), bytes.begin() + 12)) {
+        return false; // deprecated IPv4-compatible ::/96
     }
     if (v6.is_link_local()) {
         return false;

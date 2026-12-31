@@ -170,8 +170,10 @@ net::awaitable<node_info> trash_node(db::pool& pool, const auth::user& actor, st
 net::awaitable<node_info> restore_node(db::pool& pool, const auth::user& actor,
                                        std::string_view nid);
 // Permanently drops an already-trashed node and its subtree right now.
+// run_gc=false defers the chunk gc to the caller — bulk loops run it once.
 net::awaitable<void> hard_delete_node(db::pool& pool, store::store& storage,
-                                      const auth::user& actor, std::string_view nid);
+                                      const auth::user& actor, std::string_view nid,
+                                      bool run_gc = true);
 
 // Universal trash: trashed nodes across all of the caller's spaces.
 struct trash_entry {
@@ -254,9 +256,6 @@ net::awaitable<std::vector<node_info>> share_children(db::pool& pool, std::strin
                                                       const std::optional<std::string>& password);
 net::awaitable<node_info> share_node(db::pool& pool, std::string_view token, std::string_view nid,
                                      const std::optional<std::string>& password);
-net::awaitable<std::vector<std::byte>> share_content(db::pool& pool, store::store& storage,
-                                                     std::string_view token, std::string_view nid,
-                                                     const std::optional<std::string>& password);
 net::awaitable<std::vector<node_info>> search_nodes(db::pool& pool, const auth::user& actor,
                                                     std::string_view sid, std::string_view query);
 
@@ -280,10 +279,8 @@ net::awaitable<void> store_thumbnail(db::pool& pool, std::string_view version_id
 
 // ---- native space kinds -------------------------------------------------------
 
-// Native kinds shipped by etherd: "files" (plain browser), "gallery" (EXIF
-// indexing + media clients), "board" (markdown message board), "rss"
-// (server-fetched RSS/Atom news page), "diagrams" (files-shaped draw.io
-// editing, editor served from web.drawio_dir).
+// Native kinds shipped by etherd — the closed set known_space_kind accepts:
+// files, gallery, board, calendar, recipe, office, contacts, notes, rss, diagrams, audio.
 bool known_space_kind(std::string_view kind);
 
 // Message board: threads are posts with no parent; replies reference one.
@@ -635,8 +632,8 @@ net::awaitable<void> delete_contact(db::pool& pool, const auth::user& actor, std
 struct conversation_member_summary {
     std::string user_id;
     std::string username;
-    std::string read_at;  // '' when the member never read
-    std::string presence; // 'online' | 'away' | '' (offline)
+    std::string read_at;    // '' when the member never read
+    std::string presence;   // 'online' | 'away' | '' (offline)
     bool call_ready{false}; // a call-capable client (tray, phone) is live
 };
 
@@ -664,13 +661,16 @@ struct message_row {
     std::string iv;
     std::string created_at;
     int key_generation{0}; // key era the body is sealed under
-    // Attached file, when the message carries one. data/iv stay server-side;
-    // readers fetch and decrypt with the message's era key.
+    // Attached file, when the message carries one. The bytes stay
+    // server-side; iv travels to the client so readers can decrypt.
     std::string attachment_id;
     std::string attachment_name;
     std::string attachment_mime;
     std::int64_t attachment_size{0};
     std::string attachment_iv;
+    // Key era the attachment bytes were sealed under; nullopt on legacy rows
+    // uploaded before eras were recorded (those stay sendable in any era).
+    std::optional<int> attachment_key_generation;
     bool has_attachment() const { return !attachment_id.empty(); }
 };
 
@@ -728,19 +728,23 @@ net::awaitable<conversation_summary> create_conversation(db::pool& pool, const a
                                                          const std::vector<std::string>& member_ids,
                                                          std::string_view title, bool* existing,
                                                          std::string_view my_domain = "");
-net::awaitable<std::vector<message_row>> list_messages(db::pool& pool, const auth::user& actor,
-                                                       std::string_view cid);
+// The conversation's newest 500 messages, ascending (clients read history that
+// way); `before` pages further back — only messages older than it are returned.
+net::awaitable<std::vector<message_row>>
+list_messages(db::pool& pool, const auth::user& actor, std::string_view cid,
+              const std::optional<std::string>& before = std::nullopt);
 net::awaitable<message_row>
 send_message(db::pool& pool, const auth::user& actor, std::string_view cid, std::string_view blob,
              std::string_view iv, std::optional<int> key_generation = std::nullopt,
              std::string_view my_domain = "", std::string_view attachment_id = "");
 
-// Chat attachments: client-encrypted blobs stored opaquely (base64), one per
-// message. Upload happens before the send; the send claims the row.
+// Chat attachments: client-encrypted blobs stored opaquely, one per message; the
+// send claims the row, refusing claims the sealing era could never decrypt.
 net::awaitable<std::string> send_chat_attachment(db::pool& pool, const auth::user& actor,
                                                  std::string_view cid, std::string_view name,
                                                  std::string_view mime, std::string_view iv,
-                                                 std::string_view data);
+                                                 std::string_view data,
+                                                 std::optional<int> key_generation = std::nullopt);
 struct chat_attachment_data {
     std::string conversation_id;
     std::string name;
@@ -770,9 +774,12 @@ struct call_signal_report {
     std::vector<std::string> delivered;
     std::vector<std::string> offline;
 };
-net::awaitable<call_signal_report> relay_call_signal(
-    db::pool& pool, const auth::user& actor, std::string_view cid, std::string_view blob,
-    std::string_view iv, const std::vector<std::string>& targets, std::string_view my_domain = "", ether::http::ws_hub* hub = nullptr);
+net::awaitable<call_signal_report> relay_call_signal(db::pool& pool, const auth::user& actor,
+                                                     std::string_view cid, std::string_view blob,
+                                                     std::string_view iv,
+                                                     const std::vector<std::string>& targets,
+                                                     std::string_view my_domain = "",
+                                                     ether::http::ws_hub* hub = nullptr);
 
 net::awaitable<std::optional<chat_identity>> get_chat_identity(db::pool& pool,
                                                                const auth::user& actor);

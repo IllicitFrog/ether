@@ -9,6 +9,7 @@
 #include <boost/url.hpp>
 #include <fcntl.h>
 #include <fstream>
+#include <map>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -23,6 +24,7 @@
 #include <ether/auth/sessions.hpp>
 #include <ether/db/pool.hpp>
 #include <ether/http/problem.hpp>
+#include <ether/http/rate_limit.hpp>
 #include <ether/sync/repo.hpp>
 
 namespace ether::fed {
@@ -42,7 +44,10 @@ namespace json = boost::json;
 namespace sync = ether::sync;
 
 constexpr auto kTimestampWindow = std::chrono::seconds{30};
-constexpr std::size_t kNoncePerPeer = 512;
+constexpr std::size_t kNoncePerPeer = 4096;
+// Fake domains must not grow the replay map forever: cap tracked peers and
+// evict the peer with the smallest ring before admitting a new domain.
+constexpr std::size_t kMaxTrackedPeers = 256;
 constexpr std::string_view kSigPrefix = "ether-federation-v2";
 
 template <typename... Args> std::vector<std::optional<std::string>> params_of(Args... args) {
@@ -408,7 +413,18 @@ std::optional<friend_pin> instance::verify_request_with(const http::request& req
     // Replay: one nonce per sender inside the timestamp window, ringed per peer so a
     // flood of one peer's valid requests cannot evict another peer's entries.
     std::lock_guard lock(peers_mutex_);
-    auto& ring = seen_[claimed.domain];
+    auto slot = seen_.find(std::string{claimed.domain});
+    if (slot == seen_.end()) {
+        if (seen_.size() >= kMaxTrackedPeers) {
+            const auto victim =
+                std::min_element(seen_.begin(), seen_.end(), [](const auto& a, const auto& b) {
+                    return a.second.size() < b.second.size();
+                });
+            seen_.erase(victim);
+        }
+        slot = seen_.emplace(std::string{claimed.domain}, std::deque<std::string>{}).first;
+    }
+    auto& ring = slot->second;
     if (std::find(ring.begin(), ring.end(), std::string{nonce}) != ring.end()) {
         return std::nullopt;
     }
@@ -505,23 +521,6 @@ std::string principal_part(const json::value& value) {
     return std::string{value.as_string()};
 }
 
-// Hostname-plausible domains only: the name feeds fingerprint cards, outbox addressing and
-// array-literal queries, so punctuation outside a hostname alphabet must never enter.
-bool plausible_domain(std::string_view domain) {
-    if (domain.empty() || domain.size() > 253) {
-        return false;
-    }
-    for (const char c : domain) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '.' || c == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return domain.front() != '.' && domain.front() != '-' && domain.back() != '.' &&
-           domain.back() != '-' && domain.find("..") == std::string_view::npos;
-}
-
 // Finds the local row for a federated conversation: a mirror tagged with the emitter's domain,
 // or our home row whose id IS the origin uuid. The flag is authority: friends never mutate homes.
 struct conversation_locus {
@@ -585,6 +584,23 @@ net::awaitable<void> install_bag(db::pool& pool, const std::string& local_id,
 }
 
 } // namespace
+
+// Hostname-plausible domains only: the name feeds fingerprint cards, outbox addressing and
+// array-literal queries, and dial-out routes must refuse junk before any round trip.
+bool plausible_domain(std::string_view domain) {
+    if (domain.empty() || domain.size() > 253) {
+        return false;
+    }
+    for (const char c : domain) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return domain.front() != '.' && domain.front() != '-' && domain.back() != '.' &&
+           domain.back() != '-' && domain.find("..") == std::string_view::npos;
+}
 
 net::awaitable<void> outbox_append(db::pool& pool, std::string_view domain, std::string_view kind,
                                    const http::json::value& payload) {
@@ -655,6 +671,12 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 const std::string principal = principal_part(payload.at("principal"));
+                if (principal.find('@') == std::string::npos) {
+                    // Bare names resolve against our LOCAL users, so they are
+                    // forgeries on every locus: citizens carry @<emitter>.
+                    spdlog::warn("federation: ignored membership for bare principal");
+                    continue;
+                }
                 if (locus->home) {
                     // The home owns membership: a friend may only speak for its own citizens —
                     // adds or mirror-side leaves. Foreign principals/removes are ignored.
@@ -744,9 +766,11 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 const std::string sender_principal = principal_part(payload.at("sender"));
-                if (locus->home && !principal_on_domain(sender_principal, emitter_domain)) {
-                    spdlog::warn("federation: ignored message from non-friend sender on home "
-                                 "conversation");
+                // Messages are always emitted by the sender's own server, so the citizen
+                // check runs on every locus: a bare/foreign sender would resolve locally.
+                if (!principal_on_domain(sender_principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored message from non-friend sender {} on {}",
+                                 sender_principal, emitter_domain);
                     continue;
                 }
                 const std::string sender =
@@ -756,6 +780,32 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     spdlog::warn("federation: ignored message from non-member {} on {}",
                                  sender_principal, emitter_domain);
                     continue;
+                }
+                // A block always outranks the graph, mirror-side too: skip the
+                // message AND its unread fan-out either direction of blocking.
+                const auto member_rows =
+                    co_await pool.query("SELECT u.id::text FROM conversation_members m JOIN users "
+                                        "u ON u.id = m.user_id "
+                                        "WHERE m.conversation_id = $1::uuid AND u.id <> $2::uuid",
+                                        params_of(locus->id, sender));
+                std::string others;
+                for (const auto& row : member_rows.rows) {
+                    if (!others.empty()) {
+                        others += ',';
+                    }
+                    others += *row.cells[0];
+                }
+                if (!others.empty()) {
+                    auto blocked = co_await pool.query(
+                        "SELECT 1 FROM user_blocks WHERE (blocker = $1::uuid AND blocked "
+                        "= ANY($2::uuid[])) "
+                        "OR (blocker = ANY($2::uuid[]) AND blocked = $1::uuid)",
+                        params_of(sender, "{" + others + "}"));
+                    if (!blocked.rows.empty()) {
+                        spdlog::warn("federation: dropped message from blocked sender {} on {}",
+                                     sender_principal, emitter_domain);
+                        continue;
+                    }
                 }
                 const int key_generation =
                     payload.contains("key_generation") && payload.at("key_generation").is_number()
@@ -802,9 +852,11 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 const std::string sender_principal = principal_part(payload.at("sender"));
-                if (locus->home && !principal_on_domain(sender_principal, emitter_domain)) {
-                    spdlog::warn("federation: ignored call signal from non-friend sender on home "
-                                 "conversation");
+                // Same citizen rule as messages: the sender's own server emits call
+                // signals, so a foreign/bare sender would resolve to a LOCAL user.
+                if (!principal_on_domain(sender_principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored call signal from non-friend sender {} on {}",
+                                 sender_principal, emitter_domain);
                     continue;
                 }
                 const std::string sender =
@@ -857,9 +909,11 @@ net::awaitable<void> apply_events(db::pool& pool, std::string_view my_domain,
                     continue;
                 }
                 const std::string principal = principal_part(payload.at("principal"));
-                if (locus->home && !principal_on_domain(principal, emitter_domain)) {
-                    spdlog::warn("federation: ignored receipt for non-friend principal on home "
-                                 "conversation");
+                // Receipts are emitted by the reader's own server: same citizen
+                // rule as messages on every locus.
+                if (!principal_on_domain(principal, emitter_domain)) {
+                    spdlog::warn("federation: ignored receipt for non-friend principal {} on {}",
+                                 principal, emitter_domain);
                     continue;
                 }
                 const std::string user_id = co_await resolve_principal(pool, my_domain, principal);
@@ -1285,10 +1339,13 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                });
 
     // TOFU introduce: signed inline against the claimed key (no pin yet); recipient binding
-    // proves it is for us. Discloses one user + chat key; the pin lands 'social' (admin-visible).
+    // proves it is for us. The answer is uniform — it never says whether the target exists;
+    // the pin lands 'social' (admin-visible) only when the target is real.
+    const auto introduce_limiter = std::make_shared<http::rate_limiter>();
     routes.add(
         http::verb::post, "/federation/v1/social/introduce",
-        [&pool, &fed](const request& req, const params&) -> http::net::awaitable<response> {
+        [&pool, &fed, introduce_limiter](const request& req,
+                                         const params&) -> http::net::awaitable<response> {
             const auto body = http::require_object(req);
             const auto* requester_v = body.if_contains("requester");
             const auto* target_v = body.if_contains("target");
@@ -1328,6 +1385,13 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 throw http::http_error{http::status::unauthorized, "Bad signature",
                                        "the introduce does not match its key"};
             }
+            // Per-sender budget on the verified fingerprint: an introduces flood
+            // must not hammer the DB or ring bells without end.
+            if (!introduce_limiter->allow("introduce:" + claimed.fingerprint, 10,
+                                          std::chrono::seconds{60})) {
+                throw http::http_error{http::status::too_many_requests, "Too many requests",
+                                       "introduce budget exhausted for this key"};
+            }
             // The only target disclosure: one local user with a chat key.
             // Nothing else about this instance's people leaves here.
             auto target_rows =
@@ -1345,8 +1409,17 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 throw http::http_error{http::status::conflict, "Pinned under another key",
                                        "this server is already pinned under a different key"};
             }
+            // Every outcome answers the same body: found and not-found must be
+            // indistinguishable (username oracle) — and a miss leaves no shadow, no pin.
+            const auto queued = [&fed] {
+                return http::make_json(http::status::ok,
+                                       json::object{{"queued", true},
+                                                    {"domain", fed.domain()},
+                                                    {"public_key", fed.public_key_b64()},
+                                                    {"fingerprint", fed.fingerprint()}});
+            };
             if (target_rows.rows.empty()) {
-                co_return http::make_json(http::status::ok, json::object{{"found", false}});
+                co_return queued();
             }
             const std::string target_id{*target_rows.rows[0].cells[0]};
             // The requester's shadow only materializes once the target is
@@ -1356,7 +1429,7 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
             if (co_await sync::is_blocked(pool, requester_id, target_id)) {
                 // A block outranks the graph — and the requester learns
                 // nothing about why.
-                co_return http::make_json(http::status::ok, json::object{{"found", false}});
+                co_return queued();
             }
             // Their chat key rides the same request, or conversations with
             // the new friend wedge on key coverage. Junk is not stored.
@@ -1369,6 +1442,13 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                         params_of(requester_id, chat_key));
                 }
             }
+            // Ring the bell only when this introduce actually changed the row:
+            // an identical re-send (or an accepted friendship) stays silent.
+            auto existing_state = co_await pool.query(
+                "SELECT state FROM friendships WHERE requester = $1::uuid AND addressee = $2::uuid",
+                params_of(requester_id, target_id));
+            const bool changed =
+                existing_state.rows.empty() || *existing_state.rows[0].cells[0] == "denied";
             // Pending row in the receiver's orientation, same rules as the
             // outbox applier: an accepted friendship is never demoted.
             co_await pool.query(
@@ -1384,9 +1464,11 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                 co_await pool.query("SELECT id::text FROM friendships WHERE requester = $1::uuid "
                                     "AND addressee = $2::uuid",
                                     params_of(requester_id, target_id));
-            co_await sync::notify_user(pool, target_id, "friend",
-                                       requester_name + " sent you a friend request", "", "",
-                                       intro_id.rows.empty() ? "" : *intro_id.rows[0].cells[0]);
+            if (changed) {
+                co_await sync::notify_user(pool, target_id, "friend",
+                                           requester_name + " sent you a friend request", "", "",
+                                           intro_id.rows.empty() ? "" : *intro_id.rows[0].cells[0]);
+            }
             // TOFU pin: a fresh domain lands 'social'; the guarded path above kept an existing
             // row's key — mode and role are never touched here.
             co_await pool.query(
@@ -1405,13 +1487,7 @@ void wire_federation_routes(http::router& routes, db::pool& pool, instance& fed)
                                     .fingerprint = claimed.fingerprint});
             spdlog::info("federation: social pin {} (key {}) via friend request from {}", domain,
                          claimed.fingerprint, requester_name);
-            co_return http::make_json(
-                http::status::ok, json::object{{"found", true},
-                                               {"domain", fed.domain()},
-                                               {"public_key", fed.public_key_b64()},
-                                               {"fingerprint", fed.fingerprint()},
-                                               {"target", target},
-                                               {"target_chat_key", *target_rows.rows[0].cells[1]}});
+            co_return queued();
         });
 
     // Directory lookup: the chat public key of one of OUR local users, so
@@ -1631,12 +1707,11 @@ net::awaitable<introduce_answer> introduce_call(const net::any_io_executor& ex, 
         co_await pair_call(ex, fed, peer_domain, "POST", "/federation/v1/social/introduce", body);
     // By value: gcc's dangling analysis distrusts coroutine locals here.
     const http::json::object obj = answer.as_object();
+    // The answer is uniform ({"queued":true} + the peer's public identity):
+    // whether the target exists is learned through the directory afterwards.
     introduce_answer out;
-    out.found = obj.contains("found") && obj.at("found").is_bool() && obj.at("found").as_bool();
-    if (out.found) {
-        out.public_key = std::string{obj.at("public_key").as_string()};
-        out.target_chat_key = std::string{obj.at("target_chat_key").as_string()};
-    }
+    out.public_key = std::string{obj.at("public_key").as_string()};
+    out.fingerprint = std::string{obj.at("fingerprint").as_string()};
     co_return out;
 }
 
@@ -2021,6 +2096,14 @@ net::awaitable<void> pairing_loop(net::io_context& io, instance& fed, db::pool& 
 net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& pool,
                                  std::shared_ptr<net::steady_timer> clock) {
     auto backoff = std::chrono::seconds{3};
+    // Per-friend pull pacing: a pair with nothing to exchange needs no round
+    // trip every tick — a quiet friend is polled at most every 15 s.
+    std::map<std::string, std::chrono::steady_clock::time_point> last_pull;
+    const auto pull_due = [&last_pull](const std::string& domain) {
+        const auto it = last_pull.find(domain);
+        return it == last_pull.end() ||
+               std::chrono::steady_clock::now() - it->second >= std::chrono::seconds{15};
+    };
     for (;;) {
         clock->expires_after(backoff);
         boost::system::error_code wait_ec;
@@ -2056,7 +2139,8 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
                     co_await pool.query("SELECT seq::text, kind, payload FROM federation_outbox "
                                         "WHERE domain = $1 AND seq > $2 ORDER BY seq LIMIT 200",
                                         params_of(friend_.domain, std::to_string(push_cursor)));
-                if (!pending.rows.empty()) {
+                const bool pushed = !pending.rows.empty();
+                if (pushed) {
                     http::json::array events;
                     std::int64_t highest = push_cursor;
                     for (const auto& row : pending.rows) {
@@ -2069,15 +2153,24 @@ net::awaitable<void> client_loop(net::io_context& io, instance& fed, db::pool& p
                     co_await call(io.get_executor(), fed, friend_, "POST", "/federation/v1/ingest",
                                   http::json::object{{"events", std::move(events)}});
                     push_cursor = highest;
+                } else if (!pull_due(friend_.domain)) {
+                    // Nothing delivered and the periodic pull is not due: skip the
+                    // round trip — the prune is pointless below an unchanged cursor.
+                    continue;
                 }
-                // Ingest applied them durably; a server-pair friend never
-                // pulls our outbox, so prune delivered rows here every tick.
-                co_await pool.query("DELETE FROM federation_outbox WHERE domain = $1 AND seq <= $2",
-                                    params_of(friend_.domain, std::to_string(push_cursor)));
-                // 2. Pull the friend's outbox and apply it here.
+                if (pushed) {
+                    // Ingest applied them durably; a server-pair friend never pulls
+                    // our outbox, so prune the rows we just delivered.
+                    co_await pool.query(
+                        "DELETE FROM federation_outbox WHERE domain = $1 AND seq <= $2",
+                        params_of(friend_.domain, std::to_string(push_cursor)));
+                }
+                // 2. Pull the friend's outbox and apply it here: right after a
+                // push (their reply starts there) or on the slow quiet cadence.
                 const auto updates =
                     co_await call(io.get_executor(), fed, friend_, "GET",
                                   "/federation/v1/updates?after=" + std::to_string(pull_cursor));
+                last_pull[friend_.domain] = std::chrono::steady_clock::now();
                 const auto& updates_obj = updates.as_object();
                 const std::int64_t next_cursor =
                     std::stoll(std::string{updates_obj.at("next_cursor").as_string()});

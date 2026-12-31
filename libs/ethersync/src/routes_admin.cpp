@@ -9,6 +9,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <ether/api/api.hpp>
 #include <ether/auth/http.hpp>
 #include <ether/auth/password.hpp>
 #include <ether/auth/sessions.hpp>
@@ -149,6 +150,9 @@ void wire_admin_routes(http::router& routes, db::pool& pool, store::store& stora
                 email = std::string{value->get_string()};
             }
             const auto password = http::require_string(body, "password");
+            // Same policy as self-service passwords; no auth_limits in scope
+            // here, so the floor is the config minimum's own floor (8).
+            etherd::validate_new_password(password, 8);
             std::string role = "user";
             if (const auto* r = body.if_contains("role"); r != nullptr && r->is_string()) {
                 role = std::string{r->as_string()};

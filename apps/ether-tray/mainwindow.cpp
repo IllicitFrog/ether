@@ -96,8 +96,14 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
             events_.ignoreSslErrors(accept);
         }
     });
-    connect(&events_, &QWebSocket::connected, this,
-            [] { qWarning() << "events: socket connected"; });
+    connect(&events_, &QWebSocket::connected, this, [this] {
+        qWarning() << "events: socket connected";
+        // Push refresh only works while the socket does; the dialog may not
+        // exist yet (this fires during construction).
+        if (chat_dialog_ != nullptr) {
+            chat_dialog_->set_push_live(true);
+        }
+    });
     connect(&events_, &QWebSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
         qWarning() << "events: socket error" << error;
         events_retry_.start(3000);
@@ -144,7 +150,12 @@ MainWindow::MainWindow(const QUrl& server, const QString& username, const QStrin
             call_manager_->on_frame(call);
         }
     });
-    connect(&events_, &QWebSocket::disconnected, this, [this]() { events_retry_.start(3000); });
+    connect(&events_, &QWebSocket::disconnected, this, [this]() {
+        if (chat_dialog_ != nullptr) {
+            chat_dialog_->set_push_live(false);
+        }
+        events_retry_.start(3000);
+    });
     connect_events();
     connect(view_, &QWebEngineView::loadStarted, this, [this]() { page_loaded_ = false; });
     connect(view_, &QWebEngineView::loadFinished, this, [this](bool ok) {
@@ -284,9 +295,17 @@ void MainWindow::connect_events() {
                 query =
                     QStringLiteral("ticket=") + QString::fromUtf8(QUrl::toPercentEncoding(ticket));
             }
+        } else if (reply->error() == QNetworkReply::ContentNotFoundError) {
+            // 404: the ticket endpoint is absent (older server) — the token
+            // fallback is the only way in.
+            query = QStringLiteral("token=") + QString::fromUtf8(QUrl::toPercentEncoding(token_));
         }
         if (query.isEmpty()) {
-            query = QStringLiteral("token=") + QString::fromUtf8(QUrl::toPercentEncoding(token_));
+            // Fail closed: never put the token in the URL on a broken ticket
+            // endpoint; retry on the usual cadence instead.
+            qWarning() << "events: ticket unavailable, retrying";
+            events_retry_.start(3000);
+            return;
         }
         qWarning() << "events: opening socket with"
                    << (query.startsWith("ticket=") ? "ticket" : "token-fallback");

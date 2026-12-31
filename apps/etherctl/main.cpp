@@ -26,7 +26,8 @@
 //   users create U P [--role admin|user] [--quota BYTES] [--email E]
 //   users patch ID [--role R] [--disable|--enable] [--quota BYTES]
 //   gc                               retention purge + chunk GC
-//   settings [get | grace N | user-grace N | trash N | registration public|approval]
+//   backup sync|restore [DEST]       admin archive to/from local fs (docs/deploy)
+//   settings [get|grace N|user-grace N|trash N|registration|session-ttl N|sliding]
 //   audit [--limit N]                tail the audit log (newest first)
 //
 // Connection settings resolve as flags > environment > ctl.toml > defaults

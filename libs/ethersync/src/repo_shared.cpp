@@ -121,6 +121,91 @@ bool can_manage(access_role role, const auth::user& actor) {
     return role >= access_role::owner || actor.role == "admin";
 }
 
+// Both chunk gates' grant clause: the actor owns a live space holding the chunk
+// or holds a user/group grant on the space/node; soft-deleted spaces stay invisible.
+net::awaitable<bool> readable_chunk(db::pool& pool, const std::string& actor_id,
+                                    const std::string& hash_hex) {
+    std::string sql =
+        "SELECT 1 FROM chunk_refs cr "
+        "JOIN versions v ON v.id = cr.version_id "
+        "JOIN nodes n ON n.id = v.node_id "
+        "JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
+        "WHERE cr.chunk_id = decode($1, 'hex') "
+        "AND (s.owner_id = $2::uuid "
+        "  OR EXISTS (SELECT 1 FROM grants g "
+        "             WHERE g.space_id = s.id "
+        "               AND (g.node_id IS NULL OR g.node_id = n.id) "
+        "               AND ((g.principal_type = 'user' AND g.principal_id = $2::uuid) "
+        "                 OR (g.principal_type = 'group' AND g.principal_id IN "
+        "                     (SELECT group_id FROM group_members "
+        "                      WHERE user_id = $2::uuid))))) "
+        "LIMIT 1";
+    auto known = co_await pool.query(std::move(sql), {hash_hex, actor_id});
+    co_return !known.rows.empty();
+}
+
+net::awaitable<bool> may_reference_chunks(db::pool& pool, const std::string& actor_id,
+                                          const std::vector<std::string>& hash_hexes) {
+    if (hash_hexes.empty()) {
+        co_return true;
+    }
+    std::string joined;
+    for (const auto& hash : hash_hexes) {
+        if (!joined.empty()) {
+            joined += ',';
+        }
+        joined += hash;
+    }
+    // Bounded manifests: one unnest pass answers for every chunk. The row
+    // must exist AND the user must have staged it or hold a read grant.
+    auto rows = co_await pool.query(
+        "SELECT count(*) = cardinality($1::text[]) FROM unnest($1::text[]) AS h "
+        "JOIN chunks ON chunks.hash = decode(h, 'hex') "
+        "WHERE (EXISTS (SELECT 1 FROM chunk_uploads cu "
+        "               WHERE cu.user_id = $2::uuid AND cu.hash = chunks.hash) "
+        "  OR EXISTS (SELECT 1 FROM chunk_refs cr "
+        "             JOIN versions v ON v.id = cr.version_id "
+        "             JOIN nodes n ON n.id = v.node_id "
+        "             JOIN spaces s ON s.id = n.space_id AND s.deleted_at IS NULL "
+        "             WHERE cr.chunk_id = chunks.hash "
+        "             AND (s.owner_id = $2::uuid "
+        "               OR EXISTS (SELECT 1 FROM grants g "
+        "                          WHERE g.space_id = s.id "
+        "                            AND (g.node_id IS NULL OR g.node_id = n.id) "
+        "                            AND ((g.principal_type = 'user' AND g.principal_id = "
+        "$2::uuid) "
+        "                              OR (g.principal_type = 'group' AND g.principal_id IN "
+        "                                  (SELECT group_id FROM group_members "
+        "                                   WHERE user_id = $2::uuid)))))))",
+        {"{" + joined + "}", actor_id});
+    co_return !rows.rows.empty() && *rows.rows[0].cells[0] == "t";
+}
+
+net::awaitable<void> record_chunk_uploads(db::pool& pool, const std::string& user_id,
+                                          const std::vector<std::string>& hash_hexes) {
+    if (hash_hexes.empty()) {
+        co_return;
+    }
+    std::string joined;
+    for (const auto& hash : hash_hexes) {
+        if (!joined.empty()) {
+            joined += ',';
+        }
+        joined += hash;
+    }
+    co_await pool.query("INSERT INTO chunk_uploads (user_id, hash) "
+                        "SELECT $1::uuid, decode(h, 'hex') FROM unnest($2::text[]) AS h "
+                        "ON CONFLICT DO NOTHING",
+                        {user_id, "{" + joined + "}"});
+    // The 7-day TTL covers in-flight uploads; the 512-row cap bounds how
+    // many stored bytes one user can keep hostage in pending state.
+    co_await pool.query("DELETE FROM chunk_uploads WHERE user_id = $1 AND ("
+                        "  created_at < now() - interval '7 days'"
+                        "  OR hash NOT IN (SELECT hash FROM chunk_uploads WHERE user_id = $1 "
+                        "                  ORDER BY created_at DESC LIMIT 512))",
+                        {user_id});
+}
+
 net::awaitable<access_role> role_on_node(db::pool& pool, const auth::user& actor,
                                          const node_info& node) {
     // Soft-deleted spaces are invisible to every route, exactly like the

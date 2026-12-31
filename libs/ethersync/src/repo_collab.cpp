@@ -709,6 +709,9 @@ net::awaitable<void> offer_space_ownership(db::pool& pool, const auth::user& act
 
 net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& actor,
                                             std::string_view sid) {
+    // The old owner's id, captured from the transaction's CAS so the
+    // notification below cannot reach a random editor grant instead.
+    std::string from_id;
     co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
         // Claim the offer atomically: DELETE ... RETURNING is the CAS. Two
         // concurrent accepts used to both pass the existence check and bill
@@ -720,7 +723,7 @@ net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& ac
         if (offer.rows.empty()) {
             throw http::http_error{http::status::not_found, "No pending offer"};
         }
-        const std::string from_id{*offer.rows[0].cells[0]};
+        from_id = std::string{*offer.rows[0].cells[0]};
         // The bill moves: recompute the space's live usage once, in-transaction,
         // rather than trusting anything recorded at offer time.
         auto usage = co_await tx.query(
@@ -753,18 +756,16 @@ net::awaitable<void> accept_space_ownership(db::pool& pool, const auth::user& ac
     const auto offer = co_await pool.query("SELECT s.name FROM spaces s WHERE s.id = $1::uuid",
                                            params_of(std::string{sid}));
     const std::string name = offer.rows.empty() ? "" : std::string{*offer.rows[0].cells[0]};
-    // from_id for the audit trail: re-read from the grant the accept created.
-    const auto grant = co_await pool.query(
-        "SELECT principal_id::text FROM grants WHERE space_id = $1::uuid AND node_id IS NULL "
-        "AND principal_type = 'user' AND role = 'editor'",
-        params_of(std::string{sid}));
-    const std::string from_id = grant.rows.empty() ? "" : std::string{*grant.rows[0].cells[0]};
     co_await audit_event(pool, actor, "space.transferred", name,
                          json::serialize(json::object{{"from", from_id}}));
-    co_await notify_users(pool, {from_id}, "transfer",
-                          "Ownership of " + name + " transferred to " + actor.username +
-                              " — you keep editor access",
-                          "", "#/sharing", std::string{sid});
+    // Defensive: the CAS above returned the offeror; an empty id (a space
+    // row raced away) must not notify a bogus target.
+    if (!from_id.empty()) {
+        co_await notify_users(pool, {from_id}, "transfer",
+                              "Ownership of " + name + " transferred to " + actor.username +
+                                  " — you keep editor access",
+                              "", "#/sharing", std::string{sid});
+    }
 }
 
 net::awaitable<void> decline_space_ownership(db::pool& pool, const auth::user& actor,

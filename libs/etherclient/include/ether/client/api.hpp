@@ -129,6 +129,8 @@ struct chat_message {
     std::string attachment_mime;
     std::int64_t attachment_size{0}; // plaintext byte count
     std::string attachment_iv;
+    // Era the attachment bytes were sealed under; nullopt on legacy rows.
+    std::optional<int> attachment_key_generation;
     bool has_attachment() const { return !attachment_id.empty(); }
 };
 
@@ -338,9 +340,6 @@ class api_client {
     std::string admin_send(std::string_view method, std::string_view path,
                            std::string_view body_json);
 
-    // Presence: explicit app-activity report ('online' | 'away').
-    void set_presence(std::string_view status);
-
     // Notifications (latest 100, newest first).
     std::vector<notification> notifications();
     void delete_notification(std::string_view id);
@@ -390,11 +389,12 @@ class api_client {
     chat_message send_chat_message(std::string_view cid, std::string_view blob, std::string_view iv,
                                    const std::optional<int>& key_generation = std::nullopt,
                                    std::string_view attachment_id = "");
-    // Uploads an attachment's sealed bytes (base64) and returns its id; the
-    // send_chat_message call that carries the id claims it.
+    // Uploads sealed attachment bytes and returns their id; the send_chat_message
+    // that carries it claims it. key_generation = sealing era (cut-era refusal).
     std::string send_chat_attachment(std::string_view cid, std::string_view name,
                                      std::string_view mime, std::string_view iv,
-                                     std::string_view data);
+                                     std::string_view data,
+                                     const std::optional<int>& key_generation = std::nullopt);
     chat_attachment_data get_chat_attachment(std::string_view aid);
     void mark_conversation_read(std::string_view cid);
 
@@ -429,7 +429,7 @@ class api_client {
         std::vector<std::string> offline;
     };
     call_signal_report post_call_signal(std::string_view cid, const std::vector<std::string>& to,
-                          std::string_view blob, std::string_view iv);
+                                        std::string_view blob, std::string_view iv);
 
     [[nodiscard]] const std::string& username() const noexcept { return username_; }
 

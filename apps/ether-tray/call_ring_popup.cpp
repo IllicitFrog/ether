@@ -58,8 +58,10 @@ CallRingPopup::CallRingPopup(QWidget* parent)
     auto* title = new QLabel{tr("Incoming call")};
     title->setProperty("role", "header");
     name_ = new QLabel;
+    name_->setTextFormat(Qt::PlainText); // conversation names are peer text
     name_->setProperty("role", "rowName");
     kind_ = new QLabel;
+    kind_->setTextFormat(Qt::PlainText);
     kind_->setProperty("role", "muted");
     lines->addWidget(title);
     lines->addWidget(name_);

@@ -67,9 +67,9 @@ void wire_client_routes(http::router& routes, std::string version);
 // URL. The bearer token query param keeps working for native clients.
 // Call-capable sockets (tray, phone) stamp and clear the user's
 // call_ready_at, which drives call availability for contacts.
-http::ws_config make_ws_config(
-    db::pool& pool, http::ws_hub* hub = nullptr,
-    std::function<std::optional<std::pair<std::string, bool>>(const std::string& ticket)>
-        consume_ticket = {});
+http::ws_config
+make_ws_config(db::pool& pool, http::ws_hub* hub = nullptr,
+               std::function<std::optional<std::pair<std::string, bool>>(const std::string& ticket)>
+                   consume_ticket = {});
 
 } // namespace ether::sync

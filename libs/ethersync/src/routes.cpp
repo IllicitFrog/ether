@@ -63,6 +63,11 @@ make_ws_config(db::pool& pool, http::ws_hub* hub,
             if (!user.has_value()) {
                 co_return std::nullopt;
             }
+            if (user->must_change_password) {
+                // Forced rotation also closes the event socket: the central
+                // REST gate would 403 everything the socket feeds anyway.
+                co_return std::nullopt;
+            }
             user_id = user->id;
         }
         const auto parsed = boost::urls::parse_origin_form(req.target());

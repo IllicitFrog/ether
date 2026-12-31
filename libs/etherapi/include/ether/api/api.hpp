@@ -62,4 +62,8 @@ void wire_api_routes(http::router& routes, db::pool& pool, const auth::password_
 // Ops surface (plain localhost listener): /healthz and /metrics.
 void wire_ops_routes(http::router& routes, db::pool& pool, http::registry& metrics);
 
+// Password policy for NEW passwords (register/change/admin reset): the
+// given minimum plus a small denylist. Throws http::http_error(400).
+void validate_new_password(const std::string& password, unsigned min_len);
+
 } // namespace etherd

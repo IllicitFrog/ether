@@ -7,7 +7,6 @@
 #include <QBuffer>
 #include <QClipboard>
 #include <QCloseEvent>
-#include <QDate>
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
@@ -42,6 +41,7 @@
 
 #include <ether/client/vault_crypto.hpp>
 
+#include "db_time.hpp"
 #include "tray_icons.h"
 #include "tray_theme.h"
 
@@ -66,18 +66,6 @@ const char* const kEmoji[] = {
     "✌️",  "🤞", "🤟", "🤘", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️",  "🧡", "💛", "💚", "💙", "💜",
     "🔥", "✨", "🎉", "🎊", "💯", "✅", "❌", "⚡", "🍕", "🍺", "☕", "🎂", "🎁", "🐱", "🐶", "🚀",
 };
-
-// "2026-12-13 21:04:55.123-06" → "21:04" (today) or "12-11 21:04" (older).
-QString short_time(const std::string& created_at) {
-    const QString raw = QString::fromStdString(created_at);
-    const QString date = raw.section(' ', 0, 0);
-    const QString time = raw.section(' ', 1, 1).section(':', 0, 1);
-    if (date == QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"))) {
-        return time;
-    }
-    const QStringList yearless = date.split('-').mid(1);
-    return QStringLiteral("%1 %2").arg(yearless.join('-'), time);
-}
 
 // The web's fmtBytes: B, then KiB/MiB/GiB/TiB with one decimal below 10.
 QString byte_label(qint64 bytes) {
@@ -351,13 +339,17 @@ bool ChatDialog::unlock_with(const QString& password, QString* error) {
             *error = tr("No vault on this account yet — create one in the web app.");
             return false;
         }
-        const auto vault_key =
+        auto vault_key =
             ether::client::derive_vault_key(password.toStdString(), meta_->salt, meta_->iterations);
-        const auto der =
+        auto der =
             ether::client::open_sealed_text(vault_key, identity_row_->blob, identity_row_->iv);
         identity_key_ =
             std::vector<std::byte>(reinterpret_cast<const std::byte*>(der.data()),
                                    reinterpret_cast<const std::byte*>(der.data()) + der.size());
+        // These copies die at scope exit, and plain destruction does not
+        // scrub heap bytes: overwrite them before they go.
+        std::fill(der.begin(), der.end(), '\0');
+        std::fill(vault_key.begin(), vault_key.end(), std::byte{0});
         identity_loaded_ = true;
         me_id_ = api_->me_id();
     } catch (const ether::client::client_error& err) {
@@ -379,7 +371,9 @@ void ChatDialog::render_chat() {
     if (chat_view_ == nullptr) {
         chat_view_ = new QWidget;
         const auto box = new QVBoxLayout{chat_view_};
+        // Conversation names and usernames are peer text: never rich text.
         header_ = new QLabel;
+        header_->setTextFormat(Qt::PlainText);
         const auto split = new QSplitter;
 
         const auto left = new QWidget;
@@ -460,6 +454,7 @@ void ChatDialog::render_chat() {
         auto* pending_layout = new QHBoxLayout{pending_row_};
         pending_layout->setContentsMargins(0, 4, 0, 0);
         pending_label_ = new QLabel;
+        pending_label_->setTextFormat(Qt::PlainText); // file names are data
         pending_label_->setProperty("role", "muted");
         auto* pending_remove = new QToolButton;
         pending_remove->setIcon(tray_icons::make(tray_icons::Icon::Close, kIconInk));
@@ -831,7 +826,8 @@ void ChatDialog::apply_messages(
         if (found == message_rows_.end()) {
             continue;
         }
-        const std::vector<std::byte>* key = era_of(found->key_generation);
+        const std::vector<std::byte>* key =
+            era_of(found->attachment_key_generation.value_or(found->key_generation));
         if (key == nullptr) {
             continue; // sealed: a later wrap unlocks it, then the poll retries
         }
@@ -904,6 +900,7 @@ void ChatDialog::apply_messages(
         bubble_layout->setSpacing(4);
         if (!mine && is_group) {
             auto* sender = new QLabel{QString::fromStdString(message.sender_username)};
+            sender->setTextFormat(Qt::PlainText); // peer text must not render markup
             sender->setProperty("role", "sender");
             bubble_layout->addWidget(sender);
         }
@@ -914,11 +911,12 @@ void ChatDialog::apply_messages(
         // An attachment-only message carries no text line.
         if (!(body.isEmpty() && attachment != nullptr)) {
             auto* text = new QLabel{body};
+            text->setTextFormat(Qt::PlainText); // AutoText would render markup
             text->setWordWrap(true);
             text->setTextInteractionFlags(Qt::TextSelectableByMouse);
             bubble_layout->addWidget(text);
         }
-        auto* time = new QLabel{short_time(message.created_at)};
+        auto* time = new QLabel{ether_tray::short_time(message.created_at)};
         time->setProperty("role", "time");
         time->setAlignment(Qt::AlignRight);
         bubble_layout->addWidget(time);
@@ -1070,8 +1068,11 @@ std::set<std::string> ChatDialog::settled_attachment_ids() const {
     // decrypt yet, so fetching would burn the link every poll for nothing.
     const auto era_keys = conversation_keys_.find(open_convo_);
     for (const auto& message : message_rows_) {
-        if (!message.has_attachment() || (era_keys != conversation_keys_.end() &&
-                                          era_keys->second.contains(message.key_generation))) {
+        // The attachment's own era decides seal state; null means legacy,
+        // sealed under the message's era.
+        const int att_era = message.attachment_key_generation.value_or(message.key_generation);
+        if (!message.has_attachment() ||
+            (era_keys != conversation_keys_.end() && era_keys->second.contains(att_era))) {
             continue;
         }
         ids.insert(message.attachment_id);
@@ -1106,6 +1107,7 @@ QWidget* ChatDialog::attachment_row(const ether::client::chat_message& message) 
         new QLabel{cached == attachment_bytes_.end() ? QStringLiteral("🔒") : QStringLiteral("📄")};
     const QString name = QString::fromStdString(message.attachment_name);
     auto* name_label = new QLabel{name.isEmpty() ? tr("attachment") : name};
+    name_label->setTextFormat(Qt::PlainText);
     name_label->setWordWrap(false);
     chip_layout->addWidget(icon_label);
     chip_layout->addWidget(name_label);
@@ -1161,7 +1163,7 @@ void ChatDialog::send() {
             const auto sealed_att = ether::client::seal_chat_bytes(key, open_convo_, plain);
             attachment_id = api_->send_chat_attachment(
                 open_convo_, pending_att_->name.toStdString(), pending_att_->mime.toStdString(),
-                sealed_att.iv, sealed_att.blob);
+                sealed_att.iv, sealed_att.blob, era);
         }
         const auto sealed = ether::client::seal_chat_message(key, open_convo_, text.toStdString());
         api_->send_chat_message(open_convo_, sealed.blob, sealed.iv, era, attachment_id);

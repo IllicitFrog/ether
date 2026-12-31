@@ -2,9 +2,11 @@
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -125,6 +127,11 @@ class store {
     std::optional<master_key> master_;
     std::optional<aead> aead_;
     net::thread_pool file_pool_;
+    // Cached pending-bytes total behind check_pending_room: a 5s-stale ceiling
+    // is fine (flood guard, not accounting); gc invalidates.
+    std::mutex pending_mu_;
+    std::optional<std::uint64_t> pending_cache_;
+    std::chrono::steady_clock::time_point pending_cached_at_{};
 };
 
 } // namespace ether::store

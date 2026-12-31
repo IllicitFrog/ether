@@ -173,6 +173,8 @@ void wire_dr_routes_posix(http::router& routes, db::pool& pool, store::store& st
     };
 
     // ---- backup sync: the mirror side --------------------------------------
+    // The read side must NOT require restore mode: the daily sync pulls from a
+    // lived-in source — admin auth gates here, restore mode guards writes only.
 
     routes.add(http::verb::get, "/api/v1/admin/store/manifest",
                [&pool, require_admin](const request& req,

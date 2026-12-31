@@ -189,5 +189,9 @@ security. The security posture is documented in
 
 ## CI
 
-GitHub Actions on every push/PR: clang-format check, build + test matrix
-(gcc / clang, vcpkg with binary caching), and an ASan+UBSan job.
+GitHub Actions carries two manual (`workflow_dispatch`) workflows for the
+native tray: [tray-macos.yml](.github/workflows/tray-macos.yml) (macOS arm64
+bundle) and [tray-windows.yml](.github/workflows/tray-windows.yml) (MSVC
+installer). The server itself has no in-repo CI — verification is local per
+[AGENTS.md](AGENTS.md): the clang-format gate plus gcc/clang builds with
+ctest.

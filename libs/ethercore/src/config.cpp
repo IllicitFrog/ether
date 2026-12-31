@@ -13,6 +13,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 #pragma GCC diagnostic ignored "-Wshadow"
+#include <boost/url.hpp>
 #include <toml++/toml.hpp>
 #pragma GCC diagnostic pop
 
@@ -100,6 +101,11 @@ std::expected<config, config_error> validate(config cfg) {
             return std::unexpected(
                 config_error{"office.proxy forwards to a plain-HTTP upstream; office.url must "
                              "start with http://"});
+        }
+        // The proxy dials the parsed host/port at boot: an unparseable URL
+        // would be dereferenced as an empty optional there.
+        if (!boost::urls::parse_uri(cfg.office_url).has_value()) {
+            return std::unexpected(config_error{"office.url must be a parseable URL"});
         }
     }
     return cfg;

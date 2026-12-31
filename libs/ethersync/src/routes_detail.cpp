@@ -1,6 +1,8 @@
 #include "routes_detail.hpp"
 
 #include <algorithm>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
@@ -218,9 +220,17 @@ std::vector<manifest_chunk> parse_manifest(const json::object& body, std::uint64
             }
             return static_cast<std::uint64_t>(value.get_int64());
         };
-        out.push_back(manifest_chunk{.hash_hex = http::require_string(obj, "hash"),
-                                     .size = int_field("size"),
-                                     .offset = int_field("offset")});
+        const std::string hash_hex = http::require_string(obj, "hash");
+        // Lowercase hex only: the store's compares are lowercase, and junk
+        // would otherwise explode in decode(h, 'hex') as a 500.
+        if (hash_hex.size() != 64 ||
+            !std::all_of(hash_hex.begin(), hash_hex.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            })) {
+            throw http::http_error{http::status::bad_request, "invalid chunk hash"};
+        }
+        out.push_back(manifest_chunk{
+            .hash_hex = hash_hex, .size = int_field("size"), .offset = int_field("offset")});
     }
     return out;
 }
@@ -259,8 +269,15 @@ http::net::awaitable<void> index_photo_meta(db::pool& pool, store::store& storag
         co_return;
     }
     try {
-        const auto content = co_await node_content(pool, storage, actor, node.id);
-        const auto meta = image::extract_meta(content);
+        // Decode + EXIF parse is CPU work on up to 32 MiB: hop to the worker
+        // pool so the single-threaded io loop keeps serving other connections.
+        const auto meta = co_await net::co_spawn(
+            pool.worker_executor(),
+            [&]() -> net::awaitable<std::optional<image::photo_meta>> {
+                const auto content = co_await node_content(pool, storage, actor, node.id);
+                co_return image::extract_meta(content);
+            },
+            net::use_awaitable);
         if (meta.has_value()) {
             co_await upsert_photo_meta(pool, node.id, space_id, *meta);
         }
@@ -295,8 +312,15 @@ http::net::awaitable<void> index_audio_meta(db::pool& pool, store::store& storag
         co_return;
     }
     try {
-        const auto content = co_await node_content(pool, storage, actor, node.id);
-        const auto meta = audio::extract_meta(content);
+        // TagLib parse is CPU work on up to 128 MiB: hop to the worker pool
+        // so the single-threaded io loop keeps serving other connections.
+        const auto meta = co_await net::co_spawn(
+            pool.worker_executor(),
+            [&]() -> net::awaitable<std::optional<audio::audio_meta_data>> {
+                const auto content = co_await node_content(pool, storage, actor, node.id);
+                co_return audio::extract_meta(content);
+            },
+            net::use_awaitable);
         if (meta.has_value()) {
             co_await upsert_audio_meta(pool, node.id, space_id, *meta);
         }
@@ -392,7 +416,8 @@ range_request parse_range_header(const request& req, std::uint64_t total) {
     }
     try {
         if (first.empty()) {
-            // Suffix form: the last N bytes.
+            // Suffix form: the last N bytes; a suffix longer than the
+            // representation yields the whole representation (RFC 7233).
             if (!digits(second)) {
                 out.kind = range_request::full;
                 return out;
@@ -402,6 +427,7 @@ range_request parse_range_header(const request& req, std::uint64_t total) {
                 return out; // unsatisfiable
             }
             out.start = total >= n ? total - n : 0;
+            out.end = total - 1;
         } else {
             if (!digits(first)) {
                 out.kind = range_request::full;

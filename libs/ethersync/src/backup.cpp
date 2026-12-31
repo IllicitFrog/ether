@@ -22,6 +22,8 @@
 #include <ether/sync/repo.hpp>
 #include <ether/sync/zip.hpp>
 
+#include "repo_shared.hpp" // may_reference_chunks: the restore's possession gate
+
 namespace ether::sync::backup {
 namespace {
 
@@ -56,6 +58,25 @@ std::string date_compact() {
     std::tm tm{};
     gmtime_r(&now, &tm);
     return std::format("{:04}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
+// Comma-joined ids (the book_ids string_agg here) split back into a list.
+std::vector<std::string> split_commas(const std::string& joined) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= joined.size()) {
+        const std::size_t comma = joined.find(',', start);
+        const std::string part =
+            joined.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!part.empty()) {
+            out.push_back(part);
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return out;
 }
 
 // Node tree of one space -> zip items. Folder paths are joined from names;
@@ -172,18 +193,25 @@ net::awaitable<std::string> calendar_ics(db::pool& pool, const std::string& sid)
 }
 
 net::awaitable<std::string> recipes_json(db::pool& pool, const std::string& sid) {
+    // Book membership rides recipe_book_members (migration 021 dropped the
+    // single book_id): export book ids, the REST API's book_ids shape.
     auto rows = co_await pool.query(
         "SELECT r.title, r.description, r.ingredients, r.steps, r.tags, r.servings, "
-        "r.prep_minutes, r.cook_minutes, b.name FROM recipes r "
-        "LEFT JOIN recipe_books b ON b.id = r.book_id WHERE r.space_id = $1::uuid "
+        "r.prep_minutes, r.cook_minutes, "
+        "COALESCE((SELECT string_agg(m.book_id::text, ',') FROM recipe_book_members m "
+        "WHERE m.recipe_id = r.id), '') FROM recipes r WHERE r.space_id = $1::uuid "
         "ORDER BY r.created_at",
         {sid});
     json::array out;
     for (const auto& row : rows.rows) {
         const auto& c = row.cells;
+        json::array book_ids;
+        for (const auto& book : split_commas(*c[8])) {
+            book_ids.push_back(json::string{book});
+        }
         json::object recipe{{"title", c[0].value_or("")},
                             {"description", c[1].value_or("")},
-                            {"book", c[8].value_or("")},
+                            {"book_ids", std::move(book_ids)},
                             {"servings", c[5].value_or("")}};
         recipe["ingredients"] = json::parse(c[2].value_or("[]"));
         recipe["steps"] = json::parse(c[3].value_or("[]"));
@@ -570,6 +598,19 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
         throw http::http_error{http::status::bad_request, "Invalid backup manifest",
                                chunks.error()};
     }
+    // Possession gate before any fetch: the manifest is client-supplied, and a
+    // known hash must not assemble foreign bytes into this user's archive.
+    {
+        std::vector<std::string> hashes;
+        hashes.reserve(chunks->size());
+        for (const auto& span : *chunks) {
+            hashes.push_back(span.hash);
+        }
+        if (!(co_await may_reference_chunks(pool, actor.id, hashes))) {
+            throw http::http_error{http::status::bad_request, "Unknown chunk",
+                                   "manifest references chunks this account does not hold"};
+        }
+    }
 
     // read_at over the chunk tiling: caches the last chunk fetched.
     auto cache = std::make_shared<std::pair<std::size_t, std::vector<std::byte>>>(
@@ -746,6 +787,16 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
                 continue;
             }
             auto stored = co_await storage.put(std::span<const std::byte>{*data});
+            // The chunks were stored server-side on the actor's behalf;
+            // record possession or commit's gate would refuse them.
+            {
+                std::vector<std::string> chunk_hashes;
+                chunk_hashes.reserve(stored.chunks.size());
+                for (const auto& chunk : stored.chunks) {
+                    chunk_hashes.push_back(chunk.hash_hex);
+                }
+                co_await record_chunk_uploads(pool, actor.id, chunk_hashes);
+            }
             commit_request req;
             req.name = file_name;
             if (!parent_id.empty()) {
@@ -847,6 +898,14 @@ net::awaitable<json::object> restore(db::pool& pool, store::store& storage, cons
         }
         const std::string name = entry.name.substr(entry.name.find('/') + 1);
         auto stored = co_await storage.put(std::span<const std::byte>{*data});
+        {
+            std::vector<std::string> chunk_hashes;
+            chunk_hashes.reserve(stored.chunks.size());
+            for (const auto& chunk : stored.chunks) {
+                chunk_hashes.push_back(chunk.hash_hex);
+            }
+            co_await record_chunk_uploads(pool, actor.id, chunk_hashes);
+        }
         commit_request req;
         req.name = name;
         std::uint64_t offset = 0;
