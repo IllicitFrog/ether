@@ -1,11 +1,14 @@
 #include "routes_detail.hpp"
 
+#include "repo_shared.hpp"
+
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <chrono>
 #include <optional>
+#include <set>
 #include <string>
 
 #include <spdlog/spdlog.h>
@@ -291,8 +294,10 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
 
     // Master-password change: swap KDF params and every item blob in one shot.
     // Folder names are sealed under the same key, so they travel here too
-    // (optional `folders` array). Every item (and every folder when the array
-    // is given) must be covered — stragglers stay sealed under the dead key.
+    // (optional `folders` array). A rotation must cover every entry — a
+    // straggler stays sealed under the dead key. A request that leaves the key
+    // as it is (setting up or rotating a recovery code) re-seals nothing and
+    // may post an empty array.
     routes.add(
         http::verb::post, "/api/v1/vault/rekey",
         [&pool](const request& req, const params&) -> http::net::awaitable<response> {
@@ -311,71 +316,102 @@ void wire_vault_routes(http::router& routes, db::pool& pool, store::store& stora
                                              "folders must be an array of re-encrypted "
                                              "names (max 10000)");
             }
+            const std::string kdf = opt_string(body, "kdf", "pbkdf2-sha256");
+            const std::string salt = http::require_string(body, "salt");
+            const std::string check_blob = http::require_string(body, "check_blob");
+            const std::string iterations = std::to_string(static_cast<long long>(
+                body.if_contains("iterations") != nullptr && body.at("iterations").is_int64()
+                    ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 600000, 10000000)
+                    : 600000));
+            // True when every posted id is a row of THIS vault, posted once,
+            // and the table holds no other row. `table` is one of two literals
+            // here, never client input.
+            const auto covers = [](db::session& tx, std::string_view table,
+                                   const std::string& vault_id, const std::set<std::string>& ids,
+                                   std::size_t postings) -> net::awaitable<bool> {
+                std::string joined;
+                for (const auto& id : ids) {
+                    if (!joined.empty()) {
+                        joined += ',';
+                    }
+                    joined += id;
+                }
+                const std::string t{table};
+                auto counted =
+                    co_await tx.query("SELECT (SELECT count(*) FROM " + t +
+                                          " WHERE vault_id = $1::uuid), "
+                                          "(SELECT count(*) FROM unnest($2::uuid[]) AS u JOIN " +
+                                          t + " r ON r.id = u AND r.vault_id = $1::uuid)",
+                                      {vault_id, "{" + joined + "}"});
+                const auto& cells = counted.rows.at(0).cells;
+                const auto posted = static_cast<std::int64_t>(ids.size());
+                const auto held = std::stoll(*cells[0]);  // rows the table has
+                const auto mine = std::stoll(*cells[1]);  // posted ids that are its rows
+                const bool once = ids.size() == postings; // no id repeated
+                co_return held == posted&& mine == posted&& once;
+            };
             co_await pool.with_transaction([&](db::session& tx) -> net::awaitable<void> {
-                // A rekey rotates the key, so the old recovery wrap would
-                // point at a dead key; absent fields clear it.
-                auto vault = co_await tx.query(
-                    "UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
-                    "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
-                    "updated_at = now() WHERE user_id = $1::uuid "
-                    "RETURNING id::text",
-                    {actor.id, opt_string(body, "kdf", "pbkdf2-sha256"),
-                     http::require_string(body, "salt"),
-                     std::to_string(static_cast<long long>(
-                         body.if_contains("iterations") != nullptr &&
-                                 body.at("iterations").is_int64()
-                             ? std::clamp<std::int64_t>(body.at("iterations").as_int64(), 600000,
-                                                        10000000)
-                             : 600000)),
-                     http::require_string(body, "check_blob"), opt_string(body, "recovery_salt"),
-                     opt_string(body, "recovery_blob")});
-                if (vault.rows.empty()) {
+                auto current = co_await tx.query(
+                    "SELECT id::text, kdf, salt, iterations::text, check_blob FROM vaults "
+                    "WHERE user_id = $1::uuid FOR UPDATE",
+                    {actor.id});
+                if (current.rows.empty()) {
                     throw http::http_error{http::status::not_found, "No vault"};
                 }
-                const std::string vault_id = *vault.rows[0].cells[0];
+                const auto& have = current.rows[0].cells;
+                const std::string vault_id = *have[0];
+                // The same KDF, params and check blob mean the same key.
+                const bool same_key = have[1].value_or("") == kdf && have[2].value_or("") == salt &&
+                                      have[3].value_or("") == iterations &&
+                                      have[4].value_or("") == check_blob;
+                // A rekey rotates the key, so the old recovery wrap would
+                // point at a dead key; absent fields clear it.
+                co_await tx.query("UPDATE vaults SET kdf = $2, salt = $3, iterations = $4, "
+                                  "check_blob = $5, recovery_salt = $6, recovery_blob = $7, "
+                                  "updated_at = now() WHERE user_id = $1::uuid",
+                                  {actor.id, kdf, salt, iterations, check_blob,
+                                   opt_string(body, "recovery_salt"),
+                                   opt_string(body, "recovery_blob")});
+                std::set<std::string> item_ids;
                 for (const auto& item : items->as_array()) {
                     if (!item.is_object()) {
                         throw http::http_error{http::status::bad_request, "Invalid item"};
                     }
                     const auto& obj = item.as_object();
-                    const std::vector<std::optional<std::string>> item_params{
-                        std::string{obj.at("id").as_string()}, vault_id,
-                        std::string{obj.at("blob").as_string()},
-                        std::string{obj.at("iv").as_string()}};
+                    const std::string id{obj.at("id").as_string()};
+                    require_uuid(id);
+                    item_ids.insert(id);
                     co_await tx.query(
                         "UPDATE vault_items SET blob = $3, iv = $4, updated_at = now() "
                         "WHERE id = $1::uuid AND vault_id = $2::uuid",
-                        item_params);
+                        {id, vault_id, std::string{obj.at("blob").as_string()},
+                         std::string{obj.at("iv").as_string()}});
                 }
-                // Updates are vault-scoped, so a stale id just no-ops; the count
-                // catches anything left sealed under the dead key (400 rolls back).
-                const auto kept = co_await tx.query(
-                    "SELECT count(*) FROM vault_items WHERE vault_id = $1::uuid", {vault_id});
-                if (std::stoll(*kept.rows[0].cells[0]) !=
-                    static_cast<std::int64_t>(items->as_array().size())) {
+                if (!same_key && !(co_await covers(tx, "vault_items", vault_id, item_ids,
+                                                   items->as_array().size()))) {
                     throw http::http_error{http::status::bad_request, "Invalid request",
                                            "rekey must cover every entry"};
                 }
                 if (folders != nullptr) {
+                    std::set<std::string> folder_ids;
                     for (const auto& folder : folders->as_array()) {
                         if (!folder.is_object()) {
                             throw http::http_error{http::status::bad_request, "Invalid folder"};
                         }
                         const auto& obj = folder.as_object();
-                        const std::vector<std::optional<std::string>> folder_params{
-                            std::string{obj.at("id").as_string()}, vault_id,
-                            std::string{obj.at("name_blob").as_string()},
-                            std::string{obj.at("name_iv").as_string()}};
+                        const std::string id{obj.at("id").as_string()};
+                        require_uuid(id);
+                        folder_ids.insert(id);
                         co_await tx.query("UPDATE vault_folders SET name_blob = $3, name_iv = $4 "
                                           "WHERE id = $1::uuid AND vault_id = $2::uuid",
-                                          folder_params);
+                                          {id, vault_id,
+                                           std::string{obj.at("name_blob").as_string()},
+                                           std::string{obj.at("name_iv").as_string()}});
                     }
                     // Absent array means "no folders to rename"; a present one
                     // must cover every folder, or a sealed name outlives the key.
-                    const auto folder_count = co_await tx.query(
-                        "SELECT count(*) FROM vault_folders WHERE vault_id = $1::uuid", {vault_id});
-                    if (std::stoll(*folder_count.rows[0].cells[0]) !=
-                        static_cast<std::int64_t>(folders->as_array().size())) {
+                    if (!same_key && !(co_await covers(tx, "vault_folders", vault_id, folder_ids,
+                                                       folders->as_array().size()))) {
                         throw http::http_error{http::status::bad_request, "Invalid request",
                                                "rekey must cover every folder"};
                     }

@@ -244,6 +244,47 @@ TEST_CASE("native spaces: zero-knowledge storage and master rules") {
         CHECK(items_after.at(0).as_object().at("blob").as_string() == "YmxvYjM=");
     }
 
+    // The same key with nothing to re-seal is how a recovery code is set up or
+    // rotated: KDF params and check blob come back unchanged, so an empty
+    // items array is right, not a miss.
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                 json::serialize(json::object{{"salt", "aabb"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "n3"},
+                                              {"recovery_salt", "cafe"},
+                                              {"recovery_blob", R"({"blob":"cgE=","iv":"cgk="})"},
+                                              {"items", json::array{}}}))
+                .result_int() == 200);
+    {
+        const auto after =
+            json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body()).as_object();
+        CHECK(after.at("recovery_salt").as_string() == "cafe");
+        CHECK(after.at("recovery_blob").as_string() == R"({"blob":"cgE=","iv":"cgk="})");
+        const auto items_after =
+            json::parse(send(s.port, http::verb::get, "/api/v1/vault/items", vid).body())
+                .as_array();
+        REQUIRE(items_after.size() == 1);
+        CHECK(items_after.at(0).as_object().at("blob").as_string() == "YmxvYjM=");
+    }
+
+    // A rotation padding its list with a repeat of a real id claims as many
+    // postings as there are rows while one row goes unre-sealed. A head count
+    // would take it; the ids themselves are what must cover the vault.
+    const auto second = send(s.port, http::verb::post, "/api/v1/vault/items", vid,
+                             json::serialize(json::object{{"blob", "YmxvYjQ="}, {"iv", "aXZ0"}}));
+    REQUIRE(second.result_int() == 201);
+    const auto again = json::object{{"id", item_id}, {"blob", "YmxvYjM="}, {"iv", "aXZ3"}};
+    REQUIRE(send(s.port, http::verb::post, "/api/v1/vault/rekey", vid,
+                 json::serialize(json::object{{"salt", "9999"},
+                                              {"iterations", 600000},
+                                              {"check_blob", "n4"},
+                                              {"items", json::array{again, again}}}))
+                .result_int() == 400);
+    CHECK(json::parse(send(s.port, http::verb::get, "/api/v1/vault", vid).body())
+              .as_object()
+              .at("salt")
+              .as_string() == "aabb");
+
     REQUIRE(send(s.port, http::verb::delete_, "/api/v1/vault/items/" + item_id, vid).result_int() ==
             204);
     REQUIRE(send(s.port, http::verb::delete_, "/api/v1/vault", vid).result_int() == 204);
