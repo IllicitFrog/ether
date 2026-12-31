@@ -59,11 +59,7 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
     // Share-password guesses cost a full argon2 verify; cap them per source
     // address and per link — this path is unauthenticated.
     const auto share_limiter = std::make_shared<http::rate_limiter>();
-    // Chunk ingest and the exists-probe cost server work per request; per-user
-    // budgets, wide enough for bulk sync (512 hashes at 60/min = 30k hashes/min).
-    const auto chunk_limiter = std::make_shared<http::rate_limiter>();
     constexpr auto kShareWindow = std::chrono::seconds{60};
-    constexpr auto kChunkWindow = std::chrono::seconds{60};
     routes.add(http::verb::post, "/api/v1/spaces",
                [&pool](const request& req, const params&) -> http::net::awaitable<response> {
                    const auto actor = co_await auth::require_user(pool, req);
@@ -647,48 +643,42 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
                                                        req, forced ? node.name : "");
         });
 
-    routes.add(http::verb::post, "/api/v1/chunks",
-               [&pool, &storage, chunk_limiter,
-                kChunkWindow](const request& req, const params&) -> http::net::awaitable<response> {
-                   const auto actor = co_await auth::require_user(pool, req);
-                   if (!chunk_limiter->allow("chunk-ingest:" + actor.id, 120, kChunkWindow)) {
-                       co_return http::make_problem(http::status::too_many_requests,
-                                                    "Too many uploads",
-                                                    "chunk ingest throttled; retry in a minute");
-                   }
-                   const auto hash = req["X-Ether-Blake3"];
-                   if (hash.empty()) {
-                       // browser path: server hashes plaintext and reports it back
-                       const auto hex = co_await storage.ingest_plain(
-                           store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
-                       co_await record_chunk_uploads(pool, actor.id, {hex});
-                       co_return http::make_json(http::status::ok, json::object{{"hash", hex}});
-                   }
-                   const auto body =
-                       store::as_bytes(std::string_view{req.body().data(), req.body().size()});
-                   try {
-                       co_await storage.ingest_chunk(std::string{hash}, body);
-                   } catch (const std::runtime_error& err) {
-                       throw http::http_error{http::status::unprocessable_entity,
-                                              "Chunk verification failed", err.what()};
-                   }
-                   co_await record_chunk_uploads(pool, actor.id, {std::string{hash}});
-                   response res{http::status::no_content, 11};
-                   res.prepare_payload();
-                   co_return res;
-               });
+    // No per-request budget here: the browser posts one 4 MiB chunk per request
+    // and the tray one per 128 KiB, so any request cap throttles ordinary
+    // uploads. Unreferenced bytes are already bounded by check_pending_room.
+    routes.add(
+        http::verb::post, "/api/v1/chunks",
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
+            const auto actor = co_await auth::require_user(pool, req);
+            const auto hash = req["X-Ether-Blake3"];
+            if (hash.empty()) {
+                // browser path: server hashes plaintext and reports it back
+                const auto hex = co_await storage.ingest_plain(
+                    store::as_bytes(std::string_view{req.body().data(), req.body().size()}));
+                co_await record_chunk_uploads(pool, actor.id, {hex});
+                co_return http::make_json(http::status::ok, json::object{{"hash", hex}});
+            }
+            const auto body =
+                store::as_bytes(std::string_view{req.body().data(), req.body().size()});
+            try {
+                co_await storage.ingest_chunk(std::string{hash}, body);
+            } catch (const std::runtime_error& err) {
+                throw http::http_error{http::status::unprocessable_entity,
+                                       "Chunk verification failed", err.what()};
+            }
+            co_await record_chunk_uploads(pool, actor.id, {std::string{hash}});
+            response res{http::status::no_content, 11};
+            res.prepare_payload();
+            co_return res;
+        });
 
     routes.add(
         http::verb::post, "/api/v1/chunks/exists",
-        [&pool, &storage, chunk_limiter,
-         kChunkWindow](const request& req, const params&) -> http::net::awaitable<response> {
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
-            // The probe answers for any store-held hash; uncapped it is a cheap
-            // global oracle — the per-user budget gates bulk sync use instead.
-            if (!chunk_limiter->allow("chunk-exists:" + actor.id, 60, kChunkWindow)) {
-                co_return http::make_problem(http::status::too_many_requests, "Too many probes",
-                                             "chunk probe throttled; retry in a minute");
-            }
+            // Likewise uncapped: the tray probes once per sync batch, which
+            // flushes whenever its queue runs dry, so small files mean many
+            // small probes and any per-request cap fails their batches.
             const auto body = http::require_object(req);
             const auto* hashes = body.if_contains("hashes");
             if (hashes == nullptr || !hashes->is_array()) {
@@ -728,15 +718,8 @@ void wire_files_routes(http::router& routes, db::pool& pool, store::store& stora
     // in one transaction — the fsync-bound disk pays once per batch.
     routes.add(
         http::verb::post, "/api/v1/chunks/batch",
-        [&pool, &storage, chunk_limiter,
-         kChunkWindow](const request& req, const params&) -> http::net::awaitable<response> {
+        [&pool, &storage](const request& req, const params&) -> http::net::awaitable<response> {
             const auto actor = co_await auth::require_user(pool, req);
-            // Same budget as the single-chunk ingest: one batch request is
-            // one request for the limiter, whatever it carries.
-            if (!chunk_limiter->allow("chunk-ingest:" + actor.id, 120, kChunkWindow)) {
-                co_return http::make_problem(http::status::too_many_requests, "Too many uploads",
-                                             "chunk ingest throttled; retry in a minute");
-            }
             const std::string_view raw{req.body().data(), req.body().size()};
             const auto read_u32_le = [&raw](std::size_t at) {
                 return static_cast<std::uint32_t>(static_cast<unsigned char>(raw[at])) |
