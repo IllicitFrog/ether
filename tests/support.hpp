@@ -9,8 +9,10 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include <ether/db/pool.hpp>
+#include <ether/store/store.hpp>
 
 namespace ether::test {
 
@@ -35,6 +37,17 @@ inline db::pool make_pool_or_skip() {
     } catch (const std::exception&) {
         SKIP("postgres test database unavailable (tried: " << dsn << ")");
     }
+}
+
+// Store parameters for fixtures on the shared test database. Each case opens
+// its own throwaway store while `chunks` keeps the rows of earlier cases, so
+// the checks in store::open() — which the server never skips — are off here.
+inline store::storage_params fixture_storage(std::filesystem::path root) {
+    store::storage_params params;
+    params.root = std::move(root);
+    params.chunking = {64 * 1024, 128 * 1024, 512 * 1024};
+    params.shared_database = true;
+    return params;
 }
 
 namespace http = boost::beast::http;

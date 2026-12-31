@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,12 +29,21 @@ struct storage_params {
     chunking_params chunking{1024 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024};
     // Ceiling on unreferenced chunk bytes (0 disables).
     std::uint64_t pending_cap{16ull << 30};
+    // Test fixtures and benchmarks open a fresh store on a database shared with
+    // other stores: they skip the checks in open(). The server never sets it.
+    bool shared_database{false};
 };
 
 struct stored_chunk {
     std::string hash_hex;
     std::uint64_t plain_size{0};
     std::uint64_t stored_size{0};
+};
+
+// Thrown by open() when the store cannot be what the database says it is: a
+// missing volume, a missing or wrong master key, chunk rows without objects.
+struct store_mismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 // Chunk-level storage: FastCDC chunking, BLAKE3 identity, zstd payload,
@@ -43,8 +53,11 @@ class store {
   public:
     store(storage_params params, db::pool& database);
 
-    // Layout dirs, sweep stale tmp files, load/create the master key.
+    // Refuses a store that does not match the database (store_mismatch) before
+    // creating anything; then layout dirs, stale tmp sweep, master key.
     net::awaitable<void> open();
+    // Chunk rows the last open() found on disk (0 when the checks were skipped).
+    [[nodiscard]] std::uint64_t verified_chunks() const noexcept { return verified_chunks_; }
 
     struct put_result {
         std::vector<stored_chunk> chunks;
@@ -114,6 +127,8 @@ class store {
     [[nodiscard]] bool encrypted() const { return master_.has_value(); }
 
   private:
+    net::awaitable<void> require_store_for_database();
+    net::awaitable<void> verify_objects();
     // Pending-ingest accounting for the unreferenced-chunk ceiling.
     net::awaitable<std::uint64_t> pending_bytes();
     net::awaitable<void> check_pending_room(std::uint64_t incoming);
@@ -132,6 +147,7 @@ class store {
     std::mutex pending_mu_;
     std::optional<std::uint64_t> pending_cache_;
     std::chrono::steady_clock::time_point pending_cached_at_{};
+    std::uint64_t verified_chunks_{0};
 };
 
 } // namespace ether::store

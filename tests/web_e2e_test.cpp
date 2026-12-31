@@ -96,11 +96,7 @@ struct web_stack {
 
     explicit web_stack(db::pool& pool, const std::filesystem::path& web_root,
                        const std::filesystem::path& store_root, std::string client_version = "")
-        : storage(ether::store::storage_params{.root = store_root,
-                                               .zstd_level = 3,
-                                               .encryption = true,
-                                               .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool) {
+        : storage(ether::test::fixture_storage(store_root), pool) {
         ether::test::run(storage.open());
         tickets = std::make_shared<etherd::ws_tickets>();
         // Generous login budget: the lockout section needs more attempts per

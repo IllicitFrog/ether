@@ -76,6 +76,24 @@ scripts/backup.sh /var/backups/ether ether_dev build/runtime-storage
 scripts/restore-drill.sh ether_dev build/runtime-storage
 ```
 
+### The store must match the database
+
+The object store and the database are one instance, so `etherd` refuses to
+start when they disagree instead of serving half an instance:
+
+- the objects tree under the storage root is missing while the database holds
+  chunks (the volume is not mounted, or the directory was removed);
+- `master.key` is missing while encrypted chunks exist: a new key could never
+  read them, so none is generated;
+- a chunk row has no object on disk, or the key cannot decrypt a sample of them;
+- encryption is turned off while encrypted chunks exist.
+
+The first two refuse before the store is touched; every refusal exits with
+status 1 before a request is accepted, and names the count. Fix the cause and
+start again: mount the volume, or restore the object store and `master.key`
+from the same backup. Objects restored without the key they were sealed with
+stay unreadable, which is why the key is part of the backup.
+
 ## Instance stats from etherctl
 
 ```sh

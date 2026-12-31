@@ -49,12 +49,7 @@ struct stack {
     std::string space_id;
 
     explicit stack(db::pool& pool, const std::filesystem::path& root)
-        : storage(ether::store::storage_params{.root = root,
-                                               .zstd_level = 3,
-                                               .encryption = true,
-                                               .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool),
-          notifier(pool.dsn(), hub) {
+        : storage(ether::test::fixture_storage(root), pool), notifier(pool.dsn(), hub) {
         ether::test::run(storage.open());
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
         ether::sync::wire_sync_routes(api, pool, storage);

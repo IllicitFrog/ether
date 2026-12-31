@@ -9,6 +9,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unistd.h>
 
 #include "ether/content/compress.hpp"
@@ -31,12 +32,19 @@ std::size_t checked_plain_size(std::uint64_t declared, std::size_t max_chunk) {
     return static_cast<std::size_t>(declared);
 }
 
+std::string chunk_count(std::uint64_t n) {
+    return std::to_string(n) + (n == 1 ? " chunk" : " chunks");
+}
+
 } // namespace
 
 store::store(storage_params params, db::pool& database)
     : params_(params), database_(database), objects_(params_.root) {}
 
 net::awaitable<void> store::open() {
+    if (!params_.shared_database) {
+        co_await require_store_for_database();
+    }
     co_await net::co_spawn(
         file_pool_,
         [this]() -> net::awaitable<void> {
@@ -49,6 +57,127 @@ net::awaitable<void> store::open() {
             co_return;
         },
         net::use_awaitable);
+    if (!params_.shared_database) {
+        co_await verify_objects();
+    }
+}
+
+// The store and the database are one instance: once chunks exist, a missing
+// objects tree or master key is data loss in progress. Creating them would
+// hide that behind a healthy start, so refuse first and write nothing.
+net::awaitable<void> store::require_store_for_database() {
+    const auto counts =
+        co_await database_.query("SELECT count(*), count(*) FILTER (WHERE encrypted) FROM chunks");
+    const auto& cells = counts.rows.at(0).cells;
+    const auto rows = std::stoull(*cells[0]);
+    const auto sealed = std::stoull(*cells[1]);
+    const auto root = params_.root;
+    const bool encryption = params_.encryption;
+    co_await net::co_spawn(
+        file_pool_,
+        [=]() -> net::awaitable<void> {
+            std::error_code ec;
+            const bool objects = std::filesystem::exists(root / "objects", ec);
+            if (ec) {
+                throw store_mismatch{"cannot inspect object store " + root.string() + ": " +
+                                     ec.message()};
+            }
+            if (rows > 0 && !objects) {
+                throw store_mismatch{"the objects tree " + (root / "objects").string() +
+                                     " is missing but the database holds " + chunk_count(rows) +
+                                     " — mount the storage volume, or restore the object store and "
+                                     "master.key from backup"};
+            }
+            if (sealed > 0 && !encryption) {
+                throw store_mismatch{"encryption is disabled in the configuration but the database "
+                                     "holds " +
+                                     chunk_count(sealed) + " sealed with it, which cannot be read"};
+            }
+            const bool key = std::filesystem::exists(root / "master.key", ec);
+            if (sealed > 0 && !key) {
+                throw store_mismatch{"master.key is missing from " + root.string() +
+                                     " but the database holds " + chunk_count(sealed) +
+                                     " sealed with it — restore it from backup; a new key cannot "
+                                     "read them"};
+            }
+            co_return;
+        },
+        net::use_awaitable);
+}
+
+// Every chunk row needs its object on disk, and the key must open what it
+// reads: one bad sample proves the key wrong as surely as a full read would.
+net::awaitable<void> store::verify_objects() {
+    constexpr std::size_t kPage = 5000;
+    constexpr std::size_t kSamples = 8;
+    std::optional<std::string> after; // last hash checked: keyset paging
+    std::uint64_t total = 0;
+    std::uint64_t missing = 0;
+    std::string example; // first missing hash, for the message
+    const std::string page_sql =
+        "SELECT encode(hash, 'hex') FROM chunks WHERE ($1::bytea IS NULL OR hash > $1::bytea) "
+        "ORDER BY hash LIMIT " +
+        std::to_string(kPage);
+    while (true) {
+        std::vector<std::optional<std::string>> params{std::nullopt};
+        if (after.has_value()) {
+            params[0] = "\\x" + *after;
+        }
+        const auto page = co_await database_.query(page_sql, params);
+        if (page.rows.empty()) {
+            break;
+        }
+        co_await net::co_spawn(
+            file_pool_,
+            [&]() -> net::awaitable<void> {
+                for (const auto& row : page.rows) {
+                    const auto& hash = *row.cells[0];
+                    ++total;
+                    if (!objects_.exists(hash)) {
+                        ++missing;
+                        if (example.empty()) {
+                            example = hash;
+                        }
+                    }
+                    after = hash;
+                }
+                co_return;
+            },
+            net::use_awaitable);
+        if (page.rows.size() < kPage) {
+            break;
+        }
+    }
+    if (missing > 0) {
+        throw store_mismatch{std::to_string(missing) + " of " + std::to_string(total) +
+                             " chunk objects are missing from " + params_.root.string() +
+                             " (for example " + example +
+                             ") — restore the object store from backup"};
+    }
+    if (aead_.has_value()) {
+        const auto sample = co_await database_.query(
+            "SELECT encode(hash, 'hex') FROM chunks WHERE encrypted ORDER BY hash LIMIT " +
+            std::to_string(kSamples));
+        for (const auto& row : sample.rows) {
+            const auto& hash = *row.cells[0];
+            co_await net::co_spawn(
+                file_pool_,
+                [this, &hash]() -> net::awaitable<void> {
+                    try {
+                        static_cast<void>(read_chunk_blocking(hash, true));
+                    } catch (const std::exception& err) {
+                        throw store_mismatch{"master.key does not match the stored objects (" +
+                                             std::string{err.what()} + " for chunk " +
+                                             hash.substr(0, 12) +
+                                             ") — restore the master.key that belongs to this "
+                                             "store"};
+                    }
+                    co_return;
+                },
+                net::use_awaitable);
+        }
+    }
+    verified_chunks_ = total;
 }
 
 void store::store_chunk(const std::vector<std::byte>& chunk, std::string& hash_hex_out,

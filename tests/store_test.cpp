@@ -4,6 +4,7 @@
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include <ether/content/compress.hpp>
@@ -306,4 +307,142 @@ TEST_CASE("ingest_chunk refuses frames declaring oversized content") {
     const auto rows = ether::test::run(pool.query(
         "SELECT 1 FROM chunks WHERE hash = decode($1, 'hex')", {store::hash_hex(plain)}));
     CHECK(rows.rows.empty());
+}
+
+// ---- startup consistency -------------------------------------------------------
+// The store and the database are one instance. Each case fills both from one
+// store, damages the disk side the way a lost volume or a bad restore does,
+// and reopens: the server must refuse rather than start on half an instance.
+
+namespace {
+
+// Writes random data through a store at root; the store is closed on return.
+std::vector<std::string> seed_store(db::pool& pool, const std::filesystem::path& root,
+                                    std::size_t bytes) {
+    store::store storage{small_params(root, true), pool};
+    ether::test::run(storage.open());
+    const auto result = ether::test::run(storage.put(make_random(bytes, 7)));
+    std::vector<std::string> hashes;
+    for (const auto& chunk : result.chunks) {
+        hashes.push_back(chunk.hash_hex);
+    }
+    return hashes;
+}
+
+// open() must refuse with a message containing `text`.
+void expect_refusal(store::store& storage, std::string_view text) {
+    try {
+        ether::test::run(storage.open());
+        FAIL("open accepted a store that does not match the database");
+    } catch (const store::store_mismatch& err) {
+        INFO("refusal: " << err.what());
+        CHECK(std::string_view{err.what()}.find(text) != std::string_view::npos);
+    }
+}
+
+} // namespace
+
+TEST_CASE("open accepts the store the database was written with") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+
+    store::store storage{small_params(root.path, true), pool};
+    ether::test::run(storage.open());
+    CHECK(storage.verified_chunks() == hashes.size());
+}
+
+TEST_CASE("open refuses a store deleted out from under the database") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+    std::filesystem::remove_all(root.path);
+
+    store::store storage{small_params(root.path, true), pool};
+    expect_refusal(storage, "is missing but the database holds " + std::to_string(hashes.size()) +
+                                " chunks");
+    // Refused before creating anything: no empty objects tree, no fresh key.
+    CHECK_FALSE(std::filesystem::exists(root.path));
+}
+
+TEST_CASE("open refuses to mint a key for chunks sealed with another") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+    std::filesystem::remove(root.path / "master.key");
+
+    store::store storage{small_params(root.path, true), pool};
+    expect_refusal(storage, "master.key is missing from " + root.path.string() +
+                                " but the database holds " + std::to_string(hashes.size()) +
+                                " chunks sealed with it");
+    // A replacement key could never read the existing chunks, so none was written.
+    CHECK_FALSE(std::filesystem::exists(root.path / "master.key"));
+}
+
+TEST_CASE("open reports chunk rows whose object is gone") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+    const std::string& victim = hashes.front();
+    REQUIRE(
+        std::filesystem::exists(root.path / "objects" / victim.substr(0, 2) / victim.substr(2)));
+    std::filesystem::remove(root.path / "objects" / victim.substr(0, 2) / victim.substr(2));
+
+    store::store storage{small_params(root.path, true), pool};
+    expect_refusal(storage, "1 of " + std::to_string(hashes.size()) +
+                                " chunk objects are missing from " + root.path.string());
+}
+
+TEST_CASE("open scans every page of chunk rows") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    // One row past a scan page, and not one of them has an object on disk.
+    ether::test::run(pool.exec(
+        "INSERT INTO chunks (hash, size, stored_size, refcount, encrypted, compressed) "
+        "SELECT decode(md5(g::text), 'hex') || decode(md5((g + 1)::text), 'hex'), 1, 1, 0, 'f', "
+        "'f' FROM generate_series(1, 5001) g"));
+    temp_root root;
+    std::filesystem::create_directories(root.path / "objects");
+
+    store::store storage{small_params(root.path, true), pool};
+    expect_refusal(storage, "5001 of 5001 chunk objects are missing from ");
+}
+
+TEST_CASE("open rejects a master key that cannot read the objects") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+    // Another instance's key: 32 bytes that sealed nothing in this store.
+    {
+        std::ofstream out{root.path / "master.key", std::ios::binary | std::ios::trunc};
+        const auto other = make_random(32, 99);
+        out.write(reinterpret_cast<const char*>(other.data()),
+                  static_cast<std::streamsize>(other.size()));
+    }
+
+    store::store storage{small_params(root.path, true), pool};
+    expect_refusal(storage, "master.key does not match the stored objects");
+}
+
+TEST_CASE("open refuses sealed chunks once encryption is turned off") {
+    auto pool = ether::test::make_pool_or_skip();
+    ether::test::run(pool.migrate(db::embedded_migrations()));
+    ether::test::run(pool.exec("TRUNCATE chunks CASCADE"));
+    temp_root root;
+    const auto hashes = seed_store(pool, root.path, 300 * 1024);
+
+    store::store storage{small_params(root.path, false), pool};
+    expect_refusal(storage, "encryption is disabled in the configuration but the database holds " +
+                                std::to_string(hashes.size()) + " chunks sealed with it");
 }

@@ -42,11 +42,7 @@ struct admin_stack {
     std::string port;
 
     explicit admin_stack(db::pool& pool, const std::filesystem::path& store_root)
-        : storage(ether::store::storage_params{.root = store_root,
-                                               .zstd_level = 3,
-                                               .encryption = true,
-                                               .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool) {
+        : storage(ether::test::fixture_storage(store_root), pool) {
         ether::test::run(storage.open());
         etherd::wire_api_routes(api, pool, {.time_cost = 1, .memory_kib = 8192, .parallelism = 1});
         ether::sync::wire_sync_routes(api, pool, storage);

@@ -126,11 +126,14 @@ int main(int argc, char** argv) {
     const auto bench_root =
         std::filesystem::temp_directory_path() / ("ether-bench-" + std::to_string(::getpid()));
     std::filesystem::create_directories(bench_root);
+    // A throwaway store on the shared test database: earlier runs left chunk
+    // rows whose objects live elsewhere, so the startup checks cannot apply.
     ether::store::store storage(
         ether::store::storage_params{.root = bench_root,
                                      .zstd_level = 3,
                                      .encryption = true,
-                                     .chunking = {64 * 1024, 256 * 1024, 1024 * 1024}},
+                                     .chunking = {64 * 1024, 256 * 1024, 1024 * 1024},
+                                     .shared_database = true},
         pool);
     net::co_spawn(net::system_executor{}, storage.open(), net::use_future).get();
 

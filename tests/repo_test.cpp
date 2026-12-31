@@ -27,11 +27,7 @@ struct env {
 
     explicit env(std::uint64_t seed)
         : pool{ether::test::make_pool_or_skip()},
-          storage{store::storage_params{.root = root_path(seed),
-                                        .zstd_level = 3,
-                                        .encryption = true,
-                                        .chunking = {64 * 1024, 128 * 1024, 512 * 1024}},
-                  pool} {
+          storage{ether::test::fixture_storage(root_path(seed)), pool} {
         ether::test::run(pool.migrate(db::embedded_migrations()));
         ether::test::run(pool.exec("TRUNCATE chunks, users, spaces, nodes, versions, journal, "
                                    "chunk_refs CASCADE"));
